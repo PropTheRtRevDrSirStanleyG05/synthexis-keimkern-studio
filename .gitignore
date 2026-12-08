@@ -1,0 +1,6 @@
+/target/
+*.gguf
+*.safetensors
+*.ggml
+.localloop/
+.keimkern-corpus-index/

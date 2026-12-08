@@ -1,0 +1,145 @@
+# Synthexis KeimKern Studio
+
+**Repository slug:** `synthexis-keimkern-studio`  
+**Current package version:** `0.1.0`
+
+Synthexis KeimKern Studio is a GUI-first research project for a **standalone Procedurally Generated Seed AI** and the development harness it is intended to power. This repository contains an early, bounded CPU prototype—not a completed general-purpose language model, semantic coding agent, or finished harness.
+
+## Final product goal
+
+The model is intended to power the Studio's own in-app coding and research harness. It is procedural-only and standalone: the design does not use third-party model weights, GGUF files, or external inference backends. The target day-to-day workflow is GUI-first/zero-CLI: in-app corpus and project ingestion; visual layer/seed design; two-phase backbone training; optional seed evolution; verified Auto-Learn; durable skill snapshots; and an embedded harness runner.
+
+**Chimera is the cooperating recurrence-layer stack inside the Procedurally Generated Seed AI, not a separate model.** Its intended editable layers are:
+
+- Project-defined State Matrix, inspired at a high level by Mamba 1/2/3 (not a Mamba model)
+- LFM2-style LIV convolution
+- TTT-E2E Hidden State, with RWKV-7 as inspiration only
+- 1-bit ROSA recurrence, with RWKV-8 as inspiration only
+- Gated DeltaNet
+- Subspace-LoRA (SuLoRA)
+
+The selectable State Matrix is a project-defined, matrix-valued recurrence inside Chimera, inspired at a high level by matrix/selective-state ideas from Mamba 1/2/3. It is not a Mamba model, does not claim equation or implementation parity, and uses no pretrained weights or external backend. See [the State Matrix design and implementation note](docs/state-matrix-design-proposal.md).
+
+RWKV-7 and RWKV-8 are architectural inspirations, not selectable standalone RWKV layers. Gemma 4 12B is used only as multimodal architecture inspiration; its weights are not included or used.
+
+The planned work order is deliberate: **finish the full Chimera stack first; then implement the remaining harness features; only after those are complete consider GPU inference and training.** GPU work is not part of this release.
+
+## What is implemented in this repository
+
+This version is a bounded, clean-room CPU research prototype with an editable recurrence architecture, a native desktop GUI, and an arm64 Android APK target. Fresh GUI sessions select this starter sequence:
+
+**State Matrix → LIV convolution → TTT-E2E Hidden State → SuLoRA → ROSA recurrence → Gated DeltaNet → seeded ternary readout**
+
+SuLoRA is inserted after the third recurrence block, so later blocks consume its residual.
+
+The current GUI includes a staged 70/15/15 corpus-training flow and a separate two-phase pretraining path with optional evolutionary seed search. Both paths can train the editable Chimera stack, including the project-defined State Matrix, LIV, TTT-E2E Hidden State, ROSA, Gated DeltaNet, and enabled adapters. The app also exposes editable architecture and seed settings, bounded CPU backpropagation/meta-learning experiments, local corpus phrase indexing, skill snapshots, and an Assistant area for project context and isolated checks. The **Lock Skill** action saves a durable snapshot. Auto-Learn is a guarded, seed-only experiment that may evaluate a candidate after eligible isolated checks; it is not a general model-training or code-repair loop.
+
+The Assistant's project runner supports bounded isolated Rust checks, Cargo tests, Clippy, TypeScript checks, and browser QA for an existing local HTML entrypoint. It runs checks against a disposable project copy and does not silently apply patches to the selected project. Browser QA is limited to already-built local pages and has no external network access. The exact execution bounds, evidence requirements, and failure behavior are in [`docs/sandbox-runner.md`](docs/sandbox-runner.md).
+
+The Android app uses the system Storage Access Framework pickers and copies selected documents into app-private storage so the existing path-based data flows can use them; manifest export writes through the selected document provider. The Android project runner and `ffmpeg`/`ffprobe`-dependent paired-media training are unavailable in this build. The APK is debug-signed, not production-signed, and has not been exercised on an attached Android device or emulator. See [`docs/android-saf-build.md`](docs/android-saf-build.md) for package checks, import limits, build requirements, and platform boundaries.
+
+The persistent local corpus index is an exact phrase index, not semantic search. It records bounded 2-, 3-, and 4-token phrases and returns source locations and snippets. The selected source files remain in place; the index is written to a chosen destination.
+
+## What this release does not claim
+
+The project has not completed the canonical/full Chimera architecture. Several components deliberately implement bounded, project-defined reference equations rather than every feature of their inspiration papers. In particular:
+
+- State Matrix is a bounded, project-defined matrix-valued recurrence. Its equations are original to this project, and it is inspired at a high level by Mamba 1/2/3 ideas; it is not a Mamba model and does not claim equation or implementation parity.
+- LIV is a small causal convolution mixer, not the full LFM2 hybrid decoder, schedule, or streaming system.
+- The TTT-E2E-inspired Hidden State layer performs a trainable rank-one prediction-error state update. It is **not** canonical TTT-E2E's gradient step on selected model weights, and it does not maintain a persistent streaming cache.
+- The bounded ROSA-inspired layer has strict sequence/channel limits and is not a full RWKV-8 layer or a canonical reproduction of every ROSA variant.
+- Gated DeltaNet uses the bounded project's scalar gates and tanh projections; it omits several elements of the published full block.
+- SuLoRA's shared seeded basis and vector-valued experts are project simplifications, not a canonical paper reproduction.
+
+The staged support/query trainer updates a broad set of continuous parameters in the implemented stack, including recurrence and enabled adapter parameters, but remains a bounded project-defined method—not the complete canonical TTT-E2E recipe or the full final-model meta-learning goal. Discrete seeds and hard route identities are not differentiated.
+
+This is not evidence of semantic coding ability or production-quality code generation. The local phrase index is not semantic retrieval, and the verified Auto-Learn path varies one seed bit rather than learning semantic fixes from code or QA transcripts. No performance, zero-RAM, or zero-VRAM claim is made. The current app has no GPU inference/training, no external model weights/backend/GGUF integration, and no coordinated streaming-generation path.
+
+## Current implementation details
+
+### Chimera starter
+
+The current editable starter is **State Matrix → LIV convolution → TTT-E2E Hidden State → SuLoRA → ROSA recurrence → Gated DeltaNet → seeded ternary readout**. RWKV-7 and RWKV-8 are architectural inspirations only, not selectable standalone layers. See [the component research notes](docs/chimera-component-research.md) for implemented scope and limitations.
+
+This is a bounded, cooperating subset of Chimera inside the Procedurally Generated Seed AI, not a separate model or completed canonical architecture. It adds no GPU inference/training, external model weights, GGUF/external backend, or coordinated streaming-generation path.
+
+### TTT-E2E-inspired Hidden State recurrence
+
+The starter includes an operational, clean-room, seed-initialized fast-state recurrence. Each independent sequence starts from a trainable hidden-by-hidden matrix. At each token, trainable query/key/value projections and input-dependent retention and update gates produce a rank-one prediction-error state update; the updated state is read to produce the layer output. State resets for the next sequence, and no persistent streaming cache is kept. Its editable GUI rate is an initialization value in `0.001–0.25` (default `0.05`); training can meta-learn a bounded effective rate for each Hidden State layer.
+
+All continuous tensors, including the initial fast-state matrix and effective rate, train through CPU BPTT and are included in the bounded full-stack support/query inner update and outer meta-learning path. The effective rate participates in the same update trajectory as the other configured continuous tensors; it is not a fixed architecture value after initialization. This token-local recurrence remains project-defined: its rank-one prediction-error update is not canonical TTT-E2E's gradient step on selected model weights, and RWKV-7 is inspiration only. It is not a standalone RWKV layer or a complete implementation of the TTT-E2E paper. See [the component research notes](docs/chimera-component-research.md).
+
+### In-stack SuLoRA routed-subspace residual
+
+SuLoRA can be inserted after any recurrence block in the Architecture Designer; later blocks consume its sequence residual. The starter places it between TTT-E2E Hidden State and ROSA.
+
+Ordinary manual CPU BPTT trains the router and output-subspace bank and propagates input gradients through the insertion point. The bounded support/query TTT trace uses the same placement and differentiates the selected softmax path, while treating hard top-*r* expert identities as locally constant. Its shared seeded basis and vector-valued output experts are project simplifications, not a canonical paper reproduction. See [the detailed SuLoRA method note](docs/sulora-method.md).
+
+### Bounded ROSA recurrence
+
+ROSA occupies an editable position in the shared ordered recurrence sequence. Within its bounded forward path, hidden-channel sign bits feed per-channel suffix-automaton routes; each selected route adds one of two learned binary embeddings as a residual. Its output is passed to the next recurrence layer. The current implementation is capped at eight recent sequence steps and sixteen channels.
+
+The Architecture Designer exposes a fixed counterfactual input-gradient `tau` floor of `0.0001–0.01` (default `0.001`). In ordinary staged CPU BPTT, the learned embeddings and direct residual path are differentiated, and the documented counterfactual bit-flip estimator supplies ROSA's input gradient to earlier blocks. The bounded support/query meta-learning path includes ROSA's learned embeddings and differentiates through the smooth residual/model path, while treating hard route identities as locally constant; it does not substitute the counterfactual estimator for the meta-learning route gradient. `tau` affects the CPU BPTT estimator's near-zero denominator, not the hard forward route, and is configuration rather than a learned parameter.
+
+This bounded ROSA-inspired block is not a complete RWKV-8 layer, a canonical reproduction of all ROSA variants, or the paper's complete optimized recurrence. Further math and project-specific limitations are in [the component research notes](docs/chimera-component-research.md) and [SuLoRA method note](docs/sulora-method.md).
+
+### Configurable LIV convolution
+
+The Architecture Designer exposes a per-LIV-layer causal depthwise kernel width from `1–8`, default `3`. The selection flows through inference, manual BPTT, and bounded TTT's second-order trace.
+
+The runnable layer is a clean-room, small-width mixer: bias-free `B/C/x` projections, `B ⊙ x`, left-padded causal depthwise convolution, `C ⊙ conv`, and an output projection. This verifies the bounded project equations, not numeric parity with Transformers. Full LFM2 decoder normalization, residual/MLP, attention, hybrid schedule, and persistent streaming cache are not implemented; multimodal LIV conditioning remains a fixed mean-pooled heuristic.
+
+### Project-defined State Matrix recurrence inside Chimera
+
+The selectable State Matrix is a clean-room project mechanism, not a Mamba model. Each sequence starts from a learned square fast-state matrix `S₀` of width `d`, where `d` is the shared hidden width (bounded to 1–16). For each input `xₜ`, learned tanh projections produce key, value, and query vectors; separate sigmoid projections produce row and column retention; and a sigmoid gate controls a rank-one write:
+
+`Sₜ[i,j] = rowₜ[i] · columnₜ[j] · Sₜ₋₁[i,j] + writeₜ · valueₜ[i] · keyₜ[j]`
+
+The updated matrix is read by `Sₜ · queryₜ`; a learned readout projection and input skip projection produce the tanh layer output. The initial matrix is learned and resets for each independent sequence. The implementation includes deterministic initialization, shape/finite-value bounds, manual BPTT with finite-difference checks, ordinary training, and support/query meta-gradient tracing. It is inspired at a high level by Mamba 1/2/3 matrix/selective-state ideas, but its equations are project-defined and make no claim of parity with any Mamba release or paper.
+
+See [`src/state_matrix.rs`](src/state_matrix.rs) and the [State Matrix design and implementation note](docs/state-matrix-design-proposal.md).
+
+### Gated DeltaNet q/k normalization
+
+Newly constructed Gated DeltaNet-style layers L2-normalize their projected q and k vectors before the gated delta-rule state update and state readout. The normalization is differentiated in ordinary CPU BPTT and in the bounded support/query meta-learning trace; a small epsilon makes zero vectors safe.
+
+The state update follows the paper's gated delta-rule equation, but the project layer is intentionally narrower than the published block. It uses the existing tanh q/k/v projections and scalar sigmoid decay/write gates; it does not add the paper's short-convolution/SiLU path, output normalization/gating/projection, multi-head configuration, or chunkwise kernels. The paper reports q/k L2 normalization as important for its full block ([Yang et al., *Gated Delta Networks*, §3.4](https://arxiv.org/html/2412.06464)); this bounded implementation does not claim paper-level parity.
+
+The current Gated DeltaNet block includes q/k normalization. No GPU inference or training is added.
+
+### Bounded procedural TTT support/query method
+
+The staged recurrent trainer uses a separate causal support/query episode: up to seven observed next-character pairs are scored before their respective inner updates, then a held-out training query is scored after adaptation. The inner-loop parameter inventory includes readout coefficients/bias, observed-path embeddings, every configured recurrence block's continuous tensors (including ROSA's learned embeddings and each Hidden State effective rate), enabled seeded/MoSLoRA/SuLoRA parameters (including in-stack SuLoRA), and projectors only for modalities present. The outer update differentiates the shared initializer through the implemented update trajectory using second-order products for smooth equations.
+
+This support/query meta-learning and inference-time adaptation method is distinct from the token-local TTT-E2E-inspired Hidden State recurrence above. Both are project-defined bounded methods, not the complete canonical TTT-E2E paper recipe. Discrete routes and seeds remain outside the differentiated parameter set, and inference adaptation is ephemeral on a private model clone. See [the component research notes](docs/chimera-component-research.md) for the implemented scope and limits.
+
+### Persistent local corpus retrieval index
+
+In the Assistant tab, choose a local text/code/documentation file or folder, choose an existing destination folder, then build the index. The source stays in place. The index is saved under `.keimkern-corpus-index/` in the selected destination and can be rebuilt atomically. It stores normalized 2-, 3-, and 4-token phrases with source IDs and byte offsets, plus a sparse table, checksummed manifest, and source file size/mtime metadata. Exact lookups return the original relative path, byte offset, matched phrase, and a bounded snippet; the Assistant can optionally include a few matches in its prompt. Query phrases are case-insensitive ASCII tokens; non-ASCII bytes act as token separators. This is a practical phrase index, not a suffix array/tree, semantic search engine, or Infini-gram-scale system.
+
+Ingestion is streamed through 64 KiB readers into sorted batches of at most 8,192 records, then merged with at most 32 run readers at a time. The sparse lookup table stores one key every 128 sorted records. Defaults cap selection at 256 source files, 8 MiB per file, 128 MiB total source bytes, 2,048 directories, depth 10, 8,192 entries per directory, 1,024 discovered source paths, 500,000 index records, and a 256 MiB final index. Hidden files/directories, symlinks, common build/cache folders, system roots, and names resembling credentials, secrets, tokens, or private keys are skipped by default. On Unix, index files use mode 0600 and the index directory mode 0700. The manifest keeps source paths and the canonical source root local; the index contains phrase text, not a full corpus copy.
+
+The application working set is bounded by the record batch, merge buffers, bounded path/directory collections, and sparse table. The final index is disk-backed; it is read and checksummed when opened, and the build also needs temporary sorted-run storage before publication. These bounds do not cap total physical RAM: allocator/runtime use, thread stacks, GUI state, filesystem buffers, and OS page cache also consume memory. The checksum detects accidental corruption, not hostile tampering. Source metadata is rechecked on lookup; rebuild if a source changed. Missing or corrupt indexes fail closed instead of silently entering the assistant prompt.
+
+### Isolated harness checks and verified idle Auto-Learn
+
+The Assistant tab runs Cargo check, Cargo tests, Cargo Clippy, TypeScript checks, and Playwright-controlled Chromium QA for an existing local `.html`/`.htm` entrypoint, all against bounded disposable copies. Browser QA can include existing root `dist/` or `build/` output, captures bounded console/runtime/request failures, and does not build or modify the live project. Generated diffs, when selected, are applied only to the temporary copy; applying a patch to the selected project remains a separate, explicit confirmation. A successful fingerprinted compiler or browser result can queue a seed-only Auto-Learn candidate after more than 10 seconds without UI input. The candidate is evaluated against a separately selected held-out regression corpus (up to 512 examples) and adopted only when both loss and next-character accuracy pass the no-regression guard. Adoption is in-memory and session-rollbackable; use the existing **Lock Skill** action for a durable snapshot. The model remains standalone/procedural-only, with no GPU work. See the [sandbox runner guide](docs/sandbox-runner.md) for exact limits, evidence freshness, corpus-overlap caveats, rollback behavior, and unsupported features.
+
+Browser QA uses a distinct Chromium resource profile: its 2 TiB per-process address-space ceiling accommodates V8's 1 TiB virtual reservation and is **not** a physical-memory cap; it requests one renderer and a 256 MiB V8 old-space limit. The guide documents the remaining process and file limits.
+
+## Building for development
+
+Build and launch the desktop GUI with Rust's standard developer workflow:
+
+```sh
+cargo run --release
+```
+
+Run tests and formatting checks with:
+
+```sh
+cargo test --locked --no-fail-fast
+cargo fmt --all -- --check
+```
+
+These commands are for building and validating the application, not for the intended GUI-first training workflow. See [`RELEASE-NOTES.md`](RELEASE-NOTES.md) for the exact locally prepared v0.1.0 package matrix and known platform limits.

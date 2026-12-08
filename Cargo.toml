@@ -1,0 +1,57 @@
+[package]
+name = "seedcore-lab"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Standalone procedural seed AI research prototype with a GUI-first development harness"
+
+[lib]
+name = "seedcore_lab"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[[bin]]
+name = "seedcore-lab"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow"] }
+image = { version = "0.25.10", default-features = false, features = ["bmp", "jpeg", "png"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
+syn = { version = "2.0.119", features = ["full", "visit"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rfd = { version = "0.15.4", default-features = false, features = ["async-std", "xdg-portal"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.31.1", default-features = false, features = ["wayland", "x11"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6.1", features = ["native-activity"] }
+eframe = { version = "0.31.1", default-features = false, features = ["android-native-activity"] }
+jni = "0.22.4"
+
+[package.metadata.android]
+package = "com.synthexis.keimkernstudio"
+apk_name = "Synthexis-KeimKern-Studio-0.1.0"
+
+[package.metadata.android.sdk]
+min_sdk_version = 23
+target_sdk_version = 34
+
+[package.metadata.android.application]
+label = "Synthexis KeimKern Studio"
+has_code = true
+
+[package.metadata.android.application.activity]
+name = "com.synthexis.keimkernstudio.SafActivity"
+orientation = "unspecified"
+config_changes = "orientation|keyboardHidden|screenSize|screenLayout"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

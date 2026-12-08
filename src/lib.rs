@@ -1,0 +1,5861 @@
+#![recursion_limit = "256"]
+
+mod agent;
+mod alternatives;
+#[cfg(target_os = "android")]
+mod android_picker;
+mod architecture;
+mod auto_learn;
+mod corpus_index;
+pub mod gated_delta;
+mod image_input;
+mod low_rank;
+mod mcp;
+mod media_input;
+mod micro_moe;
+mod moslora;
+pub mod multimodal;
+mod procedural;
+mod reservoir;
+mod rosa;
+mod sandbox;
+mod skill_library;
+pub mod state_matrix;
+mod streaming;
+pub mod sulora;
+mod training;
+mod ttt_e2e;
+mod ttt_hidden_state;
+mod workspace;
+
+use eframe::egui;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[cfg(not(target_os = "android"))]
+pub fn desktop_main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        Some("--mcp") => {
+            if args.next().is_some() {
+                return Err("Usage: seedcore-lab [--mcp]".into());
+            }
+            mcp::serve().map_err(std::io::Error::other)?;
+            Ok(())
+        }
+        Some("--help") | Some("-h") => {
+            println!("Usage: seedcore-lab [--mcp]");
+            println!("Without arguments, open Synthexis KeimKern Studio (SeedCore Lab).");
+            println!(
+                "--mcp starts bounded project-context tools over stdio (no network listener)."
+            );
+            Ok(())
+        }
+        Some(argument) => {
+            Err(format!("Unknown argument {argument:?}. Use --help for usage.").into())
+        }
+        None => {
+            let options = eframe::NativeOptions {
+                viewport: egui::ViewportBuilder::default()
+                    .with_inner_size([1120.0, 880.0])
+                    .with_min_inner_size([760.0, 620.0]),
+                ..Default::default()
+            };
+            eframe::run_native(
+                "Synthexis KeimKern Studio · SeedCore Lab",
+                options,
+                Box::new(|_creation_context| Ok(Box::new(SeedCoreApp::default()))),
+            )?;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+fn android_main(app: android_activity::AndroidApp) {
+    android_picker::install(app.clone());
+    let options = eframe::NativeOptions {
+        android_app: Some(app),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1120.0, 880.0]),
+        ..Default::default()
+    };
+    if let Err(error) = eframe::run_native(
+        "Synthexis KeimKern Studio",
+        options,
+        Box::new(|_creation_context| Ok(Box::new(SeedCoreApp::default()))),
+    ) {
+        eprintln!("Could not start Synthexis KeimKern Studio: {error}");
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MainTab {
+    CoreLab,
+    TrainingStudio,
+    Architecture,
+    Assistant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AssistantMode {
+    GeneralQuestion,
+    CodingDiff,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConditioningMedia {
+    Image,
+    Audio,
+    Video,
+}
+
+enum AppEvent {
+    Context(Result<(workspace::ProjectSnapshot, String), String>),
+    Generated {
+        mode: AssistantMode,
+        result: Result<String, String>,
+        conditioned_media: Option<ConditioningMedia>,
+    },
+    PatchChecked {
+        root: PathBuf,
+        patch: String,
+        result: Result<String, String>,
+    },
+    PatchApplied(Result<String, String>),
+    SandboxChecked(Result<sandbox::CheckReport, String>),
+    BrowserChecked(Result<sandbox::BrowserQaReport, String>),
+    AutoLearnCompleted {
+        interaction_token: Instant,
+        baseline_model: training::SeededContextModel,
+        result: Result<auto_learn::AutoLearnRun, String>,
+    },
+    ProceduralBenchmark(Result<procedural::BenchmarkReport, String>),
+    SeedTraining(procedural::SeedTrainingReport),
+    LayerStreaming(Result<streaming::StreamingReport, String>),
+    Hyperdimensional(alternatives::HyperdimensionalReport),
+    Lookup(alternatives::LookupReport),
+    Spiking(alternatives::SpikingReport),
+    CorpusIndexBuilt(Result<corpus_index::BuildReport, String>),
+    CorpusLookup(Result<corpus_index::SearchReport, String>),
+    MicroMoe(Result<micro_moe::MicroMoeReport, String>),
+    Reservoir(reservoir::ReservoirReport),
+    CorpusTrainingProgress(training::TrainingProgress),
+    CorpusTraining(Box<Result<training::TrainingReport, String>>),
+    #[cfg(not(target_os = "android"))]
+    PairedMediaDraftEntryValidated(Result<training::PairedMediaManifestEntry, String>),
+    #[cfg(not(target_os = "android"))]
+    PairedMediaPartValidated {
+        pair_index: usize,
+        result: Result<PathBuf, String>,
+    },
+    PairedMediaProgress(training::PairedMediaProgress),
+    PairedMediaTraining(Box<Result<training::PairedMediaTrainingReport, String>>),
+    TwoPhaseProgress(training::TwoPhaseProgress),
+    TwoPhaseTraining(Box<Result<training::TwoPhasePretrainingReport, String>>),
+    #[cfg(target_os = "android")]
+    AndroidPicker {
+        action: AndroidPickerAction,
+        result: Result<Vec<PathBuf>, String>,
+    },
+    SeedOptimizerProgress(String),
+    SeedOptimizerComparison(Box<Result<training::SeedOptimizerComparisonReport, String>>),
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Clone)]
+enum AndroidPickerAction {
+    ContextFile,
+    ContextFolder,
+    ContextIndexParent,
+    RegressionFile,
+    RegressionFolder,
+    DatasetRoot,
+    LoadManifest,
+    SaveManifest,
+    AddMedia,
+    AddMediaPart { pair_index: usize },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SeedOptimizerChoice {
+    Spsa,
+    Evolutionary,
+}
+
+enum Confirmation {
+    ApplyPatch { root: PathBuf, patch: String },
+}
+
+struct SeedCoreApp {
+    main_tab: MainTab,
+    architecture_draft: architecture::ArchitectureDraft,
+    assistant_mode: AssistantMode,
+    include_project_context: bool,
+    include_local_corpus_index: bool,
+    project_root: String,
+    task: String,
+    assistant_image_path: String,
+    assistant_image_status: String,
+    assistant_audio_path: String,
+    assistant_audio_status: String,
+    assistant_video_path: String,
+    assistant_video_status: String,
+    output_character_limit: u32,
+    project_files: usize,
+    index_status: String,
+    project_context_preview: String,
+    assistant_output: String,
+    assistant_status: String,
+    operation_status: String,
+    generation_running: bool,
+    patch_check_running: bool,
+    patch_apply_running: bool,
+    sandbox_check_running: bool,
+    sandbox_check_kind: sandbox::CheckKind,
+    browser_entry_path: String,
+    sandbox_apply_draft: bool,
+    sandbox_status: String,
+    sandbox_report: Option<sandbox::CheckReport>,
+    auto_learn_enabled: bool,
+    auto_learn_regression_path: String,
+    auto_learn_pending: Option<PendingAutoLearn>,
+    auto_learn_running: bool,
+    auto_learn_status: String,
+    auto_learn_quality: Option<training::AutoLearnQualityReport>,
+    auto_learn_rollback: Option<(training::SeededContextModel, training::SeededContextModel)>,
+    last_user_interaction: Instant,
+    checked_patch: Option<(PathBuf, String)>,
+    confirmation: Option<Confirmation>,
+    core_status: String,
+    benchmark_running: bool,
+    benchmark_report: Option<procedural::BenchmarkReport>,
+    seed_search_running: bool,
+    seed_report: Option<procedural::SeedTrainingReport>,
+    streaming_running: bool,
+    streaming_report: Option<streaming::StreamingReport>,
+    hyperdimensional_running: bool,
+    hyperdimensional_report: Option<alternatives::HyperdimensionalReport>,
+    lookup_running: bool,
+    lookup_report: Option<alternatives::LookupReport>,
+    spiking_running: bool,
+    spiking_report: Option<alternatives::SpikingReport>,
+    micro_moe_running: bool,
+    micro_moe_report: Option<micro_moe::MicroMoeReport>,
+    reservoir_running: bool,
+    reservoir_report: Option<reservoir::ReservoirReport>,
+    corpus_path: String,
+    context_corpus_source: String,
+    context_corpus_index_parent: String,
+    context_corpus_index_running: bool,
+    context_corpus_search_running: bool,
+    context_corpus_index_status: String,
+    context_corpus_build_report: Option<corpus_index::BuildReport>,
+    context_corpus_search_report: Option<corpus_index::SearchReport>,
+    corpus_preview: String,
+    corpus_status: String,
+    corpus_training_running: bool,
+    corpus_training_cancel: Option<Arc<AtomicBool>>,
+    corpus_training_epochs: usize,
+    corpus_training_context_length: usize,
+    seed_optimizer_candidates: usize,
+    seed_optimizer_epochs_per_candidate: usize,
+    corpus_training_seed: String,
+    corpus_training_learning_rate: f32,
+    corpus_training_status: String,
+    corpus_training_progress: Option<training::TrainingProgress>,
+    corpus_training_report: Option<training::TrainingReport>,
+    paired_media_manifest_path: String,
+    paired_media_dataset_root: String,
+    paired_media_dataset: Vec<training::PairedMediaManifestEntry>,
+    paired_media_prompt: String,
+    paired_media_target: String,
+    paired_media_dataset_status: String,
+    paired_media_entry_validation_running: bool,
+    paired_media_training_status: String,
+    paired_media_training_report: Option<training::PairedMediaTrainingReport>,
+    two_phase_evolve_seed: bool,
+    two_phase_evolution_candidates: usize,
+    two_phase_evolution_epochs: usize,
+    two_phase_report: Option<training::TwoPhasePretrainingReport>,
+    seed_optimizer_status: String,
+    seed_optimizer_comparison: Option<training::SeedOptimizerComparisonReport>,
+    trained_model: Option<training::SeededContextModel>,
+    pinned_model: Option<training::SeededContextModel>,
+    prediction_context: String,
+    prediction_output: String,
+    checkpoint_path: String,
+    checkpoint_status: String,
+    persistent_pin_path: String,
+    persistent_pin_status: String,
+    skill_name: String,
+    skill_library_status: String,
+    skill_library_names: String,
+    model_pin_status: String,
+    event_sender: Sender<AppEvent>,
+    event_receiver: Receiver<AppEvent>,
+    #[cfg(target_os = "android")]
+    android_picker_running: bool,
+}
+
+#[derive(Clone)]
+struct PendingAutoLearn {
+    evidence: auto_learn::VerifiedQaEvidence,
+    baseline_model: training::SeededContextModel,
+}
+
+impl Default for SeedCoreApp {
+    fn default() -> Self {
+        let (event_sender, event_receiver) = mpsc::channel();
+        Self {
+            main_tab: MainTab::CoreLab,
+            architecture_draft: architecture::ArchitectureDraft::chimera_starter(),
+            assistant_mode: AssistantMode::CodingDiff,
+            include_project_context: false,
+            include_local_corpus_index: false,
+            project_root: String::new(),
+            task: String::new(),
+            assistant_image_path: String::new(),
+            assistant_image_status: "No image attached. Drop a local image or paste its path."
+                .to_string(),
+            assistant_audio_path: String::new(),
+            assistant_audio_status: "No audio attached. Drop a local audio file or paste its path."
+                .to_string(),
+            assistant_video_path: String::new(),
+            assistant_video_status: "No video attached. Drop a local video file or paste its path."
+                .to_string(),
+            output_character_limit: 256,
+            project_files: 0,
+            index_status: "Choose an existing project folder. Scanning is local and bounded."
+                .to_string(),
+            project_context_preview: String::new(),
+            assistant_output: String::new(),
+            assistant_status: "No response generated yet.".to_string(),
+            operation_status: "Ready. No workspace source files have been changed.".to_string(),
+            generation_running: false,
+            patch_check_running: false,
+            patch_apply_running: false,
+            sandbox_check_running: false,
+            sandbox_check_kind: sandbox::CheckKind::CargoRust,
+            browser_entry_path: "index.html".to_string(),
+            sandbox_apply_draft: false,
+            sandbox_status: "No isolated project check yet.".to_string(),
+            sandbox_report: None,
+            auto_learn_enabled: true,
+            auto_learn_regression_path: String::new(),
+            auto_learn_pending: None,
+            auto_learn_running: false,
+            auto_learn_status: "Enabled. Run a successful isolated QA check and select a separate held-out regression corpus.".to_string(),
+            auto_learn_quality: None,
+            auto_learn_rollback: None,
+            last_user_interaction: Instant::now(),
+            checked_patch: None,
+            confirmation: None,
+            core_status: "The procedural core is an experiment, not a capable language model yet."
+                .to_string(),
+            benchmark_running: false,
+            benchmark_report: None,
+            seed_search_running: false,
+            seed_report: None,
+            streaming_running: false,
+            streaming_report: None,
+            hyperdimensional_running: false,
+            hyperdimensional_report: None,
+            lookup_running: false,
+            lookup_report: None,
+            spiking_running: false,
+            spiking_report: None,
+            micro_moe_running: false,
+            micro_moe_report: None,
+            reservoir_running: false,
+            reservoir_report: None,
+            corpus_path: String::new(),
+            context_corpus_source: String::new(),
+            context_corpus_index_parent: String::new(),
+            context_corpus_index_running: false,
+            context_corpus_search_running: false,
+            context_corpus_index_status: "No local corpus index selected. Build one from a chosen text/code/documentation source.".to_string(),
+            context_corpus_build_report: None,
+            context_corpus_search_report: None,
+            corpus_preview: String::new(),
+            corpus_status: "No corpus file or folder previewed. Preview reads at most 1 MiB."
+                .to_string(),
+            corpus_training_running: false,
+            corpus_training_cancel: None,
+            corpus_training_epochs: 8,
+            corpus_training_context_length: 4,
+            seed_optimizer_candidates: 4,
+            seed_optimizer_epochs_per_candidate: 2,
+            corpus_training_seed: "5eedc0de".to_string(),
+            corpus_training_learning_rate: 0.08,
+            corpus_training_status: "No corpus training run yet.".to_string(),
+            corpus_training_progress: None,
+            corpus_training_report: None,
+            paired_media_manifest_path: String::new(),
+            paired_media_dataset_root: String::new(),
+            paired_media_dataset: Vec::new(),
+            paired_media_prompt: String::new(),
+            paired_media_target: String::new(),
+            paired_media_dataset_status: "Choose a dataset folder or open a manifest to begin."
+                .into(),
+            paired_media_entry_validation_running: false,
+            paired_media_training_status:
+                "No paired-media training run yet. Requires a recurrent checkpoint.".to_string(),
+            paired_media_training_report: None,
+            two_phase_evolve_seed: true,
+            two_phase_evolution_candidates: 4,
+            two_phase_evolution_epochs: 1,
+            two_phase_report: None,
+            seed_optimizer_status: "No corpus seed-optimizer comparison yet.".to_string(),
+            seed_optimizer_comparison: None,
+            trained_model: None,
+            pinned_model: None,
+            prediction_context: String::new(),
+            prediction_output: String::new(),
+            checkpoint_path: String::new(),
+            checkpoint_status: "No checkpoint loaded or saved.".to_string(),
+            persistent_pin_path: String::new(),
+            persistent_pin_status: "No persistent rollback snapshot saved or restored.".to_string(),
+            skill_name: String::new(),
+            skill_library_status: "No model-only skill snapshot locked yet.".to_string(),
+            skill_library_names: "Refresh to inspect the local Skill Library.".to_string(),
+            model_pin_status: "No session model pin.".to_string(),
+            event_sender,
+            event_receiver,
+            #[cfg(target_os = "android")]
+            android_picker_running: false,
+        }
+    }
+}
+
+impl SeedCoreApp {
+    #[cfg(target_os = "android")]
+    fn begin_android_picker(
+        &mut self,
+        action: AndroidPickerAction,
+        request: android_picker::PickerRequest,
+    ) {
+        if self.android_picker_running {
+            self.apply_android_picker_result(
+                action,
+                Err("Finish the open Android document picker before starting another.".into()),
+            );
+            return;
+        }
+        let receiver = match android_picker::start_picker(request) {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                self.apply_android_picker_result(action, Err(error));
+                return;
+            }
+        };
+        self.android_picker_running = true;
+        let sender = self.event_sender.clone();
+        let thread_action = action.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("keimkern-android-picker-result".into())
+            .spawn(move || {
+                let result = receiver
+                    .recv()
+                    .unwrap_or_else(|_| Err("Android document picker closed unexpectedly.".into()));
+                let _ = sender.send(AppEvent::AndroidPicker {
+                    action: thread_action,
+                    result,
+                });
+            })
+        {
+            self.android_picker_running = false;
+            self.apply_android_picker_result(
+                action,
+                Err(format!(
+                    "Could not wait for the Android picker result: {error}"
+                )),
+            );
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn apply_android_picker_result(
+        &mut self,
+        action: AndroidPickerAction,
+        result: Result<Vec<PathBuf>, String>,
+    ) {
+        self.android_picker_running = false;
+        let paths = match result {
+            Ok(paths) if paths.is_empty() => {
+                match action {
+                    AndroidPickerAction::ContextFile
+                    | AndroidPickerAction::ContextFolder
+                    | AndroidPickerAction::ContextIndexParent => {
+                        self.context_corpus_index_status = "Android picker cancelled.".into();
+                    }
+                    AndroidPickerAction::RegressionFile | AndroidPickerAction::RegressionFolder => {
+                        self.auto_learn_status = "Android picker cancelled.".into();
+                    }
+                    AndroidPickerAction::DatasetRoot
+                    | AndroidPickerAction::LoadManifest
+                    | AndroidPickerAction::SaveManifest
+                    | AndroidPickerAction::AddMedia
+                    | AndroidPickerAction::AddMediaPart { .. } => {
+                        self.paired_media_dataset_status = "Android picker cancelled.".into();
+                    }
+                }
+                return;
+            }
+            Ok(paths) => paths,
+            Err(error) => {
+                match action {
+                    AndroidPickerAction::ContextFile
+                    | AndroidPickerAction::ContextFolder
+                    | AndroidPickerAction::ContextIndexParent => {
+                        self.context_corpus_index_status = error;
+                    }
+                    AndroidPickerAction::RegressionFile | AndroidPickerAction::RegressionFolder => {
+                        self.auto_learn_status = error;
+                    }
+                    AndroidPickerAction::DatasetRoot
+                    | AndroidPickerAction::LoadManifest
+                    | AndroidPickerAction::SaveManifest
+                    | AndroidPickerAction::AddMedia
+                    | AndroidPickerAction::AddMediaPart { .. } => {
+                        self.paired_media_dataset_status = error;
+                    }
+                }
+                return;
+            }
+        };
+        let Some(path) = paths.first() else {
+            return;
+        };
+        let path = match path.canonicalize() {
+            Ok(path) => path,
+            Err(error) => {
+                let message = format!("Could not resolve Android's staged document: {error}");
+                match action {
+                    AndroidPickerAction::ContextFile
+                    | AndroidPickerAction::ContextFolder
+                    | AndroidPickerAction::ContextIndexParent => {
+                        self.context_corpus_index_status = message;
+                    }
+                    AndroidPickerAction::RegressionFile | AndroidPickerAction::RegressionFolder => {
+                        self.auto_learn_status = message;
+                    }
+                    AndroidPickerAction::DatasetRoot
+                    | AndroidPickerAction::LoadManifest
+                    | AndroidPickerAction::SaveManifest
+                    | AndroidPickerAction::AddMedia
+                    | AndroidPickerAction::AddMediaPart { .. } => {
+                        self.paired_media_dataset_status = message;
+                    }
+                }
+                return;
+            }
+        };
+        match action {
+            AndroidPickerAction::ContextFile => {
+                self.context_corpus_source = path.to_string_lossy().into_owned();
+                self.context_corpus_index_status =
+                    "Corpus document imported into app-private storage. Build the index to persist it in the selected destination.".into();
+            }
+            AndroidPickerAction::ContextFolder => {
+                self.context_corpus_source = path.to_string_lossy().into_owned();
+                self.context_corpus_index_status =
+                    "Corpus folder copied into app-private storage. Hidden files, system roots, symlinks, and secret-like paths are skipped by default.".into();
+            }
+            AndroidPickerAction::ContextIndexParent => {
+                self.context_corpus_index_parent = path.to_string_lossy().into_owned();
+                self.context_corpus_index_status = format!(
+                    "Index will be stored under {}/.keimkern-corpus-index in app-private storage. The selected Android folder was staged locally; the original provider folder is not modified.",
+                    self.context_corpus_index_parent
+                );
+            }
+            AndroidPickerAction::RegressionFile => {
+                self.auto_learn_regression_path = path.to_string_lossy().into_owned();
+                self.auto_learn_status =
+                    "Held-out regression file imported into app-private storage.".into();
+            }
+            AndroidPickerAction::RegressionFolder => {
+                self.auto_learn_regression_path = path.to_string_lossy().into_owned();
+                self.auto_learn_status =
+                    "Held-out regression folder copied into app-private storage.".into();
+            }
+            AndroidPickerAction::DatasetRoot => {
+                if self.paired_media_dataset.iter().any(|entry| {
+                    entry
+                        .media_paths
+                        .iter()
+                        .any(|media_path| !media_path.starts_with(&path))
+                }) {
+                    self.paired_media_dataset_status =
+                        "The staged folder does not contain every current media file; the dataset folder was not changed.".into();
+                    return;
+                }
+                self.paired_media_dataset_root = path.to_string_lossy().into_owned();
+                self.paired_media_dataset_status = format!(
+                    "Dataset folder copied to app-private storage at {}. Media remains in this staged copy; Android does not write back into the original provider folder.",
+                    self.paired_media_dataset_root
+                );
+            }
+            AndroidPickerAction::LoadManifest => {
+                self.load_paired_media_dataset_from_path(&path);
+                if self.paired_media_dataset_status.starts_with("Loaded ") {
+                    self.paired_media_dataset_status.push_str(
+                        " The manifest document was staged in app-private storage; import the containing media folder separately if its files are not present.",
+                    );
+                }
+            }
+            AndroidPickerAction::SaveManifest => {
+                self.paired_media_manifest_path = path.to_string_lossy().into_owned();
+                if let Some(parent) = path.parent() {
+                    self.paired_media_dataset_root = parent.to_string_lossy().into_owned();
+                }
+                self.paired_media_dataset_status = format!(
+                    "Exported the manifest through Android's document provider and kept a local working copy at {}. Media files were not exported.",
+                    self.paired_media_manifest_path
+                );
+            }
+            AndroidPickerAction::AddMedia => {
+                self.paired_media_dataset_status = format!(
+                    "Imported {} media file(s) into the app-private dataset folder. Android media training is not enabled in this build because the existing decoder depends on desktop ffmpeg/ffprobe; no example was added.",
+                    paths.len()
+                );
+            }
+            AndroidPickerAction::AddMediaPart { pair_index } => {
+                self.paired_media_dataset_status = format!(
+                    "Imported {} media file(s) into the app-private dataset folder for example {}. Android media training is not enabled in this build because the existing decoder depends on desktop ffmpeg/ffprobe; no example was changed.",
+                    paths.len(), pair_index + 1
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn paired_media_manifest_jsonl(&self) -> Result<String, String> {
+        training::validate_paired_media_manifest_entries(&self.paired_media_dataset)?;
+        let root = PathBuf::from(self.paired_media_dataset_root.trim())
+            .canonicalize()
+            .map_err(|error| format!("Choose a staged dataset folder first: {error}"))?;
+        let mut contents = String::new();
+        for (pair_index, entry) in self.paired_media_dataset.iter().enumerate() {
+            let mut relative_paths = Vec::new();
+            for (part_index, media_path) in entry.media_paths.iter().enumerate() {
+                let media_path = media_path.canonicalize().map_err(|error| {
+                    format!(
+                        "Pair {} media part {} could not be resolved: {error}",
+                        pair_index + 1,
+                        part_index + 1
+                    )
+                })?;
+                let relative = media_path.strip_prefix(&root).map_err(|_| {
+                    format!(
+                        "Pair {} media paths must remain inside the staged dataset folder.",
+                        pair_index + 1
+                    )
+                })?;
+                relative_paths.push(relative.to_string_lossy().into_owned());
+            }
+            let line = serde_json::json!({
+                "media_parts": relative_paths,
+                "prompt": entry.prompt,
+                "target": entry.target,
+            });
+            contents.push_str(&line.to_string());
+            contents.push('\n');
+            if contents.len() > 1024 * 1024 {
+                return Err("Paired-media manifest exceeds the 1 MiB safety limit.".into());
+            }
+        }
+        Ok(contents)
+    }
+
+    fn assistant_busy(&self) -> bool {
+        self.generation_running
+            || self.patch_check_running
+            || self.patch_apply_running
+            || self.sandbox_check_running
+            || self.auto_learn_running
+            || self.corpus_training_running
+            || self.context_corpus_index_running
+            || self.context_corpus_search_running
+    }
+
+    #[cfg(target_os = "android")]
+    fn android_picker_is_running(&self) -> bool {
+        self.android_picker_running
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn android_picker_is_running(&self) -> bool {
+        false
+    }
+
+    fn spawn_context_refresh(&mut self) {
+        let root = match workspace::canonical_root(self.project_root.trim()) {
+            Ok(root) => root,
+            Err(error) => {
+                self.index_status = error;
+                return;
+            }
+        };
+        self.index_status =
+            "Scanning text files and refreshing .localloop/project_state.md…".to_string();
+        let sender = self.event_sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-context-index".to_string())
+            .spawn(move || {
+                let result = workspace::refresh_project_context(&root);
+                let _ = sender.send(AppEvent::Context(result));
+            })
+        {
+            self.index_status = format!("Could not start project scan: {error}");
+        }
+    }
+
+    fn spawn_generation(&mut self) {
+        let corpus_index_path = if self.include_local_corpus_index {
+            let parent = self.context_corpus_index_parent.trim();
+            if parent.is_empty() {
+                self.assistant_status =
+                    "Choose the index parent folder before enabling local corpus retrieval.".into();
+                return;
+            }
+            let parent = match PathBuf::from(parent).canonicalize() {
+                Ok(parent) if parent.is_dir() => parent,
+                Ok(_) => {
+                    self.assistant_status =
+                        "Corpus-index parent must be an existing directory.".into();
+                    return;
+                }
+                Err(error) => {
+                    self.assistant_status = format!("Could not open corpus-index parent: {error}");
+                    return;
+                }
+            };
+            Some(parent.join(".keimkern-corpus-index"))
+        } else {
+            None
+        };
+        let root =
+            if self.assistant_mode == AssistantMode::CodingDiff || self.include_project_context {
+                match workspace::canonical_root(self.project_root.trim()) {
+                    Ok(root) => Some(root),
+                    Err(error) => {
+                        self.assistant_status = error;
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+        let prompt = match self.assistant_mode {
+            AssistantMode::CodingDiff => agent::make_coding_prompt_with_corpus(
+                root.as_deref().expect("coding mode resolves a workspace"),
+                &self.task,
+                corpus_index_path.as_deref(),
+            ),
+            AssistantMode::GeneralQuestion => agent::make_question_prompt_with_corpus(
+                &self.task,
+                root.as_deref(),
+                self.include_project_context,
+                corpus_index_path.as_deref(),
+            ),
+        };
+        let prompt = match prompt {
+            Ok(prompt) => prompt,
+            Err(error) => {
+                self.assistant_status = error;
+                return;
+            }
+        };
+        let procedural_model = match self.trained_model.clone() {
+            Some(model) => model,
+            None => {
+                self.assistant_status = "Train or load the procedural seed model in Training Studio before using it in the harness.".to_string();
+                return;
+            }
+        };
+        let attachments = [
+            (ConditioningMedia::Image, self.assistant_image_path.trim()),
+            (ConditioningMedia::Audio, self.assistant_audio_path.trim()),
+            (ConditioningMedia::Video, self.assistant_video_path.trim()),
+        ]
+        .into_iter()
+        .filter(|(_, path)| !path.is_empty())
+        .collect::<Vec<_>>();
+        let mixed_media = attachments.len() > 1;
+        let conditioned_media = attachments.first().map(|(media, _)| *media);
+        let media_path = attachments.first().map(|(_, path)| PathBuf::from(path));
+        let media_paths = attachments
+            .iter()
+            .map(|(_, path)| PathBuf::from(path))
+            .collect::<Vec<_>>();
+        let output_character_limit = self.output_character_limit;
+        let mode = self.assistant_mode;
+        let image_text = self.task.clone();
+        self.generation_running = true;
+        self.checked_patch = None;
+        self.assistant_output.clear();
+        self.assistant_status = if conditioned_media.is_some() {
+            "Decoding the selected local media, applying bounded seed-derived conditioning, and generating with the procedural recurrent model…".to_string()
+        } else {
+            match mode {
+                AssistantMode::CodingDiff => {
+                    "Generating an experimental coding draft with the procedural seed model…"
+                        .to_string()
+                }
+                AssistantMode::GeneralQuestion => {
+                    "Generating an experimental response with the procedural seed model…"
+                        .to_string()
+                }
+            }
+        };
+        let sender = self.event_sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-local-generation".to_string())
+            .spawn(move || {
+                let result = if mixed_media {
+                    training::generate_text_with_media_parts(
+                        &procedural_model,
+                        &prompt,
+                        &image_text,
+                        &media_paths,
+                        output_character_limit as usize,
+                        0.8,
+                        0,
+                    )
+                } else {
+                    match (conditioned_media, media_path.as_deref()) {
+                        (Some(ConditioningMedia::Image), Some(path)) => {
+                            training::generate_text_with_image(
+                                &procedural_model,
+                                &prompt,
+                                &image_text,
+                                path,
+                                output_character_limit as usize,
+                                0.8,
+                                0,
+                            )
+                        }
+                        (Some(ConditioningMedia::Audio), Some(path)) => {
+                            training::generate_text_with_audio(
+                                &procedural_model,
+                                &prompt,
+                                &image_text,
+                                path,
+                                output_character_limit as usize,
+                                0.8,
+                                0,
+                            )
+                        }
+                        (Some(ConditioningMedia::Video), Some(path)) => {
+                            training::generate_text_with_video(
+                                &procedural_model,
+                                &prompt,
+                                &image_text,
+                                path,
+                                output_character_limit as usize,
+                                0.8,
+                                0,
+                            )
+                        }
+                        (None, None) => training::generate_text(
+                            &procedural_model,
+                            &prompt,
+                            output_character_limit as usize,
+                            0.8,
+                            0,
+                        ),
+                        _ => Err("Could not resolve the selected local media path.".to_string()),
+                    }
+                };
+                let _ = sender.send(AppEvent::Generated {
+                    mode,
+                    result,
+                    conditioned_media,
+                });
+            })
+        {
+            self.generation_running = false;
+            self.assistant_status = format!("Could not start local generation: {error}");
+        }
+    }
+
+    fn check_patch(&mut self) {
+        let root = match workspace::canonical_root(self.project_root.trim()) {
+            Ok(root) => root,
+            Err(error) => {
+                self.assistant_status = error;
+                return;
+            }
+        };
+        let patch = match agent::extract_git_diff(&self.assistant_output) {
+            Ok(patch) => patch,
+            Err(error) => {
+                self.assistant_status = error;
+                self.checked_patch = None;
+                return;
+            }
+        };
+        self.patch_check_running = true;
+        self.checked_patch = None;
+        self.assistant_status =
+            "Checking the patch against the current workspace. This does not edit files…"
+                .to_string();
+        let sender = self.event_sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-git-patch-check".to_string())
+            .spawn(move || {
+                let result = agent::check_git_patch(&root, &patch);
+                let _ = sender.send(AppEvent::PatchChecked {
+                    root,
+                    patch,
+                    result,
+                });
+            })
+        {
+            self.patch_check_running = false;
+            self.assistant_status = format!("Could not start patch check: {error}");
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn spawn_sandbox_check(&mut self) {
+        self.sandbox_status = "The isolated project runner is not available on Android in this build; use the desktop app for Cargo, TypeScript, or browser checks.".into();
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn spawn_sandbox_check(&mut self) {
+        let root = match workspace::canonical_root(self.project_root.trim()) {
+            Ok(root) => root,
+            Err(error) => {
+                self.sandbox_status = error;
+                return;
+            }
+        };
+        let patch = if self.sandbox_apply_draft {
+            match agent::extract_git_diff(&self.assistant_output) {
+                Ok(patch) => Some(patch),
+                Err(error) => {
+                    self.sandbox_status = error;
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let kind = self.sandbox_check_kind;
+        let browser_entry = self.browser_entry_path.clone();
+        self.sandbox_check_running = true;
+        self.sandbox_report = None;
+        self.auto_learn_pending = None;
+        self.sandbox_status = if patch.is_some() {
+            format!(
+                "Applying the draft only to a bounded temporary copy, then running {}…",
+                kind.label()
+            )
+        } else {
+            format!(
+                "Copying the project to an isolated temporary workspace, then running {}…",
+                kind.label()
+            )
+        };
+        let sender = self.event_sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("keimkern-sandbox-check".to_string())
+            .spawn(move || {
+                if kind == sandbox::CheckKind::HeadlessBrowser {
+                    let result = sandbox::run_browser_qa(&root, &browser_entry, patch.as_deref());
+                    let _ = sender.send(AppEvent::BrowserChecked(result));
+                } else {
+                    let result = sandbox::run_check(&root, kind, patch.as_deref());
+                    let _ = sender.send(AppEvent::SandboxChecked(result));
+                }
+            })
+        {
+            self.sandbox_check_running = false;
+            self.sandbox_status = format!("Could not start the sandbox check: {error}");
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn choose_context_corpus_file(&mut self) {
+        self.context_corpus_index_status = "Opening Android document picker…".into();
+        self.begin_android_picker(
+            AndroidPickerAction::ContextFile,
+            android_picker::PickerRequest {
+                mode: android_picker::MODE_FILE,
+                mime_types: "text/*,application/json,application/toml,application/yaml,*/*".into(),
+                allow_multiple: false,
+                title: "Choose a local text, code, or documentation file to index".into(),
+                suggested_name: String::new(),
+                destination_directory: String::new(),
+                save_payload: String::new(),
+                backup_path: String::new(),
+            },
+        );
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn choose_context_corpus_file(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Choose a local text, code, or documentation file to index")
+            .add_filter(
+                "Text, code, and documentation",
+                &[
+                    "txt", "md", "rst", "adoc", "rs", "py", "js", "ts", "tsx", "json", "toml",
+                    "yaml", "yml", "html", "css", "go", "c", "h", "cpp", "hpp", "sh", "lua", "sql",
+                ],
+            )
+            .pick_file()
+        {
+            self.context_corpus_source = path.to_string_lossy().into_owned();
+            self.context_corpus_index_status =
+                "Corpus file selected. Build the index to persist it in the chosen destination."
+                    .into();
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn choose_context_corpus_folder(&mut self) {
+        self.context_corpus_index_status = "Opening Android folder picker; selected contents will be copied into app-private storage…".into();
+        self.begin_android_picker(
+            AndroidPickerAction::ContextFolder,
+            android_picker::PickerRequest {
+                mode: android_picker::MODE_TREE,
+                mime_types: "*/*".into(),
+                allow_multiple: false,
+                title: "Choose a local folder of text, code, and documentation".into(),
+                suggested_name: String::new(),
+                destination_directory: String::new(),
+                save_payload: String::new(),
+                backup_path: String::new(),
+            },
+        );
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn choose_context_corpus_folder(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Choose a local folder of text, code, and documentation")
+            .pick_folder()
+        {
+            self.context_corpus_source = path.to_string_lossy().into_owned();
+            self.context_corpus_index_status = "Corpus folder selected. Hidden files, system roots, symlinks, and secret-like paths are skipped by default.".into();
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn choose_context_corpus_index_parent(&mut self) {
+        self.context_corpus_index_status = "Opening Android folder picker; a bounded local copy will be used as the app-private index parent…".into();
+        self.begin_android_picker(
+            AndroidPickerAction::ContextIndexParent,
+            android_picker::PickerRequest {
+                mode: android_picker::MODE_TREE,
+                mime_types: "*/*".into(),
+                allow_multiple: false,
+                title: "Choose where the persistent local corpus index will be stored".into(),
+                suggested_name: String::new(),
+                destination_directory: String::new(),
+                save_payload: String::new(),
+                backup_path: String::new(),
+            },
+        );
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn choose_context_corpus_index_parent(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Choose where the persistent local corpus index will be stored")
+            .pick_folder()
+        {
+            self.context_corpus_index_parent = path.to_string_lossy().into_owned();
+            self.context_corpus_index_status = format!(
+                "Index will be saved under {}/.keimkern-corpus-index.",
+                self.context_corpus_index_parent
+            );
+        }
+    }
+
+    fn context_corpus_index_path(&self) -> Result<PathBuf, String> {
+        let parent = self.context_corpus_index_parent.trim();
+        if parent.is_empty() {
+            return Err("Choose an index parent folder first.".into());
+        }
+        let parent = PathBuf::from(parent)
+            .canonicalize()
+            .map_err(|error| format!("Could not open index parent folder: {error}"))?;
+        if !parent.is_dir() {
+            return Err("Index parent must be an existing directory.".into());
+        }
+        Ok(parent.join(".keimkern-corpus-index"))
+    }
+
+    fn spawn_context_corpus_index_build(&mut self) {
+        let source = self.context_corpus_source.trim();
+        if source.is_empty() {
+            self.context_corpus_index_status = "Choose a corpus file or folder first.".into();
+            return;
+        }
+        let index_path = match self.context_corpus_index_path() {
+            Ok(path) => path,
+            Err(error) => {
+                self.context_corpus_index_status = error;
+                return;
+            }
+        };
+        let source = PathBuf::from(source);
+        let sender = self.event_sender.clone();
+        self.context_corpus_index_running = true;
+        self.context_corpus_build_report = None;
+        self.context_corpus_index_status = "Streaming the selected local corpus into bounded sorted runs; no corpus copy or model backend is created…".into();
+        if let Err(error) = thread::Builder::new()
+            .name("keimkern-local-corpus-indexer".into())
+            .spawn(move || {
+                let result = corpus_index::build_index(&source, &index_path);
+                let _ = sender.send(AppEvent::CorpusIndexBuilt(result));
+            })
+        {
+            self.context_corpus_index_running = false;
+            self.context_corpus_index_status = format!("Could not start corpus indexer: {error}");
+        }
+    }
+
+    fn spawn_context_corpus_search(&mut self) {
+        let query = self.task.trim();
+        if query.is_empty() {
+            self.context_corpus_index_status =
+                "Enter a task or query before searching the corpus.".into();
+            return;
+        }
+        let index_path = match self.context_corpus_index_path() {
+            Ok(path) => path,
+            Err(error) => {
+                self.context_corpus_index_status = error;
+                return;
+            }
+        };
+        let query = query.to_string();
+        let sender = self.event_sender.clone();
+        self.context_corpus_search_running = true;
+        self.context_corpus_search_report = None;
+        self.context_corpus_index_status =
+            "Verifying the persisted index and looking up exact 2–4-token phrases…".into();
+        if let Err(error) = thread::Builder::new()
+            .name("keimkern-local-corpus-lookup".into())
+            .spawn(move || {
+                let result = corpus_index::DiskCorpusIndex::open(&index_path)
+                    .and_then(|index| index.search(&query, 8));
+                let _ = sender.send(AppEvent::CorpusLookup(result));
+            })
+        {
+            self.context_corpus_search_running = false;
+            self.context_corpus_index_status = format!("Could not start corpus lookup: {error}");
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn choose_auto_learn_regression_file(&mut self) {
+        self.auto_learn_status = "Opening Android document picker…".into();
+        self.begin_android_picker(
+            AndroidPickerAction::RegressionFile,
+            android_picker::PickerRequest {
+                mode: android_picker::MODE_FILE,
+                mime_types: "text/*,application/json,application/toml,application/yaml,*/*".into(),
+                allow_multiple: false,
+                title: "Choose a separate held-out regression corpus file".into(),
+                suggested_name: String::new(),
+                destination_directory: String::new(),
+                save_payload: String::new(),
+                backup_path: String::new(),
+            },
+        );
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn choose_auto_learn_regression_file(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Choose a separate held-out regression corpus file")
+            .pick_file()
+        {
+            self.auto_learn_regression_path = path.to_string_lossy().into_owned();
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn choose_auto_learn_regression_folder(&mut self) {
+        self.auto_learn_status = "Opening Android folder picker; selected contents will be copied into app-private storage…".into();
+        self.begin_android_picker(
+            AndroidPickerAction::RegressionFolder,
+            android_picker::PickerRequest {
+                mode: android_picker::MODE_TREE,
+                mime_types: "*/*".into(),
+                allow_multiple: false,
+                title: "Choose a separate held-out regression corpus folder".into(),
+                suggested_name: String::new(),
+                destination_directory: String::new(),
+                save_payload: String::new(),
+                backup_path: String::new(),
+            },
+        );
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn choose_auto_learn_regression_folder(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Choose a separate held-out regression corpus folder")
+            .pick_folder()
+        {
+            self.auto_learn_regression_path = path.to_string_lossy().into_owned();
+        }
+    }
+
+    fn queue_auto_learn_evidence(&mut self, report: &sandbox::CheckReport) {
+        let evidence = auto_learn::VerifiedQaEvidence::from_isolated_check(report);
+        self.queue_verified_auto_learn_evidence(report, evidence);
+    }
+
+    fn queue_browser_auto_learn_evidence(&mut self, browser_report: &sandbox::BrowserQaReport) {
+        let report = browser_report.report();
+        let evidence = auto_learn::VerifiedQaEvidence::from_browser_report(browser_report);
+        self.queue_verified_auto_learn_evidence(report, evidence);
+    }
+
+    fn queue_verified_auto_learn_evidence(
+        &mut self,
+        report: &sandbox::CheckReport,
+        evidence: Option<auto_learn::VerifiedQaEvidence>,
+    ) {
+        self.auto_learn_pending = None;
+        if !self.auto_learn_enabled {
+            self.auto_learn_status =
+                "QA finished, but Auto-Learn is disabled; no seed candidate was created.".into();
+            return;
+        }
+        let Some(evidence) = evidence else {
+            self.auto_learn_status = if report.success {
+                "This result is not eligible evidence (it must be a completed, isolated, bounded check with an exact project fingerprint).".into()
+            } else {
+                "Rejected: failed, timed-out, incomplete, or unsupported QA results never update seeds.".into()
+            };
+            return;
+        };
+        let Some(model) = self.trained_model.clone() else {
+            self.auto_learn_status = "QA passed, but no active model existed for this check result; train/load a model, then run QA again.".into();
+            return;
+        };
+        self.auto_learn_pending = Some(PendingAutoLearn {
+            evidence,
+            baseline_model: model,
+        });
+        self.auto_learn_status = format!(
+            "{} passed for the disposable project snapshot. Candidate evaluation is queued for after more than 10 seconds without UI input; no model change has happened yet.",
+            evidence.kind().label()
+        );
+    }
+
+    fn spawn_idle_auto_learn(&mut self) {
+        if !self.auto_learn_enabled
+            || self.auto_learn_running
+            || self.assistant_busy()
+            || self.confirmation.is_some()
+            || !self.auto_learn_pending.as_ref().is_some_and(|_| {
+                auto_learn::idle_delay_elapsed(self.last_user_interaction, Instant::now())
+            })
+        {
+            return;
+        }
+        let Some(pending) = self.auto_learn_pending.clone() else {
+            return;
+        };
+        if self.trained_model.as_ref() != Some(&pending.baseline_model) {
+            self.auto_learn_pending = None;
+            self.auto_learn_status = "Pending evidence expired because the active model changed after QA; run a fresh isolated check.".into();
+            return;
+        }
+        let regression_path = self.auto_learn_regression_path.trim();
+        if regression_path.is_empty() {
+            self.auto_learn_status = "QA evidence is waiting. Choose a separate held-out regression corpus; the Training Studio corpus is not used automatically.".into();
+            return;
+        }
+        if self.regression_corpus_conflicts_with_training_source() {
+            self.auto_learn_status = "The regression corpus overlaps the configured training source. Choose a separate file/folder that was not used for training.".into();
+            return;
+        }
+
+        let path = PathBuf::from(regression_path);
+        let baseline_model = pending.baseline_model.clone();
+        let evidence = pending.evidence;
+        let interaction_token = self.last_user_interaction;
+        let sender = self.event_sender.clone();
+        self.auto_learn_pending = None;
+        self.auto_learn_running = true;
+        self.auto_learn_status = format!(
+            "Evaluating one seed-only candidate from {} evidence on the separate regression holdout (at most 512 examples)…",
+            evidence.kind().label()
+        );
+        if let Err(error) = thread::Builder::new()
+            .name("keimkern-verified-idle-auto-learn".to_string())
+            .spawn(move || {
+                let result = auto_learn::evaluate_candidate(&path, &baseline_model, evidence);
+                let _ = sender.send(AppEvent::AutoLearnCompleted {
+                    interaction_token,
+                    baseline_model,
+                    result,
+                });
+            })
+        {
+            self.auto_learn_running = false;
+            self.auto_learn_pending = None;
+            self.auto_learn_status =
+                format!("Could not start bounded Auto-Learn evaluation: {error}");
+        }
+    }
+
+    fn regression_corpus_conflicts_with_training_source(&self) -> bool {
+        let training = self.corpus_path.trim();
+        let regression = self.auto_learn_regression_path.trim();
+        if training.is_empty() || regression.is_empty() {
+            return false;
+        }
+        let (Ok(training), Ok(regression)) = (
+            PathBuf::from(training).canonicalize(),
+            PathBuf::from(regression).canonicalize(),
+        ) else {
+            return false;
+        };
+        training.starts_with(&regression) || regression.starts_with(&training)
+    }
+
+    fn rollback_last_auto_learn(&mut self) {
+        let Some((previous_model, accepted_model)) = self.auto_learn_rollback.clone() else {
+            self.auto_learn_status =
+                "No Auto-Learn rollback copy is available in this session.".into();
+            return;
+        };
+        if self.trained_model.as_ref() != Some(&accepted_model) {
+            self.auto_learn_rollback = None;
+            self.auto_learn_status =
+                "Rollback copy cleared because the active model changed after Auto-Learn.".into();
+            return;
+        }
+        self.trained_model = Some(previous_model.clone());
+        self.auto_learn_rollback = None;
+        self.corpus_training_report = None;
+        self.corpus_training_progress = None;
+        self.prediction_output.clear();
+        self.auto_learn_status = format!(
+            "Rolled back the last Auto-Learn update to seed {:016x}. This one-step rollback is session-only; use the existing Lock Skill action in Training Studio for a durable versioned snapshot.",
+            previous_model.seed
+        );
+    }
+
+    fn spawn_weight_benchmark(&mut self) {
+        self.benchmark_running = true;
+        self.core_status =
+            "Comparing on-the-fly ternary generation against a materialized dense matrix…"
+                .to_string();
+        let sender = self.event_sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-weight-benchmark".to_string())
+            .spawn(move || {
+                let result = procedural::run_weight_benchmark();
+                let _ = sender.send(AppEvent::ProceduralBenchmark(result));
+            })
+        {
+            self.benchmark_running = false;
+            self.core_status = format!("Could not start weight benchmark: {error}");
+        }
+    }
+
+    fn spawn_seed_search(&mut self) {
+        self.seed_search_running = true;
+        self.core_status = "Searching seed space on the four XOR examples…".to_string();
+        let sender = self.event_sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-evolutionary-search".to_string())
+            .spawn(move || {
+                let report = procedural::train_xor_with_seed_search();
+                let _ = sender.send(AppEvent::SeedTraining(report));
+            })
+        {
+            self.seed_search_running = false;
+            self.core_status = format!("Could not start seed search: {error}");
+        }
+    }
+
+    fn spawn_corpus_training(&mut self) {
+        let path = self.corpus_path.trim();
+        if path.is_empty() {
+            self.corpus_training_status = "Enter the local corpus path first.".to_string();
+            return;
+        }
+        let seed_text = self
+            .corpus_training_seed
+            .trim()
+            .strip_prefix("0x")
+            .unwrap_or(self.corpus_training_seed.trim());
+        let seed = match u64::from_str_radix(seed_text, 16) {
+            Ok(seed) => seed,
+            Err(_) => {
+                self.corpus_training_status =
+                    "Seed must be a hexadecimal u64, with or without 0x.".to_string();
+                return;
+            }
+        };
+        let corpus_path = PathBuf::from(path);
+        let epochs = self.corpus_training_epochs;
+        let context_length = self.corpus_training_context_length;
+        let learning_rate = self.corpus_training_learning_rate;
+        let cancellation = Arc::new(AtomicBool::new(false));
+        self.corpus_training_running = true;
+        self.corpus_training_cancel = Some(Arc::clone(&cancellation));
+        self.corpus_training_progress = None;
+        self.corpus_training_report = None;
+        self.prediction_output.clear();
+        self.corpus_training_status =
+            "Training a small bounded-context character model on a local corpus…".to_string();
+        let sender = self.event_sender.clone();
+        let progress_sender = sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-corpus-trainer".to_string())
+            .spawn(move || {
+                let result = training::train_corpus_file_cancellable(
+                    &corpus_path,
+                    epochs,
+                    seed,
+                    learning_rate,
+                    context_length,
+                    &cancellation,
+                    |progress| {
+                        let _ = progress_sender.send(AppEvent::CorpusTrainingProgress(progress));
+                    },
+                );
+                let _ = sender.send(AppEvent::CorpusTraining(Box::new(result)));
+            })
+        {
+            self.corpus_training_running = false;
+            self.corpus_training_cancel = None;
+            self.corpus_training_status = format!("Could not start corpus trainer: {error}");
+        }
+    }
+
+    fn spawn_two_phase_training(&mut self) {
+        let path = self.corpus_path.trim();
+        if path.is_empty() {
+            self.corpus_training_status = "Enter the corpus path first.".to_string();
+            return;
+        }
+        let Some(runnable_architecture) = self.architecture_draft.runnable_architecture() else {
+            self.corpus_training_status = "Staged training is unavailable for this design: use Character embedding → 1–8 ordered recurrence blocks (including ROSA) → Seeded ternary readout. SuLoRA may appear once after a recurrence block so later blocks consume it; legacy seeded and MoSLoRA adapters remain post-stack, and SuLoRA is terminal when placed after another adapter. Unsupported included layers are not silently ignored.".to_string();
+            return;
+        };
+        let embedding_dim = runnable_architecture.embedding_dim;
+        let hidden_dim = runnable_architecture.hidden_dim;
+        let readout_rank = runnable_architecture.readout_rank;
+        let seed_text = self
+            .corpus_training_seed
+            .trim()
+            .strip_prefix("0x")
+            .unwrap_or(self.corpus_training_seed.trim());
+        let seed = match u64::from_str_radix(seed_text, 16) {
+            Ok(seed) => seed,
+            Err(_) => {
+                self.corpus_training_status =
+                    "Seed must be a hexadecimal u64, with or without 0x.".to_string();
+                return;
+            }
+        };
+        let corpus_path = PathBuf::from(path);
+        let config = training::TwoPhaseTrainingConfig {
+            seed,
+            warmup_epochs: self.corpus_training_epochs,
+            context_length: self.corpus_training_context_length,
+            learning_rate: self.corpus_training_learning_rate,
+            evolve_seed: self.two_phase_evolve_seed,
+            evolution_candidates: self.two_phase_evolution_candidates,
+            epochs_per_evolution_candidate: self.two_phase_evolution_epochs,
+        };
+        let recurrent_architecture =
+            training::RecurrentCompositionConfig::from(&runnable_architecture);
+        let cancellation = Arc::new(AtomicBool::new(false));
+        self.corpus_training_running = true;
+        self.corpus_training_cancel = Some(Arc::clone(&cancellation));
+        self.corpus_training_progress = None;
+        self.corpus_training_report = None;
+        self.two_phase_report = None;
+        self.prediction_output.clear();
+        let adapter_status = runnable_architecture
+            .adapter_order
+            .iter()
+            .filter(|kind| {
+                !(**kind == architecture::PostStackAdapterKind::SuLora
+                    && runnable_architecture.sulora_stack_position.is_some())
+            })
+            .map(|kind| match kind {
+                architecture::PostStackAdapterKind::SeededLegacy => {
+                    let config = runnable_architecture
+                        .adapter
+                        .expect("configured seeded adapter");
+                    format!(
+                        "{} {}×rank-{}",
+                        kind.label(),
+                        config.seed_count,
+                        config.rank
+                    )
+                }
+                architecture::PostStackAdapterKind::Rosa => format!(
+                    "{} tau={:.4}",
+                    kind.label(),
+                    runnable_architecture.rosa_input_gradient_tau_micros as f32 / 1_000_000.0
+                ),
+                architecture::PostStackAdapterKind::MosLora => {
+                    let config = runnable_architecture
+                        .moslora_adapter
+                        .expect("configured MoSLoRA adapter");
+                    format!(
+                        "{} rank-{} alpha-{}",
+                        kind.label(),
+                        config.rank,
+                        config.alpha
+                    )
+                }
+                architecture::PostStackAdapterKind::SuLora => {
+                    let config = runnable_architecture
+                        .sulora_adapter
+                        .expect("configured SuLoRA adapter");
+                    format!(
+                        "{} rank-{} experts-{} alpha-{}",
+                        kind.label(),
+                        config.rank,
+                        config.expert_count,
+                        config.alpha
+                    )
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" → ");
+        let adapter_status = if adapter_status.is_empty() {
+            String::new()
+        } else {
+            format!(" followed by adapters [{adapter_status}]")
+        };
+        let mut mixer_labels = runnable_architecture
+            .mixer_kinds
+            .iter()
+            .map(|kind| match kind {
+                architecture::RunnableMixerKind::TanhRnn => "tanh-RNN".to_string(),
+                architecture::RunnableMixerKind::StateMatrix => "Chimera State Matrix".to_string(),
+                architecture::RunnableMixerKind::LivConvolution => "LIV convolution".to_string(),
+                architecture::RunnableMixerKind::TttE2eHiddenState => {
+                    "TTT-E2E Hidden State".to_string()
+                }
+                architecture::RunnableMixerKind::GatedDeltaNet => "Gated DeltaNet".to_string(),
+                architecture::RunnableMixerKind::Rosa => "ROSA recurrence".to_string(),
+            })
+            .collect::<Vec<_>>();
+        if let Some(position) = runnable_architecture.sulora_stack_position {
+            mixer_labels.insert(position, format!("SuLoRA (after block {position})"));
+        }
+        let mixer_label = mixer_labels.join(" → ");
+        self.corpus_training_status = format!(
+            "Starting bounded 70/15/15 BPTT warmup with {embedding_dim}-D embeddings, {hidden_dim}-wide recurrence {mixer_label}{adapter_status}, and readout rank {readout_rank}; optional seed evolution will retain this shape…"
+        );
+        let sender = self.event_sender.clone();
+        let progress_sender = sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-two-phase-trainer".to_string())
+            .spawn(move || {
+                let result = training::run_two_phase_pretraining_with_composition_cancellable(
+                    &corpus_path,
+                    config,
+                    recurrent_architecture,
+                    &cancellation,
+                    |update| {
+                        let _ = progress_sender.send(AppEvent::TwoPhaseProgress(update));
+                    },
+                );
+                let _ = sender.send(AppEvent::TwoPhaseTraining(Box::new(result)));
+            })
+        {
+            self.corpus_training_running = false;
+            self.corpus_training_cancel = None;
+            self.corpus_training_status = format!("Could not start two-phase trainer: {error}");
+        }
+    }
+
+    fn spawn_corpus_continuation(&mut self) {
+        let Some(model) = self.trained_model.clone() else {
+            self.corpus_training_status =
+                "Train or load a procedural model before continuing.".to_string();
+            return;
+        };
+        let path = self.corpus_path.trim();
+        if path.is_empty() {
+            self.corpus_training_status = "Enter the local corpus path first.".to_string();
+            return;
+        }
+        let corpus_path = PathBuf::from(path);
+        let epochs = self.corpus_training_epochs;
+        let learning_rate = self.corpus_training_learning_rate;
+        let cancellation = Arc::new(AtomicBool::new(false));
+        self.corpus_training_running = true;
+        self.corpus_training_cancel = Some(Arc::clone(&cancellation));
+        self.corpus_training_progress = None;
+        self.corpus_training_report = None;
+        self.prediction_output.clear();
+        self.corpus_training_status =
+            "Continuing the current model from its learned parameters…".to_string();
+        let sender = self.event_sender.clone();
+        let progress_sender = sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-corpus-continuation".to_string())
+            .spawn(move || {
+                let result = training::continue_training_from_model_cancellable(
+                    &corpus_path,
+                    model,
+                    epochs,
+                    learning_rate,
+                    &cancellation,
+                    |progress| {
+                        let _ = progress_sender.send(AppEvent::CorpusTrainingProgress(progress));
+                    },
+                );
+                let _ = sender.send(AppEvent::CorpusTraining(Box::new(result)));
+            })
+        {
+            self.corpus_training_running = false;
+            self.corpus_training_cancel = None;
+            self.corpus_training_status = format!("Could not start corpus continuation: {error}");
+        }
+    }
+
+    fn append_paired_media_entry(
+        &mut self,
+        entry: training::PairedMediaManifestEntry,
+    ) -> Result<(), String> {
+        let mut candidate = self.paired_media_dataset.clone();
+        candidate.push(entry);
+        training::validate_paired_media_manifest_entries(&candidate)?;
+        self.paired_media_dataset = candidate;
+        self.paired_media_dataset_status = format!(
+            "{} validated pair(s) in the editor. Save the compatible JSONL manifest when ready.",
+            self.paired_media_dataset.len()
+        );
+        Ok(())
+    }
+
+    fn remove_paired_media_entry(&mut self, index: usize) -> bool {
+        if index >= self.paired_media_dataset.len() {
+            return false;
+        }
+        self.paired_media_dataset.remove(index);
+        self.paired_media_dataset_status = format!(
+            "Removed pair {} · {} pair(s) remain.",
+            index + 1,
+            self.paired_media_dataset.len()
+        );
+        true
+    }
+
+    fn move_paired_media_entry(&mut self, index: usize, offset: isize) -> bool {
+        let Some(destination) = index.checked_add_signed(offset) else {
+            return false;
+        };
+        if index >= self.paired_media_dataset.len()
+            || destination >= self.paired_media_dataset.len()
+        {
+            return false;
+        }
+        self.paired_media_dataset.swap(index, destination);
+        self.paired_media_dataset_status =
+            format!("Moved pair {} to position {}.", index + 1, destination + 1);
+        true
+    }
+
+    fn append_paired_media_part(&mut self, pair_index: usize, path: PathBuf) -> Result<(), String> {
+        let Some(entry) = self.paired_media_dataset.get(pair_index) else {
+            return Err("The selected example no longer exists.".into());
+        };
+        if entry.media_paths.len() >= training::MAX_MEDIA_PARTS_PER_EXAMPLE {
+            return Err(format!(
+                "An example can contain at most {} media parts.",
+                training::MAX_MEDIA_PARTS_PER_EXAMPLE
+            ));
+        }
+        let mut candidate = self.paired_media_dataset.clone();
+        candidate[pair_index].media_paths.push(path);
+        training::validate_paired_media_manifest_entries(&candidate)?;
+        self.paired_media_dataset = candidate;
+        self.paired_media_dataset_status = format!(
+            "Added media part to example {} · {} ordered part(s).",
+            pair_index + 1,
+            self.paired_media_dataset[pair_index].media_paths.len()
+        );
+        Ok(())
+    }
+
+    fn remove_paired_media_part(&mut self, pair_index: usize, part_index: usize) -> bool {
+        let Some(entry) = self.paired_media_dataset.get_mut(pair_index) else {
+            return false;
+        };
+        if entry.media_paths.len() <= 1 || part_index >= entry.media_paths.len() {
+            return false;
+        }
+        entry.media_paths.remove(part_index);
+        self.paired_media_dataset_status = format!(
+            "Removed media part {} from example {}.",
+            part_index + 1,
+            pair_index + 1
+        );
+        true
+    }
+
+    fn move_paired_media_part(
+        &mut self,
+        pair_index: usize,
+        part_index: usize,
+        offset: isize,
+    ) -> bool {
+        let Some(destination) = part_index.checked_add_signed(offset) else {
+            return false;
+        };
+        let Some(entry) = self.paired_media_dataset.get_mut(pair_index) else {
+            return false;
+        };
+        if part_index >= entry.media_paths.len() || destination >= entry.media_paths.len() {
+            return false;
+        }
+        entry.media_paths.swap(part_index, destination);
+        self.paired_media_dataset_status = format!(
+            "Moved media part {} to position {} in example {}.",
+            part_index + 1,
+            destination + 1,
+            pair_index + 1
+        );
+        true
+    }
+
+    #[cfg(target_os = "android")]
+    fn choose_paired_media_dataset_root(&mut self) {
+        self.paired_media_dataset_status = "Opening Android folder picker; selected files will be copied into app-private storage…".into();
+        self.begin_android_picker(
+            AndroidPickerAction::DatasetRoot,
+            android_picker::PickerRequest {
+                mode: android_picker::MODE_TREE,
+                mime_types: "*/*".into(),
+                allow_multiple: false,
+                title: "Choose the folder containing paired-media files".into(),
+                suggested_name: String::new(),
+                destination_directory: String::new(),
+                save_payload: String::new(),
+                backup_path: String::new(),
+            },
+        );
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn choose_paired_media_dataset_root(&mut self) {
+        let Some(root) = rfd::FileDialog::new()
+            .set_title("Choose the folder containing paired-media files")
+            .pick_folder()
+        else {
+            return;
+        };
+        let root = match root.canonicalize() {
+            Ok(root) => root,
+            Err(error) => {
+                self.paired_media_dataset_status =
+                    format!("Could not resolve dataset folder: {error}");
+                return;
+            }
+        };
+        if self.paired_media_dataset.iter().any(|entry| {
+            entry
+                .media_paths
+                .iter()
+                .any(|path| !path.starts_with(&root))
+        }) {
+            self.paired_media_dataset_status =
+                "The selected folder does not contain every current media file; the dataset folder was not changed.".into();
+            return;
+        }
+        self.paired_media_dataset_root = root.to_string_lossy().into_owned();
+        self.paired_media_dataset_status = format!(
+            "Dataset folder set to {}. Media remains in place and must stay inside this folder.",
+            self.paired_media_dataset_root
+        );
+    }
+
+    fn load_paired_media_dataset_from_path(&mut self, path: &std::path::Path) {
+        match training::read_paired_media_manifest_entries(path) {
+            Ok(entries) => {
+                let Some(root) = path.parent().and_then(|parent| parent.canonicalize().ok()) else {
+                    self.paired_media_dataset_status =
+                        "Could not resolve the manifest's containing folder.".into();
+                    return;
+                };
+                self.paired_media_dataset_root = root.to_string_lossy().into_owned();
+                self.paired_media_manifest_path = path.to_string_lossy().into_owned();
+                self.paired_media_dataset = entries;
+                self.paired_media_dataset_status = format!(
+                    "Loaded {} pair(s) from the bounded JSONL manifest. Media decoding is checked again when a pair is trained.",
+                    self.paired_media_dataset.len()
+                );
+            }
+            Err(error) => {
+                self.paired_media_dataset_status =
+                    format!("Could not load dataset manifest: {error}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn choose_and_load_paired_media_manifest(&mut self) {
+        self.paired_media_dataset_status = "Opening Android document picker…".into();
+        self.begin_android_picker(
+            AndroidPickerAction::LoadManifest,
+            android_picker::PickerRequest {
+                mode: android_picker::MODE_FILE,
+                mime_types: "application/json,application/*,text/*,*/*".into(),
+                allow_multiple: false,
+                title: "Open paired-media JSONL manifest".into(),
+                suggested_name: String::new(),
+                destination_directory: self.paired_media_dataset_root.clone(),
+                save_payload: String::new(),
+                backup_path: String::new(),
+            },
+        );
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn choose_and_load_paired_media_manifest(&mut self) {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Open paired-media JSONL manifest")
+            .add_filter("JSON Lines manifest", &["jsonl"]);
+        if !self.paired_media_dataset_root.trim().is_empty() {
+            dialog = dialog.set_directory(self.paired_media_dataset_root.trim());
+        }
+        if let Some(path) = dialog.pick_file() {
+            self.load_paired_media_dataset_from_path(&path);
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn choose_and_save_paired_media_manifest(&mut self) {
+        let payload = match self.paired_media_manifest_jsonl() {
+            Ok(payload) => payload,
+            Err(error) => {
+                self.paired_media_dataset_status = error;
+                return;
+            }
+        };
+        self.paired_media_dataset_status =
+            "Opening Android document provider to export the JSONL manifest…".into();
+        self.begin_android_picker(
+            AndroidPickerAction::SaveManifest,
+            android_picker::PickerRequest {
+                mode: android_picker::MODE_SAVE,
+                mime_types: "application/json".into(),
+                allow_multiple: false,
+                title: "Save paired-media JSONL manifest".into(),
+                suggested_name: "paired-media.jsonl".into(),
+                destination_directory: self.paired_media_dataset_root.clone(),
+                save_payload: payload,
+                backup_path: String::new(),
+            },
+        );
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn choose_and_save_paired_media_manifest(&mut self) {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Save paired-media JSONL manifest")
+            .add_filter("JSON Lines manifest", &["jsonl"])
+            .set_file_name("paired-media.jsonl");
+        if !self.paired_media_dataset_root.trim().is_empty() {
+            dialog = dialog.set_directory(self.paired_media_dataset_root.trim());
+        }
+        let Some(path) = dialog.save_file() else {
+            return;
+        };
+        match training::save_paired_media_manifest(&path, &self.paired_media_dataset) {
+            Ok(()) => {
+                let parent = path
+                    .parent()
+                    .and_then(|parent| parent.canonicalize().ok())
+                    .unwrap_or_default();
+                self.paired_media_dataset_root = parent.to_string_lossy().into_owned();
+                self.paired_media_manifest_path = path.to_string_lossy().into_owned();
+                self.paired_media_dataset_status = format!(
+                    "Saved {} pair(s) in compatible JSONL format; media files were not copied.",
+                    self.paired_media_dataset.len()
+                );
+            }
+            Err(error) => {
+                self.paired_media_dataset_status =
+                    format!("Could not save dataset manifest: {error}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn choose_and_add_paired_media(&mut self) {
+        if self.paired_media_entry_validation_running {
+            return;
+        }
+        if self.paired_media_dataset_root.trim().is_empty() {
+            self.paired_media_dataset_status =
+                "Choose and stage the dataset folder first; media must remain inside it.".into();
+            return;
+        }
+        let root = match PathBuf::from(self.paired_media_dataset_root.trim()).canonicalize() {
+            Ok(root) => root,
+            Err(error) => {
+                self.paired_media_dataset_status =
+                    format!("Could not resolve dataset folder: {error}");
+                return;
+            }
+        };
+        let mut candidate = self.paired_media_dataset.clone();
+        candidate.push(training::PairedMediaManifestEntry {
+            media_paths: Vec::new(),
+            prompt: self.paired_media_prompt.clone(),
+            target: self.paired_media_target.clone(),
+        });
+        if let Err(error) = training::validate_paired_media_manifest_entries(&candidate) {
+            self.paired_media_dataset_status = error;
+            return;
+        }
+        self.paired_media_dataset_status =
+            "Opening Android picker; imported media is staged locally but will not be trained here until the Android decoder is implemented…".into();
+        self.begin_android_picker(
+            AndroidPickerAction::AddMedia,
+            android_picker::PickerRequest {
+                mode: android_picker::MODE_FILES,
+                mime_types: "image/*,audio/*,video/*".into(),
+                allow_multiple: true,
+                title: "Select one or more image, audio, or video files".into(),
+                suggested_name: String::new(),
+                destination_directory: root.to_string_lossy().into_owned(),
+                save_payload: String::new(),
+                backup_path: String::new(),
+            },
+        );
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn choose_and_add_paired_media(&mut self) {
+        if self.paired_media_entry_validation_running {
+            return;
+        }
+        if self.paired_media_dataset_root.trim().is_empty() {
+            self.paired_media_dataset_status =
+                "Choose the dataset folder first; media must remain inside it.".into();
+            return;
+        }
+        let root = match std::path::Path::new(self.paired_media_dataset_root.trim()).canonicalize()
+        {
+            Ok(root) => root,
+            Err(error) => {
+                self.paired_media_dataset_status =
+                    format!("Could not resolve dataset folder: {error}");
+                return;
+            }
+        };
+        let entry = training::PairedMediaManifestEntry {
+            media_paths: Vec::new(),
+            prompt: self.paired_media_prompt.clone(),
+            target: self.paired_media_target.clone(),
+        };
+        let mut candidate = self.paired_media_dataset.clone();
+        candidate.push(entry.clone());
+        if let Err(error) = training::validate_paired_media_manifest_entries(&candidate) {
+            self.paired_media_dataset_status = error;
+            return;
+        }
+        let Some(media_path) = rfd::FileDialog::new()
+            .set_title("Select one or more image, audio, or video files")
+            .set_directory(&root)
+            .add_filter(
+                "Supported media",
+                &[
+                    "png", "jpg", "jpeg", "bmp", "wav", "mp3", "flac", "ogg", "opus", "m4a", "aac",
+                    "aif", "aiff", "wma", "mp4", "m4v", "mov", "mkv", "webm", "avi", "mpeg", "mpg",
+                    "wmv",
+                ],
+            )
+            .pick_files()
+        else {
+            return;
+        };
+        let mut entry = entry;
+        if media_path.is_empty() {
+            return;
+        }
+        entry.media_paths = media_path;
+        self.paired_media_entry_validation_running = true;
+        self.paired_media_dataset_status =
+            "Checking every selected file with the bounded local decoder before adding the example…".into();
+        let sender = self.event_sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-paired-media-draft-validator".into())
+            .spawn(move || {
+                let result = training::validate_paired_media_draft_entry(entry, &root);
+                let _ = sender.send(AppEvent::PairedMediaDraftEntryValidated(result));
+            })
+        {
+            self.paired_media_entry_validation_running = false;
+            self.paired_media_dataset_status = format!("Could not start media validation: {error}");
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn choose_and_add_paired_media_part(&mut self, pair_index: usize) {
+        if self.paired_media_entry_validation_running {
+            return;
+        }
+        let Some(entry) = self.paired_media_dataset.get(pair_index) else {
+            return;
+        };
+        if entry.media_paths.len() >= training::MAX_MEDIA_PARTS_PER_EXAMPLE {
+            self.paired_media_dataset_status = format!(
+                "An example can contain at most {} media parts.",
+                training::MAX_MEDIA_PARTS_PER_EXAMPLE
+            );
+            return;
+        }
+        let root = match PathBuf::from(self.paired_media_dataset_root.trim()).canonicalize() {
+            Ok(root) => root,
+            Err(error) => {
+                self.paired_media_dataset_status =
+                    format!("Could not resolve dataset folder: {error}");
+                return;
+            }
+        };
+        self.paired_media_dataset_status = format!(
+            "Opening Android picker; the new part will be staged locally but not decoded or trained on this platform for example {}…",
+            pair_index + 1
+        );
+        self.begin_android_picker(
+            AndroidPickerAction::AddMediaPart { pair_index },
+            android_picker::PickerRequest {
+                mode: android_picker::MODE_FILE,
+                mime_types: "image/*,audio/*,video/*".into(),
+                allow_multiple: false,
+                title: "Select another media part for this example".into(),
+                suggested_name: String::new(),
+                destination_directory: root.to_string_lossy().into_owned(),
+                save_payload: String::new(),
+                backup_path: String::new(),
+            },
+        );
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn choose_and_add_paired_media_part(&mut self, pair_index: usize) {
+        if self.paired_media_entry_validation_running {
+            return;
+        }
+        let Some(entry) = self.paired_media_dataset.get(pair_index) else {
+            return;
+        };
+        if entry.media_paths.len() >= training::MAX_MEDIA_PARTS_PER_EXAMPLE {
+            self.paired_media_dataset_status = format!(
+                "An example can contain at most {} media parts.",
+                training::MAX_MEDIA_PARTS_PER_EXAMPLE
+            );
+            return;
+        }
+        let mut candidate_entry = entry.clone();
+        let root = match std::path::Path::new(self.paired_media_dataset_root.trim()).canonicalize()
+        {
+            Ok(root) => root,
+            Err(error) => {
+                self.paired_media_dataset_status =
+                    format!("Could not resolve dataset folder: {error}");
+                return;
+            }
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Select another media part for this example")
+            .set_directory(&root)
+            .add_filter(
+                "Supported media",
+                &[
+                    "png", "jpg", "jpeg", "bmp", "wav", "mp3", "flac", "ogg", "opus", "m4a", "aac",
+                    "aif", "aiff", "wma", "mp4", "m4v", "mov", "mkv", "webm", "avi", "mpeg", "mpg",
+                    "wmv",
+                ],
+            )
+            .pick_file()
+        else {
+            return;
+        };
+        self.paired_media_entry_validation_running = true;
+        self.paired_media_dataset_status = format!(
+            "Checking the new media part for example {} with the bounded local decoder…",
+            pair_index + 1
+        );
+        let sender = self.event_sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-paired-media-part-validator".into())
+            .spawn(move || {
+                candidate_entry.media_paths.push(path);
+                let result = training::validate_paired_media_draft_entry(candidate_entry, &root)
+                    .map(|entry| entry.media_paths.last().cloned().unwrap_or_default());
+                let _ = sender.send(AppEvent::PairedMediaPartValidated { pair_index, result });
+            })
+        {
+            self.paired_media_entry_validation_running = false;
+            self.paired_media_dataset_status = format!("Could not start media validation: {error}");
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn spawn_paired_media_dataset_training(&mut self) {
+        self.paired_media_training_status = "Paired-media training is not available on Android in this build because the media decoder depends on desktop ffmpeg/ffprobe.".into();
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn spawn_paired_media_dataset_training(&mut self) {
+        let Some(model) = self.trained_model.clone() else {
+            self.paired_media_training_status =
+                "Train or load a recurrent model in Training Studio first.".into();
+            return;
+        };
+        if model.recurrent.is_none() {
+            self.paired_media_training_status =
+                "Paired-media training requires a recurrent checkpoint; no text-only fallback is used.".into();
+            return;
+        }
+        let root = self.paired_media_dataset_root.trim();
+        if root.is_empty() {
+            self.paired_media_training_status =
+                "Choose a dataset folder or open a manifest before training the editor dataset."
+                    .into();
+            return;
+        }
+        if let Err(error) =
+            training::validate_paired_media_manifest_entries(&self.paired_media_dataset)
+        {
+            self.paired_media_training_status = error;
+            return;
+        }
+        let entries = self.paired_media_dataset.clone();
+        let root = PathBuf::from(root);
+        let epochs = self.corpus_training_epochs;
+        let learning_rate = self.corpus_training_learning_rate;
+        let cancellation = Arc::new(AtomicBool::new(false));
+        self.corpus_training_running = true;
+        self.corpus_training_cancel = Some(Arc::clone(&cancellation));
+        self.paired_media_training_report = None;
+        self.prediction_output.clear();
+        self.paired_media_training_status =
+            "Decoding and projecting each editor pair, then training the existing media-conditioned recurrent path…".into();
+        let sender = self.event_sender.clone();
+        let progress_sender = sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-paired-media-editor-trainer".into())
+            .spawn(move || {
+                let result = training::train_paired_media_entries_cancellable(
+                    model,
+                    &entries,
+                    &root,
+                    epochs,
+                    learning_rate,
+                    &cancellation,
+                    |progress| {
+                        let _ = progress_sender.send(AppEvent::PairedMediaProgress(progress));
+                    },
+                );
+                let _ = sender.send(AppEvent::PairedMediaTraining(Box::new(result)));
+            })
+        {
+            self.corpus_training_running = false;
+            self.corpus_training_cancel = None;
+            self.paired_media_training_status =
+                format!("Could not start paired-media trainer: {error}");
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn spawn_paired_media_training(&mut self) {
+        self.paired_media_training_status = "Paired-media training is not available on Android in this build because the media decoder depends on desktop ffmpeg/ffprobe.".into();
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn spawn_paired_media_training(&mut self) {
+        let Some(model) = self.trained_model.clone() else {
+            self.paired_media_training_status =
+                "Train or load a recurrent model in Training Studio first.".to_string();
+            return;
+        };
+        if model.recurrent.is_none() {
+            self.paired_media_training_status =
+                "Paired-media training requires a recurrent checkpoint; no text-only fallback is used.".to_string();
+            return;
+        }
+        let manifest_path = self.paired_media_manifest_path.trim();
+        if manifest_path.is_empty() {
+            self.paired_media_training_status = "Enter the JSONL pair-manifest path first.".into();
+            return;
+        }
+        let manifest_path = PathBuf::from(manifest_path);
+        let epochs = self.corpus_training_epochs;
+        let learning_rate = self.corpus_training_learning_rate;
+        let cancellation = Arc::new(AtomicBool::new(false));
+        self.corpus_training_running = true;
+        self.corpus_training_cancel = Some(Arc::clone(&cancellation));
+        self.paired_media_training_report = None;
+        self.prediction_output.clear();
+        self.paired_media_training_status =
+            "Reading the bounded JSONL manifest, decoding local media, and training the paired recurrent path…".into();
+        let sender = self.event_sender.clone();
+        let progress_sender = sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-paired-media-trainer".into())
+            .spawn(move || {
+                let result = training::train_paired_media_text_cancellable(
+                    model,
+                    &manifest_path,
+                    epochs,
+                    learning_rate,
+                    &cancellation,
+                    |progress| {
+                        let _ = progress_sender.send(AppEvent::PairedMediaProgress(progress));
+                    },
+                );
+                let _ = sender.send(AppEvent::PairedMediaTraining(Box::new(result)));
+            })
+        {
+            self.corpus_training_running = false;
+            self.corpus_training_cancel = None;
+            self.paired_media_training_status =
+                format!("Could not start paired-media trainer: {error}");
+        }
+    }
+
+    fn spawn_seed_optimizer_comparison(&mut self) {
+        let path = self.corpus_path.trim();
+        if path.is_empty() {
+            self.seed_optimizer_status = "Enter the local corpus path first.".to_string();
+            return;
+        }
+        let seed_text = self
+            .corpus_training_seed
+            .trim()
+            .strip_prefix("0x")
+            .unwrap_or(self.corpus_training_seed.trim());
+        let seed = match u64::from_str_radix(seed_text, 16) {
+            Ok(seed) => seed,
+            Err(_) => {
+                self.seed_optimizer_status =
+                    "Seed must be a hexadecimal u64, with or without 0x.".to_string();
+                return;
+            }
+        };
+        let corpus_path = PathBuf::from(path);
+        let candidates_per_optimizer = self.seed_optimizer_candidates;
+        let epochs_per_candidate = self.seed_optimizer_epochs_per_candidate;
+        let learning_rate = self.corpus_training_learning_rate;
+        let context_length = self.corpus_training_context_length;
+        let cancellation = Arc::new(AtomicBool::new(false));
+        self.corpus_training_running = true;
+        self.corpus_training_cancel = Some(Arc::clone(&cancellation));
+        self.corpus_training_progress = None;
+        self.seed_optimizer_comparison = None;
+        self.corpus_training_status =
+            "Seed-optimizer comparison running below; the active harness model is unchanged."
+                .to_string();
+        self.seed_optimizer_status =
+            "Training a fixed-seed baseline, then comparing SPSA and evolutionary seed updates…"
+                .to_string();
+        let sender = self.event_sender.clone();
+        let progress_sender = sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-seed-optimizer-comparison".to_string())
+            .spawn(move || {
+                let result = training::compare_seed_optimizers_on_corpus(
+                    &corpus_path,
+                    training::SeedOptimizerComparisonConfig {
+                        initial_seed: seed,
+                        candidates_per_optimizer,
+                        epochs_per_candidate,
+                        learning_rate,
+                        context_length,
+                    },
+                    &cancellation,
+                    |status| {
+                        let _ = progress_sender.send(AppEvent::SeedOptimizerProgress(status));
+                    },
+                );
+                let _ = sender.send(AppEvent::SeedOptimizerComparison(Box::new(result)));
+            })
+        {
+            self.corpus_training_running = false;
+            self.corpus_training_cancel = None;
+            self.seed_optimizer_status = format!("Could not start seed comparison: {error}");
+        }
+    }
+
+    fn adopt_seed_optimizer_model(&mut self, choice: SeedOptimizerChoice) {
+        let Some(report) = &self.seed_optimizer_comparison else {
+            self.seed_optimizer_status =
+                "Run the seed comparison before selecting a result.".to_string();
+            return;
+        };
+        let (name, model, evaluation) = match choice {
+            SeedOptimizerChoice::Spsa => (
+                "SPSA-style seed search",
+                report.spsa.best_model.clone(),
+                report.spsa.best.clone(),
+            ),
+            SeedOptimizerChoice::Evolutionary => (
+                "evolutionary seed search",
+                report.evolutionary.best_model.clone(),
+                report.evolutionary.best.clone(),
+            ),
+        };
+        self.trained_model = Some(model);
+        self.corpus_training_report = None;
+        self.corpus_training_progress = None;
+        self.prediction_output.clear();
+        self.corpus_training_status = format!(
+            "Installed {name} candidate · seed {:016x} · selection-validation search loss {:.3}. Pin the previous model first if you want a one-click rollback.",
+            evaluation.seed, evaluation.validation_loss
+        );
+        self.seed_optimizer_status = format!(
+            "Installed {name} result into the active harness model; the comparison results remain visible."
+        );
+    }
+
+    fn request_corpus_training_cancel(&mut self) {
+        let Some(cancellation) = &self.corpus_training_cancel else {
+            self.corpus_training_status = "No active training run can be cancelled.".to_string();
+            return;
+        };
+        cancellation.store(true, Ordering::Relaxed);
+        let status =
+            "Cancellation requested; the active training epoch will finish before stopping."
+                .to_string();
+        self.corpus_training_status = status.clone();
+        if self.seed_optimizer_comparison.is_none() {
+            self.seed_optimizer_status = status;
+        }
+    }
+
+    fn save_training_checkpoint(&mut self) {
+        let Some(model) = &self.trained_model else {
+            self.checkpoint_status =
+                "Train or load a model before saving a checkpoint.".to_string();
+            return;
+        };
+        let path = self.checkpoint_path.trim();
+        if path.is_empty() {
+            self.checkpoint_status = "Enter a checkpoint file path first.".to_string();
+            return;
+        }
+        self.checkpoint_status = match training::save_checkpoint(&PathBuf::from(path), model) {
+            Ok(()) => format!("Saved validated model checkpoint to {path}"),
+            Err(error) => error,
+        };
+    }
+
+    fn load_training_checkpoint(&mut self) {
+        let path = self.checkpoint_path.trim();
+        if path.is_empty() {
+            self.checkpoint_status = "Enter a checkpoint file path first.".to_string();
+            return;
+        }
+        match training::load_checkpoint(&PathBuf::from(path)) {
+            Ok(model) => {
+                self.checkpoint_status = format!(
+                    "Loaded {} · seed {:016x} · vocab {} · context {} chars / {} buckets · rank {} · {} learned scalar parameters",
+                    model.architecture_label(),
+                    model.seed,
+                    model.vocabulary.len(),
+                    model.context_length,
+                    model.context_buckets,
+                    model.rank,
+                    model.parameter_count()
+                );
+                self.trained_model = Some(model);
+                self.corpus_training_report = None;
+                self.corpus_training_progress = None;
+                self.prediction_output.clear();
+            }
+            Err(error) => self.checkpoint_status = error,
+        }
+    }
+
+    fn save_persistent_model_snapshot(&mut self) {
+        if self.corpus_training_running {
+            self.persistent_pin_status =
+                "Wait for training to finish before saving a persistent snapshot.".to_string();
+            return;
+        }
+        let Some(model) = &self.trained_model else {
+            self.persistent_pin_status = "Train or load a model before saving a snapshot.".into();
+            return;
+        };
+        let base_path = self.persistent_pin_path.trim();
+        if base_path.is_empty() {
+            self.persistent_pin_status = "Enter a snapshot base filename first.".to_string();
+            return;
+        }
+        self.persistent_pin_status = match training::save_versioned_checkpoint(
+            &PathBuf::from(base_path),
+            model,
+        ) {
+            Ok(path) => format!(
+                "Saved persistent rollback snapshot to {}. Earlier versions were kept; active model unchanged.",
+                path.display()
+            ),
+            Err(error) => error,
+        };
+    }
+
+    fn restore_latest_persistent_model_snapshot(&mut self) {
+        if self.corpus_training_running {
+            self.persistent_pin_status =
+                "Wait for training to finish before restoring a persistent snapshot.".to_string();
+            return;
+        }
+        let base_path = self.persistent_pin_path.trim();
+        if base_path.is_empty() {
+            self.persistent_pin_status = "Enter the snapshot base filename first.".to_string();
+            return;
+        }
+        match training::load_latest_versioned_checkpoint(&PathBuf::from(base_path)) {
+            Ok((path, model)) => {
+                self.trained_model = Some(model.clone());
+                self.corpus_training_report = None;
+                self.corpus_training_progress = None;
+                self.prediction_output.clear();
+                self.corpus_training_status =
+                    "Restored a persistent snapshot as the active in-memory harness model. Snapshot files and the session pin were not changed.".to_string();
+                self.persistent_pin_status = format!(
+                    "Restored latest snapshot from {} · seed {:016x} · {} symbols · context {} chars / {} buckets.",
+                    path.display(),
+                    model.seed,
+                    model.vocabulary.len(),
+                    model.context_length,
+                    model.context_buckets
+                );
+            }
+            Err(error) => self.persistent_pin_status = error,
+        }
+    }
+
+    fn lock_current_skill_snapshot(&mut self) {
+        if self.corpus_training_running {
+            self.skill_library_status =
+                "Wait for training to finish before locking a snapshot.".into();
+            return;
+        }
+        let Some(model) = self.trained_model.clone() else {
+            self.skill_library_status = "Train or load a model before locking a snapshot.".into();
+            return;
+        };
+        let library_dir = match skill_library::default_skill_library_dir() {
+            Ok(path) => path,
+            Err(error) => {
+                self.skill_library_status = error;
+                return;
+            }
+        };
+        match skill_library::lock_model_snapshot(&library_dir, &self.skill_name, &model) {
+            Ok(path) => {
+                self.skill_library_status = format!(
+                    "Locked an immutable model-only snapshot at {}. The active model was unchanged.",
+                    path.display()
+                );
+                self.refresh_skill_library();
+            }
+            Err(error) => self.skill_library_status = error,
+        }
+    }
+
+    fn load_latest_skill_snapshot(&mut self) {
+        if self.corpus_training_running {
+            self.skill_library_status =
+                "Wait for training to finish before loading a snapshot.".into();
+            return;
+        }
+        let library_dir = match skill_library::default_skill_library_dir() {
+            Ok(path) => path,
+            Err(error) => {
+                self.skill_library_status = error;
+                return;
+            }
+        };
+        match skill_library::load_latest_model_snapshot(&library_dir, &self.skill_name) {
+            Ok((path, model)) => {
+                self.trained_model = Some(model.clone());
+                self.corpus_training_report = None;
+                self.corpus_training_progress = None;
+                self.prediction_output.clear();
+                self.corpus_training_status =
+                    "Loaded a local model-only snapshot; no QA validation or Auto-Learn is implied."
+                        .into();
+                self.skill_library_status = format!(
+                    "Loaded latest snapshot from {} · seed {:016x} · {} symbols · context {} chars.",
+                    path.display(),
+                    model.seed,
+                    model.vocabulary.len(),
+                    model.context_length
+                );
+            }
+            Err(error) => self.skill_library_status = error,
+        }
+    }
+
+    fn refresh_skill_library(&mut self) {
+        match skill_library::default_skill_library_dir() {
+            Ok(directory) => match skill_library::list_skill_names(&directory) {
+                Ok(names) if names.is_empty() => {
+                    self.skill_library_names =
+                        format!("{} · no saved model snapshots yet.", directory.display());
+                }
+                Ok(names) => {
+                    self.skill_library_names = format!(
+                        "{} · saved model snapshots: {}",
+                        directory.display(),
+                        names.join(", ")
+                    );
+                }
+                Err(error) => self.skill_library_names = error,
+            },
+            Err(error) => self.skill_library_names = error,
+        }
+    }
+
+    fn pin_current_model(&mut self) {
+        if self.corpus_training_running {
+            self.model_pin_status =
+                "Wait for training to finish before pinning a model.".to_string();
+            return;
+        }
+        let Some(model) = self.trained_model.clone() else {
+            self.model_pin_status = "Train or load a model before pinning it.".to_string();
+            return;
+        };
+        self.pinned_model = Some(model.clone());
+        self.model_pin_status = format!(
+            "Pinned this session's model · seed {:016x} · {} symbols · context {} chars / {} buckets. Pinning again replaces this snapshot.",
+            model.seed,
+            model.vocabulary.len(),
+            model.context_length,
+            model.context_buckets
+        );
+    }
+
+    fn rollback_to_pinned_model(&mut self) {
+        if self.corpus_training_running {
+            self.model_pin_status =
+                "Wait for training to finish before restoring the pinned model.".to_string();
+            return;
+        }
+        let Some(model) = self.pinned_model.clone() else {
+            self.model_pin_status =
+                "No pinned model is available in this Studio session.".to_string();
+            return;
+        };
+        self.trained_model = Some(model.clone());
+        self.corpus_training_report = None;
+        self.corpus_training_progress = None;
+        self.prediction_output.clear();
+        self.corpus_training_status =
+            "Restored the pinned model as the current harness model. Checkpoint files were not changed.".to_string();
+        self.model_pin_status = format!(
+            "Rolled back to the pinned model · seed {:016x} · {} symbols · context {} chars / {} buckets. The pin remains available for another rollback.",
+            model.seed,
+            model.vocabulary.len(),
+            model.context_length,
+            model.context_buckets
+        );
+    }
+
+    fn clear_model_pin(&mut self) {
+        if self.corpus_training_running {
+            self.model_pin_status =
+                "Wait for training to finish before clearing the model pin.".to_string();
+            return;
+        }
+        self.pinned_model = None;
+        self.model_pin_status = "Cleared the session-only model pin.".to_string();
+    }
+
+    fn spawn_layer_streaming(&mut self) {
+        self.streaming_running = true;
+        self.core_status = "Writing packed ternary layers to a temporary file, then reading with a bounded prefetch buffer…".to_string();
+        let sender = self.event_sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-layer-streaming-demo".to_string())
+            .spawn(move || {
+                let result = streaming::run_layer_streaming_demo();
+                let _ = sender.send(AppEvent::LayerStreaming(result));
+            })
+        {
+            self.streaming_running = false;
+            self.core_status = format!("Could not start layer streaming: {error}");
+        }
+    }
+
+    fn spawn_hyperdimensional_demo(&mut self) {
+        self.hyperdimensional_running = true;
+        let sender = self.event_sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-hypervector-demo".to_string())
+            .spawn(move || {
+                let report = alternatives::run_hyperdimensional_demo();
+                let _ = sender.send(AppEvent::Hyperdimensional(report));
+            })
+        {
+            self.hyperdimensional_running = false;
+            self.core_status = format!("Could not start hypervector demo: {error}");
+        }
+    }
+
+    fn spawn_lookup_demo(&mut self) {
+        self.lookup_running = true;
+        let sender = self.event_sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-lut-demo".to_string())
+            .spawn(move || {
+                let report = alternatives::run_lookup_table_demo();
+                let _ = sender.send(AppEvent::Lookup(report));
+            })
+        {
+            self.lookup_running = false;
+            self.core_status = format!("Could not start lookup-table demo: {error}");
+        }
+    }
+
+    fn spawn_spiking_demo(&mut self) {
+        self.spiking_running = true;
+        let sender = self.event_sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-spiking-demo".to_string())
+            .spawn(move || {
+                let report = alternatives::run_spiking_demo();
+                let _ = sender.send(AppEvent::Spiking(report));
+            })
+        {
+            self.spiking_running = false;
+            self.core_status = format!("Could not start spiking-network demo: {error}");
+        }
+    }
+
+    fn spawn_micro_moe_demo(&mut self) {
+        self.micro_moe_running = true;
+        let sender = self.event_sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-micro-moe-demo".to_string())
+            .spawn(move || {
+                let result = micro_moe::run_micro_moe_demo();
+                let _ = sender.send(AppEvent::MicroMoe(result));
+            })
+        {
+            self.micro_moe_running = false;
+            self.core_status = format!("Could not start disk-expert demo: {error}");
+        }
+    }
+
+    fn spawn_reservoir_demo(&mut self) {
+        self.reservoir_running = true;
+        let sender = self.event_sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-rule110-reservoir-demo".to_string())
+            .spawn(move || {
+                let report = reservoir::run_rule110_reservoir_demo();
+                let _ = sender.send(AppEvent::Reservoir(report));
+            })
+        {
+            self.reservoir_running = false;
+            self.core_status = format!("Could not start reservoir demo: {error}");
+        }
+    }
+
+    fn poll_events(&mut self, context: &egui::Context) {
+        loop {
+            match self.event_receiver.try_recv() {
+                Ok(AppEvent::Context(result)) => match result {
+                    Ok((snapshot, contents)) => {
+                        self.project_files = snapshot.files.len();
+                        self.index_status = format!(
+                            "Indexed {} text files across {} directories{}; wrote .localloop/project_state.md ({} bytes).",
+                            snapshot.files.len(),
+                            snapshot.directories_scanned,
+                            if snapshot.truncated { "; one or more scan limits were reached" } else { "" },
+                            contents.len()
+                        );
+                        self.project_context_preview = contents;
+                    }
+                    Err(error) => self.index_status = error,
+                },
+                Ok(AppEvent::Generated {
+                    mode,
+                    result,
+                    conditioned_media,
+                }) => {
+                    self.generation_running = false;
+                    match result {
+                        Ok(output) if output.trim().is_empty() => {
+                            self.assistant_output.clear();
+                            self.assistant_status = "The procedural model returned no text. Try a different prompt or train a different checkpoint.".to_string();
+                        }
+                        Ok(output) => {
+                            self.assistant_output = output;
+                            self.assistant_status = match mode {
+                                AssistantMode::CodingDiff => "Draft received. It has not been applied or tested.".to_string(),
+                                AssistantMode::GeneralQuestion => "Procedural-model response received. It has not been externally verified.".to_string(),
+                            };
+                            if let Some(media) = conditioned_media {
+                                let description = match media {
+                                    ConditioningMedia::Image => "Image patches",
+                                    ConditioningMedia::Audio => "Decoded audio chunks",
+                                    ConditioningMedia::Video => {
+                                        "Sampled video frames and any embedded audio"
+                                    }
+                                };
+                                self.assistant_status.push_str(&format!(
+                                    " {description} conditioned the same procedural model through its fixed seed-derived projector. Paired supervision is available in Training Studio, but this output does not demonstrate semantic media understanding."
+                                ));
+                            }
+                            self.checked_patch = None;
+                            self.sandbox_report = None;
+                            self.sandbox_status =
+                                "Draft received; no sandbox check has been run on it yet."
+                                    .to_string();
+                        }
+                        Err(error) => self.assistant_status = error,
+                    }
+                }
+                Ok(AppEvent::PatchChecked {
+                    root,
+                    patch,
+                    result,
+                }) => {
+                    self.patch_check_running = false;
+                    match result {
+                        Ok(status) => {
+                            self.checked_patch = Some((root, patch));
+                            self.assistant_status = status;
+                        }
+                        Err(error) => {
+                            self.checked_patch = None;
+                            self.assistant_status = format!("Patch check failed: {error}");
+                        }
+                    }
+                }
+                Ok(AppEvent::PatchApplied(result)) => {
+                    self.patch_apply_running = false;
+                    match result {
+                        Ok(status) => {
+                            self.operation_status = status;
+                            self.checked_patch = None;
+                        }
+                        Err(error) => {
+                            self.operation_status = format!("Patch apply failed: {error}")
+                        }
+                    }
+                }
+                Ok(AppEvent::SandboxChecked(result)) => {
+                    self.sandbox_check_running = false;
+                    match result {
+                        Ok(report) => {
+                            self.sandbox_status = report.summary();
+                            self.sandbox_report = Some(report.clone());
+                            self.queue_auto_learn_evidence(&report);
+                        }
+                        Err(error) => {
+                            self.sandbox_status = format!("Sandbox check could not run: {error}");
+                            self.sandbox_report = None;
+                            self.auto_learn_pending = None;
+                            self.auto_learn_status = "No evidence was produced because the isolated check could not run.".into();
+                        }
+                    }
+                }
+                Ok(AppEvent::BrowserChecked(result)) => {
+                    self.sandbox_check_running = false;
+                    match result {
+                        Ok(browser_report) => {
+                            let report = browser_report.report();
+                            self.sandbox_status = report.summary();
+                            self.sandbox_report = Some(report.clone());
+                            self.queue_browser_auto_learn_evidence(&browser_report);
+                        }
+                        Err(error) => {
+                            self.sandbox_status = format!("Browser QA could not run: {error}");
+                            self.sandbox_report = None;
+                            self.auto_learn_pending = None;
+                            self.auto_learn_status = "No browser evidence was produced because the isolated browser check could not run.".into();
+                        }
+                    }
+                }
+                Ok(AppEvent::AutoLearnCompleted {
+                    interaction_token,
+                    baseline_model,
+                    result,
+                }) => {
+                    self.auto_learn_running = false;
+                    if !self.auto_learn_enabled
+                        || self.last_user_interaction != interaction_token
+                        || self.trained_model.as_ref() != Some(&baseline_model)
+                    {
+                        self.auto_learn_status = "Candidate discarded: user activity resumed, Auto-Learn was disabled, or the active model changed during evaluation.".into();
+                        continue;
+                    }
+                    match result {
+                        Ok(run) => {
+                            self.auto_learn_quality = Some(run.quality.clone());
+                            if run.quality.accepted {
+                                self.auto_learn_rollback =
+                                    Some((baseline_model.clone(), run.candidate_model.clone()));
+                                self.trained_model = Some(run.candidate_model);
+                                self.corpus_training_report = None;
+                                self.corpus_training_progress = None;
+                                self.prediction_output.clear();
+                                self.auto_learn_status = format!(
+                                    "Adopted seed {:016x} after the held-out no-regression guard passed on {} examples. Previous model is available for one-step session rollback; no project, checkpoint, or Skill Library file was written.",
+                                    run.quality.candidate_seed, run.quality.examples
+                                );
+                            } else {
+                                self.auto_learn_status = format!(
+                                    "Candidate not adopted: {} ({} examples; loss {:.4} → {:.4}, accuracy {:.2}% → {:.2}%).",
+                                    run.quality.reason,
+                                    run.quality.examples,
+                                    run.quality.baseline_loss,
+                                    run.quality.candidate_loss,
+                                    run.quality.baseline_accuracy_percent,
+                                    run.quality.candidate_accuracy_percent
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            self.auto_learn_quality = None;
+                            self.auto_learn_status =
+                                format!("Candidate rejected; no model change was made: {error}");
+                        }
+                    }
+                }
+                Ok(AppEvent::ProceduralBenchmark(result)) => {
+                    self.benchmark_running = false;
+                    match result {
+                        Ok(report) => {
+                            self.core_status = "Benchmark complete. Output matched the materialized reference; timings are measurements on this host only.".to_string();
+                            self.benchmark_report = Some(report);
+                        }
+                        Err(error) => {
+                            self.core_status = format!("Procedural benchmark failed: {error}")
+                        }
+                    }
+                }
+                Ok(AppEvent::SeedTraining(report)) => {
+                    self.seed_search_running = false;
+                    self.core_status = "Seed search complete on a tiny synthetic XOR task; this is not evidence of language-model capability.".to_string();
+                    self.seed_report = Some(report);
+                }
+                Ok(AppEvent::LayerStreaming(result)) => {
+                    self.streaming_running = false;
+                    match result {
+                        Ok(report) => {
+                            self.core_status = "Layer stream completed. Timings are from the current host and may mostly reflect OS cache.".to_string();
+                            self.streaming_report = Some(report);
+                        }
+                        Err(error) => self.core_status = format!("Layer streaming failed: {error}"),
+                    }
+                }
+                Ok(AppEvent::Hyperdimensional(report)) => {
+                    self.hyperdimensional_running = false;
+                    self.hyperdimensional_report = Some(report);
+                }
+                Ok(AppEvent::Lookup(report)) => {
+                    self.lookup_running = false;
+                    self.lookup_report = Some(report);
+                }
+                Ok(AppEvent::Spiking(report)) => {
+                    self.spiking_running = false;
+                    self.spiking_report = Some(report);
+                }
+                Ok(AppEvent::CorpusIndexBuilt(result)) => {
+                    self.context_corpus_index_running = false;
+                    match result {
+                        Ok(report) => {
+                            self.context_corpus_index_status = format!(
+                                "Indexed {} source file(s), {} tokens, and {} exact n-gram records into {} bytes{}.",
+                                report.source_count,
+                                report.token_count,
+                                report.record_count,
+                                report.index_bytes,
+                                if report.truncated { " · a safety bound truncated the selected corpus" } else { "" }
+                            );
+                            self.context_corpus_build_report = Some(report);
+                        }
+                        Err(error) => {
+                            self.context_corpus_index_status =
+                                format!("Corpus index build failed: {error}");
+                            self.context_corpus_build_report = None;
+                        }
+                    }
+                }
+                Ok(AppEvent::CorpusLookup(result)) => {
+                    self.context_corpus_search_running = false;
+                    match result {
+                        Ok(report) => {
+                            self.context_corpus_index_status = format!(
+                                "Checked {} distinct 2–4-token phrase(s); found {} exact match(es) in a {}-byte index.",
+                                report.distinct_ngrams_checked,
+                                report.hits.len(),
+                                report.index_bytes
+                            );
+                            self.context_corpus_search_report = Some(report);
+                        }
+                        Err(error) => {
+                            self.context_corpus_index_status =
+                                format!("Corpus lookup failed: {error}");
+                            self.context_corpus_search_report = None;
+                        }
+                    }
+                }
+                Ok(AppEvent::MicroMoe(result)) => {
+                    self.micro_moe_running = false;
+                    match result {
+                        Ok(report) => {
+                            self.core_status = "Packed expert demo complete; this is CPU file I/O, not a trained MoE or direct-storage benchmark.".to_string();
+                            self.micro_moe_report = Some(report);
+                        }
+                        Err(error) => {
+                            self.core_status = format!("Packed expert demo failed: {error}")
+                        }
+                    }
+                }
+                Ok(AppEvent::Reservoir(report)) => {
+                    self.reservoir_running = false;
+                    self.core_status = "Rule 110 reservoir demo complete on a tiny synthetic task; it does not demonstrate language ability.".to_string();
+                    self.reservoir_report = Some(report);
+                }
+                Ok(AppEvent::CorpusTrainingProgress(progress)) => {
+                    let cancellation_requested = self
+                        .corpus_training_cancel
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed));
+                    self.corpus_training_status = if cancellation_requested
+                        && progress.epoch < progress.epochs
+                    {
+                        format!(
+                            "Cancellation requested · epoch {}/{} complete; stopping at the next boundary · train loss {:.3} · held-out loss {:.3} · held-out next-character accuracy {:.1}% · {:.1} train examples/s",
+                            progress.epoch,
+                            progress.epochs,
+                            progress.train_loss,
+                            progress.validation_loss,
+                            progress.validation_accuracy_percent,
+                            progress.training_examples_per_second
+                        )
+                    } else if cancellation_requested {
+                        format!(
+                            "Final epoch {}/{} is already complete · train loss {:.3} · held-out loss {:.3} · held-out next-character accuracy {:.1}% · {:.1} train examples/s",
+                            progress.epoch,
+                            progress.epochs,
+                            progress.train_loss,
+                            progress.validation_loss,
+                            progress.validation_accuracy_percent,
+                            progress.training_examples_per_second
+                        )
+                    } else {
+                        format!(
+                            "Epoch {}/{} · train loss {:.3} · held-out loss {:.3} · held-out next-character accuracy {:.1}% · {:.1} train examples/s",
+                            progress.epoch,
+                            progress.epochs,
+                            progress.train_loss,
+                            progress.validation_loss,
+                            progress.validation_accuracy_percent,
+                            progress.training_examples_per_second
+                        )
+                    };
+                    self.corpus_training_progress = Some(progress);
+                }
+                Ok(AppEvent::CorpusTraining(result)) => {
+                    self.corpus_training_running = false;
+                    self.corpus_training_cancel = None;
+                    match *result {
+                        Ok(report) if report.cancelled && report.epochs_completed == 0 => {
+                            let action = if report.continued_from_existing_model {
+                                "Continuation"
+                            } else {
+                                "New training"
+                            };
+                            self.corpus_training_status = format!(
+                                "{action} cancelled before the first complete epoch; the current in-memory model was left unchanged."
+                            );
+                            self.corpus_training_progress = None;
+                            self.corpus_training_report = None;
+                        }
+                        Ok(report) => {
+                            let action =
+                                match (report.cancelled, report.continued_from_existing_model) {
+                                    (true, true) => "Continuation cancelled",
+                                    (true, false) => "Training cancelled",
+                                    (false, true) => "Continuation finished",
+                                    (false, false) => "Training finished",
+                                };
+                            self.corpus_training_status = format!(
+                                "{action} after {} completed epoch(s) · {} train / {} held-out examples · {}-character context. This is still a tiny character model, not coding or general Q&A ability.",
+                                report.epochs_completed, report.training_examples, report.validation_examples, report.model.context_length
+                            );
+                            self.trained_model = Some(report.model.clone());
+                            self.corpus_training_report = Some(report);
+                        }
+                        Err(error) => {
+                            self.corpus_training_status =
+                                format!("Corpus training failed: {error}");
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "android"))]
+                Ok(AppEvent::PairedMediaDraftEntryValidated(result)) => {
+                    self.paired_media_entry_validation_running = false;
+                    match result {
+                        Ok(entry) => match self.append_paired_media_entry(entry) {
+                            Ok(()) => {
+                                self.paired_media_prompt.clear();
+                                self.paired_media_target.clear();
+                            }
+                            Err(error) => self.paired_media_dataset_status = error,
+                        },
+                        Err(error) => {
+                            self.paired_media_dataset_status =
+                                format!("Selected pair was not added: {error}");
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "android"))]
+                Ok(AppEvent::PairedMediaPartValidated { pair_index, result }) => {
+                    self.paired_media_entry_validation_running = false;
+                    match result {
+                        Ok(path) => {
+                            if let Err(error) = self.append_paired_media_part(pair_index, path) {
+                                self.paired_media_dataset_status = error;
+                            }
+                        }
+                        Err(error) => {
+                            self.paired_media_dataset_status =
+                                format!("Media part was not added: {error}");
+                        }
+                    }
+                }
+                Ok(AppEvent::PairedMediaProgress(progress)) => {
+                    let cancellation_requested = self
+                        .corpus_training_cancel
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed));
+                    self.paired_media_training_status = format!(
+                        "{}epoch {}/{} · paired next-character loss {:.3} · {} media-conditioned character updates · {:.2}s",
+                        if cancellation_requested {
+                            "Cancellation requested · "
+                        } else {
+                            ""
+                        },
+                        progress.epoch,
+                        progress.epochs,
+                        progress.loss,
+                        progress.target_updates,
+                        progress.elapsed_seconds
+                    );
+                }
+                Ok(AppEvent::PairedMediaTraining(result)) => {
+                    self.corpus_training_running = false;
+                    self.corpus_training_cancel = None;
+                    match *result {
+                        Ok(report) if report.cancelled && report.epochs_completed == 0 => {
+                            self.paired_media_training_status =
+                                "Paired-media training cancelled before a complete epoch; the active model was left unchanged.".into();
+                            self.paired_media_training_report = Some(report);
+                        }
+                        Ok(report) => {
+                            let state = if report.cancelled {
+                                "stopped after a complete epoch"
+                            } else {
+                                "finished"
+                            };
+                            self.paired_media_training_status = format!(
+                                "Paired-media training {state} · {} epoch(s) · {} media/text pairs · {} target characters · loss {:.3} → {:.3}. The matching modality projector and recurrent/readout weights were updated; this does not establish semantic media understanding.",
+                                report.epochs_completed,
+                                report.pairs,
+                                report.target_characters,
+                                report.initial_loss,
+                                report.final_loss
+                            );
+                            self.trained_model = Some(report.model.clone());
+                            self.corpus_training_report = None;
+                            self.corpus_training_progress = None;
+                            self.paired_media_training_report = Some(report);
+                        }
+                        Err(error) => {
+                            self.paired_media_training_status =
+                                format!("Paired-media training failed: {error}");
+                            self.paired_media_training_report = None;
+                        }
+                    }
+                }
+                Ok(AppEvent::TwoPhaseProgress(update)) => {
+                    let cancellation_requested = self
+                        .corpus_training_cancel
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed));
+                    match update {
+                        training::TwoPhaseProgress::Warmup(progress) => {
+                            self.corpus_training_status = format!(
+                                "{}warmup epoch {}/{} · train loss {:.3} · selection-validation loss {:.3} · {:.1}% next-character accuracy · {:.1} train examples/s",
+                                if cancellation_requested { "Cancellation requested · " } else { "" },
+                                progress.epoch,
+                                progress.epochs,
+                                progress.train_loss,
+                                progress.validation_loss,
+                                progress.validation_accuracy_percent,
+                                progress.training_examples_per_second
+                            );
+                            self.corpus_training_progress = Some(progress);
+                        }
+                        training::TwoPhaseProgress::Evolution(status) => {
+                            self.corpus_training_progress = None;
+                            self.corpus_training_status = if cancellation_requested {
+                                format!("Cancellation requested · {status}")
+                            } else {
+                                status
+                            };
+                        }
+                    }
+                }
+                Ok(AppEvent::TwoPhaseTraining(result)) => {
+                    self.corpus_training_running = false;
+                    self.corpus_training_cancel = None;
+                    match *result {
+                        Ok(report)
+                            if report.warmup.cancelled && report.warmup.epochs_completed == 0 =>
+                        {
+                            self.corpus_training_status =
+                                "Two-phase run cancelled before a complete warmup epoch; the active model was left unchanged.".to_string();
+                            self.corpus_training_progress = None;
+                            self.corpus_training_report = None;
+                            self.two_phase_report = Some(report);
+                        }
+                        Ok(report) => {
+                            let warmup = &report.warmup;
+                            let warmup_state = if warmup.cancelled {
+                                "warmup cancelled"
+                            } else {
+                                "warmup complete"
+                            };
+                            let evolution_state = match (&report.evolution, &report.evolution_error) {
+                                (Some(evolution), _) => format!(
+                                    "{} of {} seed candidate fits completed{}; the best candidate remains uninstalled until explicitly adopted",
+                                    evolution.total_candidate_fits,
+                                    evolution.candidates_requested,
+                                    if evolution.cancelled { " before cancellation" } else { "" }
+                                ),
+                                (None, Some(error)) => format!("optional evolution failed: {error}"),
+                                (None, None) => "optional seed evolution was disabled or skipped".to_string(),
+                            };
+                            self.corpus_training_status = format!(
+                                "Two-phase run · {warmup_state} after {} epoch(s) · {} train / {} selection-validation examples · {:.1} measured train examples/s · final-test loss {:.3} / accuracy {:.1}% on {} examples · {evolution_state}. CPU-only: VRAM unavailable; examples/s is a character-target proxy, not tokens/s.",
+                                warmup.epochs_completed,
+                                warmup.training_examples,
+                                warmup.validation_examples,
+                                warmup.history.last().map_or(0.0, |point| point.training_examples_per_second),
+                                report.warmup_test.loss,
+                                report.warmup_test.accuracy_percent,
+                                report.independent_test_examples
+                            );
+                            self.trained_model = Some(warmup.model.clone());
+                            self.corpus_training_report = Some(warmup.clone());
+                            self.two_phase_report = Some(report);
+                        }
+                        Err(error) => {
+                            self.corpus_training_status =
+                                format!("Two-phase corpus training failed: {error}");
+                            self.corpus_training_progress = None;
+                            self.two_phase_report = None;
+                        }
+                    }
+                }
+                Ok(AppEvent::SeedOptimizerProgress(status)) => {
+                    self.seed_optimizer_status = status;
+                }
+                Ok(AppEvent::SeedOptimizerComparison(result)) => {
+                    self.corpus_training_running = false;
+                    self.corpus_training_cancel = None;
+                    match *result {
+                        Ok(report) => {
+                            if report.cancelled {
+                                let status = format!(
+                                    "Comparison stopped after {} complete candidate fit(s); partial results are labeled below. The active harness model was not changed.",
+                                    report.total_candidate_fits
+                                );
+                                self.seed_optimizer_status = status.clone();
+                                self.corpus_training_status = status;
+                            } else {
+                                let status = format!(
+                                    "Comparison complete · {} complete candidate fit(s). The active harness model was not changed; choose a result below if you want to install it.",
+                                    report.total_candidate_fits
+                                );
+                                self.seed_optimizer_status = status.clone();
+                                self.corpus_training_status = status;
+                            }
+                            self.seed_optimizer_comparison = Some(report);
+                        }
+                        Err(error) => {
+                            let status = format!(
+                                "Seed comparison failed or stopped before the baseline completed: {error}"
+                            );
+                            self.seed_optimizer_status = status.clone();
+                            self.corpus_training_status = status;
+                        }
+                    }
+                }
+                #[cfg(target_os = "android")]
+                Ok(AppEvent::AndroidPicker { action, result }) => {
+                    self.apply_android_picker_result(action, result);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.operation_status =
+                        "Background task channel closed unexpectedly.".to_string();
+                    break;
+                }
+            }
+        }
+        if self.assistant_busy()
+            || self.benchmark_running
+            || self.seed_search_running
+            || self.streaming_running
+            || self.hyperdimensional_running
+            || self.lookup_running
+            || self.spiking_running
+            || self.micro_moe_running
+            || self.reservoir_running
+            || self.corpus_training_running
+            || self.android_picker_is_running()
+        {
+            context.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn begin_confirmed_action(&mut self, confirmation: Confirmation) {
+        let Confirmation::ApplyPatch { root, patch } = confirmation;
+        self.patch_apply_running = true;
+        self.operation_status = "Applying the checked patch…".to_string();
+        let sender = self.event_sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-git-patch-apply".to_string())
+            .spawn(move || {
+                let result = agent::apply_git_patch(&root, &patch);
+                let _ = sender.send(AppEvent::PatchApplied(result));
+            })
+        {
+            self.patch_apply_running = false;
+            self.operation_status = format!("Could not start patch application: {error}");
+        }
+    }
+
+    fn render_confirmation(&mut self, context: &egui::Context) {
+        let Some(confirmation) = self.confirmation.take() else {
+            return;
+        };
+        let mut keep_open = true;
+        let mut confirmed = false;
+        egui::Window::new("Confirm project action")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(context, |ui| {
+                let Confirmation::ApplyPatch { root, .. } = &confirmation;
+                ui.label("This will write the currently checked diff into the project folder:");
+                ui.monospace(root.display().to_string());
+                ui.label("Git will re-check it immediately before applying. Review the diff above first.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Confirm and continue").clicked() {
+                        confirmed = true;
+                        keep_open = false;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        keep_open = false;
+                    }
+                });
+            });
+        if confirmed {
+            self.begin_confirmed_action(confirmation);
+        } else if keep_open {
+            self.confirmation = Some(confirmation);
+        }
+    }
+
+    fn accept_dropped_corpus_source(&mut self, context: &egui::Context) {
+        if self.main_tab != MainTab::TrainingStudio || self.corpus_training_running {
+            return;
+        }
+        let dropped_path = context.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .find_map(|file| file.path.clone())
+        });
+        if let Some(path) = dropped_path {
+            self.corpus_path = path.display().to_string();
+            self.preview_corpus_source();
+        }
+    }
+
+    fn accept_dropped_assistant_media(&mut self, context: &egui::Context) {
+        if self.main_tab != MainTab::Assistant || self.assistant_busy() {
+            return;
+        }
+        let dropped_paths = context.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .filter_map(|file| file.path.clone())
+                .collect::<Vec<_>>()
+        });
+        for path in dropped_paths {
+            let media = match path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "png" | "jpg" | "jpeg" | "bmp" => Some(ConditioningMedia::Image),
+                "wav" | "mp3" | "flac" | "ogg" | "opus" | "m4a" | "aac" | "aif" | "aiff"
+                | "wma" => Some(ConditioningMedia::Audio),
+                "mp4" | "m4v" | "mov" | "mkv" | "webm" | "avi" | "mpeg" | "mpg" | "wmv" => {
+                    Some(ConditioningMedia::Video)
+                }
+                _ => None,
+            };
+            let path_text = path.display().to_string();
+            match media {
+                Some(ConditioningMedia::Image) => {
+                    self.assistant_image_path = path_text.clone();
+                    self.assistant_image_status = "Image path selected; it will be size-checked and decoded locally on generation.".to_string();
+                }
+                Some(ConditioningMedia::Audio) => {
+                    self.assistant_audio_path = path_text.clone();
+                    self.assistant_audio_status = "Audio path selected; FFmpeg will decode a bounded 16 kHz mono stream locally on generation.".to_string();
+                }
+                Some(ConditioningMedia::Video) => {
+                    self.assistant_video_path = path_text.clone();
+                    self.assistant_video_status = "Video path selected; FFmpeg will sample bounded frames and decode any embedded audio locally on generation.".to_string();
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn preview_corpus_source(&mut self) {
+        let path = self.corpus_path.trim();
+        if path.is_empty() {
+            self.corpus_status =
+                "Enter or drop a local text-file or folder path first.".to_string();
+            return;
+        }
+        let source = match training::read_corpus_source(&PathBuf::from(path)) {
+            Ok(source) => source,
+            Err(error) => {
+                self.corpus_preview.clear();
+                self.corpus_status = error;
+                return;
+            }
+        };
+        let text = String::from_utf8_lossy(&source.bytes);
+        let line_count = text.lines().count();
+        let word_count = text.split_whitespace().count();
+        self.corpus_preview = text.chars().take(3_000).collect();
+        self.corpus_status = format!(
+            "Previewed {} bytes from {} file(s) · {} directories scanned · {line_count} lines · {word_count} whitespace-delimited tokens{} · training rereads the same bounded source.",
+            source.bytes.len(),
+            source.files_read,
+            source.directories_scanned,
+            if source.truncated { " · scan/source reached a safety limit" } else { "" }
+        );
+    }
+
+    fn render_architecture_designer(&mut self, ui: &mut egui::Ui) {
+        ui.group(|ui| {
+            ui.heading("Architecture designer · target layer interleaver");
+            ui.label("Arrange the runnable path: Character embedding → 1–8 ordered recurrent blocks (including ROSA) → seeded ternary readout. The Up/Down controls set deterministic order. SuLoRA may be inserted once after any recurrence block so later blocks consume its residual; legacy seeded and source-faithful MoSLoRA A-W-B adapters remain post-stack, and SuLoRA after another adapter keeps terminal behavior. Duplicates, other misplaced adapters, and unsupported included components block training. SuLoRA uses a frozen seeded rank-r input basis, a trainable output-subspace bank and sequence-mean top-r router; hard route identities are locally constant while softmax gradients remain active. Its single shared basis and vector-valued experts are bounded project simplifications, not a canonical paper reproduction. MoSLoRA computes h + (alpha/rank)·B(W(Ah)). These layers train through staged CPU BPTT and bounded procedural TTT; legacy post-stack ROSA remains separate for old checkpoints. This subset does not complete canonical TTT-E2E or full Chimera.");
+            ui.horizontal_wrapped(|ui| {
+                egui::ComboBox::from_id_salt("architecture-layer-kind")
+                    .selected_text(self.architecture_draft.new_layer_kind.label())
+                    .show_ui(ui, |ui| {
+                        for kind in architecture::LayerKind::ALL {
+                            ui.selectable_value(
+                                &mut self.architecture_draft.new_layer_kind,
+                                kind,
+                                kind.label(),
+                            );
+                        }
+                    });
+                if ui
+                    .add_enabled(
+                        self.architecture_draft.layers.len()
+                            < architecture::ArchitectureDraft::MAX_LAYERS,
+                        egui::Button::new("Add layer to draft"),
+                    )
+                    .clicked()
+                {
+                    self.architecture_draft
+                        .add_layer(self.architecture_draft.new_layer_kind);
+                }
+                if ui.button("Reset to runnable prototype").clicked() {
+                    self.architecture_draft = architecture::ArchitectureDraft::default();
+                }
+                if ui.button("Use Chimera starter stack").clicked() {
+                    self.architecture_draft = architecture::ArchitectureDraft::chimera_starter();
+                }
+            });
+                            ui.small("The starter composes project-defined State Matrix → LIV → TTT-E2E Hidden State → SuLoRA → ROSA recurrence → Gated DeltaNet. SuLoRA is applied after the third recurrent block, so ROSA and Gated DeltaNet consume its residual; ROSA's hard suffix-automaton route then adds its learned binary embedding before Gated DeltaNet. The TTT hidden-state layer is a project-defined trainable recurrence inspired at a high level by RWKV-7, not a standalone RWKV layer or canonical TTT-E2E. Its GUI rate initializes a bounded effective rate that participates in full-stack support/query updates and outer meta-learning; that procedural method remains separate from the token-local state update.");
+            ui.small("TTT's inner/outer path spans continuous readout, observed embeddings, every configured recurrence block and enabled adapter; present-media projectors join media episodes. Inactive rows can stay unchanged. Seeds, fixed settings, SuLoRA's frozen basis and hard ROSA/SuLoRA route choices are not differentiated; ROSA's learned embeddings are. Inference adapts a temporary clone from up to seven prompt pairs.");
+
+            let order = self
+                .architecture_draft
+                .included_layers()
+                .map(|layer| layer.kind.label())
+                .collect::<Vec<_>>()
+                .join("  →  ");
+            ui.monospace(if order.is_empty() {
+                "(no layers included in design)".to_string()
+            } else {
+                order
+            });
+            ui.add_space(4.0);
+
+            let mut move_request = None;
+            let mut remove_request = None;
+            let layer_count = self.architecture_draft.layers.len();
+            for (index, layer) in self.architecture_draft.layers.iter_mut().enumerate() {
+                let kind = layer.kind;
+                ui.push_id(("architecture-layer", index), |ui| {
+                    ui.group(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(format!("{:02}. {}", index + 1, kind.label()));
+                            if kind.is_in_current_prototype() {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(120, 205, 145),
+                                    "component exists in prototype",
+                                );
+                            } else {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(244, 190, 90),
+                                    "design-only · not trained",
+                                );
+                            }
+                            ui.checkbox(&mut layer.included_in_design, "Include in target design");
+                            if ui.add_enabled(index > 0, egui::Button::new("Up")).clicked() {
+                                move_request = Some((index, -1));
+                            }
+                            if ui
+                                .add_enabled(
+                                    index + 1 < layer_count,
+                                    egui::Button::new("Down"),
+                                )
+                                .clicked()
+                            {
+                                move_request = Some((index, 1));
+                            }
+                            if ui.button("Remove").clicked() {
+                                remove_request = Some(index);
+                            }
+                        });
+                        ui.small(kind.description());
+                        ui.horizontal_wrapped(|ui| {
+                            let (width_label, width_limit) = match kind {
+                                architecture::LayerKind::CharacterEmbedding => (
+                                    "embedding dims",
+                                    architecture::MAX_RUNNABLE_EMBEDDING_DIM,
+                                ),
+                                architecture::LayerKind::VanillaTanhRnn
+                                | architecture::LayerKind::Rosa
+                                | architecture::LayerKind::StateMatrix
+                                | architecture::LayerKind::LivConvolution
+                                | architecture::LayerKind::TttE2e
+                                | architecture::LayerKind::GatedDeltaNet => (
+                                    "hidden units",
+                                    architecture::MAX_RUNNABLE_HIDDEN_DIM,
+                                ),
+                                architecture::LayerKind::SeededTernaryReadout => (
+                                    "readout rank",
+                                    architecture::MAX_RUNNABLE_READOUT_RANK,
+                                ),
+                                _ => ("target width", architecture::ArchitectureDraft::MAX_WIDTH),
+                            };
+                            if kind == architecture::LayerKind::Rosa {
+                                ui.small("channels inherited from the recurrence width");
+                            } else if matches!(
+                                kind,
+                                architecture::LayerKind::SubspaceLora
+                                    | architecture::LayerKind::SuLora
+                                    | architecture::LayerKind::MosLora
+                            ) {
+                                ui.small("input/output width inherited from the recurrence width");
+                            } else {
+                                ui.add(
+                                    egui::DragValue::new(&mut layer.width)
+                                        .range(1..=width_limit)
+                                        .prefix(format!("{width_label}: ")),
+                                    );
+                            }
+                            if kind == architecture::LayerKind::Rosa {
+                                ui.add(
+                                    egui::DragValue::new(
+                                        &mut layer.rosa_input_gradient_tau_micros,
+                                    )
+                                    .range(
+                                        crate::rosa::MIN_ROSA_INPUT_GRADIENT_TAU_MICROS
+                                            ..=crate::rosa::MAX_ROSA_INPUT_GRADIENT_TAU_MICROS,
+                                    )
+                                    .prefix("tau floor (×1e-6): "),
+                                );
+                                ui.small(format!(
+                                    "effective tau: {:.4} (default 0.001; controls only the counterfactual input-gradient floor)",
+                                    layer.rosa_input_gradient_tau_micros as f32 / 1_000_000.0
+                                ));
+                            }
+                            if kind == architecture::LayerKind::StateMatrix {
+                                ui.small("Matrix size follows the shared hidden width. The project-defined recurrence learns its sequence-local matrix, input-conditioned retention, rank-one write, query, and readout; Mamba 1/2/3 are inspiration only.");
+                            }
+                            if kind == architecture::LayerKind::LivConvolution {
+                                ui.add(
+                                    egui::DragValue::new(&mut layer.liv_convolution_width)
+                                        .range(
+                                            architecture::MIN_LIV_CONVOLUTION_WIDTH
+                                                ..=architecture::MAX_LIV_CONVOLUTION_WIDTH,
+                                        )
+                                        .prefix("causal kernel width: "),
+                                );
+                                ui.small("Default 3 (LFM2 short-convolution setting); wider values are bounded prototype extensions.");
+                            }
+                            if kind == architecture::LayerKind::TttE2e {
+                                ui.add(
+                                    egui::DragValue::new(
+                                        &mut layer.ttt_hidden_state_config.inner_learning_rate_micros,
+                                    )
+                                    .range(
+                                        architecture::MIN_TTT_HIDDEN_STATE_RATE_MICROS
+                                            ..=architecture::MAX_TTT_HIDDEN_STATE_RATE_MICROS,
+                                    )
+                                    .prefix("initial update rate (×1e-6): "),
+                                );
+                                ui.small(format!(
+                                    "Initial value {:.3}; training meta-learns a bounded per-layer effective rate. Fast state is seed-initialized per sequence and discarded at the end.",
+                                    layer.ttt_hidden_state_config.inner_learning_rate_micros as f32 / 1_000_000.0
+                                ));
+                            }
+                            if kind == architecture::LayerKind::SubspaceLora {
+                                ui.add(
+                                    egui::DragValue::new(&mut layer.lora_rank)
+                                        .range(1..=architecture::ArchitectureDraft::MAX_LORA_RANK)
+                                        .prefix("rank per branch: "),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut layer.seed_count)
+                                        .range(
+                                            0..=architecture::ArchitectureDraft::MAX_SEEDS_PER_ADAPTER,
+                                        )
+                                        .prefix("branches / seed slots: "),
+                                );
+                            }
+                            if kind == architecture::LayerKind::MosLora {
+                                ui.add(
+                                    egui::DragValue::new(&mut layer.lora_rank)
+                                        .range(1..=moslora::MAX_RUNNABLE_MOSLORA_RANK)
+                                        .prefix("rank: "),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut layer.lora_alpha)
+                                        .range(1..=moslora::MAX_RUNNABLE_MOSLORA_ALPHA)
+                                        .prefix("LoRA alpha: "),
+                                );
+                            }
+                            if kind == architecture::LayerKind::SuLora {
+                                ui.add(
+                                    egui::DragValue::new(&mut layer.lora_rank)
+                                        .range(1..=sulora::MAX_RUNNABLE_SULORA_RANK)
+                                        .prefix("top-r / basis rank: "),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut layer.sulora_expert_count)
+                                        .range(
+                                            (layer.lora_rank + 1)
+                                                ..=sulora::MAX_RUNNABLE_SULORA_EXPERTS,
+                                        )
+                                        .prefix("candidate experts: "),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut layer.lora_alpha)
+                                        .range(1..=sulora::MAX_RUNNABLE_SULORA_ALPHA)
+                                        .prefix("SuLoRA alpha: "),
+                                );
+                            }
+                        });
+                    });
+                });
+            }
+            if let Some((index, offset)) = move_request {
+                self.architecture_draft.move_layer(index, offset);
+            }
+            if let Some(index) = remove_request {
+                self.architecture_draft.remove_layer(index);
+            }
+
+            ui.separator();
+            ui.small(format!(
+                "Legacy seeded-branch count in this draft: {} · target limit {}. The legacy adapter supports {} branches, rank ≤ {}, and is not canonical Subspace-LoRA. SuLoRA is separately bounded to rank ≤ {}, experts ≤ {}, and alpha ≤ {}; its frozen basis is not trainable. It can be inserted after a recurrence block so following blocks consume it, or remain terminal after another adapter. MoSLoRA is a distinct A-W-B adapter (rank ≤ {}, alpha ≤ {}). ROSA is a recurrence block; older post-stack ROSA checkpoint tensors remain separate.",
+                self.architecture_draft.total_included_lora_seeds(),
+                architecture::ArchitectureDraft::MAX_SEEDS_PER_ADAPTER,
+                architecture::ArchitectureDraft::MAX_RUNNABLE_ADAPTER_SEEDS,
+                architecture::ArchitectureDraft::MAX_RUNNABLE_ADAPTER_RANK,
+                sulora::MAX_RUNNABLE_SULORA_RANK,
+                sulora::MAX_RUNNABLE_SULORA_EXPERTS,
+                sulora::MAX_RUNNABLE_SULORA_ALPHA,
+                moslora::MAX_RUNNABLE_MOSLORA_RANK,
+                moslora::MAX_RUNNABLE_MOSLORA_ALPHA
+            ));
+            if let Some(shape) = self.architecture_draft.runnable_architecture()
+            {
+                let mixer_stack = shape
+                    .mixer_kinds
+                    .iter()
+                    .map(|kind| match kind {
+                        architecture::RunnableMixerKind::TanhRnn => "tanh-RNN",
+                        architecture::RunnableMixerKind::StateMatrix => "Chimera State Matrix",
+                        architecture::RunnableMixerKind::LivConvolution => "LIV convolution",
+                        architecture::RunnableMixerKind::TttE2eHiddenState => "TTT-E2E Hidden State",
+                        architecture::RunnableMixerKind::GatedDeltaNet => "Gated DeltaNet",
+                        architecture::RunnableMixerKind::Rosa => "ROSA recurrence",
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" → ");
+                let adapters = shape
+                    .adapter_order
+                    .iter()
+                    .map(|kind| match kind {
+                        architecture::PostStackAdapterKind::SeededLegacy => {
+                            let config = shape.adapter.expect("configured seeded adapter");
+                            format!(
+                                "{} {}×rank-{}",
+                                kind.label(),
+                                config.seed_count,
+                                config.rank
+                            )
+                        }
+                        architecture::PostStackAdapterKind::Rosa => kind.label().to_string(),
+                        architecture::PostStackAdapterKind::MosLora => {
+                            let config = shape.moslora_adapter.expect("configured MoSLoRA adapter");
+                            format!(
+                                "{} rank-{} alpha-{}",
+                                kind.label(),
+                                config.rank,
+                                config.alpha
+                            )
+                        }
+                        architecture::PostStackAdapterKind::SuLora => {
+                            let config = shape.sulora_adapter.expect("configured SuLoRA adapter");
+                            format!(
+                                "{} rank-{} experts-{} alpha-{}",
+                                kind.label(),
+                                config.rank,
+                                config.expert_count,
+                                config.alpha
+                            )
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" → ");
+                let adapter_path = if adapters.is_empty() {
+                    String::new()
+                } else {
+                    format!(" → adapters [{adapters}]")
+                };
+                ui.colored_label(
+                    egui::Color32::from_rgb(120, 205, 145),
+                    format!("Runnable staged path: {}-D embedding → {}-wide ordered stack [{mixer_stack}]{adapter_path} → rank-{} seeded readout.", shape.embedding_dim, shape.hidden_dim, shape.readout_rank),
+                );
+            } else {
+                ui.colored_label(
+                    egui::Color32::from_rgb(244, 190, 90),
+                    "Not runnable by the current trainer. Restore the supported order and dimensions: SuLoRA may follow a recurrence block, while legacy seeded and MoSLoRA adapters remain post-stack; include each adapter at most once before readout or exclude unimplemented layers.",
+                );
+            }
+        });
+    }
+
+    fn render_training_studio(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Training Studio · seeds, data, and kernels");
+        ui.label("This is the in-app control room for the procedural-weight research path. The corpus-trained model here is the same and only model used by the Assistant for both coding and general questions; the XOR seed search is a separate toy.");
+        ui.small("The staged trainer runs the selected architecture with manual CPU BPTT: 1–8 ordered tanh-RNN, project-defined State Matrix, LIV-convolution, TTT-E2E Hidden State, projected Gated DeltaNet, and/or ROSA recurrence blocks. SuLoRA may be inserted after a recurrence block so later blocks consume its residual; supported legacy seeded and MoSLoRA adapters remain post-stack. Fresh sessions select the editable Chimera starter: project-defined State Matrix → LIV → TTT-E2E Hidden State → SuLoRA → ROSA → Gated DeltaNet.");
+        ui.small("All continuous recurrence tensors and trainable adapter tensors, including in-stack SuLoRA's router/output bank and ROSA's two learned embeddings, participate in ordinary BPTT and the separate bounded support/query TTT inner/outer gradients. SuLoRA/ROSA hard route identities remain locally constant in meta-learning; ROSA's counterfactual input-gradient estimator remains in CPU BPTT. TTT-E2E Hidden State is a project-defined sequence-local fast-state recurrence, not canonical/full TTT-E2E or a standalone RWKV layer; RWKV-7 is inspiration only. Schema v27 stores the explicit SuLoRA stack boundary; v1–v26 remain loadable, with old boundary-less SuLoRA checkpoints keeping terminal behavior. Standalone RWKV payloads are rejected. GPU inference/training and end-to-end streamed generation are not included.");
+        ui.colored_label(
+            egui::Color32::from_rgb(244, 190, 90),
+            "This context-aware procedural model powers the harness, but it is still not capable coding or Q&A AI; it does not prove zero physical RAM or target-laptop performance.",
+        );
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            ui.heading("Corpus intake · bounded local files and folders");
+            ui.label("Enter a local file/folder path or drop one onto this tab. The scanner selects code, text, Markdown and documentation files; it skips symlinks and common build/dependency folders, scans at most 128 files across 64 directories (depth 8, 256 entries per directory), reads at most 1 MiB total, and never modifies source files.");
+            ui.horizontal(|ui| {
+                ui.label("File or folder");
+                ui.add(egui::TextEdit::singleline(&mut self.corpus_path)
+                    .hint_text("/path/to/code-or-docs-folder")
+                    .desired_width(520.0));
+                if ui.button("Preview source").clicked() {
+                    self.preview_corpus_source();
+                }
+            });
+            ui.small(&self.corpus_status);
+            if !self.corpus_preview.is_empty() {
+                egui::CollapsingHeader::new("Read-only sample (first 3,000 characters)")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.add(egui::TextEdit::multiline(&mut self.corpus_preview)
+                            .desired_rows(6)
+                            .code_editor()
+                            .interactive(false));
+                    });
+            }
+        });
+        ui.add_space(8.0);
+        self.render_architecture_designer(ui);
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            ui.heading("Train on corpus · seeded ternary basis + learned subspace");
+            ui.label("This basic Train on corpus path fits the legacy character-level hashed-context model: the seed generates a fixed ternary readout, while SGD learns its per-context coefficients and output bias. The separate two-phase panel below trains the selected character embedding, an editable ordered composition of 1–8 tanh-RNN, project-defined State Matrix, LIV, and/or projected Gated DeltaNet blocks at a shared hidden width, and readout rank with manual BPTT before optional procedural seed evolution. Width-compatible blocks use a residual skip; the optional seeded adapter follows the full composition.");
+            let can_train_new = !self.corpus_training_running && !self.corpus_path.trim().is_empty();
+            let can_continue = can_train_new && self.trained_model.is_some();
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Basis seed (hex)");
+                ui.add_enabled(!self.corpus_training_running, egui::TextEdit::singleline(&mut self.corpus_training_seed).desired_width(130.0));
+                ui.add_enabled_ui(!self.corpus_training_running, |ui| {
+                    ui.add(egui::Slider::new(&mut self.corpus_training_epochs, 1..=40).text("epochs"));
+                    ui.add(egui::Slider::new(&mut self.corpus_training_context_length, 1..=8).text("context chars"));
+                    ui.add(egui::Slider::new(&mut self.corpus_training_learning_rate, 0.001..=0.5).step_by(0.001).text("learning rate"));
+                });
+                if ui.add_enabled(can_train_new, egui::Button::new("Train new model")).clicked() {
+                    self.spawn_corpus_training();
+                }
+                if ui.add_enabled(can_continue, egui::Button::new("Continue current model")).clicked() {
+                    self.spawn_corpus_continuation();
+                }
+                if self.corpus_training_running {
+                    let cancellation_requested = self
+                        .corpus_training_cancel
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed));
+                    let button_text = if cancellation_requested {
+                        "Cancellation requested…"
+                    } else {
+                        "Cancel after current epoch"
+                    };
+                    if ui
+                        .add_enabled(
+                            !cancellation_requested,
+                            egui::Button::new(button_text),
+                        )
+                        .clicked()
+                    {
+                        self.request_corpus_training_cancel();
+                    }
+                }
+            });
+            ui.small("The context slider and seed are for a new model. Continuing preserves the current model's seed, vocabulary, context, and learned parameters; unseen characters map to <unk>. This plain SGD loop has no optimizer buffers to save.");
+            ui.small("Cancellation is cooperative: the active epoch finishes first, so the resulting weights always correspond to a complete epoch. A cancellation before the first epoch leaves the current model unchanged.");
+            ui.label(&self.corpus_training_status);
+            if let Some(progress) = &self.corpus_training_progress {
+                ui.add(egui::ProgressBar::new(progress.epoch as f32 / progress.epochs as f32).show_percentage());
+            }
+            if let Some(report) = &self.corpus_training_report {
+                ui.separator();
+                ui.monospace(format!("{} epochs   •   Train cross-entropy: {:.3} → {:.3}   •   Held-out loss: {:.3} → {:.3} / {:.1}% next-character accuracy", report.epochs_completed, report.initial_train_loss, report.final_train_loss, report.initial_validation_loss, report.final_validation_loss, report.final_validation_accuracy_percent));
+                ui.monospace(format!("{} train / {} held-out examples   •   vocab {}   •   context {} chars / {} buckets   •   basis rank {}   •   {} · {} learned scalars ({} f32 bytes)   •   generator seed 8 B", report.training_examples, report.validation_examples, report.model.vocabulary.len(), report.model.context_length, report.model.context_buckets, report.model.rank, report.model.architecture_label(), report.model.parameter_count(), report.model.parameter_count() * std::mem::size_of::<f32>()));
+                let trajectory = report.history.iter().step_by((report.history.len() / 12).max(1)).map(|point| format!("{}:{:.2}/{:.2}", point.epoch, point.train_loss, point.validation_loss)).collect::<Vec<_>>().join("   ");
+                ui.small(format!("Epoch: train/held-out loss · {trajectory}"));
+                if let Some(last) = report.history.last() {
+                    ui.small(format!(
+                        "Measured CPU throughput proxy: {:.1} training examples/s after {:.2}s; examples are next-character targets, not tokenizer tokens. VRAM telemetry is unavailable in this CPU-only prototype.",
+                        last.training_examples_per_second, last.elapsed_seconds
+                    ));
+                }
+                ui.small(format!("Corpus: {} bytes from {} file(s){} · checkpoint includes all learned readout/recurrent parameters; it is not seed-only.", report.source_bytes_read, report.source_files_read, if report.source_truncated { " (bounded scan/source truncated)" } else { "" }));
+            }
+            let model_summary = self.trained_model.as_ref().map(|model| (
+                model.seed,
+                model.vocabulary.len(),
+                model.context_length,
+                model.context_buckets,
+                model.parameter_count(),
+            ));
+            if let Some((seed, vocabulary_size, context_length, context_buckets, parameter_count)) = model_summary {
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.checkpoint_path).hint_text("/path/to/model.seedcore.json").desired_width(430.0));
+                    if ui.add_enabled(!self.corpus_training_running, egui::Button::new("Save checkpoint")).clicked() {
+                        self.save_training_checkpoint();
+                    }
+                    if ui.add_enabled(!self.corpus_training_running, egui::Button::new("Load checkpoint")).clicked() {
+                        self.load_training_checkpoint();
+                    }
+                });
+                let architecture = self
+                    .trained_model
+                    .as_ref()
+                    .map(|model| model.architecture_label())
+                    .unwrap_or_else(|| "unknown model".to_string());
+                ui.small(format!("In-memory {architecture}: seed {seed:016x} · {vocabulary_size} vocabulary symbols · {context_length}-character context / {context_buckets} buckets · {parameter_count} learned scalars"));
+            } else {
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.checkpoint_path).hint_text("/path/to/model.seedcore.json").desired_width(430.0));
+                    ui.add_enabled(false, egui::Button::new("Save checkpoint"));
+                    if ui.add_enabled(!self.corpus_training_running, egui::Button::new("Load checkpoint")).clicked() {
+                        self.load_training_checkpoint();
+                    }
+                });
+            }
+            ui.small(&self.checkpoint_status);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        self.trained_model.is_some() && !self.corpus_training_running,
+                        egui::Button::new("Pin current model"),
+                    )
+                    .clicked()
+                {
+                    self.pin_current_model();
+                }
+                if ui
+                    .add_enabled(
+                        self.pinned_model.is_some() && !self.corpus_training_running,
+                        egui::Button::new("Roll back to pinned model"),
+                    )
+                    .clicked()
+                {
+                    self.rollback_to_pinned_model();
+                }
+                if ui
+                    .add_enabled(
+                        self.pinned_model.is_some() && !self.corpus_training_running,
+                        egui::Button::new("Clear pin"),
+                    )
+                    .clicked()
+                {
+                    self.clear_model_pin();
+                }
+            });
+            ui.small(&self.model_pin_status);
+            ui.small("This pin is an in-memory snapshot for this app session only. The separate persistent snapshot history below survives app restarts and never overwrites earlier versions.");
+            ui.separator();
+            ui.label("Persistent rollback snapshots · versioned JSON");
+            ui.small("Enter a base filename. Each save creates a new numbered file beside it (for example model-pin.json, model-pin.v2.json). Restore latest explicitly replaces only the active in-memory model; it does not alter the session pin or the saved snapshots. Re-enter the same base filename after restarting to restore its latest version.");
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled(
+                    !self.corpus_training_running,
+                    egui::TextEdit::singleline(&mut self.persistent_pin_path)
+                        .hint_text("/path/to/model-pin.json")
+                        .desired_width(390.0),
+                );
+                if ui
+                    .add_enabled(
+                        self.trained_model.is_some() && !self.corpus_training_running,
+                        egui::Button::new("Save new snapshot version"),
+                    )
+                    .clicked()
+                {
+                    self.save_persistent_model_snapshot();
+                }
+                if ui
+                    .add_enabled(
+                        !self.corpus_training_running
+                            && !self.persistent_pin_path.trim().is_empty(),
+                        egui::Button::new("Restore latest snapshot"),
+                    )
+                    .clicked()
+                {
+                    self.restore_latest_persistent_model_snapshot();
+                }
+            });
+            ui.small(&self.persistent_pin_status);
+            ui.separator();
+            ui.label("Local Skill Library · versioned model snapshots");
+            ui.small("Lock Skill saves a versioned snapshot of the complete active model: seed, vocabulary/context, learned readout and, for recurrent models, embeddings and mixer weights. It is still only a model snapshot—not an executable skill, Auto-Learn result, or compiler/linter/browser-QA-validated artifact.");
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled(
+                    !self.corpus_training_running,
+                    egui::TextEdit::singleline(&mut self.skill_name)
+                        .hint_text("e.g. rust-code-helper")
+                        .desired_width(220.0),
+                );
+                if ui
+                    .add_enabled(
+                        self.trained_model.is_some() && !self.corpus_training_running,
+                        egui::Button::new("Lock Skill · model snapshot"),
+                    )
+                    .clicked()
+                {
+                    self.lock_current_skill_snapshot();
+                }
+                if ui
+                    .add_enabled(
+                        !self.corpus_training_running && !self.skill_name.trim().is_empty(),
+                        egui::Button::new("Load latest by name"),
+                    )
+                    .clicked()
+                {
+                    self.load_latest_skill_snapshot();
+                }
+                if ui.button("Refresh library").clicked() {
+                    self.refresh_skill_library();
+                }
+            });
+            ui.small(&self.skill_library_status);
+            ui.small(&self.skill_library_names);
+            let can_predict = self.trained_model.is_some() && !self.corpus_training_running;
+            let mut predict_requested = false;
+            let prediction_hint = format!(
+                "Type context; last {} chars are used",
+                self.trained_model
+                    .as_ref()
+                    .map_or(self.corpus_training_context_length, |model| model.context_length)
+            );
+            ui.horizontal(|ui| {
+                ui.add_enabled(can_predict, egui::TextEdit::singleline(&mut self.prediction_context).hint_text(prediction_hint).desired_width(360.0));
+                if ui.add_enabled(can_predict, egui::Button::new("Predict next character")).clicked() {
+                    predict_requested = true;
+                }
+            });
+            if predict_requested {
+                self.prediction_output = match self.trained_model.as_ref() {
+                    Some(model) => match training::predict_next_character(model, &self.prediction_context, 5) {
+                        Ok(predictions) => predictions.iter().map(|(token, probability)| format!("{token:?} {:.1}%", probability * 100.0)).collect::<Vec<_>>().join("   ·   "),
+                        Err(error) => error,
+                    },
+                    None => "Train or load a model first.".to_string(),
+                };
+            }
+            if !self.prediction_output.is_empty() {
+                ui.small(format!("Top next-character predictions: {}", self.prediction_output));
+            }
+            ui.small("Held-out metrics are next-character prediction only. The legacy model hashes a configurable 1–8-character context into 256 buckets; the recurrent prototype processes bounded character windows through its learned ordered recurrence stack. Either active CPU model powers the Assistant, but neither is useful coding or general-answer AI yet. There is no GPU/custom SIMD kernel, and this does not show that a seed alone encodes useful AI.");
+        });
+        ui.add_space(8.0);
+        let has_recurrent_model = self
+            .trained_model
+            .as_ref()
+            .is_some_and(|model| model.recurrent.is_some());
+        let can_edit_dataset =
+            !self.corpus_training_running && !self.paired_media_entry_validation_running;
+        let can_train_editor_dataset = can_edit_dataset
+            && has_recurrent_model
+            && !self.paired_media_dataset.is_empty()
+            && !self.paired_media_dataset_root.trim().is_empty();
+        let can_train_legacy_manifest = !self.corpus_training_running
+            && has_recurrent_model
+            && !self.paired_media_manifest_path.trim().is_empty();
+        let mut choose_dataset_root = false;
+        let mut choose_media_to_add = false;
+        let mut open_manifest = false;
+        let mut save_manifest = false;
+        let mut train_editor_dataset = false;
+        let mut train_legacy_manifest = false;
+        let mut remove_pair = None;
+        let mut move_pair = None;
+        let mut add_media_part = None;
+        let mut remove_media_part = None;
+        let mut move_media_part = None;
+        ui.group(|ui| {
+            ui.heading("Paired media + text training · in-app dataset editor");
+            ui.label("Create each bounded example from an ordered combination of up to 8 local image, audio, and/or video files, plus prompt and target text. Fixed seed-derived frontends feed identity-start affine maps; paired BPTT and TTT update every modality present in the shared stream, while inactive maps stay unchanged.");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Dataset folder");
+                ui.add_enabled(
+                    can_edit_dataset,
+                    egui::TextEdit::singleline(&mut self.paired_media_dataset_root)
+                        .hint_text("Choose the folder containing your media files")
+                        .desired_width(440.0),
+                );
+                if ui
+                    .add_enabled(can_edit_dataset, egui::Button::new("Browse folder…"))
+                    .clicked()
+                {
+                    choose_dataset_root = true;
+                }
+            });
+            ui.small("Media files stay where they are. Every part must resolve to a regular file inside the dataset folder; symlinks that escape it are rejected. The order shown below defines the stream order; frame/audio timestamps remain source-local metadata.");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Prompt");
+                ui.add_enabled(
+                    can_edit_dataset,
+                    egui::TextEdit::singleline(&mut self.paired_media_prompt)
+                        .hint_text("Optional context, up to 1,024 characters")
+                        .desired_width(430.0),
+                );
+            });
+            ui.label("Target text (required; up to 4,096 characters)");
+            ui.add_enabled(
+                can_edit_dataset,
+                egui::TextEdit::multiline(&mut self.paired_media_target)
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("What text should be paired with this media?"),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        can_edit_dataset && !self.paired_media_dataset_root.trim().is_empty(),
+                        egui::Button::new("Select one or more media files and add example…"),
+                    )
+                    .clicked()
+                {
+                    choose_media_to_add = true;
+                }
+                if ui
+                    .add_enabled(can_edit_dataset, egui::Button::new("Open manifest…"))
+                    .clicked()
+                {
+                    open_manifest = true;
+                }
+                if ui
+                    .add_enabled(
+                        can_edit_dataset && !self.paired_media_dataset.is_empty(),
+                        egui::Button::new("Save manifest…"),
+                    )
+                    .clicked()
+                {
+                    save_manifest = true;
+                }
+            });
+            ui.label(format!(
+                "Dataset · {} / 32 pairs · {} / 8,192 target characters",
+                self.paired_media_dataset.len(),
+                self.paired_media_dataset
+                    .iter()
+                    .map(|entry| entry.target.chars().flat_map(char::to_lowercase).count())
+                    .sum::<usize>()
+            ));
+            egui::ScrollArea::vertical()
+                .max_height(190.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    if self.paired_media_dataset.is_empty() {
+                        ui.small("No examples yet. Choose a dataset folder, enter prompt/target text, then select one or more media files.");
+                    }
+                    for (index, entry) in self.paired_media_dataset.iter().enumerate() {
+                        ui.group(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.strong(format!("{}.", index + 1));
+                                ui.label(format!("{} ordered media part(s)", entry.media_paths.len()));
+                                if ui
+                                    .add_enabled(
+                                        can_edit_dataset
+                                            && entry.media_paths.len()
+                                                < training::MAX_MEDIA_PARTS_PER_EXAMPLE,
+                                        egui::Button::new("Add media part…"),
+                                    )
+                                    .clicked()
+                                {
+                                    add_media_part = Some(index);
+                                }
+                                if ui
+                                    .add_enabled(can_edit_dataset && index > 0, egui::Button::new("↑"))
+                                    .on_hover_text("Move pair up")
+                                    .clicked()
+                                {
+                                    move_pair = Some((index, -1));
+                                }
+                                if ui
+                                    .add_enabled(
+                                        can_edit_dataset && index + 1 < self.paired_media_dataset.len(),
+                                        egui::Button::new("↓"),
+                                    )
+                                    .on_hover_text("Move pair down")
+                                    .clicked()
+                                {
+                                    move_pair = Some((index, 1));
+                                }
+                                if ui
+                                    .add_enabled(can_edit_dataset, egui::Button::new("Remove"))
+                                    .clicked()
+                                {
+                                    remove_pair = Some(index);
+                                }
+                            });
+                            for (part_index, path) in entry.media_paths.iter().enumerate() {
+                                ui.push_id(("paired-media-part", index, part_index), |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.small(format!(
+                                            "Part {} · {}",
+                                            part_index + 1,
+                                            path.file_name()
+                                                .and_then(|name| name.to_str())
+                                                .unwrap_or("local media file")
+                                        ));
+                                        if ui
+                                            .add_enabled(
+                                                can_edit_dataset && part_index > 0,
+                                                egui::Button::new("↑"),
+                                            )
+                                            .on_hover_text("Move this media part earlier")
+                                            .clicked()
+                                        {
+                                            move_media_part = Some((index, part_index, -1));
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                can_edit_dataset
+                                                    && part_index + 1 < entry.media_paths.len(),
+                                                egui::Button::new("↓"),
+                                            )
+                                            .on_hover_text("Move this media part later")
+                                            .clicked()
+                                        {
+                                            move_media_part = Some((index, part_index, 1));
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                can_edit_dataset && entry.media_paths.len() > 1,
+                                                egui::Button::new("Remove part"),
+                                            )
+                                            .clicked()
+                                        {
+                                            remove_media_part = Some((index, part_index));
+                                        }
+                                    });
+                                });
+                            }
+                            ui.small(format!("Prompt: {}", entry.prompt));
+                            ui.small(format!("Target: {}", entry.target));
+                        });
+                    }
+                });
+            if self.paired_media_entry_validation_running {
+                ui.label("Validating the selected media with the bounded local decoder…");
+            }
+            ui.small(&self.paired_media_dataset_status);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        can_train_editor_dataset,
+                        egui::Button::new("Train edited dataset on recurrent model"),
+                    )
+                    .clicked()
+                {
+                    train_editor_dataset = true;
+                }
+            });
+            ui.separator();
+            ui.label("Compatibility · existing JSONL manifest path");
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled(
+                    !self.corpus_training_running,
+                    egui::TextEdit::singleline(&mut self.paired_media_manifest_path)
+                        .hint_text("/path/to/pairs.jsonl")
+                        .desired_width(440.0),
+                );
+                if ui
+                    .add_enabled(
+                        can_train_legacy_manifest,
+                        egui::Button::new("Train directly from manifest path"),
+                    )
+                    .clicked()
+                {
+                    train_legacy_manifest = true;
+                }
+            });
+            ui.small("The JSONL writer stores ordered relative paths in `media_parts`; legacy single-path `media` rows still load. Limits remain 1 MiB, 32 examples, 8 parts per example, 1,024 prompt characters, 4,096 target characters per example, 8,192 total target characters, and 1,024 projected tokens per combined stream. Strict image/audio/video decoder, duration, file-size, and timeout bounds remain in force; audio/video require FFmpeg and FFprobe.");
+            if !has_recurrent_model {
+                ui.small("Train or load a recurrent checkpoint first. A legacy text-only checkpoint is rejected; neither editor training nor manifest training falls back to text-only examples.");
+            }
+            ui.label(&self.paired_media_training_status);
+            if let Some(report) = &self.paired_media_training_report {
+                ui.small(format!(
+                    "Last run · {} pair(s) · {} target characters · {} completed epoch(s) · paired loss {:.3} → {:.3} · fixed projection parameters: none (existing checkpoint schema remains unchanged).",
+                    report.pairs,
+                    report.target_characters,
+                    report.epochs_completed,
+                    report.initial_loss,
+                    report.final_loss
+                ));
+            }
+            ui.small("Media participates in the supervised recurrent update, but the projector is a tiny fixed random-feature map and the character-level model has very limited capacity. Treat this as tested training mechanics—not OCR, transcription, captioning, or demonstrated semantic understanding.");
+        });
+        if choose_dataset_root {
+            self.choose_paired_media_dataset_root();
+        }
+        if choose_media_to_add {
+            self.choose_and_add_paired_media();
+        }
+        if let Some(index) = add_media_part {
+            self.choose_and_add_paired_media_part(index);
+        }
+        if open_manifest {
+            self.choose_and_load_paired_media_manifest();
+        }
+        if save_manifest {
+            self.choose_and_save_paired_media_manifest();
+        }
+        if let Some(index) = remove_pair {
+            self.remove_paired_media_entry(index);
+        }
+        if let Some((index, offset)) = move_pair {
+            self.move_paired_media_entry(index, offset);
+        }
+        if let Some((pair_index, part_index)) = remove_media_part {
+            self.remove_paired_media_part(pair_index, part_index);
+        }
+        if let Some((pair_index, part_index, offset)) = move_media_part {
+            self.move_paired_media_part(pair_index, part_index, offset);
+        }
+        if train_editor_dataset {
+            self.spawn_paired_media_dataset_training();
+        }
+        if train_legacy_manifest {
+            self.spawn_paired_media_training();
+        }
+        ui.add_space(8.0);
+        let mut adopt_two_phase_candidate = false;
+        ui.group(|ui| {
+            ui.heading("Two-phase recurrent pretraining · 70/15/15 warmup + optional seed evolution");
+            ui.label("Phase 1 trains the selected character embedding, readout, and 1–8 ordered tanh-RNN, project-defined State Matrix, LIV-convolution, TTT-E2E Hidden State, projected Gated DeltaNet, and/or ROSA blocks at one shared hidden width with manual CPU gradients over bounded character windows. Supported legacy seeded, MoSLoRA, and SuLoRA adapters follow in the order shown in the Architecture Designer. A fresh GUI session selects project-defined State Matrix → LIV → TTT-E2E Hidden State → ROSA → Gated DeltaNet, then SuLoRA. The sequence-local Hidden State recurrence is distinct from the bounded procedural support/query TTT adaptation method, which also runs in staged recurrent training; the support/query trace includes ROSA's learned embeddings while treating hard routes as locally constant. This is a bounded cooperating subset, not canonical/full Chimera. Training uses 70% of one bounded corpus snapshot, 15% for candidate selection, and an independent final 15% for scoring. Optional phase 2 mutates the procedural readout seed and continues the learned model tensors at their existing shapes.");
+            ui.colored_label(
+                egui::Color32::from_rgb(244, 190, 90),
+                "This is a CPU-only procedural training path; selecting the Chimera preset does not start training automatically. Schema v26 stores ordered ROSA recurrence tensors independently from the legacy ROSA adapter; v1–v25 retain historical loading semantics. Reset to runnable prototype still selects the legacy tanh-RNN design. All recurrence blocks and adapters are bounded/noncanonical variants; the sequence-local Hidden State recurrence and support/query TTT procedure are distinct. No GPU inference/training or coordinated streaming-generation path is included.",
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(!self.corpus_training_running, |ui| {
+                    ui.checkbox(&mut self.two_phase_evolve_seed, "Run optional procedural seed evolution after warmup");
+                    if self.two_phase_evolve_seed {
+                        ui.add(egui::Slider::new(&mut self.two_phase_evolution_candidates, 1..=8).text("candidate seeds"));
+                        ui.add(egui::Slider::new(&mut self.two_phase_evolution_epochs, 1..=4).text("epochs / candidate"));
+                    }
+                });
+                if ui
+                    .add_enabled(
+                        !self.corpus_training_running
+                            && !self.corpus_path.trim().is_empty()
+                            && self.architecture_draft.runnable_shape().is_some(),
+                        egui::Button::new("Run staged 70/15/15 training"),
+                    )
+                    .clicked()
+                {
+                    self.spawn_two_phase_training();
+                }
+            });
+            ui.small("The runnable design limits are embedding 1–8, hidden width 1–16, and readout rank 1–8. Cancellation uses the same flag across warmup and every candidate boundary. Warmup becomes the active model on completion; an evolved model is never installed automatically. Final-test scores are reported after selection and never guide candidate choice.");
+            if let Some(report) = &self.two_phase_report {
+                ui.separator();
+                ui.monospace(format!(
+                    "Warmup · {} epoch(s) · {} train / {} selection-validation examples · final test {} examples: seed {:016x}, loss {:.3}, accuracy {:.1}%",
+                    report.warmup.epochs_completed,
+                    report.warmup.training_examples,
+                    report.warmup.validation_examples,
+                    report.independent_test_examples,
+                    report.warmup_test.seed,
+                    report.warmup_test.loss,
+                    report.warmup_test.accuracy_percent
+                ));
+                if let Some(evolution) = &report.evolution {
+                    ui.monospace(format!(
+                        "Seed evolution · {} / {} candidate fits · selection loss {:.3} · final test seed {:016x}: loss {:.3}, accuracy {:.1}%{}",
+                        evolution.total_candidate_fits,
+                        evolution.candidates_requested,
+                        evolution.evolutionary.best.validation_loss,
+                        evolution.evolved_test.seed,
+                        evolution.evolved_test.loss,
+                        evolution.evolved_test.accuracy_percent,
+                        if evolution.cancelled { " · cancelled" } else { "" }
+                    ));
+                    if ui
+                        .add_enabled(
+                            !self.corpus_training_running
+                                && !evolution.evolutionary.candidates.is_empty()
+                                && evolution.evolutionary.best_model != evolution.warmup_model,
+                            egui::Button::new("Adopt best evolved candidate"),
+                        )
+                        .clicked()
+                    {
+                        adopt_two_phase_candidate = true;
+                    }
+                }
+                if let Some(error) = &report.evolution_error {
+                    ui.small(format!("Warmup remains available; optional seed evolution failed: {error}"));
+                }
+                if report.warmup.cancelled {
+                    ui.small("Warmup was cancelled; the active model contains only the completed warmup epochs, unless cancellation came before the first epoch.");
+                }
+            }
+        });
+        if adopt_two_phase_candidate {
+            if let Some(model) = self
+                .two_phase_report
+                .as_ref()
+                .and_then(|report| report.evolution.as_ref())
+                .map(|evolution| evolution.evolutionary.best_model.clone())
+            {
+                self.trained_model = Some(model);
+                self.prediction_output.clear();
+                self.corpus_training_status =
+                    "Explicitly adopted the best evolved recurrent candidate; this remains a small character-level experimental model, not a coding-capable assistant.".to_string();
+            }
+        }
+        ui.add_space(8.0);
+        let optimizer_summary = self.seed_optimizer_comparison.as_ref().map(|report| {
+            (
+                format!(
+                    "Shared fixed-seed SGD baseline · seed {:016x} · selection-validation loss {:.3} · next-character accuracy {:.1}%",
+                    report.baseline.seed,
+                    report.baseline.validation_loss,
+                    report.baseline.validation_accuracy_percent
+                ),
+                format!(
+                    "SPSA-style best observed · seed {:016x} · selection-validation loss {:.3} · accuracy {:.1}% · {} seed evaluations / {} completed updates",
+                    report.spsa.best.seed,
+                    report.spsa.best.validation_loss,
+                    report.spsa.best.validation_accuracy_percent,
+                    report.spsa.candidates.len(),
+                    report.spsa.steps_completed
+                ),
+                format!(
+                    "Evolutionary best observed · seed {:016x} · selection-validation loss {:.3} · accuracy {:.1}% · {} seed evaluations",
+                    report.evolutionary.best.seed,
+                    report.evolutionary.best.validation_loss,
+                    report.evolutionary.best.validation_accuracy_percent,
+                    report.evolutionary.candidates.len()
+                ),
+                format!(
+                    "{} total complete fits · {} SGD epoch(s) per fit · same bounded corpus and 70/15/15 chronological split{}",
+                    report.total_candidate_fits,
+                    report.epochs_per_candidate,
+                    if report.cancelled { " · partial run" } else { "" }
+                ),
+                format!(
+                    "Post-search final test · {} examples · baseline seed {:016x}: loss {:.3}, accuracy {:.1}%",
+                    report.independent_test.examples,
+                    report.independent_test.baseline.seed,
+                    report.independent_test.baseline.loss,
+                    report.independent_test.baseline.accuracy_percent
+                ),
+                format!(
+                    "Post-search final test · best SPSA seed {:016x}: loss {:.3}, accuracy {:.1}%",
+                    report.independent_test.spsa_best.seed,
+                    report.independent_test.spsa_best.loss,
+                    report.independent_test.spsa_best.accuracy_percent
+                ),
+                format!(
+                    "Post-search final test · best evolutionary seed {:016x}: loss {:.3}, accuracy {:.1}%",
+                    report.independent_test.evolutionary_best.seed,
+                    report.independent_test.evolutionary_best.loss,
+                    report.independent_test.evolutionary_best.accuracy_percent
+                ),
+                !report.spsa.candidates.is_empty(),
+                !report.evolutionary.candidates.is_empty(),
+            )
+        });
+        let can_compare_seeds =
+            !self.corpus_training_running && !self.corpus_path.trim().is_empty();
+        let mut adopt_spsa = false;
+        let mut adopt_evolutionary = false;
+        ui.group(|ui| {
+            ui.heading("Matched corpus comparison · fixed seed vs. SPSA vs. evolution");
+            ui.label("The baseline keeps the seed-generated ternary basis fixed and trains only the readout with SGD. Search candidates train on the first 70% of one bounded corpus snapshot; the next 15% selects candidates, and the final chronological 15% is evaluated only after all search is complete.");
+            ui.small("SPSA-style here is not full-parameter MeZO: it perturbs 64 relaxed seed-bit logits, projects each perturbation back to a discrete u64, then evaluates the procedural model. Evolution mutates 1–4 seed bits from its best candidate. The shared baseline is counted once; each optimizer gets the same number of additional candidate fits and the same training-only SGD order.");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Starting seed (hex)");
+                ui.add_enabled(
+                    !self.corpus_training_running,
+                    egui::TextEdit::singleline(&mut self.corpus_training_seed)
+                        .desired_width(130.0),
+                );
+                ui.add_enabled_ui(!self.corpus_training_running, |ui| {
+                    ui.add(
+                        egui::Slider::new(&mut self.seed_optimizer_candidates, 2..=8)
+                            .step_by(2.0)
+                            .text("candidate fits / optimizer"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut self.seed_optimizer_epochs_per_candidate, 1..=4)
+                            .text("epochs / fit"),
+                    );
+                });
+                if ui
+                    .add_enabled(
+                        can_compare_seeds,
+                        egui::Button::new("Run matched comparison"),
+                    )
+                    .clicked()
+                {
+                    self.spawn_seed_optimizer_comparison();
+                }
+            });
+            ui.small("These candidates start from scratch using the seed above; the active model is left untouched during the comparison. Total work is sequential on CPU and scales with candidate count × epochs. The 1 MiB corpus/example bounds still apply; this is not a target-device peak-memory or speed measurement.");
+            ui.label(&self.seed_optimizer_status);
+            if let Some((
+                baseline,
+                spsa,
+                evolutionary,
+                budget,
+                baseline_test,
+                spsa_test,
+                evolutionary_test,
+                has_spsa,
+                has_evolutionary,
+            )) = &optimizer_summary
+            {
+                ui.separator();
+                ui.monospace(baseline);
+                ui.monospace(spsa);
+                ui.monospace(evolutionary);
+                ui.small(budget);
+                ui.monospace(baseline_test);
+                ui.monospace(spsa_test);
+                ui.monospace(evolutionary_test);
+                ui.small("Each method's best starts at the shared baseline; if none of its candidates score better, its reported best remains that baseline.");
+                ui.colored_label(
+                    egui::Color32::from_rgb(244, 190, 90),
+                    "Candidate selection uses only the middle validation split; the final test is not fed into automated search. Inspecting these test scores to choose a method or tune another run turns them into selection data, so repeated decisions can overfit this fixed corpus. Scores measure next-character prediction only, not coding or general-Q&A ability.",
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.corpus_training_running && *has_spsa,
+                            egui::Button::new("Use best SPSA result in harness"),
+                        )
+                        .clicked()
+                    {
+                        adopt_spsa = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.corpus_training_running && *has_evolutionary,
+                            egui::Button::new("Use best evolutionary result in harness"),
+                        )
+                        .clicked()
+                    {
+                        adopt_evolutionary = true;
+                    }
+                });
+                ui.small("Adopting a result replaces only the active in-memory harness model; it does not save a checkpoint. Pin the current model first if you want a one-click session rollback.");
+            }
+        });
+        if adopt_spsa {
+            self.adopt_seed_optimizer_model(SeedOptimizerChoice::Spsa);
+        } else if adopt_evolutionary {
+            self.adopt_seed_optimizer_model(SeedOptimizerChoice::Evolutionary);
+        }
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            ui.heading("Separate toy · evolutionary seed-only XOR search");
+            ui.label("This independent Rust routine mutates three deterministic u64 seeds for a 2–8–1 ternary network and scores four XOR examples. The search RNG is fixed so runs are reproducible.");
+            if ui.add_enabled(!self.seed_search_running, egui::Button::new(if self.seed_search_running { "Training…" } else { "Run deterministic seed search" })).clicked() {
+                self.spawn_seed_search();
+            }
+            if let Some(report) = &self.seed_report {
+                ui.separator();
+                ui.monospace(format!("Search RNG seed: {:016x}   ·   Best loss: {:.4} → {:.4}   ·   XOR accuracy: {:.0}%", report.search_seed, report.initial_best_loss, report.final_loss, report.final_accuracy_percent));
+                ui.monospace(format!("{} candidates   ·   {} generations   ·   {} expanded weights   ·   best seed set: {} seeds / {} bytes (not saved)", report.candidate_evaluations, report.generations, report.expanded_weight_count, report.seed_count, report.seed_payload_bytes));
+                let trajectory = report.best_loss_by_generation.iter().enumerate().step_by((report.best_loss_by_generation.len() / 12).max(1)).map(|(i, loss)| format!("{i}:{loss:.3}")).collect::<Vec<_>>().join("   ");
+                ui.small(format!("Best-loss trajectory (generation: loss): {trajectory}"));
+                ui.small(format!("Best seed tuple (in-memory only): {:016x} · {:016x} · {:016x}", report.best_seeds[0], report.best_seeds[1], report.best_seeds[2]));
+            }
+            ui.small("This search still has no corpus objective or language-model significance; its result is only shown in memory and is separate from the corpus-trained checkpoint.");
+        });
+        ui.add_space(8.0);
+        ui.collapsing("Training roadmap · make custom kernels measurable, not magical", |ui| {
+            ui.label("Next: tokenization beyond characters, a larger semantic context/objective, bounded batches, and validation on coding and ordinary questions. Training can now be cancelled between complete epochs. The current loop is a correctness-first scalar Rust reference; add capability-gated SIMD/GPU kernels only with parity tests and measured peak RAM, energy, throughput, and quality. The project remains hardware-neutral; no GPU backend or device-specific performance is assumed.");
+            ui.label("The seeded basis plus learned subspace is a small hybrid demonstration, not the ambitious seed-only hypothesis. Compare held-out coding/Q&A capability and complete storage/compute costs before drawing conclusions.");
+        });
+    }
+
+    fn render_core_lab(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Procedural core · weights generated from seeds");
+        ui.label("The central experiment regenerates deterministic ternary weights from a compact seed. This screen now compares that path with compact stored trits and a dense f32 reference.");
+        ui.colored_label(
+            egui::Color32::from_rgb(244, 190, 90),
+            "These are storage/compute experiments, not a trained language model. A small seed cannot be assumed to encode the information of a capable AI.",
+        );
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            ui.heading("1 · Seed-generated vs. 1.6-bit packed vs. dense weights");
+            ui.label("Runs one 256 × 192 ternary linear operation three ways: generate each weight from a seed, decode five packed ternary weights per byte, or use a stored f32 matrix.");
+            if ui.add_enabled(!self.benchmark_running, egui::Button::new(if self.benchmark_running { "Benchmark running…" } else { "Run three-way weight benchmark" })).clicked() {
+                self.spawn_weight_benchmark();
+            }
+            if let Some(report) = &self.benchmark_report {
+                ui.separator();
+                ui.monospace(format!("Operation: {} → {}   •   Weights: {}   •   Seed: {} B   •   Packed trits: {} B   •   Dense f32: {} B", report.input_width, report.output_width, report.generated_weight_count, report.seed_payload_bytes, report.packed_ternary_weight_bytes, report.dense_f32_weight_bytes));
+                ui.monospace(format!("5 trits/byte = 1.6 bits/weight   •   Active input/output vectors: {} B", report.activation_payload_bytes));
+                ui.monospace(format!("Max output difference vs dense: generated {:.6}   •   packed {:.6}", report.maximum_output_difference, report.maximum_packed_output_difference));
+                ui.monospace(format!("8 runs: generated {:.3} ms   •   packed {:.3} ms   •   dense {:.3} ms", report.procedural_elapsed.as_secs_f64() * 1000.0, report.packed_ternary_elapsed.as_secs_f64() * 1000.0, report.materialized_elapsed.as_secs_f64() * 1000.0));
+                ui.small("The packed representation is a toy codec, not a trained BitNet model or a claim that these runtimes match optimized low-bit kernels. Sizes count parameter/vector payloads only, not total RAM/VRAM.");
+            }
+        });
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            ui.heading("2 · Evolve seeds on a toy reasoning task");
+            ui.label("A bounded evolutionary search mutates three u64 seeds for a tiny 2–8–1 network and scores the four XOR examples. The dense ternary weights are regenerated for every candidate evaluation.");
+            if ui.add_enabled(!self.seed_search_running, egui::Button::new(if self.seed_search_running { "Seed search running…" } else { "Run seed-only XOR search" })).clicked() {
+                self.spawn_seed_search();
+            }
+            if let Some(report) = &self.seed_report {
+                ui.separator();
+                ui.monospace(format!("Loss: {:.4} → {:.4}   •   XOR accuracy: {:.0}%   •   {} candidates across {} generations", report.initial_best_loss, report.final_loss, report.final_accuracy_percent, report.candidate_evaluations, report.generations));
+                ui.monospace(format!("Stored: {} seeds / {} bytes   •   Expanded connection weights: {}   •   Best seed set: {:016x}, {:016x}, {:016x}", report.seed_count, report.seed_payload_bytes, report.expanded_weight_count, report.best_seeds[0], report.best_seeds[1], report.best_seeds[2]));
+                ui.small("This only demonstrates that a seed parameterization can be searched on a four-example task; it says nothing about learning natural language, APIs, or multi-file code.");
+            }
+        });
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            ui.heading("3 · Layer-at-a-time disk streaming with read-ahead");
+            ui.label("Creates a temporary file of packed ternary layers, then reads each layer through a bounded channel while a worker prepares the next layer. The temporary file is removed after the run.");
+            if ui.add_enabled(!self.streaming_running, egui::Button::new(if self.streaming_running { "Streaming…" } else { "Run bounded layer-stream demo" })).clicked() {
+                self.spawn_layer_streaming();
+            }
+            if let Some(report) = &self.streaming_report {
+                ui.separator();
+                ui.monospace(format!("{} layers × {} trits/layer   •   File: {} bytes   •   Layer payload: {} bytes   •   Max app-owned layer buffers: {} bytes", report.layer_count, report.weights_per_layer, report.total_file_bytes, report.bytes_per_layer, report.max_application_layer_buffer_bytes));
+                ui.monospace(format!("Read + touch: {:.3} ms   •   Checksum: {:016x}", report.elapsed.as_secs_f64() * 1000.0, report.checksum));
+                ui.small("This exercises bounded asynchronous file reads, not a full model inference loop. The OS page cache, thread stack, runtime, and allocator are outside the buffer count; repeated reads can be served from cache.");
+            }
+        });
+        ui.add_space(8.0);
+        ui.label(&self.core_status);
+        ui.collapsing("Why this is not literally zero memory", |ui| {
+            ui.label("Even when weights are regenerated or streamed, active vectors, hidden state, prompts, buffers, runtime code, and the OS consume memory. File-backed mmap removes explicit copies in some paths but does not make file pages physically free; operating systems use a page cache. Seed generation and I/O may be slower than optimized cached weights.");
+            ui.label("Next research milestone: scale beyond the tiny character model and evaluate a reproducible language model; compare held-out quality, true peak memory, energy, and throughput across generated, packed, and streamed weights before making any zero-RAM claim.");
+        });
+    }
+
+    fn render_architecture_lab(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Architecture map · all ideas from the shared chat");
+        ui.label("The procedural seed-generated structure remains the primary goal. This map adds runnable software-scale demonstrations for adjacent ideas and marks hardware-only routes honestly.");
+        ui.hyperlink_to(
+            "Original AI Mode conversation",
+            "https://share.google/aimode/UMPbNDmuH5q3nv82D",
+        );
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            ui.heading("Prior art: related, but not the same claim");
+            ui.label("Seed-based procedural weight generation has precedent. SeedLM is post-training compression: it reconstructs blocks of an already-trained LLM from optimized pseudo-random basis seeds plus stored coefficients. HyperNetworks are trained generator networks that produce another model's weights. Neither establishes useful language capability from a few arbitrary seeds alone or zero physical memory.");
+            ui.hyperlink_to("SeedLM paper", "https://arxiv.org/html/2410.10714v1");
+            ui.hyperlink_to("Google Research · HyperNetworks", "https://research.google/pubs/hypernetworks-2/");
+            ui.small("The project's three-seed XOR search is only a toy reference; these papers are related research, not validation of this implementation.");
+        });
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.heading("1-bit / ternary LLMs (BitNet b1.58)");
+            ui.label("Ternary weights {-1, 0, +1} have an information lower bound of log2(3) ≈ 1.585 bits/weight. The central lab packs five toy trits per byte (1.6 bits/weight), but this is not a trained BitNet model; BitNet-style language capability requires learning useful weights, not just encoding random ones.");
+            ui.hyperlink_to("Read the BitNet b1.58 paper", "https://arxiv.org/abs/2402.17764");
+        });
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.heading("Hyperdimensional / vector-symbolic computing");
+            ui.label("The demo binds sensor roles and values with XOR, bundles 10,000-bit vectors, and classifies a tiny finite sensor-state task by Hamming distance. This explores the chat's symbolic-vector idea; it is not a general text generator.");
+            if ui.add_enabled(!self.hyperdimensional_running, egui::Button::new(if self.hyperdimensional_running { "Running…" } else { "Run 10,000-bit sensor demo" })).clicked() {
+                self.spawn_hyperdimensional_demo();
+            }
+            if let Some(report) = &self.hyperdimensional_report {
+                ui.monospace(format!("{} dimensions = {} bytes/vector   •   Two class prototypes: {} bytes", report.dimensions_bits, report.vector_bytes, report.class_prototype_bytes));
+                ui.monospace(format!("Held-out toy accuracy: {:.1}%   •   {} training states / {} test states", report.accuracy_percent, report.training_examples, report.test_examples));
+            }
+        });
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.heading("Lookup-table neural blocks");
+            ui.label("For a small, fully enumerable 8-bit input block, precompute the threshold function and compare lookup with direct popcount math. The table grows exponentially with input width, so it is only a candidate for small blocks.");
+            if ui.add_enabled(!self.lookup_running, egui::Button::new(if self.lookup_running { "Running…" } else { "Run finite-domain LUT demo" })).clicked() {
+                self.spawn_lookup_demo();
+            }
+            if let Some(report) = &self.lookup_report {
+                ui.monospace(format!("{}-bit input domain: {} states   •   Table: {} bytes   •   Exhaustive mismatches: {}", report.input_bits, report.domain_states, report.table_bytes, report.exhaustive_mismatches));
+                ui.monospace(format!("{} queries: lookup {:.3} ms   •   compute {:.3} ms (host-specific)", report.query_count, report.lookup_elapsed.as_secs_f64() * 1000.0, report.compute_elapsed.as_secs_f64() * 1000.0));
+            }
+        });
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.heading("Event-driven spiking neural networks");
+            ui.label("A sparse synthetic sensor network compares a dense synapse scan with an event-driven adjacency path and checks that spike traces match. This is a software toy, not a microcontroller audio/vision benchmark.");
+            if ui.add_enabled(!self.spiking_running, egui::Button::new(if self.spiking_running { "Running…" } else { "Run sparse spiking demo" })).clicked() {
+                self.spawn_spiking_demo();
+            }
+            if let Some(report) = &self.spiking_report {
+                ui.monospace(format!("{} ticks · {} inputs · {} neurons   •   {} active events   •   {} sparse synapses", report.ticks, report.input_channels, report.neurons, report.active_input_events, report.sparse_synapses));
+                ui.monospace(format!("Dense slots: {}   •   Event updates: {}   •   Spikes: {}   •   Trace match: {}   •   Logical state: {} B", report.dense_synapse_slots, report.event_driven_updates, report.output_spikes, report.traces_match, report.logical_state_bytes));
+                ui.monospace(format!("Dense {:.3} ms   •   Event-driven {:.3} ms (host-specific)", report.dense_elapsed.as_secs_f64() * 1000.0, report.event_elapsed.as_secs_f64() * 1000.0));
+                ui.small("The logical state count excludes weights, heap/allocator overhead, firmware, and all other SRAM use. Porting and measuring on a microcontroller is still future work.");
+            }
+        });
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.heading("Persistent local corpus retrieval");
+            ui.label("The Assistant can build a bounded, checksummed disk index from a user-selected local text/code/documentation corpus, then perform exact 2–4-token lookups with source paths, byte offsets, and snippets. It is not an Infini-gram-scale suffix-array engine.");
+            if let Some(report) = &self.context_corpus_build_report {
+                ui.monospace(format!(
+                    "{} source file(s) · {} records · {} bytes · {}{}",
+                    report.source_count,
+                    report.record_count,
+                    report.index_bytes,
+                    report.index_path.display(),
+                    if report.truncated { " · bounded/truncated" } else { "" }
+                ));
+            }
+            ui.small("Indexing and exact phrase search are available in the Assistant tab. Results are optional prompt context; the procedural model remains standalone and no external backend or model weights are used.");
+        });
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.heading("Disk-offloaded Micro-MoE concept");
+            ui.label("The demo routes two toy requests and reads one packed ternary expert at a time from a temporary file. The router and experts are fixed synthetic data; this is not a trained MoE, asynchronous prefetch, DMA, or GPUDirect Storage.");
+            if ui.add_enabled(!self.micro_moe_running, egui::Button::new(if self.micro_moe_running { "Running…" } else { "Run CPU disk-expert demo" })).clicked() {
+                self.spawn_micro_moe_demo();
+            }
+            if let Some(report) = &self.micro_moe_report {
+                ui.monospace(format!("{} toy experts   •   {} requests   •   selected {:?}   •   {} B/expert / {} B file   •   max app expert buffer {} B", report.expert_count, report.requests, report.selected_experts, report.bytes_per_expert, report.total_expert_file_bytes, report.max_application_expert_buffer_bytes));
+                ui.monospace(format!("Output parity delta: {:.6}   •   {:.3} ms on this host", report.max_output_difference, report.elapsed.as_secs_f64() * 1000.0));
+            }
+        });
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.heading("Cellular-automaton reservoir + learned readout");
+            ui.label("A fixed 64-cell Rule 110 transform feeds a perceptron readout trained on synthetic four-bit parity examples, with a separate held-out split.");
+            if ui.add_enabled(!self.reservoir_running, egui::Button::new(if self.reservoir_running { "Running…" } else { "Run Rule 110 reservoir demo" })).clicked() {
+                self.spawn_reservoir_demo();
+            }
+            if let Some(report) = &self.reservoir_report {
+                ui.monospace(format!("Rule {} · {} cells · {} readout params   •   {} train / {} held-out   •   train {:.1}% / test {:.1}%   •   {} unique states", report.rule, report.cells, report.readout_parameter_count, report.training_examples, report.test_examples, report.train_accuracy_percent, report.test_accuracy_percent, report.unique_reservoir_states));
+                ui.small("Finite synthetic parity task only; not a language model or reservoir-computing performance result.");
+            }
+        });
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.heading("Storage streaming, mmap, and GPUDirect Storage");
+            ui.label("The procedural-core tab demonstrates bounded disk reads with one-layer read-ahead. File-backed mmap still relies on OS-managed virtual memory and file pages; it is not a promise of zero physical RAM.");
+            ui.label("GPUDirect Storage is a supported-hardware DMA path between storage and GPU memory, not a way to keep a whole model in L1/L2. It needs a compatible NVIDIA platform and GPU-centric pipeline; this prototype does not assume such a backend.");
+            ui.hyperlink_to("NVIDIA GPUDirect Storage overview", "https://docs.nvidia.com/gpudirect-storage/overview-guide/index.html");
+            ui.hyperlink_to("Linux kernel page-cache overview", "https://docs.kernel.org/admin-guide/mm/concepts.html#page-cache");
+        });
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.heading("Compute-in-memory: ReRAM / MRAM");
+            ui.label("The chat's low-latency PIM route belongs on the research map, but resistance-state matrix multiplication requires specialized non-volatile-memory hardware and device-level support. This software project cannot claim or simulate that hardware advantage.");
+        });
+        ui.add_space(8.0);
+        ui.collapsing("Trade-off map from the original pitch", |ui| {
+            egui::Grid::new("architecture-tradeoffs")
+                .striped(true)
+                .show(ui, |ui| {
+                    ui.strong("Approach");
+                    ui.strong("Best-fit task");
+                    ui.strong("Status here / primary catch");
+                    ui.end_row();
+                    ui.label("Ternary / BitNet");
+                    ui.label("Local text generation");
+                    ui.label("Toy packing measured; learned LLM needs training");
+                    ui.end_row();
+                    ui.label("Seed-generated weights");
+                    ui.label("Research into compact parameterization");
+                    ui.label("Central experiment; no language capability yet");
+                    ui.end_row();
+                    ui.label("Storage streaming");
+                    ui.label("Models larger than fast memory");
+                    ui.label("Bounded read-ahead demo; I/O and page cache remain");
+                    ui.end_row();
+                    ui.label("HDC / VSA");
+                    ui.label("Sensors, robotics, anomaly detection");
+                    ui.label("Finite synthetic sensor demo; generative tasks are hard");
+                    ui.end_row();
+                    ui.label("Lookup tables");
+                    ui.label("Small finite blocks");
+                    ui.label("8-bit function demo; table size grows as 2^input");
+                    ui.end_row();
+                    ui.label("Spiking networks");
+                    ui.label("Sparse event-driven audio/vision");
+                    ui.label("Toy event simulation; MCU not measured");
+                    ui.end_row();
+                    ui.label("ReRAM / MRAM PIM");
+                    ui.label("Always-on IoT / wearables");
+                    ui.label("Hardware roadmap only; requires specialized silicon");
+                    ui.end_row();
+                });
+        });
+        ui.collapsing("Remaining systems from the full shared conversation · roadmap", |ui| {
+ui.label("Chimera is the cooperating recurrence stack inside the Procedurally Generated Seed AI, not a separate model. The editable starter is State Matrix → LIV → project-defined TTT-E2E Hidden State → SuLoRA → ROSA recurrence → Gated DeltaNet; SuLoRA follows the third block, and later recurrence layers consume its residual. State Matrix is a project-defined matrix-valued recurrence inspired at a high level by Mamba 1/2/3; it is not a Mamba model and does not claim equation parity. The GUI Hidden State rate initializes a bounded trainable effective rate included in full-stack support/query updates and outer meta-learning. ROSA uses a bounded hard suffix-automaton route and trainable binary embeddings; CPU BPTT applies its counterfactual input-gradient estimator, while support/query meta-learning differentiates the embeddings and treats hard routes as locally constant. RWKV-7/8 are high-level inspiration only; neither is a selectable standalone layer. This is not canonical/full TTT-E2E or complete Chimera. Checkpoint schema v30 stores the current State Matrix architecture. GPU inference/training is not included.");
+ui.label("Seed adaptation: the Training Studio compares fixed-seed coefficient SGD with SPSA-style projected seed-bit perturbations and evolutionary seed mutations on the same bounded corpus objective. A chronological 70/15/15 split uses the middle validation slice for search and evaluates finalists on the final slice only after search. Reading those final scores to choose a method or tune later runs can still overfit the fixed holdout. This is an exploratory proxy, not full-parameter MeZO or a proven training recipe. The legacy seeded multi-branch adapter remains available separately from source-faithful MoSLoRA, whose learned rank-by-rank W mixes the A/B low-rank subspaces. The separate XOR seed search is still only a toy.");
+ui.label("Memory and tools: workspace refresh persists a bounded file map and entry points plus Rust AST definitions with identifier spans and approximate name-matched syntactic path references. Python and JavaScript/TypeScript remain clearly labeled line-based heuristics. Full Rust name resolution, macro expansion, Python/JS/TS ASTs, LSP/CLM indexing, broad language support, and constrained tool-call grammar remain roadmap items. Hidden and common credential, token, and private-key paths are excluded; project retrieval remains lexical, and fixed MCP tools do not execute arbitrary commands.");
+ui.label("Feedback loop: the Assistant now has one-shot Bubblewrap-isolated Cargo/Rust and TypeScript checks on a disposable copy, with optional draft-on-copy testing and captured diagnostics. Patch application to the selected project still requires confirmation. Browser visual QA, automatic compiler-feedback retries, and broader compiler/language coverage remain roadmap items.");
+            ui.label("The Assistant can combine selected local image, audio, and video files in image → audio → video order. Bounded FFmpeg/FFprobe decoding converts audio to 16 kHz mono chunks and samples up to eight 192×192 video frames, with embedded video audio when present. Fixed seed-derived frontends feed identity-start, checkpointed per-modality affine projectors; paired media/text training updates only supported modalities in Training Studio. Neither path demonstrates OCR, speech recognition, or semantic media understanding. DOM/accessibility fusion remains roadmap; Gemma 4 12B informed the shared-space pattern only, with no weights or external model backend.");
+            ui.label("Agent swarm: architect/worker/research/browser-QA/critic roles, shared context, AST edit locks, and speculative parallel candidates are not implemented; any agent-count or speed estimates in the chat are unverified.");
+ui.label("Training Studio: bounded 1 MiB local file/folder intake, hashed-context training, and staged 70/15/15 CPU training with editable tanh-RNN, State Matrix, LIV, TTT-E2E Hidden State, Gated DeltaNet, and ROSA recurrence blocks. SuLoRA may be inserted into the ordered stack; supported adapters remain available. Fresh sessions select State Matrix → LIV → TTT-E2E Hidden State → SuLoRA → ROSA → Gated DeltaNet → seeded readout. State Matrix is a project-defined matrix-valued recurrence inspired by Mamba 1/2/3, not a Mamba model. The GUI Hidden State rate is an initialization value; its bounded effective rate is trainable in ordinary CPU BPTT and full-stack support/query meta-learning. The bounded support/query method is distinct from the Hidden State recurrence. Checkpoint schema v30 stores the current architecture and State Matrix payload. No GPU training/inference or coordinated streaming-generation path is included.");
+        });
+        ui.colored_label(egui::Color32::from_rgb(244, 190, 90), "The original chat's broad speed and memory estimates are not benchmarks for this project. Measure model quality, RAM/VRAM, latency, and storage traffic before making performance claims.");
+    }
+
+    fn render_workspace_panel(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Project context");
+        ui.label("Choose a local folder. Refresh writes a bounded file map, selected entry points, and code symbols to `.localloop/project_state.md`. Rust uses syntax-tree parsing for nested modules, structs, traits, functions, impl/trait members, identifier spans, and approximate name-matched path references. Python and JavaScript/TypeScript remain line-based heuristics. The scan is limited to 128 source files, 2 MiB total and 64 KiB per file; it keeps up to 400 definitions and 8,000 Rust path references, with a 4 KiB symbol-map cap. Hidden and common credential, token, and private-key paths are excluded. References are not compiler-resolved; this is not full AST language coverage, CLM or LSP analysis.");
+        ui.horizontal(|ui| {
+            ui.label("Workspace");
+            let response = ui.add_enabled(
+                !self.assistant_busy(),
+                egui::TextEdit::singleline(&mut self.project_root)
+                    .hint_text("/path/to/your/project")
+                    .desired_width(520.0),
+            );
+            if response.changed() {
+                self.sandbox_report = None;
+                self.sandbox_status =
+                    "Workspace path changed; run a new sandbox check for this folder.".to_string();
+            }
+            if ui.button("Refresh context").clicked() {
+                self.spawn_context_refresh();
+            }
+        });
+        ui.label(&self.index_status);
+        if self.project_files > 0 {
+            ui.small(format!("{} text files indexed. Skips .git, build outputs, dependency trees, symlinks, binary files, and oversized files.", self.project_files));
+        }
+        if !self.project_context_preview.is_empty() {
+            egui::CollapsingHeader::new("Preview saved project_state.md")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.project_context_preview)
+                            .desired_rows(8)
+                            .code_editor()
+                            .interactive(false),
+                    );
+                });
+        }
+    }
+
+    fn render_model_panel(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Procedural seed model · harness engine");
+        ui.label("This same trained procedural model powers both coding drafts and general Q&A. No separate model backend is configured in the current build.");
+        let busy = self.assistant_busy();
+        if let Some(model) = &self.trained_model {
+            ui.monospace(format!(
+                "Ready · {} · seed {:016x} · {} symbols · {} learned scalars",
+                model.architecture_label(),
+                model.seed,
+                model.vocabulary.len(),
+                model.parameter_count()
+            ));
+        } else {
+            ui.colored_label(
+                egui::Color32::from_rgb(244, 190, 90),
+                "No model loaded. Train a corpus model or load its checkpoint in Training Studio before using the harness.",
+            );
+            if ui
+                .add_enabled(!busy, egui::Button::new("Open Training Studio"))
+                .clicked()
+            {
+                self.main_tab = MainTab::TrainingStudio;
+            }
+        }
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.add(
+                egui::Slider::new(&mut self.output_character_limit, 1..=512)
+                    .text("Maximum generated characters"),
+            );
+        });
+        ui.small("Current inference samples from the trained procedural character model and conditions on at most its configured 1–8-character hashed context. It is a wiring prototype, not yet reliable for coding or general answers.");
+    }
+
+    fn render_assistant(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Procedural assistant harness");
+        ui.label("The procedural seed model is the engine for both general questions and coding-focused tasks. Project context is retrieved locally; generated changes remain review-first.");
+        self.render_model_panel(ui);
+        let busy = self.assistant_busy();
+        ui.horizontal(|ui| {
+            ui.label("Mode");
+            ui.add_enabled_ui(!busy, |ui| {
+                egui::ComboBox::from_id_salt("assistant-mode")
+                    .selected_text(match self.assistant_mode {
+                        AssistantMode::GeneralQuestion => "General Q&A",
+                        AssistantMode::CodingDiff => "Coding · propose diff",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.assistant_mode,
+                            AssistantMode::GeneralQuestion,
+                            "General Q&A",
+                        );
+                        ui.selectable_value(
+                            &mut self.assistant_mode,
+                            AssistantMode::CodingDiff,
+                            "Coding · propose diff",
+                        );
+                    });
+            });
+        });
+        if self.assistant_mode == AssistantMode::GeneralQuestion {
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.checkbox(
+                    &mut self.include_project_context,
+                    "Include a few relevant files from the selected project",
+                );
+            });
+            if !self.include_project_context {
+                ui.small(
+                    "With this unchecked, ask ordinary questions without choosing a workspace.",
+                );
+            }
+        } else {
+            ui.small(
+                "Coding mode always retrieves a bounded selection from the chosen project folder.",
+            );
+        }
+        if self.assistant_mode == AssistantMode::CodingDiff || self.include_project_context {
+            self.render_workspace_panel(ui);
+        }
+        ui.group(|ui| {
+            ui.heading("Optional local corpus index");
+            ui.label("Build a persistent exact n-gram index from a chosen text/code/documentation source. The corpus stays in place; only a bounded index is written to the destination you choose.");
+            ui.checkbox(
+                &mut self.include_local_corpus_index,
+                "Include exact local corpus matches in this assistant's context",
+            );
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(!busy, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.context_corpus_source)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Local text/code/documentation file or folder"),
+                    );
+                });
+                if ui.add_enabled(!busy, egui::Button::new("File…")).clicked() {
+                    self.choose_context_corpus_file();
+                }
+                if ui.add_enabled(!busy, egui::Button::new("Folder…")).clicked() {
+                    self.choose_context_corpus_folder();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(!busy, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.context_corpus_index_parent)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Existing folder where the persistent index will be saved"),
+                    );
+                });
+                if ui.add_enabled(!busy, egui::Button::new("Index location…")).clicked() {
+                    self.choose_context_corpus_index_parent();
+                }
+            });
+            if !self.context_corpus_index_parent.trim().is_empty() {
+                ui.small(format!(
+                    "Persistent index path: {}/.keimkern-corpus-index",
+                    self.context_corpus_index_parent.trim()
+                ));
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        !busy
+                            && !self.context_corpus_index_running
+                            && !self.context_corpus_source.trim().is_empty()
+                            && !self.context_corpus_index_parent.trim().is_empty(),
+                        egui::Button::new(if self.context_corpus_index_running {
+                            "Building index…"
+                        } else {
+                            "Build / rebuild index"
+                        }),
+                    )
+                    .clicked()
+                {
+                    self.spawn_context_corpus_index_build();
+                }
+                let search_ready = self
+                    .context_corpus_index_path()
+                    .is_ok_and(|path| path.is_dir());
+                if ui
+                    .add_enabled(
+                        !busy
+                            && !self.context_corpus_search_running
+                            && search_ready
+                            && !self.task.trim().is_empty(),
+                        egui::Button::new(if self.context_corpus_search_running {
+                            "Searching…"
+                        } else {
+                            "Search index for task"
+                        }),
+                    )
+                    .clicked()
+                {
+                    self.spawn_context_corpus_search();
+                }
+            });
+            ui.small(&self.context_corpus_index_status);
+            if let Some(report) = &self.context_corpus_search_report {
+                for hit in &report.hits {
+                    ui.monospace(format!(
+                        "{} @ byte {} · `{}`",
+                        hit.source_path, hit.byte_offset, hit.matched_ngram
+                    ));
+                    ui.small(&hit.snippet);
+                }
+                if report.hits.is_empty() {
+                    ui.small("No exact 2–4-token phrase matched this query; lexical project retrieval remains separate.");
+                }
+            }
+            ui.small("Safety bounds: 256 files, 8 MiB/file, 128 MiB total corpus, 500,000 index rows, and a 256 MiB index. Hidden files, common build/cache folders, symlinks, system roots, and secret/credential/token-like paths are excluded by default. Exact matches are bounded and include source byte offsets; this is a practical local index, not a full suffix-array or Infini-gram implementation.");
+        });
+        ui.label(match self.assistant_mode {
+            AssistantMode::GeneralQuestion => "Ask a question",
+            AssistantMode::CodingDiff => "Describe one small coding change",
+        });
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut self.task)
+                    .desired_rows(3)
+                    .hint_text(match self.assistant_mode {
+                        AssistantMode::GeneralQuestion => {
+                            "Ask a general question for the procedural model…"
+                        }
+                        AssistantMode::CodingDiff => {
+                            "Include likely filenames, symbols, and constraints…"
+                        }
+                    })
+                    .desired_width(f32::INFINITY),
+            );
+        });
+
+        ui.small("You may attach one file in each slot; when multiple slots are filled, inference combines them in image → audio → video order. A video can also contain its own audio. The seed-derived projections provide conditioning only, not semantic media understanding.");
+        ui.label("Optional local image (PNG, JPEG, or BMP; maximum 5 MiB)");
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.assistant_image_path)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Drop an image here or paste its local path"),
+                );
+                if ui.button("Clear image").clicked() {
+                    self.assistant_image_path.clear();
+                    self.assistant_image_status = "No image attached.".to_string();
+                }
+            });
+        });
+        ui.small(&self.assistant_image_status);
+        ui.small("An attached image becomes at most 16 seed-derived 48×48 RGB patch vectors with 2D coordinates. The tanh-RNN path processes patches and text in sequence; the three-tap LIV path instead adds a fixed, scaled image mean-pool summary to text embeddings. Both are untrained image conditioning, not OCR or visual reasoning. Only the model's configured 1–8 latest text characters are used as context.");
+
+        ui.add_space(6.0);
+        ui.label("Optional local audio (WAV, MP3, FLAC, Ogg/Opus, M4A, AAC, AIFF, or WMA; FFmpeg-build dependent)");
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.assistant_audio_path)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Drop an audio file here or paste its local path"),
+                );
+                if ui.button("Clear audio").clicked() {
+                    self.assistant_audio_path.clear();
+                    self.assistant_audio_status = "No audio attached.".to_string();
+                }
+            });
+        });
+        ui.small(&self.assistant_audio_status);
+        ui.small("Audio must be at most 50 MiB and 30 seconds. FFmpeg decodes mono 16 kHz PCM in 40 ms chunks through the fixed seed-derived frontend, followed by an optional identity-start learned audio projector. This is conditioning plumbing only, not speech recognition or audio understanding.");
+
+        ui.add_space(6.0);
+        ui.label("Optional local video (MP4, M4V, MOV, MKV, WebM, AVI, MPEG, or WMV; FFmpeg-build dependent)");
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.assistant_video_path)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Drop a video file here or paste its local path"),
+                );
+                if ui.button("Clear video").clicked() {
+                    self.assistant_video_path.clear();
+                    self.assistant_video_status = "No video attached.".to_string();
+                }
+            });
+        });
+        ui.small(&self.assistant_video_status);
+        ui.small("Video must be at most 50 MiB and 30 seconds, with a known source rate no higher than 60 fps and at most 8 million source pixels per frame. Up to 8 frames are sampled and resized/padded to 192×192; an embedded audio track, if present, is decoded too. FFmpeg/FFprobe must be installed and on PATH.");
+        ui.small("Attach only one independent file at a time; a video can include its own audio. Fixed seed-derived image/audio/video frontends feed optional learned per-modality affine maps persisted in checkpoints since v20 (introduced in v18); each map starts at identity, and paired training updates only the matching modalities. This is not semantic media understanding; Gemma 4 12B informed the shared-space pattern only, with no weights or external model backend.");
+
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    !busy,
+                    egui::Button::new(if self.generation_running {
+                        "Generating…"
+                    } else if self.assistant_mode == AssistantMode::GeneralQuestion {
+                        "Ask procedural model"
+                    } else {
+                        "Generate procedural draft"
+                    }),
+                )
+                .clicked()
+            {
+                self.spawn_generation();
+            }
+            if self.assistant_mode == AssistantMode::CodingDiff {
+                if ui
+                    .add_enabled(
+                        !busy && !self.assistant_output.trim().is_empty(),
+                        egui::Button::new(if self.patch_check_running {
+                            "Checking…"
+                        } else {
+                            "Check patch (no writes)"
+                        }),
+                    )
+                    .clicked()
+                {
+                    self.check_patch();
+                }
+                let current_root = workspace::canonical_root(self.project_root.trim()).ok();
+                let can_apply = !busy
+                    && self
+                        .checked_patch
+                        .as_ref()
+                        .is_some_and(|(root, _)| current_root.as_ref() == Some(root));
+                if ui
+                    .add_enabled(can_apply, egui::Button::new("Apply checked patch…"))
+                    .clicked()
+                {
+                    if let Some((root, patch)) = self.checked_patch.clone() {
+                        self.confirmation = Some(Confirmation::ApplyPatch { root, patch });
+                    }
+                }
+            }
+        });
+        if self.assistant_mode == AssistantMode::CodingDiff {
+            let current_root = workspace::canonical_root(self.project_root.trim()).ok();
+            let manifest_available = current_root.as_ref().is_some_and(|root| {
+                let manifest = match self.sandbox_check_kind {
+                    sandbox::CheckKind::CargoRust
+                    | sandbox::CheckKind::CargoTest
+                    | sandbox::CheckKind::CargoClippy => "Cargo.toml",
+                    sandbox::CheckKind::TypeScript => "tsconfig.json",
+                    sandbox::CheckKind::HeadlessBrowser => {
+                        return sandbox::browser_entry_available(root, &self.browser_entry_path)
+                    }
+                };
+                root.join(manifest).is_file()
+            });
+            let draft_available = !self.sandbox_apply_draft
+                || agent::extract_git_diff(&self.assistant_output).is_ok();
+            ui.group(|ui| {
+                ui.heading("Isolated sandbox checks");
+                ui.label("Run a compiler check against a bounded disposable copy; the selected project is never changed by this runner.");
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_enabled_ui(!busy, |ui| {
+                        egui::ComboBox::from_id_salt("sandbox-check-kind")
+                            .selected_text(self.sandbox_check_kind.label())
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.sandbox_check_kind,
+                                    sandbox::CheckKind::CargoRust,
+                                    "Cargo / Rust",
+                                );
+                                ui.selectable_value(
+                                    &mut self.sandbox_check_kind,
+                                    sandbox::CheckKind::CargoTest,
+                                    "Cargo tests",
+                                );
+                                ui.selectable_value(
+                                    &mut self.sandbox_check_kind,
+                                    sandbox::CheckKind::CargoClippy,
+                                    "Cargo / Clippy",
+                                );
+                                ui.selectable_value(
+                                    &mut self.sandbox_check_kind,
+                                    sandbox::CheckKind::TypeScript,
+                                    "TypeScript",
+                                );
+                                ui.selectable_value(
+                                    &mut self.sandbox_check_kind,
+                                    sandbox::CheckKind::HeadlessBrowser,
+                                    "Headless browser QA",
+                                );
+                            });
+                        ui.checkbox(
+                            &mut self.sandbox_apply_draft,
+                            "Apply generated diff to the disposable copy first",
+                        );
+                    });
+                    let can_run = !busy && manifest_available && draft_available;
+                    if ui
+                        .add_enabled(
+                            can_run,
+                            egui::Button::new(if self.sandbox_check_running {
+                                "Checking…"
+                            } else if self.sandbox_apply_draft {
+                                "Check draft in isolated copy"
+                            } else {
+                                "Check workspace copy"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        self.spawn_sandbox_check();
+                    }
+                    });
+                    if self.sandbox_check_kind == sandbox::CheckKind::HeadlessBrowser {
+                        ui.horizontal(|ui| {
+                            ui.label("Local HTML entry");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.browser_entry_path)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("index.html or dist/index.html"),
+                            );
+                        });
+                        ui.small("Relative .html/.htm file only; Chromium opens the disposable copy with networking disabled. Existing root dist/build output is copied within the same project size limits.");
+                    }
+                    if !manifest_available {
+                        ui.small(match self.sandbox_check_kind {
+                        sandbox::CheckKind::CargoRust
+                        | sandbox::CheckKind::CargoTest
+                        | sandbox::CheckKind::CargoClippy => {
+                            "Choose a project containing Cargo.toml to run Cargo / Rust checks."
+                        }
+                            sandbox::CheckKind::TypeScript => {
+                                "Choose a project containing tsconfig.json to run TypeScript checks."
+                            }
+                            sandbox::CheckKind::HeadlessBrowser => {
+                                "Choose an existing relative .html/.htm file inside the selected project; symlinks and path traversal are rejected."
+                            }
+                        });
+                    }
+                if self.sandbox_apply_draft && !draft_available {
+                    ui.small("The current output does not contain a valid Git diff; no patch will be applied.");
+                }
+                ui.small("Bubblewrap is required; checks fail closed if isolation is unavailable. Networking is disabled, the host filesystem is read-only, the home directory is hidden, and only the temporary project copy is writable. Browser QA also requires Chromium/Chrome and Python 3 with Playwright inside this namespace; no evidence is created unless the browser completes its authenticated page probe.");
+                ui.label(&self.sandbox_status);
+                if let Some(report) = self.sandbox_report.as_mut() {
+                    ui.small(&report.command_summary);
+                    if report.output_truncated {
+                        ui.colored_label(
+                            egui::Color32::YELLOW,
+                            "Output reached the per-stream capture limit and was truncated.",
+                        );
+                    }
+                    ui.collapsing("stdout", |ui| {
+                        if report.stdout.is_empty() {
+                            ui.small("(no stdout)");
+                        } else {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut report.stdout)
+                                    .desired_rows(5)
+                                    .code_editor()
+                                    .desired_width(f32::INFINITY)
+                                    .interactive(false),
+                            );
+                        }
+                    });
+                    ui.collapsing("stderr / diagnostics", |ui| {
+                        if report.stderr.is_empty() {
+                            ui.small("(no stderr)");
+                        } else {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut report.stderr)
+                                    .desired_rows(7)
+                                    .code_editor()
+                                    .desired_width(f32::INFINITY)
+                                    .interactive(false),
+                            );
+                        }
+                    });
+                }
+            });
+        }
+        ui.group(|ui| {
+            ui.heading("Verified idle Auto-Learn");
+            let enabled_changed = ui.checkbox(
+                &mut self.auto_learn_enabled,
+                "Enable candidate evaluation after successful isolated QA",
+            ).changed();
+            if enabled_changed && !self.auto_learn_enabled {
+                self.auto_learn_pending = None;
+                self.auto_learn_status = "Auto-Learn disabled; pending evidence was discarded. An active evaluation will not be adopted.".into();
+            }
+            ui.label("Regression corpus (must be separate from all training data)");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.auto_learn_regression_path)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Choose or paste a held-out text file/folder path"),
+                );
+                if ui.button("File…").clicked() {
+                    self.choose_auto_learn_regression_file();
+                }
+                if ui.button("Folder…").clicked() {
+                    self.choose_auto_learn_regression_folder();
+                }
+            });
+            ui.small("The evaluator reads at most 1 MiB, requires a complete corpus with at least 32 final-tail examples, and compares loss plus next-character accuracy on the final 15% (up to 512 evenly spaced examples). The app cannot prove that this corpus was never used for training; it rejects overlap with the configured Training Studio source.");
+            ui.small("Only completed successful isolated Cargo check/test/Clippy or TypeScript checks qualify today. Failed, timed-out, truncated, unsupported, or non-isolated results are rejected. Headless-browser QA is not implemented; the evidence interface is ready for a future real isolated runner, but no browser result is synthesized.");
+            if self.auto_learn_pending.is_some() && self.auto_learn_enabled {
+                let elapsed = Instant::now().saturating_duration_since(self.last_user_interaction);
+                if elapsed <= auto_learn::IDLE_DELAY {
+                    let remaining = auto_learn::IDLE_DELAY.saturating_sub(elapsed)
+                        + Duration::from_millis(1);
+                    ui.small(format!(
+                        "Waiting for more than 10 seconds without UI input · {:.1}s remaining.",
+                        remaining.as_secs_f32()
+                    ));
+                } else if self.auto_learn_regression_path.trim().is_empty() {
+                    ui.small("QA evidence is ready, but a separate regression corpus is required.");
+                } else if self.regression_corpus_conflicts_with_training_source() {
+                    ui.small("The selected regression corpus overlaps the configured training source and cannot be used.");
+                }
+            }
+            ui.label(&self.auto_learn_status);
+            if let Some(quality) = &self.auto_learn_quality {
+                ui.small(format!(
+                    "Last guard: {} examples · loss {:.4} → {:.4} · next-character accuracy {:.2}% → {:.2}% · seed {:016x} → {:016x}.",
+                    quality.examples,
+                    quality.baseline_loss,
+                    quality.candidate_loss,
+                    quality.baseline_accuracy_percent,
+                    quality.candidate_accuracy_percent,
+                    quality.baseline_seed,
+                    quality.candidate_seed
+                ));
+            }
+            let can_rollback = self.auto_learn_rollback.as_ref().is_some_and(|(_, accepted)| {
+                self.trained_model.as_ref() == Some(accepted)
+            });
+            if ui
+                .add_enabled(can_rollback, egui::Button::new("Roll back last Auto-Learn update"))
+                .clicked()
+            {
+                self.rollback_last_auto_learn();
+            }
+            ui.small("Adoption changes only the in-memory seed/model. One previous model is retained for a session-only rollback. Nothing is written to the project or checkpoint files; use the existing Lock Skill action in Training Studio if you want a durable versioned snapshot.");
+            if self.auto_learn_pending.is_some()
+                && ui.button("Discard queued QA evidence").clicked()
+            {
+                self.auto_learn_pending = None;
+                self.auto_learn_status = "Queued Auto-Learn evidence discarded; no model change was made.".into();
+            }
+        });
+        ui.label(&self.assistant_status);
+        let response_changed = ui
+            .add(
+                egui::TextEdit::multiline(&mut self.assistant_output)
+                    .desired_rows(13)
+                    .code_editor()
+                    .desired_width(f32::INFINITY)
+                    .hint_text(match self.assistant_mode {
+                        AssistantMode::GeneralQuestion => "Procedural-model answer appears here…",
+                        AssistantMode::CodingDiff => {
+                            "Procedural model output appears here. It may not be a valid diff; review before checking."
+                        }
+                    })
+                    .lock_focus(true)
+                    .interactive(!busy),
+            )
+            .changed();
+        if response_changed {
+            self.checked_patch = None;
+            self.sandbox_report = None;
+            self.sandbox_status =
+                "Draft output changed; run a new sandbox check to refresh diagnostics.".to_string();
+        }
+        ui.label(&self.operation_status);
+        ui.small("Current output is from the tiny procedural prototype and may be incoherent. A sandbox check can apply the diff only to its disposable copy. Drafts are never applied to the selected project automatically: review the diff, then explicitly confirm application.");
+    }
+}
+
+impl eframe::App for SeedCoreApp {
+    fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        if context.input(|input| !input.events.is_empty()) {
+            self.last_user_interaction = Instant::now();
+        }
+        self.poll_events(context);
+        self.accept_dropped_corpus_source(context);
+        self.accept_dropped_assistant_media(context);
+        egui::CentralPanel::default().show(context, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.heading(egui::RichText::new("Synthexis KeimKern Studio").size(27.0).strong());
+                            ui.label("SeedCore Lab · procedural AI research prototype");
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(egui::RichText::new("GENERATE · MEASURE · VERIFY").color(egui::Color32::from_rgb(120, 210, 180)));
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.main_tab, MainTab::CoreLab, "Procedural core");
+                        ui.selectable_value(&mut self.main_tab, MainTab::TrainingStudio, "Training Studio");
+                        ui.selectable_value(&mut self.main_tab, MainTab::Architecture, "Architecture map");
+                        ui.selectable_value(&mut self.main_tab, MainTab::Assistant, "Assistant + project context");
+                    });
+                    ui.separator();
+                    match self.main_tab {
+                        MainTab::CoreLab => self.render_core_lab(ui),
+                        MainTab::TrainingStudio => self.render_training_studio(ui),
+                        MainTab::Architecture => self.render_architecture_lab(ui),
+                        MainTab::Assistant => self.render_assistant(ui),
+                    }
+                    ui.add_space(12.0);
+                    ui.collapsing("MCP, boundaries, and architecture", |ui| {
+                        ui.label("MCP mode provides bounded workspace inspection, lexical search, file reads, and an explicit context-file refresh. It never writes project source files or runs a shell/compiler command.");
+                        ui.label("The single active procedural model powers general Q&A and coding-diff generation. It may be the legacy hashed-context model or a tiny character-level recurrent model with an ordered tanh-RNN/project-defined State Matrix/LIV/TTT-E2E Hidden State/Gated DeltaNet subset; these prototypes are not capable language models or the complete Chimera design. Semantic context, coding ability, and useful general reasoning remain research goals.");
+                        ui.label("There is no claim of zero total RAM or VRAM: hidden state, active vectors, tokenizer/context, runtime, GUI, and OS all consume memory.");
+                    });
+                });
+        });
+        self.render_confirmation(context);
+        if self.auto_learn_running
+            || self.auto_learn_pending.as_ref().is_some_and(|_| {
+                !auto_learn::idle_delay_elapsed(self.last_user_interaction, Instant::now())
+            })
+        {
+            context.request_repaint_after(Duration::from_millis(250));
+        }
+        self.spawn_idle_auto_learn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn auto_learn_test_model(seed: u64) -> training::SeededContextModel {
+        training::SeededContextModel {
+            seed,
+            rank: 1,
+            context_length: 1,
+            context_buckets: 2,
+            vocabulary: vec!["<unk>".to_string(), "a".to_string()],
+            coefficients: vec![0.1, -0.2],
+            bias: vec![0.0, 0.3],
+            ttt_e2e: false,
+            recurrent: None,
+            media_projectors: None,
+        }
+    }
+
+    fn auto_learn_test_report(success: bool) -> sandbox::CheckReport {
+        sandbox::CheckReport {
+            kind: sandbox::CheckKind::CargoTest,
+            phase: sandbox::CheckPhase::CompilerCheck,
+            success,
+            exit_code: Some(if success { 0 } else { 1 }),
+            process_status: if success {
+                "exit status: 0"
+            } else {
+                "exit status: 1"
+            }
+            .into(),
+            timed_out: false,
+            stdout: String::new(),
+            stderr: String::new(),
+            output_truncated: false,
+            copied_files: 1,
+            copied_bytes: 16,
+            omitted_symlinks: 0,
+            patch_applied_to_copy: false,
+            elapsed_ms: 1,
+            command_summary: "cargo test --offline (isolated copy)".into(),
+            project_fingerprint: Some(0x1234),
+        }
+    }
+
+    fn auto_learn_test_quality(
+        baseline: &training::SeededContextModel,
+        candidate: &training::SeededContextModel,
+        accepted: bool,
+    ) -> training::AutoLearnQualityReport {
+        training::AutoLearnQualityReport {
+            baseline_seed: baseline.seed,
+            candidate_seed: candidate.seed,
+            examples: 32,
+            baseline_loss: 1.0,
+            candidate_loss: 1.0,
+            baseline_accuracy_percent: 50.0,
+            candidate_accuracy_percent: 50.0,
+            accepted,
+            reason: "test result".into(),
+        }
+    }
+
+    #[test]
+    fn assistant_has_separate_q_and_a_and_coding_modes() {
+        assert_ne!(AssistantMode::GeneralQuestion, AssistantMode::CodingDiff);
+        assert_eq!(SeedCoreApp::default().main_tab, MainTab::CoreLab);
+    }
+
+    #[test]
+    fn auto_learn_queues_only_positive_isolated_evidence_without_mutating_model() {
+        let baseline = auto_learn_test_model(1);
+        let mut app = SeedCoreApp {
+            trained_model: Some(baseline.clone()),
+            ..Default::default()
+        };
+
+        app.queue_auto_learn_evidence(&auto_learn_test_report(true));
+        assert!(app.auto_learn_pending.is_some());
+        assert_eq!(app.trained_model, Some(baseline.clone()));
+
+        app.queue_auto_learn_evidence(&auto_learn_test_report(false));
+        assert!(app.auto_learn_pending.is_none());
+        assert_eq!(app.trained_model, Some(baseline));
+        assert!(app.auto_learn_status.contains("Rejected"));
+    }
+
+    #[test]
+    fn stale_auto_learn_result_is_discarded_after_user_activity() {
+        let baseline = auto_learn_test_model(1);
+        let candidate = auto_learn_test_model(2);
+        let mut app = SeedCoreApp {
+            trained_model: Some(baseline.clone()),
+            ..Default::default()
+        };
+        let result = auto_learn::AutoLearnRun {
+            candidate_model: candidate.clone(),
+            quality: auto_learn_test_quality(&baseline, &candidate, true),
+        };
+        app.event_sender
+            .send(AppEvent::AutoLearnCompleted {
+                interaction_token: app.last_user_interaction - Duration::from_millis(1),
+                baseline_model: baseline.clone(),
+                result: Ok(result),
+            })
+            .unwrap();
+
+        app.poll_events(&egui::Context::default());
+
+        assert_eq!(app.trained_model, Some(baseline));
+        assert!(app.auto_learn_rollback.is_none());
+        assert!(app.auto_learn_status.contains("Candidate discarded"));
+    }
+
+    #[test]
+    fn accepted_auto_learn_result_can_be_rolled_back_in_session() {
+        let baseline = auto_learn_test_model(1);
+        let candidate = auto_learn_test_model(2);
+        let mut app = SeedCoreApp {
+            trained_model: Some(baseline.clone()),
+            ..Default::default()
+        };
+        let result = auto_learn::AutoLearnRun {
+            candidate_model: candidate.clone(),
+            quality: auto_learn_test_quality(&baseline, &candidate, true),
+        };
+        app.event_sender
+            .send(AppEvent::AutoLearnCompleted {
+                interaction_token: app.last_user_interaction,
+                baseline_model: baseline.clone(),
+                result: Ok(result),
+            })
+            .unwrap();
+
+        app.poll_events(&egui::Context::default());
+        assert_eq!(app.trained_model, Some(candidate));
+        assert!(app.auto_learn_rollback.is_some());
+
+        app.rollback_last_auto_learn();
+        assert_eq!(app.trained_model, Some(baseline));
+        assert!(app.auto_learn_rollback.is_none());
+    }
+
+    #[test]
+    fn new_gui_session_selects_ttt_chimera_for_staged_training() {
+        let app = SeedCoreApp::default();
+        let runnable = app
+            .architecture_draft
+            .runnable_architecture()
+            .expect("the initial GUI architecture must be runnable");
+        assert_eq!(
+            runnable.mixer_kinds,
+            vec![
+                architecture::RunnableMixerKind::StateMatrix,
+                architecture::RunnableMixerKind::LivConvolution,
+                architecture::RunnableMixerKind::TttE2eHiddenState,
+                architecture::RunnableMixerKind::Rosa,
+                architecture::RunnableMixerKind::GatedDeltaNet,
+            ]
+        );
+        assert_eq!(
+            runnable.adapter_order,
+            vec![architecture::PostStackAdapterKind::SuLora]
+        );
+        assert!(!runnable.rosa_adapter);
+        assert!(runnable.sulora_adapter.is_some());
+        assert!(app
+            .architecture_draft
+            .included_layers()
+            .any(|layer| layer.kind == architecture::LayerKind::TttE2e));
+
+        let staged_training = training::RecurrentCompositionConfig::from(&runnable);
+        assert_eq!(staged_training.mixer_kinds, runnable.mixer_kinds);
+        assert_eq!(staged_training.adapter_order, runnable.adapter_order);
+        assert_eq!(staged_training.sulora_adapter, runnable.sulora_adapter);
+
+        let legacy = architecture::ArchitectureDraft::default()
+            .runnable_architecture()
+            .expect("the source-compatible architecture default remains runnable");
+        assert_eq!(
+            legacy.mixer_kinds,
+            vec![architecture::RunnableMixerKind::TanhRnn]
+        );
+        assert!(legacy.adapter_order.is_empty());
+    }
+
+    #[test]
+    fn assistant_requires_its_procedural_checkpoint_and_has_no_model_fallback() {
+        let mut app = SeedCoreApp {
+            assistant_mode: AssistantMode::GeneralQuestion,
+            task: "Explain a simple loop".to_string(),
+            ..Default::default()
+        };
+        app.spawn_generation();
+
+        assert!(!app.generation_running);
+        assert!(app
+            .assistant_status
+            .contains("Train or load the procedural seed model"));
+    }
+
+    #[test]
+    fn session_pin_restores_model_and_remains_available_for_repeated_rollback() {
+        let pinned = training::SeededContextModel {
+            seed: 1,
+            rank: 1,
+            context_length: 1,
+            context_buckets: 2,
+            vocabulary: vec!["<unk>".to_string(), "a".to_string()],
+            coefficients: vec![0.1, -0.2],
+            bias: vec![0.0, 0.3],
+            ttt_e2e: false,
+            recurrent: None,
+            media_projectors: None,
+        };
+        let changed = training::SeededContextModel {
+            seed: 2,
+            coefficients: vec![0.7, 0.8],
+            ..pinned.clone()
+        };
+        let mut app = SeedCoreApp {
+            trained_model: Some(pinned.clone()),
+            prediction_output: "stale prediction".to_string(),
+            ..Default::default()
+        };
+
+        app.pin_current_model();
+        app.trained_model = Some(changed.clone());
+        app.rollback_to_pinned_model();
+
+        assert_eq!(app.trained_model, Some(pinned.clone()));
+        assert_eq!(app.pinned_model, Some(pinned.clone()));
+        assert!(app.prediction_output.is_empty());
+        assert!(app.model_pin_status.contains("Rolled back"));
+
+        app.trained_model = Some(changed);
+        app.rollback_to_pinned_model();
+        assert_eq!(app.trained_model, Some(pinned.clone()));
+        assert_eq!(app.pinned_model, Some(pinned));
+    }
+
+    #[test]
+    fn persistent_snapshot_restores_model_without_changing_session_pin_or_files() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!(
+            "seedcore-app-persistent-pin-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&folder).unwrap();
+        let base_path = folder.join("rollback.json");
+        let pinned_model = training::SeededContextModel {
+            seed: 1,
+            rank: 1,
+            context_length: 1,
+            context_buckets: 2,
+            vocabulary: vec!["<unk>".to_string(), "a".to_string()],
+            coefficients: vec![0.1, -0.2],
+            bias: vec![0.0, 0.3],
+            ttt_e2e: false,
+            recurrent: None,
+            media_projectors: None,
+        };
+        let changed_model = training::SeededContextModel {
+            seed: 2,
+            coefficients: vec![0.7, 0.8],
+            ..pinned_model.clone()
+        };
+        let session_pin = training::SeededContextModel {
+            seed: 3,
+            ..pinned_model.clone()
+        };
+        let mut app = SeedCoreApp {
+            trained_model: Some(pinned_model.clone()),
+            pinned_model: Some(session_pin.clone()),
+            persistent_pin_path: base_path.to_string_lossy().into_owned(),
+            prediction_output: "stale prediction".to_string(),
+            ..Default::default()
+        };
+
+        app.save_persistent_model_snapshot();
+        assert_eq!(app.trained_model, Some(pinned_model.clone()));
+        assert!(app.persistent_pin_status.contains("Saved persistent"));
+        app.trained_model = Some(changed_model);
+        app.restore_latest_persistent_model_snapshot();
+
+        assert_eq!(app.trained_model, Some(pinned_model));
+        assert_eq!(app.pinned_model, Some(session_pin));
+        assert!(app.prediction_output.is_empty());
+        assert!(app
+            .persistent_pin_status
+            .contains("Restored latest snapshot"));
+        assert!(base_path.is_file());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn optimizer_result_requires_explicit_adoption_before_replacing_active_model() {
+        let active = training::SeededContextModel {
+            seed: 1,
+            rank: 1,
+            context_length: 1,
+            context_buckets: 2,
+            vocabulary: vec!["<unk>".to_string(), "a".to_string()],
+            coefficients: vec![0.1, -0.2],
+            bias: vec![0.0, 0.3],
+            ttt_e2e: false,
+            recurrent: None,
+            media_projectors: None,
+        };
+        let selected = training::SeededContextModel {
+            seed: 2,
+            ..active.clone()
+        };
+        let baseline = training::SeedCandidateEvaluation {
+            seed: active.seed,
+            validation_loss: 1.2,
+            validation_accuracy_percent: 40.0,
+            epochs_completed: 1,
+        };
+        let chosen = training::SeedCandidateEvaluation {
+            seed: selected.seed,
+            validation_loss: 1.0,
+            validation_accuracy_percent: 50.0,
+            epochs_completed: 1,
+        };
+        let report = training::SeedOptimizerComparisonReport {
+            baseline: baseline.clone(),
+            baseline_model: active.clone(),
+            spsa: training::SeedOptimizerMethodReport {
+                best: chosen.clone(),
+                best_model: selected.clone(),
+                candidates: vec![chosen.clone()],
+                steps_completed: 1,
+            },
+            evolutionary: training::SeedOptimizerMethodReport {
+                best: baseline.clone(),
+                best_model: active.clone(),
+                candidates: vec![baseline.clone()],
+                steps_completed: 1,
+            },
+            candidates_per_optimizer: 2,
+            epochs_per_candidate: 1,
+            total_candidate_fits: 3,
+            cancelled: false,
+            independent_test: training::SeedOptimizerIndependentTestReport {
+                examples: 15,
+                baseline: training::SeedOptimizerTestCandidate {
+                    seed: active.seed,
+                    loss: 1.3,
+                    accuracy_percent: 38.0,
+                },
+                spsa_best: training::SeedOptimizerTestCandidate {
+                    seed: selected.seed,
+                    loss: 1.1,
+                    accuracy_percent: 48.0,
+                },
+                evolutionary_best: training::SeedOptimizerTestCandidate {
+                    seed: active.seed,
+                    loss: 1.3,
+                    accuracy_percent: 38.0,
+                },
+            },
+        };
+        let mut app = SeedCoreApp {
+            trained_model: Some(active.clone()),
+            ..Default::default()
+        };
+        let _ = app
+            .event_sender
+            .send(AppEvent::SeedOptimizerComparison(Box::new(Ok(report))));
+        app.poll_events(&egui::Context::default());
+
+        assert_eq!(app.trained_model, Some(active));
+        assert!(app.seed_optimizer_comparison.is_some());
+        app.adopt_seed_optimizer_model(SeedOptimizerChoice::Spsa);
+        assert_eq!(app.trained_model, Some(selected));
+        assert!(app.seed_optimizer_comparison.is_some());
+    }
+
+    #[test]
+    fn pin_and_rollback_are_blocked_while_training_is_running() {
+        let model = training::SeededContextModel {
+            seed: 1,
+            rank: 1,
+            context_length: 1,
+            context_buckets: 2,
+            vocabulary: vec!["<unk>".to_string(), "a".to_string()],
+            coefficients: vec![0.1, -0.2],
+            bias: vec![0.0, 0.3],
+            ttt_e2e: false,
+            recurrent: None,
+            media_projectors: None,
+        };
+        let mut app = SeedCoreApp {
+            trained_model: Some(model.clone()),
+            corpus_training_running: true,
+            ..Default::default()
+        };
+
+        app.pin_current_model();
+        assert!(app.pinned_model.is_none());
+        app.pinned_model = Some(model.clone());
+        app.trained_model = None;
+        app.rollback_to_pinned_model();
+
+        assert!(app.trained_model.is_none());
+        assert_eq!(app.pinned_model, Some(model));
+        assert!(app.model_pin_status.contains("Wait for training"));
+    }
+
+    #[test]
+    fn cancellation_request_sets_the_worker_flag_once() {
+        let cancellation = Arc::new(AtomicBool::new(false));
+        let mut app = SeedCoreApp {
+            corpus_training_running: true,
+            corpus_training_cancel: Some(Arc::clone(&cancellation)),
+            ..Default::default()
+        };
+
+        app.request_corpus_training_cancel();
+
+        assert!(cancellation.load(Ordering::Relaxed));
+        assert!(app
+            .corpus_training_status
+            .contains("active training epoch will finish"));
+    }
+
+    #[test]
+    fn folder_preview_uses_shared_corpus_loader_and_reports_source_counts() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!(
+            "seedcore-corpus-preview-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(folder.join("src")).unwrap();
+        std::fs::write(folder.join("README.md"), "A small project overview.\n").unwrap();
+        std::fs::write(folder.join("src/lib.rs"), "pub fn example() {}\n").unwrap();
+        let expected_source = training::read_corpus_source(&folder).unwrap();
+        let mut app = SeedCoreApp {
+            corpus_path: folder.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+
+        app.preview_corpus_source();
+
+        assert_eq!(
+            app.corpus_preview,
+            String::from_utf8_lossy(&expected_source.bytes)
+                .chars()
+                .take(3_000)
+                .collect::<String>()
+        );
+        assert!(app.corpus_preview.contains("project overview"));
+        assert!(app.corpus_preview.contains("pub fn example"));
+        assert!(app.corpus_status.contains("2 file(s)"));
+        assert!(app.corpus_status.contains("2 directories scanned"));
+        assert!(app
+            .corpus_status
+            .contains("training rereads the same bounded source"));
+
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn paired_dataset_ui_actions_add_reorder_remove_and_validate_examples() {
+        let mut app = SeedCoreApp::default();
+        let entry = |name: &str, target: &str| training::PairedMediaManifestEntry {
+            media_paths: vec![PathBuf::from(name)],
+            prompt: format!("prompt for {name}"),
+            target: target.to_string(),
+        };
+
+        app.append_paired_media_entry(entry("first.png", "one"))
+            .unwrap();
+        app.append_paired_media_entry(entry("second.wav", "two"))
+            .unwrap();
+        app.append_paired_media_entry(entry("third.mp4", "three"))
+            .unwrap();
+        assert_eq!(app.paired_media_dataset.len(), 3);
+        app.append_paired_media_part(0, PathBuf::from("first.wav"))
+            .unwrap();
+        app.append_paired_media_part(0, PathBuf::from("first.mp4"))
+            .unwrap();
+        assert!(app.move_paired_media_part(0, 2, -1));
+        assert!(app.move_paired_media_part(0, 1, -1));
+        assert_eq!(
+            app.paired_media_dataset[0].media_paths,
+            vec![
+                PathBuf::from("first.mp4"),
+                PathBuf::from("first.png"),
+                PathBuf::from("first.wav")
+            ]
+        );
+        assert!(app.remove_paired_media_part(0, 1));
+        assert!(app.remove_paired_media_part(0, 0));
+        assert!(!app.remove_paired_media_part(0, 0));
+        assert!(!app.move_paired_media_part(0, 0, -1));
+        assert!(app.move_paired_media_entry(2, -2));
+        assert_eq!(
+            app.paired_media_dataset[0].media_paths[0],
+            PathBuf::from("third.mp4")
+        );
+        assert!(app.move_paired_media_entry(0, 1));
+        assert_eq!(
+            app.paired_media_dataset[1].media_paths[0],
+            PathBuf::from("third.mp4")
+        );
+        assert!(app.remove_paired_media_entry(1));
+        assert_eq!(app.paired_media_dataset.len(), 2);
+        assert!(!app.remove_paired_media_entry(99));
+        assert!(!app.move_paired_media_entry(0, -1));
+
+        let invalid = app.append_paired_media_entry(entry("empty.png", "  "));
+        assert!(invalid.unwrap_err().contains("target must contain"));
+        assert_eq!(app.paired_media_dataset.len(), 2);
+        let too_many_parts = training::PairedMediaManifestEntry {
+            media_paths: vec![PathBuf::from("part.png"); training::MAX_MEDIA_PARTS_PER_EXAMPLE + 1],
+            prompt: String::new(),
+            target: "valid target".into(),
+        };
+        assert!(app
+            .append_paired_media_entry(too_many_parts)
+            .unwrap_err()
+            .contains("1–8 ordered media parts"));
+        assert_eq!(app.paired_media_dataset.len(), 2);
+    }
+}
