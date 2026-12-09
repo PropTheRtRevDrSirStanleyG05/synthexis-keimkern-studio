@@ -16,11 +16,11 @@ Paired-media examples train causally on the supplied prompt and target text. Ord
 - **Audio:** local audio files are decoded through the installed FFmpeg/FFprobe tools to bounded mono 16 kHz PCM, grouped into 640-sample/40 ms chunks and projected by the fixed seed-derived frontend before the learned audio matrix. Audio files are capped at 50 MiB and 30 seconds.
 - **Video:** local video is bounded to 50 MiB and 30 seconds, with at most eight sampled 192×192 frames. The fixed image-patch frontend is used for sampled frames, which are tagged as video tokens and pass through the separate learned video matrix. The first embedded audio stream, if present, uses the audio frontend and learned audio matrix; tokens are combined in timestamp order.
 
-The Training Studio provides a GUI-first paired-media editor for image/audio/video plus prompt/target examples, with bounded local decoding and relative-path JSONL manifests confined to the chosen folder. No media decoder or input-frontend bounds were loosened for learned projectors. This is a small character-model experiment, not a media-specific recognition objective.
+The Training Studio provides a GUI-first paired-media editor for image/audio/video plus prompt/target examples, with bounded local decoding and relative-path JSONL manifests confined to the chosen folder. No media decoder or input-frontend bounds were loosened for learned projectors. The paired-media training targets remain character-level; this is not a media-specific recognition objective.
 
 ## Important limits
 
-This is not a reproduction of Gemma 4 12B. The embedding width is at most 8, and the project learns only small affine maps on top of deterministic seed features plus its existing tiny recurrent/readout model. There is no evidence that it recognizes images, understands speech, transcribes audio, or reasons semantically about video; generated text remains an experimental character-level continuation. No target-hardware speed, quality, or memory claims follow from this prototype.
+This is not a reproduction of Gemma 4 12B. The embedding width is at most 8, and the project learns only small affine maps on top of deterministic seed features plus its existing tiny recurrent/readout model. There is no evidence that it recognizes images, understands speech, transcribes audio, or reasons semantically about video; any generated output remains an experimental next-symbol continuation, whether the active text checkpoint is character- or token-level. No target-hardware speed, quality, or memory claims follow from this prototype.
 
 ## Primary sources
 

@@ -46,18 +46,37 @@ pub fn serve() -> Result<(), Box<dyn Error + Send + Sync>> {
             )?;
             continue;
         };
-        let id = object
-            .get("id")
-            .filter(|id| id.is_string() || id.is_number())
-            .cloned();
-        let method = object.get("method").and_then(Value::as_str).unwrap_or("");
-        if id.is_none() {
+        let id = match request_id(object) {
+            Ok(id) => id,
+            Err(RequestIdError::Invalid) => {
+                write_message(
+                    &mut writer,
+                    &rpc_error(Value::Null, -32600, "Invalid request ID."),
+                )?;
+                continue;
+            }
+        };
+        let error_id = id.clone().unwrap_or(Value::Null);
+        if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            write_message(
+                &mut writer,
+                &rpc_error(error_id, -32600, "Invalid JSON-RPC 2.0 request."),
+            )?;
+            continue;
+        }
+        let Some(method) = object.get("method").and_then(Value::as_str) else {
+            write_message(
+                &mut writer,
+                &rpc_error(error_id, -32600, "Invalid JSON-RPC 2.0 request."),
+            )?;
+            continue;
+        };
+        let Some(id) = id else {
             if method == "notifications/initialized" {
                 ready = true;
             }
             continue;
-        }
-        let id = id.unwrap();
+        };
         let params = match object.get("params") {
             None => Map::new(),
             Some(Value::Object(params)) => params.clone(),
@@ -87,7 +106,7 @@ pub fn serve() -> Result<(), Box<dyn Error + Send + Sync>> {
                         "protocolVersion": protocol_version,
                         "capabilities": {"tools": {}},
                         "serverInfo": {"name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION")},
-                        "instructions": "Local stdio-only project context tools. Reads are bounded and confined to the explicitly supplied project folder. refresh_project_context writes only .localloop/project_state.md. No model files, project source files, shell commands, or network requests are used by MCP tools. Register only a trusted local client."
+                        "instructions": "Local stdio-only project context tools. Reads are bounded and confined to the explicitly supplied project folder. refresh_project_context writes only .localloop/project_state.md; write_project_notes writes only .localloop/assistant_notes.md after an explicit tool call. No model files, project source files, shell commands, or network requests are used by MCP tools. Register only a trusted local client."
                     }
                 })
             }
@@ -118,6 +137,19 @@ enum Frame {
     Message(Vec<u8>),
     TooLarge,
     Eof,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestIdError {
+    Invalid,
+}
+
+fn request_id(object: &Map<String, Value>) -> Result<Option<Value>, RequestIdError> {
+    match object.get("id") {
+        None => Ok(None),
+        Some(id) if id.is_string() || id.is_number() => Ok(Some(id.clone())),
+        Some(_) => Err(RequestIdError::Invalid),
+    }
 }
 
 fn read_frame(reader: &mut impl BufRead) -> io::Result<Frame> {
@@ -183,13 +215,23 @@ fn tool_definitions(protocol_version: &str) -> Vec<Value> {
         }),
         json!({
             "name": "read_project_file",
-            "description": "Read one UTF-8 project-relative file (maximum 64 KiB) inside an explicitly selected project folder. Absolute paths and traversal outside the folder are rejected. No source files are modified.",
+            "description": "Read one UTF-8 project-relative file (maximum 64 KiB) inside an explicitly selected project folder. Absolute paths, traversal, and all symlinks are rejected. Hidden and credential-like path names are rejected except for the two exact local context files, which must still be regular files. No source files are modified.",
             "inputSchema": {"type": "object", "properties": {"root": {"type": "string"}, "path": {"type": "string", "maxLength": 4096}}, "required": ["root", "path"], "additionalProperties": false}
         }),
         json!({
             "name": "refresh_project_context",
             "description": "Build a bounded file map and include small excerpts from common project manifests/README files, then write only .localloop/project_state.md inside the selected folder. This is an explicit file-writing operation; source files are not modified.",
             "inputSchema": {"type": "object", "properties": {"root": {"type": "string"}}, "required": ["root"], "additionalProperties": false}
+        }),
+        json!({
+            "name": "read_project_notes",
+            "description": "Read the bounded, user-maintained Markdown context file at .localloop/assistant_notes.md. Returns an empty string when no notes have been saved. Does not read other hidden files.",
+            "inputSchema": {"type": "object", "properties": {"root": {"type": "string"}}, "required": ["root"], "additionalProperties": false}
+        }),
+        json!({
+            "name": "write_project_notes",
+            "description": "Explicitly create or replace only .localloop/assistant_notes.md with user-maintained Markdown context (maximum 16384 UTF-8 bytes). Does not modify source files or the generated project_state.md file.",
+            "inputSchema": {"type": "object", "properties": {"root": {"type": "string"}, "notes": {"type": "string", "maxLength": 16384, "description": "Markdown notes, limited to 16384 UTF-8 bytes."}}, "required": ["root", "notes"], "additionalProperties": false}
         }),
     ];
     if protocol_version == PROTOCOL_VERSION {
@@ -290,6 +332,42 @@ fn call_tool(params: &Value) -> Value {
                 })
             })
         }
+        "read_project_notes" => {
+            if let Some(unknown) = arguments.keys().find(|key| key.as_str() != "root") {
+                return tool_error(format!("Unsupported read_project_notes argument `{unknown}`."));
+            }
+            workspace::read_project_notes(&root).map(|notes| {
+                json!({
+                    "context_file": workspace::PROJECT_NOTES_PATH,
+                    "notes": notes,
+                    "bytes": notes.len()
+                })
+            })
+        }
+        "write_project_notes" => {
+            if let Some(unknown) = arguments
+                .keys()
+                .find(|key| !["root", "notes"].contains(&key.as_str()))
+            {
+                return tool_error(format!("Unsupported write_project_notes argument `{unknown}`."));
+            }
+            let Some(notes) = arguments.get("notes").and_then(Value::as_str) else {
+                return tool_error("write_project_notes requires a string `notes` value.");
+            };
+            if notes.len() > workspace::MAX_PROJECT_NOTES_BYTES {
+                return tool_error(format!(
+                    "Project notes exceed the {}-byte limit.",
+                    workspace::MAX_PROJECT_NOTES_BYTES
+                ));
+            }
+            workspace::write_project_notes(&root, notes).map(|()| {
+                json!({
+                    "context_file": workspace::PROJECT_NOTES_PATH,
+                    "bytes": notes.len(),
+                    "written": true
+                })
+            })
+        }
         _ => return tool_error(format!("Unknown tool `{name}`.")),
     };
     match result {
@@ -329,12 +407,90 @@ mod tests {
     #[test]
     fn tool_schema_exposes_bounded_project_actions() {
         let tools = tool_definitions(PROTOCOL_VERSION);
-        assert_eq!(tools.len(), 4);
+        assert_eq!(tools.len(), 6);
         assert_eq!(tools[0]["name"], "inspect_project");
         assert_eq!(tools[1]["name"], "search_project");
         assert_eq!(tools[2]["name"], "read_project_file");
         assert_eq!(tools[3]["name"], "refresh_project_context");
+        assert_eq!(tools[4]["name"], "read_project_notes");
+        assert_eq!(tools[5]["name"], "write_project_notes");
         assert_eq!(tools[2]["inputSchema"]["additionalProperties"], false);
+        assert_eq!(tools[5]["inputSchema"]["properties"]["notes"]["maxLength"], 16384);
+    }
+
+    #[test]
+    fn malformed_request_ids_are_not_misclassified_as_notifications() {
+        let valid = json!({"id": 7, "jsonrpc": "2.0", "method": "ping"});
+        let object = valid.as_object().unwrap();
+        assert_eq!(request_id(object).unwrap(), Some(json!(7)));
+
+        let notification = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        assert_eq!(request_id(notification.as_object().unwrap()).unwrap(), None);
+
+        for invalid in [
+            json!({"id": null}),
+            json!({"id": {"nested": true}}),
+            json!({"id": [1, 2]}),
+        ] {
+            assert!(request_id(invalid.as_object().unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn mcp_can_round_trip_bounded_project_notes_without_touching_source_files() {
+        let root = std::env::temp_dir().join(format!(
+            "keimkern-mcp-notes-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("README.md"), "original source\n").unwrap();
+        let root_arg = root.to_string_lossy().into_owned();
+
+        let write = call_tool(&json!({
+            "name": "write_project_notes",
+            "arguments": {"root": root_arg.clone(), "notes": "Remember: migration is deferred."}
+        }));
+        assert_eq!(write["isError"], false);
+        let read = call_tool(&json!({
+            "name": "read_project_notes",
+            "arguments": {"root": root_arg.clone()}
+        }));
+        assert_eq!(read["structuredContent"]["notes"], "Remember: migration is deferred.");
+
+        let oversized = call_tool(&json!({
+            "name": "write_project_notes",
+            "arguments": {"root": root_arg, "notes": "x".repeat(workspace::MAX_PROJECT_NOTES_BYTES + 1)}
+        }));
+        assert_eq!(oversized["isError"], true);
+        assert_eq!(std::fs::read_to_string(root.join("README.md")).unwrap(), "original source\n");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workspace_mcp_reader_does_not_expose_hidden_credentials() {
+        let root = std::env::temp_dir().join(format!(
+            "keimkern-mcp-hidden-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".env"), "API_KEY=private\n").unwrap();
+        let result = call_tool(&json!({
+            "name": "read_project_file",
+            "arguments": {
+                "root": root.to_string_lossy().into_owned(),
+                "path": ".env"
+            }
+        }));
+        assert_eq!(result["isError"], true);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

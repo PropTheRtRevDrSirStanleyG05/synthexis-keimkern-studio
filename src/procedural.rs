@@ -346,7 +346,9 @@ fn ternary_weight(seed: u64, index: usize) -> i8 {
     }
 }
 
-fn mix64(mut value: u64) -> u64 {
+/// SplitMix64 finalizer shared by the procedural-weight demo and the live model readout.
+#[inline]
+pub(crate) fn mix64(mut value: u64) -> u64 {
     value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     value ^ (value >> 31)

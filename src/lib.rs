@@ -26,7 +26,38 @@ pub mod sulora;
 mod training;
 mod ttt_e2e;
 mod ttt_hidden_state;
+pub mod tokenizer;
 mod workspace;
+
+pub use training::{
+    benchmark_incremental_tanh_rnn_generation,
+    benchmark_seeded_tanh_rnn_projection_inference,
+    benchmark_tanh_rnn_projection_cache_budget,
+    benchmark_tanh_rnn_projection_cache_budget_sweep,
+    estimate_tanh_rnn_projection_cache_budget,
+    continue_supervised_token_jsonl_from_model_cancellable,
+    continue_tokenized_training_from_model_cancellable,
+    evaluate_supervised_token_generation_on_test_tail, generate_text,
+    generate_text_with_on_demand_tanh_rnn_projections,
+    generate_text_with_tanh_rnn_projection_cache_budget, load_checkpoint, predict_next_token,
+    predict_next_token_with_on_demand_tanh_rnn_projections,
+    predict_next_token_with_tanh_rnn_projection_cache_budget,
+    predict_next_tokens_with_tanh_rnn_projection_cache_budget, save_checkpoint,
+    train_supervised_token_jsonl_cancellable,
+    train_supervised_token_jsonl_with_projection_mode_cancellable,
+    train_tokenized_corpus_file_cancellable,
+    train_tokenized_corpus_file_with_projection_mode_cancellable, SeedWeightStorageProfile,
+    SeededContextModel, SupervisedTokenGenerationEvaluationCase,
+    SupervisedTokenGenerationEvaluationReport, SupervisedTokenTrainingReport,
+    IncrementalTanhRnnGenerationBenchmark, TanhRnnProjectionCacheBudgetBenchmark,
+    TanhRnnProjectionCacheBudgetEstimate, TanhRnnProjectionCacheBudgetSweep,
+    TanhRnnProjectionCacheBudgetSweepPoint, TanhRnnProjectionInferenceBenchmark,
+    TanhRnnProjectionBudgetedGeneration,
+    TanhRnnProjectionBudgetedPrediction, TanhRnnProjectionGenerationStrategy,
+    TanhRnnProjectionMode,
+    TanhRnnProjectionRegenerationBenchmark, TokenTrainingConfig,
+    TokenTrainingReport, TrainingProgress,
+};
 
 use eframe::egui;
 use std::path::PathBuf;
@@ -146,6 +177,23 @@ enum AppEvent {
     Reservoir(reservoir::ReservoirReport),
     CorpusTrainingProgress(training::TrainingProgress),
     CorpusTraining(Box<Result<training::TrainingReport, String>>),
+    TokenCorpusTrainingProgress(training::TrainingProgress),
+    TokenCorpusTraining(Box<Result<training::TokenTrainingReport, String>>),
+    TokenProjectionBenchmark(Result<Option<training::TanhRnnProjectionInferenceBenchmark>, String>),
+    TokenProjectionCacheBudgetBenchmark(
+        Result<Option<training::TanhRnnProjectionCacheBudgetBenchmark>, String>,
+    ),
+    TokenProjectionCacheBudgetSweepBenchmark(
+        Result<Option<training::TanhRnnProjectionCacheBudgetSweep>, String>,
+    ),
+    IncrementalGenerationBenchmark(
+        Result<Option<training::IncrementalTanhRnnGenerationBenchmark>, String>,
+    ),
+    SupervisedTokenTrainingProgress(training::TrainingProgress),
+    SupervisedTokenTraining(Box<Result<training::SupervisedTokenTrainingReport, String>>),
+    SupervisedTokenGenerationEvaluation(
+        Box<Result<training::SupervisedTokenGenerationEvaluationReport, String>>,
+    ),
     #[cfg(not(target_os = "android"))]
     PairedMediaDraftEntryValidated(Result<training::PairedMediaManifestEntry, String>),
     #[cfg(not(target_os = "android"))]
@@ -173,6 +221,7 @@ enum AndroidPickerAction {
     ContextFolder,
     ContextIndexParent,
     RegressionFile,
+    SupervisedJsonlFile,
     RegressionFolder,
     DatasetRoot,
     LoadManifest,
@@ -209,6 +258,10 @@ struct SeedCoreApp {
     project_files: usize,
     index_status: String,
     project_context_preview: String,
+    project_notes: String,
+    project_notes_root: Option<PathBuf>,
+    project_notes_dirty: bool,
+    project_notes_status: String,
     assistant_output: String,
     assistant_status: String,
     operation_status: String,
@@ -269,6 +322,40 @@ struct SeedCoreApp {
     corpus_training_status: String,
     corpus_training_progress: Option<training::TrainingProgress>,
     corpus_training_report: Option<training::TrainingReport>,
+    corpus_training_is_tokenized: bool,
+    corpus_training_is_supervised: bool,
+    token_training_epochs: usize,
+    token_training_context_length: usize,
+    token_training_vocabulary_size: usize,
+    token_training_min_pair_frequency: usize,
+    token_training_learning_rate: f32,
+    token_seeded_projection_enabled: bool,
+    token_seeded_projection_rank: usize,
+    token_training_status: String,
+    token_training_progress: Option<training::TrainingProgress>,
+    token_training_report: Option<training::TokenTrainingReport>,
+    token_projection_benchmark_running: bool,
+    token_projection_benchmark_status: String,
+    token_projection_benchmark_report: Option<training::TanhRnnProjectionInferenceBenchmark>,
+    token_projection_cache_budget_percent: usize,
+    token_projection_cache_budget_benchmark_running: bool,
+    token_projection_cache_budget_benchmark_status: String,
+    token_projection_cache_budget_benchmark_report:
+        Option<training::TanhRnnProjectionCacheBudgetBenchmark>,
+    token_projection_cache_budget_sweep_report:
+        Option<training::TanhRnnProjectionCacheBudgetSweep>,
+    incremental_generation_benchmark_running: bool,
+    incremental_generation_benchmark_status: String,
+    incremental_generation_benchmark_report:
+        Option<training::IncrementalTanhRnnGenerationBenchmark>,
+    supervised_jsonl_path: String,
+    supervised_training_status: String,
+    supervised_training_progress: Option<training::TrainingProgress>,
+    supervised_training_report: Option<training::SupervisedTokenTrainingReport>,
+    supervised_generation_evaluation_running: bool,
+    supervised_generation_evaluation_status: String,
+    supervised_generation_evaluation_report:
+        Option<training::SupervisedTokenGenerationEvaluationReport>,
     paired_media_manifest_path: String,
     paired_media_dataset_root: String,
     paired_media_dataset: Vec<training::PairedMediaManifestEntry>,
@@ -281,6 +368,8 @@ struct SeedCoreApp {
     two_phase_evolve_seed: bool,
     two_phase_evolution_candidates: usize,
     two_phase_evolution_epochs: usize,
+    two_phase_seeded_rnn_projection_enabled: bool,
+    two_phase_seeded_rnn_residual_rank: usize,
     two_phase_report: Option<training::TwoPhasePretrainingReport>,
     seed_optimizer_status: String,
     seed_optimizer_comparison: Option<training::SeedOptimizerComparisonReport>,
@@ -333,6 +422,11 @@ impl Default for SeedCoreApp {
             index_status: "Choose an existing project folder. Scanning is local and bounded."
                 .to_string(),
             project_context_preview: String::new(),
+            project_notes: String::new(),
+            project_notes_root: None,
+            project_notes_dirty: false,
+            project_notes_status:
+                "Saved notes are optional and remain in the selected project folder.".to_string(),
             assistant_output: String::new(),
             assistant_status: "No response generated yet.".to_string(),
             operation_status: "Ready. No workspace source files have been changed.".to_string(),
@@ -395,6 +489,39 @@ impl Default for SeedCoreApp {
             corpus_training_status: "No corpus training run yet.".to_string(),
             corpus_training_progress: None,
             corpus_training_report: None,
+            corpus_training_is_tokenized: false,
+            corpus_training_is_supervised: false,
+            token_training_epochs: training::TokenTrainingConfig::default().epochs,
+            token_training_context_length: training::TokenTrainingConfig::default().context_length,
+            token_training_vocabulary_size: training::TokenTrainingConfig::default().vocabulary_size,
+            token_training_min_pair_frequency: training::TokenTrainingConfig::default().min_pair_frequency,
+            token_training_learning_rate: training::TokenTrainingConfig::default().learning_rate,
+            token_seeded_projection_enabled: false,
+            token_seeded_projection_rank: 1,
+            token_training_status: "No BPE token training run yet.".to_string(),
+            token_training_progress: None,
+            token_training_report: None,
+            token_projection_benchmark_running: false,
+            token_projection_benchmark_status: "No BPE projection benchmark run yet.".to_string(),
+            token_projection_benchmark_report: None,
+            token_projection_cache_budget_percent: 50,
+            token_projection_cache_budget_benchmark_running: false,
+            token_projection_cache_budget_benchmark_status:
+                "No projection-cache budget benchmark run yet.".to_string(),
+            token_projection_cache_budget_benchmark_report: None,
+            token_projection_cache_budget_sweep_report: None,
+            incremental_generation_benchmark_running: false,
+            incremental_generation_benchmark_status:
+                "No standalone incremental-generation benchmark run yet.".to_string(),
+            incremental_generation_benchmark_report: None,
+            supervised_jsonl_path: String::new(),
+            supervised_training_status: "No supervised response-only run yet.".to_string(),
+            supervised_training_progress: None,
+            supervised_training_report: None,
+            supervised_generation_evaluation_running: false,
+            supervised_generation_evaluation_status:
+                "No held-out response-generation evaluation run yet.".to_string(),
+            supervised_generation_evaluation_report: None,
             paired_media_manifest_path: String::new(),
             paired_media_dataset_root: String::new(),
             paired_media_dataset: Vec::new(),
@@ -409,6 +536,8 @@ impl Default for SeedCoreApp {
             two_phase_evolve_seed: true,
             two_phase_evolution_candidates: 4,
             two_phase_evolution_epochs: 1,
+            two_phase_seeded_rnn_projection_enabled: false,
+            two_phase_seeded_rnn_residual_rank: 1,
             two_phase_report: None,
             seed_optimizer_status: "No corpus seed-optimizer comparison yet.".to_string(),
             seed_optimizer_comparison: None,
@@ -496,6 +625,9 @@ impl SeedCoreApp {
                     AndroidPickerAction::RegressionFile | AndroidPickerAction::RegressionFolder => {
                         self.auto_learn_status = "Android picker cancelled.".into();
                     }
+                    AndroidPickerAction::SupervisedJsonlFile => {
+                        self.supervised_training_status = "Android picker cancelled.".into();
+                    }
                     AndroidPickerAction::DatasetRoot
                     | AndroidPickerAction::LoadManifest
                     | AndroidPickerAction::SaveManifest
@@ -516,6 +648,9 @@ impl SeedCoreApp {
                     }
                     AndroidPickerAction::RegressionFile | AndroidPickerAction::RegressionFolder => {
                         self.auto_learn_status = error;
+                    }
+                    AndroidPickerAction::SupervisedJsonlFile => {
+                        self.supervised_training_status = error;
                     }
                     AndroidPickerAction::DatasetRoot
                     | AndroidPickerAction::LoadManifest
@@ -543,6 +678,9 @@ impl SeedCoreApp {
                     }
                     AndroidPickerAction::RegressionFile | AndroidPickerAction::RegressionFolder => {
                         self.auto_learn_status = message;
+                    }
+                    AndroidPickerAction::SupervisedJsonlFile => {
+                        self.supervised_training_status = message;
                     }
                     AndroidPickerAction::DatasetRoot
                     | AndroidPickerAction::LoadManifest
@@ -582,6 +720,11 @@ impl SeedCoreApp {
                 self.auto_learn_regression_path = path.to_string_lossy().into_owned();
                 self.auto_learn_status =
                     "Held-out regression folder copied into app-private storage.".into();
+            }
+            AndroidPickerAction::SupervisedJsonlFile => {
+                self.supervised_jsonl_path = path.to_string_lossy().into_owned();
+                self.supervised_training_status =
+                    "JSONL imported into app-private storage; training will validate schema and bounds before fitting.".into();
             }
             AndroidPickerAction::DatasetRoot => {
                 if self.paired_media_dataset.iter().any(|entry| {
@@ -693,6 +836,64 @@ impl SeedCoreApp {
         false
     }
 
+    fn load_project_notes(&mut self, root: &std::path::Path) {
+        if self.project_notes_dirty {
+            self.project_notes_status =
+                "Save or discard the current unsaved notes before loading another project's notes."
+                    .into();
+            return;
+        }
+        match workspace::read_project_notes(root) {
+            Ok(notes) => {
+                self.project_notes = notes;
+                self.project_notes_root = Some(root.to_path_buf());
+                self.project_notes_dirty = false;
+                self.project_notes_status = format!(
+                    "Loaded {} bytes from {}.",
+                    self.project_notes.len(),
+                    workspace::PROJECT_NOTES_PATH
+                );
+            }
+            Err(error) => self.project_notes_status = error,
+        }
+    }
+
+    fn save_project_notes(&mut self, root: &std::path::Path) {
+        if self.project_notes_root.as_deref() != Some(root) {
+            self.project_notes_status =
+                "Load the selected project's notes before saving; notes cannot be written to a different project.".into();
+            return;
+        }
+        match workspace::write_project_notes(root, &self.project_notes) {
+            Ok(()) => {
+                self.project_notes_dirty = false;
+                self.project_notes_status = format!(
+                    "Saved {} bytes to {}. Saved notes are included when project context is enabled.",
+                    self.project_notes.len(),
+                    workspace::PROJECT_NOTES_PATH
+                );
+            }
+            Err(error) => self.project_notes_status = error,
+        }
+    }
+
+    fn discard_project_notes(&mut self) {
+        let Some(root) = self.project_notes_root.clone() else {
+            self.project_notes.clear();
+            self.project_notes_dirty = false;
+            self.project_notes_status = "Unsaved notes discarded.".into();
+            return;
+        };
+        match workspace::read_project_notes(&root) {
+            Ok(notes) => {
+                self.project_notes = notes;
+                self.project_notes_dirty = false;
+                self.project_notes_status = "Unsaved note edits discarded.".into();
+            }
+            Err(error) => self.project_notes_status = error,
+        }
+    }
+
     fn spawn_context_refresh(&mut self) {
         let root = match workspace::canonical_root(self.project_root.trim()) {
             Ok(root) => root,
@@ -751,6 +952,11 @@ impl SeedCoreApp {
             } else {
                 None
             };
+        if root.is_some() && self.project_notes_dirty {
+            self.assistant_status =
+                "Save or discard unsaved project notes before generating with project context.".into();
+            return;
+        }
         let prompt = match self.assistant_mode {
             AssistantMode::CodingDiff => agent::make_coding_prompt_with_corpus(
                 root.as_deref().expect("coding mode resolves a workspace"),
@@ -1412,9 +1618,13 @@ impl SeedCoreApp {
         let learning_rate = self.corpus_training_learning_rate;
         let cancellation = Arc::new(AtomicBool::new(false));
         self.corpus_training_running = true;
+        self.corpus_training_is_tokenized = false;
+        self.corpus_training_is_supervised = false;
         self.corpus_training_cancel = Some(Arc::clone(&cancellation));
         self.corpus_training_progress = None;
         self.corpus_training_report = None;
+        self.token_training_progress = None;
+        self.token_training_report = None;
         self.prediction_output.clear();
         self.corpus_training_status =
             "Training a small bounded-context character model on a local corpus…".to_string();
@@ -1443,6 +1653,569 @@ impl SeedCoreApp {
         }
     }
 
+    fn spawn_token_corpus_training(&mut self) {
+        let path = self.corpus_path.trim();
+        if path.is_empty() {
+            self.token_training_status = "Enter the local corpus path first.".to_string();
+            return;
+        }
+        let seed_text = self
+            .corpus_training_seed
+            .trim()
+            .strip_prefix("0x")
+            .unwrap_or(self.corpus_training_seed.trim());
+        let seed = match u64::from_str_radix(seed_text, 16) {
+            Ok(seed) => seed,
+            Err(_) => {
+                self.token_training_status =
+                    "Seed must be a hexadecimal u64, with or without 0x.".to_string();
+                return;
+            }
+        };
+        let corpus_path = PathBuf::from(path);
+        let config = training::TokenTrainingConfig {
+            epochs: self.token_training_epochs,
+            seed,
+            learning_rate: self.token_training_learning_rate,
+            context_length: self.token_training_context_length,
+            vocabulary_size: self.token_training_vocabulary_size,
+            min_pair_frequency: self.token_training_min_pair_frequency,
+        };
+        let projection_mode = if self.token_seeded_projection_enabled {
+            training::TanhRnnProjectionMode::SeededLowRankResidual {
+                residual_rank: self.token_seeded_projection_rank,
+            }
+        } else {
+            training::TanhRnnProjectionMode::Dense
+        };
+        let cancellation = Arc::new(AtomicBool::new(false));
+        self.corpus_training_running = true;
+        self.corpus_training_is_tokenized = true;
+        self.corpus_training_is_supervised = false;
+        self.corpus_training_cancel = Some(Arc::clone(&cancellation));
+        self.token_training_progress = None;
+        self.token_training_report = None;
+        self.corpus_training_progress = None;
+        self.corpus_training_report = None;
+        self.prediction_output.clear();
+        self.token_training_status =
+            "Training a from-scratch BPE tokenizer and recurrent token model…".to_string();
+        self.corpus_training_status =
+            "BPE token training is active; see the token-training panel below.".to_string();
+        let sender = self.event_sender.clone();
+        let progress_sender = sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-bpe-corpus-trainer".to_string())
+            .spawn(move || {
+                let result = training::train_tokenized_corpus_file_with_projection_mode_cancellable(
+                    &corpus_path,
+                    config,
+                    projection_mode,
+                    &cancellation,
+                    |progress| {
+                        let _ = progress_sender
+                            .send(AppEvent::TokenCorpusTrainingProgress(progress));
+                    },
+                );
+                let _ = sender.send(AppEvent::TokenCorpusTraining(Box::new(result)));
+            })
+        {
+            self.corpus_training_running = false;
+            self.corpus_training_is_tokenized = false;
+            self.corpus_training_is_supervised = false;
+            self.corpus_training_cancel = None;
+            self.token_training_status = format!("Could not start token corpus trainer: {error}");
+            self.corpus_training_status = self.token_training_status.clone();
+        }
+    }
+
+    fn spawn_token_corpus_continuation(&mut self) {
+        let Some(model) = self.trained_model.clone() else {
+            self.token_training_status =
+                "Train or load a BPE token model before continuing.".to_string();
+            return;
+        };
+        if model.tokenizer.is_none() {
+            self.token_training_status =
+                "The active checkpoint is character-level; BPE continuation requires a token checkpoint.".to_string();
+            return;
+        }
+        let path = self.corpus_path.trim();
+        if path.is_empty() {
+            self.token_training_status = "Enter the local corpus path first.".to_string();
+            return;
+        }
+        let corpus_path = PathBuf::from(path);
+        let epochs = self.token_training_epochs;
+        let learning_rate = self.token_training_learning_rate;
+        let cancellation = Arc::new(AtomicBool::new(false));
+        self.corpus_training_running = true;
+        self.corpus_training_is_tokenized = true;
+        self.corpus_training_is_supervised = false;
+        self.corpus_training_cancel = Some(Arc::clone(&cancellation));
+        self.token_training_progress = None;
+        self.token_training_report = None;
+        self.corpus_training_progress = None;
+        self.corpus_training_report = None;
+        self.prediction_output.clear();
+        self.token_training_status =
+            "Continuing the loaded BPE model with its existing tokenizer and weights…".to_string();
+        self.corpus_training_status =
+            "BPE token continuation is active; see the token-training panel below.".to_string();
+        let sender = self.event_sender.clone();
+        let progress_sender = sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-bpe-corpus-continuation".to_string())
+            .spawn(move || {
+                let result = training::continue_tokenized_training_from_model_cancellable(
+                    &corpus_path,
+                    model,
+                    epochs,
+                    learning_rate,
+                    &cancellation,
+                    |progress| {
+                        let _ = progress_sender
+                            .send(AppEvent::TokenCorpusTrainingProgress(progress));
+                    },
+                );
+                let _ = sender.send(AppEvent::TokenCorpusTraining(Box::new(result)));
+            })
+        {
+            self.corpus_training_running = false;
+            self.corpus_training_is_tokenized = false;
+            self.corpus_training_is_supervised = false;
+            self.corpus_training_cancel = None;
+            self.token_training_status =
+                format!("Could not start token corpus continuation: {error}");
+            self.corpus_training_status = self.token_training_status.clone();
+        }
+    }
+
+    fn spawn_token_projection_benchmark(&mut self) {
+        if self.corpus_training_running
+            || self.token_projection_benchmark_running
+            || self.token_projection_cache_budget_benchmark_running
+            || self.incremental_generation_benchmark_running
+            || self.supervised_generation_evaluation_running
+        {
+            self.token_projection_benchmark_status =
+                "Wait for the current training or benchmark/evaluation to finish.".into();
+            return;
+        }
+        let Some(model) = self.trained_model.clone() else {
+            self.token_projection_benchmark_status =
+                "Load a compact BPE checkpoint before running this comparison.".into();
+            return;
+        };
+        if model.tokenizer.is_none()
+            || model
+                .seed_weight_storage_profile()
+                .generated_tanh_rnn_projection_weights
+                == 0
+        {
+            self.token_projection_benchmark_status =
+                "The active model has no seed-regenerated BPE tanh-RNN projections to compare.".into();
+            return;
+        }
+        self.token_projection_benchmark_running = true;
+        self.token_projection_benchmark_report = None;
+        self.token_projection_benchmark_status =
+            "Measuring cached compact, dense-materialized, and eligible on-demand reconstruction paths on fixed synthetic token contexts…".into();
+        let sender = self.event_sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-bpe-projection-benchmark".to_string())
+            .spawn(move || {
+                let result = training::benchmark_seeded_tanh_rnn_projection_inference(&model, 8);
+                let _ = sender.send(AppEvent::TokenProjectionBenchmark(result));
+            })
+        {
+            self.token_projection_benchmark_running = false;
+            self.token_projection_benchmark_status =
+                format!("Could not start BPE projection benchmark: {error}");
+        }
+    }
+
+    fn spawn_token_projection_cache_budget_benchmark(&mut self) {
+        if self.corpus_training_running
+            || self.token_projection_benchmark_running
+            || self.token_projection_cache_budget_benchmark_running
+            || self.incremental_generation_benchmark_running
+            || self.supervised_generation_evaluation_running
+        {
+            self.token_projection_cache_budget_benchmark_status =
+                "Wait for the current training, benchmark, or evaluation to finish.".into();
+            return;
+        }
+        let Some(model) = self.trained_model.clone() else {
+            self.token_projection_cache_budget_benchmark_status =
+                "Train or load a compact BPE checkpoint before benchmarking cache budgets.".into();
+            return;
+        };
+        if model.tokenizer.is_none()
+            || model
+                .seed_weight_storage_profile()
+                .generated_tanh_rnn_projection_weights
+                == 0
+        {
+            self.token_projection_cache_budget_benchmark_status =
+                "The active model has no seed-regenerated BPE tanh-RNN projections.".into();
+            return;
+        }
+        let budget_percent = self.token_projection_cache_budget_percent.min(100);
+        let full_cache_bytes = model
+            .seed_weight_storage_profile()
+            .tanh_rnn_projection_dense_f32_equivalent_bytes;
+        let budget_bytes = full_cache_bytes.saturating_mul(budget_percent) / 100;
+        self.token_projection_cache_budget_benchmark_running = true;
+        self.token_projection_cache_budget_benchmark_report = None;
+        self.token_projection_cache_budget_sweep_report = None;
+        self.token_projection_cache_budget_benchmark_status = format!(
+            "Comparing a {budget_percent}% budget ({budget_bytes} B) with full-cache inference on fixed synthetic contexts…"
+        );
+        let sender = self.event_sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-projection-cache-budget-benchmark".to_string())
+            .spawn(move || {
+                let result = training::benchmark_tanh_rnn_projection_cache_budget(
+                    &model,
+                    budget_bytes,
+                    8,
+                );
+                let _ = sender.send(AppEvent::TokenProjectionCacheBudgetBenchmark(result));
+            })
+        {
+            self.token_projection_cache_budget_benchmark_running = false;
+            self.token_projection_cache_budget_benchmark_status =
+                format!("Could not start cache-budget benchmark: {error}");
+        }
+    }
+
+    fn spawn_token_projection_cache_budget_sweep(&mut self) {
+        if self.corpus_training_running
+            || self.token_projection_benchmark_running
+            || self.token_projection_cache_budget_benchmark_running
+            || self.incremental_generation_benchmark_running
+            || self.supervised_generation_evaluation_running
+        {
+            self.token_projection_cache_budget_benchmark_status =
+                "Wait for the current training, benchmark, or evaluation to finish.".into();
+            return;
+        }
+        let Some(model) = self.trained_model.clone() else {
+            self.token_projection_cache_budget_benchmark_status =
+                "Train or load a compact BPE checkpoint before sweeping cache budgets.".into();
+            return;
+        };
+        if model.tokenizer.is_none()
+            || model
+                .seed_weight_storage_profile()
+                .generated_tanh_rnn_projection_weights
+                == 0
+        {
+            self.token_projection_cache_budget_benchmark_status =
+                "The active model has no seed-regenerated BPE tanh-RNN projections.".into();
+            return;
+        }
+        self.token_projection_cache_budget_benchmark_running = true;
+        self.token_projection_cache_budget_benchmark_report = None;
+        self.token_projection_cache_budget_sweep_report = None;
+        self.token_projection_cache_budget_benchmark_status =
+            "Sweeping 0%, 25%, 50%, 75%, and 100% cache budgets with one shared full-cache reference; each point is capped at eight passes…".into();
+        let sender = self.event_sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-projection-cache-budget-sweep".to_string())
+            .spawn(move || {
+                let result =
+                    training::benchmark_tanh_rnn_projection_cache_budget_sweep(&model, 8);
+                let _ = sender.send(AppEvent::TokenProjectionCacheBudgetSweepBenchmark(result));
+            })
+        {
+            self.token_projection_cache_budget_benchmark_running = false;
+            self.token_projection_cache_budget_benchmark_status =
+                format!("Could not start cache-budget sweep: {error}");
+        }
+    }
+
+    fn spawn_incremental_generation_benchmark(&mut self) {
+        if self.corpus_training_running
+            || self.token_projection_benchmark_running
+            || self.token_projection_cache_budget_benchmark_running
+            || self.incremental_generation_benchmark_running
+            || self.supervised_generation_evaluation_running
+        {
+            self.incremental_generation_benchmark_status =
+                "Wait for the current training or benchmark/evaluation to finish.".into();
+            return;
+        }
+        let Some(model) = self.trained_model.clone() else {
+            self.incremental_generation_benchmark_status =
+                "Train or load a BPE model before running this benchmark.".into();
+            return;
+        };
+        if model.tokenizer.is_none() || model.recurrent.is_none() {
+            self.incremental_generation_benchmark_status =
+                "The active checkpoint is not a recurrent BPE token model.".into();
+            return;
+        }
+        self.incremental_generation_benchmark_running = true;
+        self.incremental_generation_benchmark_report = None;
+        self.incremental_generation_benchmark_status =
+            "Measuring full-prefix recomputation and incremental state reuse on fixed synthetic token traces…".into();
+        let sender = self.event_sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-incremental-generation-benchmark".to_string())
+            .spawn(move || {
+                let result = training::benchmark_incremental_tanh_rnn_generation(&model, 8);
+                let _ = sender.send(AppEvent::IncrementalGenerationBenchmark(result));
+            })
+        {
+            self.incremental_generation_benchmark_running = false;
+            self.incremental_generation_benchmark_status =
+                format!("Could not start incremental-generation benchmark: {error}");
+        }
+    }
+
+    fn spawn_supervised_token_corpus_training(&mut self) {
+        let path = self.supervised_jsonl_path.trim();
+        if path.is_empty() {
+            self.supervised_training_status =
+                "Choose a supervised JSONL dataset file first.".to_string();
+            return;
+        }
+        let seed_text = self
+            .corpus_training_seed
+            .trim()
+            .strip_prefix("0x")
+            .unwrap_or(self.corpus_training_seed.trim());
+        let seed = match u64::from_str_radix(seed_text, 16) {
+            Ok(seed) => seed,
+            Err(_) => {
+                self.supervised_training_status =
+                    "Seed must be a hexadecimal u64, with or without 0x.".to_string();
+                return;
+            }
+        };
+        let config = training::TokenTrainingConfig {
+            epochs: self.token_training_epochs,
+            seed,
+            learning_rate: self.token_training_learning_rate,
+            context_length: self.token_training_context_length,
+            vocabulary_size: self.token_training_vocabulary_size,
+            min_pair_frequency: self.token_training_min_pair_frequency,
+        };
+        let projection_mode = if self.token_seeded_projection_enabled {
+            training::TanhRnnProjectionMode::SeededLowRankResidual {
+                residual_rank: self.token_seeded_projection_rank,
+            }
+        } else {
+            training::TanhRnnProjectionMode::Dense
+        };
+        let dataset_path = PathBuf::from(path);
+        let cancellation = Arc::new(AtomicBool::new(false));
+        self.corpus_training_running = true;
+        self.corpus_training_is_tokenized = true;
+        self.corpus_training_is_supervised = true;
+        self.corpus_training_cancel = Some(Arc::clone(&cancellation));
+        self.supervised_training_progress = None;
+        self.supervised_training_report = None;
+        self.supervised_generation_evaluation_report = None;
+        self.supervised_generation_evaluation_status =
+            "Training changed the active model; rerun free-generation evaluation on its test tail.".into();
+        self.token_training_progress = None;
+        self.token_training_report = None;
+        self.corpus_training_progress = None;
+        self.corpus_training_report = None;
+        self.prediction_output.clear();
+        self.supervised_training_status =
+            "Fitting the BPE tokenizer on training conversations and training response-only targets…".to_string();
+        self.token_training_status =
+            "Supervised BPE training is active; see the prompt/response panel below.".to_string();
+        self.corpus_training_status =
+            "Supervised BPE training is active; see its response-only metrics panel.".to_string();
+        let sender = self.event_sender.clone();
+        let progress_sender = sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-supervised-bpe-trainer".to_string())
+            .spawn(move || {
+                let result = training::train_supervised_token_jsonl_with_projection_mode_cancellable(
+                    &dataset_path,
+                    config,
+                    projection_mode,
+                    &cancellation,
+                    |update| {
+                        let _ = progress_sender
+                            .send(AppEvent::SupervisedTokenTrainingProgress(update));
+                    },
+                );
+                let _ = sender.send(AppEvent::SupervisedTokenTraining(Box::new(result)));
+            })
+        {
+            self.corpus_training_running = false;
+            self.corpus_training_is_tokenized = false;
+            self.corpus_training_is_supervised = false;
+            self.corpus_training_cancel = None;
+            self.supervised_training_status =
+                format!("Could not start supervised trainer: {error}");
+            self.corpus_training_status = self.supervised_training_status.clone();
+        }
+    }
+
+    fn spawn_supervised_token_corpus_continuation(&mut self) {
+        let Some(model) = self.trained_model.clone() else {
+            self.supervised_training_status =
+                "Train or load a BPE checkpoint before supervised continuation.".to_string();
+            return;
+        };
+        if model.tokenizer.is_none() {
+            self.supervised_training_status =
+                "Supervised token continuation requires an active BPE checkpoint.".to_string();
+            return;
+        }
+        let path = self.supervised_jsonl_path.trim();
+        if path.is_empty() {
+            self.supervised_training_status =
+                "Choose a supervised JSONL dataset file first.".to_string();
+            return;
+        }
+        let dataset_path = PathBuf::from(path);
+        let epochs = self.token_training_epochs;
+        let learning_rate = self.token_training_learning_rate;
+        let cancellation = Arc::new(AtomicBool::new(false));
+        self.corpus_training_running = true;
+        self.corpus_training_is_tokenized = true;
+        self.corpus_training_is_supervised = true;
+        self.corpus_training_cancel = Some(Arc::clone(&cancellation));
+        self.supervised_training_progress = None;
+        self.supervised_training_report = None;
+        self.supervised_generation_evaluation_report = None;
+        self.supervised_generation_evaluation_status =
+            "Training changed the active model; rerun free-generation evaluation on its test tail.".into();
+        self.token_training_progress = None;
+        self.token_training_report = None;
+        self.corpus_training_progress = None;
+        self.corpus_training_report = None;
+        self.prediction_output.clear();
+        self.supervised_training_status =
+            "Continuing the loaded BPE checkpoint with assistant-response-only loss…".to_string();
+        self.token_training_status =
+            "Supervised BPE continuation is active; see the prompt/response panel below.".to_string();
+        self.corpus_training_status =
+            "Supervised BPE continuation is active; see its response-only metrics panel.".to_string();
+        let sender = self.event_sender.clone();
+        let progress_sender = sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-supervised-bpe-continuation".to_string())
+            .spawn(move || {
+                let result = training::continue_supervised_token_jsonl_from_model_cancellable(
+                    &dataset_path,
+                    model,
+                    epochs,
+                    learning_rate,
+                    &cancellation,
+                    |update| {
+                        let _ = progress_sender
+                            .send(AppEvent::SupervisedTokenTrainingProgress(update));
+                    },
+                );
+                let _ = sender.send(AppEvent::SupervisedTokenTraining(Box::new(result)));
+            })
+        {
+            self.corpus_training_running = false;
+            self.corpus_training_is_tokenized = false;
+            self.corpus_training_is_supervised = false;
+            self.corpus_training_cancel = None;
+            self.supervised_training_status =
+                format!("Could not start supervised continuation: {error}");
+            self.corpus_training_status = self.supervised_training_status.clone();
+        }
+    }
+
+    fn spawn_supervised_generation_evaluation(&mut self) {
+        if self.corpus_training_running
+            || self.token_projection_benchmark_running
+            || self.token_projection_cache_budget_benchmark_running
+            || self.incremental_generation_benchmark_running
+            || self.supervised_generation_evaluation_running
+        {
+            self.supervised_generation_evaluation_status =
+                "Wait for the current training, benchmark, or evaluation to finish.".into();
+            return;
+        }
+        let Some(model) = self.trained_model.clone() else {
+            self.supervised_generation_evaluation_status =
+                "Train or load a BPE checkpoint before generating test-tail responses.".into();
+            return;
+        };
+        if model.tokenizer.is_none() || model.recurrent.is_none() {
+            self.supervised_generation_evaluation_status =
+                "Free-generation evaluation requires an active BPE recurrent checkpoint.".into();
+            return;
+        }
+        let dataset_path = self.supervised_jsonl_path.trim();
+        if dataset_path.is_empty() {
+            self.supervised_generation_evaluation_status =
+                "Choose the held-out JSONL evaluation file first.".into();
+            return;
+        }
+        let dataset_path = PathBuf::from(dataset_path);
+        let sampling_seed = model.seed ^ 0x4556_414c_5f54_4553;
+        self.supervised_generation_evaluation_running = true;
+        self.supervised_generation_evaluation_report = None;
+        self.supervised_generation_evaluation_status =
+            "Generating on up to 32 evenly spaced assistant turns from the chronological test tail…".into();
+        let sender = self.event_sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("seedcore-supervised-generation-eval".to_string())
+            .spawn(move || {
+                let result = training::evaluate_supervised_token_generation_on_test_tail(
+                    &dataset_path,
+                    &model,
+                    128,
+                    0.8,
+                    sampling_seed,
+                );
+                let _ = sender.send(AppEvent::SupervisedTokenGenerationEvaluation(Box::new(
+                    result,
+                )));
+            })
+        {
+            self.supervised_generation_evaluation_running = false;
+            self.supervised_generation_evaluation_status =
+                format!("Could not start held-out response generation: {error}");
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn choose_supervised_jsonl(&mut self) {
+        self.supervised_training_status = "Opening Android document picker…".into();
+        self.begin_android_picker(
+            AndroidPickerAction::SupervisedJsonlFile,
+            android_picker::PickerRequest {
+                mode: android_picker::MODE_FILE,
+                mime_types: "text/*,application/json,application/x-ndjson,*/*".into(),
+                allow_multiple: false,
+                title: "Choose a bounded supervised conversation JSONL file".into(),
+                suggested_name: String::new(),
+                destination_directory: String::new(),
+                save_payload: String::new(),
+                backup_path: String::new(),
+            },
+        );
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn choose_supervised_jsonl(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Choose a supervised conversation/code JSONL file")
+            .add_filter("JSON Lines dataset", &["jsonl"])
+            .pick_file()
+        {
+            self.supervised_jsonl_path = path.to_string_lossy().into_owned();
+            self.supervised_training_status =
+                "Supervised JSONL selected; training will validate schema and bounds before fitting.".into();
+        }
+    }
+
     fn spawn_two_phase_training(&mut self) {
         let path = self.corpus_path.trim();
         if path.is_empty() {
@@ -1456,6 +2229,15 @@ impl SeedCoreApp {
         let embedding_dim = runnable_architecture.embedding_dim;
         let hidden_dim = runnable_architecture.hidden_dim;
         let readout_rank = runnable_architecture.readout_rank;
+        if self.two_phase_seeded_rnn_projection_enabled
+            && !runnable_architecture
+                .mixer_kinds
+                .contains(&architecture::RunnableMixerKind::TanhRnn)
+        {
+            self.corpus_training_status =
+                "The seeded projection experiment requires at least one tanh-RNN block; no Chimera layers were changed.".into();
+            return;
+        }
         let seed_text = self
             .corpus_training_seed
             .trim()
@@ -1481,11 +2263,28 @@ impl SeedCoreApp {
         };
         let recurrent_architecture =
             training::RecurrentCompositionConfig::from(&runnable_architecture);
+        let projection_mode = if self.two_phase_seeded_rnn_projection_enabled {
+            training::TanhRnnProjectionMode::SeededLowRankResidual {
+                residual_rank: self.two_phase_seeded_rnn_residual_rank,
+            }
+        } else {
+            training::TanhRnnProjectionMode::Dense
+        };
+        let projection_description = match projection_mode {
+            training::TanhRnnProjectionMode::Dense => "dense tanh-RNN projections".to_string(),
+            training::TanhRnnProjectionMode::SeededLowRankResidual { residual_rank } => format!(
+                "seed-regenerated tanh-RNN projections with rank-{residual_rank} trainable residual"
+            ),
+        };
         let cancellation = Arc::new(AtomicBool::new(false));
         self.corpus_training_running = true;
+        self.corpus_training_is_tokenized = false;
+        self.corpus_training_is_supervised = false;
         self.corpus_training_cancel = Some(Arc::clone(&cancellation));
         self.corpus_training_progress = None;
         self.corpus_training_report = None;
+        self.token_training_progress = None;
+        self.token_training_report = None;
         self.two_phase_report = None;
         self.prediction_output.clear();
         let adapter_status = runnable_architecture
@@ -1562,17 +2361,18 @@ impl SeedCoreApp {
         }
         let mixer_label = mixer_labels.join(" → ");
         self.corpus_training_status = format!(
-            "Starting bounded 70/15/15 BPTT warmup with {embedding_dim}-D embeddings, {hidden_dim}-wide recurrence {mixer_label}{adapter_status}, and readout rank {readout_rank}; optional seed evolution will retain this shape…"
+            "Starting bounded 70/15/15 BPTT warmup with {embedding_dim}-D embeddings, {hidden_dim}-wide recurrence {mixer_label}{adapter_status}, readout rank {readout_rank}, and {projection_description}; optional seed evolution will retain this shape…"
         );
         let sender = self.event_sender.clone();
         let progress_sender = sender.clone();
         if let Err(error) = thread::Builder::new()
             .name("seedcore-two-phase-trainer".to_string())
             .spawn(move || {
-                let result = training::run_two_phase_pretraining_with_composition_cancellable(
+                let result = training::run_two_phase_pretraining_with_composition_and_projection_mode_cancellable(
                     &corpus_path,
                     config,
                     recurrent_architecture,
+                    projection_mode,
                     &cancellation,
                     |update| {
                         let _ = progress_sender.send(AppEvent::TwoPhaseProgress(update));
@@ -1603,9 +2403,13 @@ impl SeedCoreApp {
         let learning_rate = self.corpus_training_learning_rate;
         let cancellation = Arc::new(AtomicBool::new(false));
         self.corpus_training_running = true;
+        self.corpus_training_is_tokenized = false;
+        self.corpus_training_is_supervised = false;
         self.corpus_training_cancel = Some(Arc::clone(&cancellation));
         self.corpus_training_progress = None;
         self.corpus_training_report = None;
+        self.token_training_progress = None;
+        self.token_training_report = None;
         self.prediction_output.clear();
         self.corpus_training_status =
             "Continuing the current model from its learned parameters…".to_string();
@@ -2151,6 +2955,8 @@ impl SeedCoreApp {
         let learning_rate = self.corpus_training_learning_rate;
         let cancellation = Arc::new(AtomicBool::new(false));
         self.corpus_training_running = true;
+        self.corpus_training_is_tokenized = false;
+        self.corpus_training_is_supervised = false;
         self.corpus_training_cancel = Some(Arc::clone(&cancellation));
         self.paired_media_training_report = None;
         self.prediction_output.clear();
@@ -2209,6 +3015,8 @@ impl SeedCoreApp {
         let learning_rate = self.corpus_training_learning_rate;
         let cancellation = Arc::new(AtomicBool::new(false));
         self.corpus_training_running = true;
+        self.corpus_training_is_tokenized = false;
+        self.corpus_training_is_supervised = false;
         self.corpus_training_cancel = Some(Arc::clone(&cancellation));
         self.paired_media_training_report = None;
         self.prediction_output.clear();
@@ -2265,6 +3073,8 @@ impl SeedCoreApp {
         let context_length = self.corpus_training_context_length;
         let cancellation = Arc::new(AtomicBool::new(false));
         self.corpus_training_running = true;
+        self.corpus_training_is_tokenized = false;
+        self.corpus_training_is_supervised = false;
         self.corpus_training_cancel = Some(Arc::clone(&cancellation));
         self.corpus_training_progress = None;
         self.seed_optimizer_comparison = None;
@@ -2342,7 +3152,13 @@ impl SeedCoreApp {
         let status =
             "Cancellation requested; the active training epoch will finish before stopping."
                 .to_string();
-        self.corpus_training_status = status.clone();
+        if self.corpus_training_is_supervised {
+            self.supervised_training_status = status.clone();
+        } else if self.corpus_training_is_tokenized {
+            self.token_training_status = status.clone();
+        } else {
+            self.corpus_training_status = status.clone();
+        }
         if self.seed_optimizer_comparison.is_none() {
             self.seed_optimizer_status = status;
         }
@@ -2373,8 +3189,9 @@ impl SeedCoreApp {
         }
         match training::load_checkpoint(&PathBuf::from(path)) {
             Ok(model) => {
+                let context_unit = if model.tokenizer.is_some() { "tokens" } else { "chars" };
                 self.checkpoint_status = format!(
-                    "Loaded {} · seed {:016x} · vocab {} · context {} chars / {} buckets · rank {} · {} learned scalar parameters",
+                    "Loaded {} · seed {:016x} · vocab {} · context {} {context_unit} / {} buckets · rank {} · {} learned scalar parameters",
                     model.architecture_label(),
                     model.seed,
                     model.vocabulary.len(),
@@ -2432,6 +3249,7 @@ impl SeedCoreApp {
         }
         match training::load_latest_versioned_checkpoint(&PathBuf::from(base_path)) {
             Ok((path, model)) => {
+                let context_unit = if model.tokenizer.is_some() { "tokens" } else { "chars" };
                 self.trained_model = Some(model.clone());
                 self.corpus_training_report = None;
                 self.corpus_training_progress = None;
@@ -2439,7 +3257,7 @@ impl SeedCoreApp {
                 self.corpus_training_status =
                     "Restored a persistent snapshot as the active in-memory harness model. Snapshot files and the session pin were not changed.".to_string();
                 self.persistent_pin_status = format!(
-                    "Restored latest snapshot from {} · seed {:016x} · {} symbols · context {} chars / {} buckets.",
+                    "Restored latest snapshot from {} · seed {:016x} · {} symbols · context {} {context_unit} / {} buckets.",
                     path.display(),
                     model.seed,
                     model.vocabulary.len(),
@@ -2495,6 +3313,7 @@ impl SeedCoreApp {
         };
         match skill_library::load_latest_model_snapshot(&library_dir, &self.skill_name) {
             Ok((path, model)) => {
+                let context_unit = if model.tokenizer.is_some() { "tokens" } else { "chars" };
                 self.trained_model = Some(model.clone());
                 self.corpus_training_report = None;
                 self.corpus_training_progress = None;
@@ -2503,7 +3322,7 @@ impl SeedCoreApp {
                     "Loaded a local model-only snapshot; no QA validation or Auto-Learn is implied."
                         .into();
                 self.skill_library_status = format!(
-                    "Loaded latest snapshot from {} · seed {:016x} · {} symbols · context {} chars.",
+                    "Loaded latest snapshot from {} · seed {:016x} · {} symbols · context {} {context_unit}.",
                     path.display(),
                     model.seed,
                     model.vocabulary.len(),
@@ -2544,9 +3363,10 @@ impl SeedCoreApp {
             self.model_pin_status = "Train or load a model before pinning it.".to_string();
             return;
         };
+        let context_unit = if model.tokenizer.is_some() { "tokens" } else { "chars" };
         self.pinned_model = Some(model.clone());
         self.model_pin_status = format!(
-            "Pinned this session's model · seed {:016x} · {} symbols · context {} chars / {} buckets. Pinning again replaces this snapshot.",
+            "Pinned this session's model · seed {:016x} · {} symbols · context {} {context_unit} / {} buckets. Pinning again replaces this snapshot.",
             model.seed,
             model.vocabulary.len(),
             model.context_length,
@@ -2565,6 +3385,7 @@ impl SeedCoreApp {
                 "No pinned model is available in this Studio session.".to_string();
             return;
         };
+        let context_unit = if model.tokenizer.is_some() { "tokens" } else { "chars" };
         self.trained_model = Some(model.clone());
         self.corpus_training_report = None;
         self.corpus_training_progress = None;
@@ -2572,7 +3393,7 @@ impl SeedCoreApp {
         self.corpus_training_status =
             "Restored the pinned model as the current harness model. Checkpoint files were not changed.".to_string();
         self.model_pin_status = format!(
-            "Rolled back to the pinned model · seed {:016x} · {} symbols · context {} chars / {} buckets. The pin remains available for another rollback.",
+            "Rolled back to the pinned model · seed {:016x} · {} symbols · context {} {context_unit} / {} buckets. The pin remains available for another rollback.",
             model.seed,
             model.vocabulary.len(),
             model.context_length,
@@ -3017,6 +3838,274 @@ impl SeedCoreApp {
                         }
                     }
                 }
+                Ok(AppEvent::TokenCorpusTrainingProgress(progress)) => {
+                    let cancellation_requested = self
+                        .corpus_training_cancel
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed));
+                    self.token_training_status = if cancellation_requested
+                        && progress.epoch < progress.epochs
+                    {
+                        format!(
+                            "Cancellation requested · epoch {}/{} complete · train loss {:.3} · held-out loss {:.3} · held-out next-token accuracy {:.1}% · {:.1} next-token examples/s",
+                            progress.epoch,
+                            progress.epochs,
+                            progress.train_loss,
+                            progress.validation_loss,
+                            progress.validation_accuracy_percent,
+                            progress.training_examples_per_second
+                        )
+                    } else if cancellation_requested {
+                        format!(
+                            "Final epoch {}/{} is already complete · train loss {:.3} · held-out loss {:.3} · held-out next-token accuracy {:.1}% · {:.1} next-token examples/s",
+                            progress.epoch,
+                            progress.epochs,
+                            progress.train_loss,
+                            progress.validation_loss,
+                            progress.validation_accuracy_percent,
+                            progress.training_examples_per_second
+                        )
+                    } else {
+                        format!(
+                            "Epoch {}/{} · train loss {:.3} · held-out loss {:.3} · held-out next-token accuracy {:.1}% · {:.1} next-token examples/s",
+                            progress.epoch,
+                            progress.epochs,
+                            progress.train_loss,
+                            progress.validation_loss,
+                            progress.validation_accuracy_percent,
+                            progress.training_examples_per_second
+                        )
+                    };
+                    self.token_training_progress = Some(progress);
+                }
+                Ok(AppEvent::TokenCorpusTraining(result)) => {
+                    self.corpus_training_running = false;
+                    self.corpus_training_cancel = None;
+                    self.corpus_training_is_tokenized = true;
+                    self.corpus_training_is_supervised = false;
+                    self.corpus_training_status =
+                        "BPE training status and metrics are shown in the token-training panel.".into();
+                    match *result {
+                        Ok(report) if report.cancelled && report.epochs_completed == 0 => {
+                            let action = if report.continued_from_existing_model {
+                                "Token continuation"
+                            } else {
+                                "BPE training"
+                            };
+                            self.token_training_status = format!(
+                                "{action} cancelled before the first complete epoch; the active model was left unchanged."
+                            );
+                            self.token_training_progress = None;
+                            self.token_training_report = None;
+                        }
+                        Ok(report) => {
+                            let action =
+                                match (report.cancelled, report.continued_from_existing_model) {
+                                    (true, true) => "Token continuation cancelled",
+                                    (true, false) => "BPE training cancelled",
+                                    (false, true) => "Token continuation finished",
+                                    (false, false) => "BPE training finished",
+                                };
+                            self.token_training_status = format!(
+                                "{action} after {} completed epoch(s) · {} train / {} validation / {} test tokens · {}-token context. Test metrics are held out from training but do not establish coding or conversational ability.",
+                                report.epochs_completed,
+                                report.training_tokens,
+                                report.validation_tokens,
+                                report.test_tokens,
+                                report.model.context_length
+                            );
+                            self.trained_model = Some(report.model.clone());
+                            self.token_training_report = Some(report);
+                        }
+                        Err(error) => {
+                            let status = format!("Token corpus training failed: {error}");
+                            self.token_training_status = status.clone();
+                            self.corpus_training_status = status;
+                        }
+                    }
+                }
+                Ok(AppEvent::TokenProjectionBenchmark(result)) => {
+                    self.token_projection_benchmark_running = false;
+                    match result {
+                        Ok(Some(report)) => {
+                            self.token_projection_benchmark_status =
+                                "Benchmark complete for the captured model snapshot; timings are local CPU measurements, not target-device or held-out throughput.".into();
+                            self.token_projection_benchmark_report = Some(report);
+                        }
+                        Ok(None) => {
+                            self.token_projection_benchmark_status =
+                                "No seed-regenerated tanh-RNN projections were available to benchmark.".into();
+                            self.token_projection_benchmark_report = None;
+                        }
+                        Err(error) => {
+                            self.token_projection_benchmark_status =
+                                format!("BPE projection benchmark failed: {error}");
+                            self.token_projection_benchmark_report = None;
+                        }
+                    }
+                }
+                Ok(AppEvent::TokenProjectionCacheBudgetBenchmark(result)) => {
+                    self.token_projection_cache_budget_benchmark_running = false;
+                    match result {
+                        Ok(Some(report)) => {
+                            self.token_projection_cache_budget_benchmark_status =
+                                "Benchmark complete for the captured model snapshot; throughput is a local CPU diagnostic, not peak-memory or target-device evidence.".into();
+                            self.token_projection_cache_budget_benchmark_report = Some(report);
+                        }
+                        Ok(None) => {
+                            self.token_projection_cache_budget_benchmark_status =
+                                "Not applicable: requires compact, adapter-free all-tanh-RNN projections without TTT.".into();
+                            self.token_projection_cache_budget_benchmark_report = None;
+                        }
+                        Err(error) => {
+                            self.token_projection_cache_budget_benchmark_status =
+                                format!("Projection-cache budget benchmark failed: {error}");
+                            self.token_projection_cache_budget_benchmark_report = None;
+                        }
+                    }
+                }
+                Ok(AppEvent::TokenProjectionCacheBudgetSweepBenchmark(result)) => {
+                    self.token_projection_cache_budget_benchmark_running = false;
+                    self.token_projection_cache_budget_benchmark_report = None;
+                    match result {
+                        Ok(Some(report)) => {
+                            self.token_projection_cache_budget_benchmark_status =
+                                "Five-point sweep complete for the captured model snapshot using one shared full-cache reference; timings are local CPU diagnostics, not peak-memory or target-device evidence.".into();
+                            self.token_projection_cache_budget_sweep_report = Some(report);
+                        }
+                        Ok(None) => {
+                            self.token_projection_cache_budget_benchmark_status =
+                                "Not applicable: requires compact, adapter-free all-tanh-RNN projections without TTT.".into();
+                            self.token_projection_cache_budget_sweep_report = None;
+                        }
+                        Err(error) => {
+                            self.token_projection_cache_budget_benchmark_status =
+                                format!("Projection-cache budget sweep failed: {error}");
+                            self.token_projection_cache_budget_sweep_report = None;
+                        }
+                    }
+                }
+                Ok(AppEvent::IncrementalGenerationBenchmark(result)) => {
+                    self.incremental_generation_benchmark_running = false;
+                    match result {
+                        Ok(Some(report)) => {
+                            self.incremental_generation_benchmark_status =
+                                "Benchmark complete for the captured model snapshot; fixed-prefix timings are local CPU diagnostics, not generation-quality or target-device evidence.".into();
+                            self.incremental_generation_benchmark_report = Some(report);
+                        }
+                        Ok(None) => {
+                            self.incremental_generation_benchmark_status =
+                                "Not applicable: requires context length > 1 and an adapter-free all-tanh-RNN stack without TTT.".into();
+                            self.incremental_generation_benchmark_report = None;
+                        }
+                        Err(error) => {
+                            self.incremental_generation_benchmark_status =
+                                format!("Incremental-generation benchmark failed: {error}");
+                            self.incremental_generation_benchmark_report = None;
+                        }
+                    }
+                }
+                Ok(AppEvent::SupervisedTokenTrainingProgress(progress)) => {
+                    let cancellation_requested = self
+                        .corpus_training_cancel
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed));
+                    self.supervised_training_status = if cancellation_requested
+                        && progress.epoch < progress.epochs
+                    {
+                        format!(
+                            "Cancellation requested · epoch {}/{} complete · train response loss {:.3} · held-out response loss {:.3} · held-out next-response-token accuracy {:.1}% · {:.1} response-target examples/s",
+                            progress.epoch,
+                            progress.epochs,
+                            progress.train_loss,
+                            progress.validation_loss,
+                            progress.validation_accuracy_percent,
+                            progress.training_examples_per_second
+                        )
+                    } else if cancellation_requested {
+                        format!(
+                            "Final epoch {}/{} is already complete · train response loss {:.3} · held-out response loss {:.3} · held-out next-response-token accuracy {:.1}% · {:.1} response-target examples/s",
+                            progress.epoch,
+                            progress.epochs,
+                            progress.train_loss,
+                            progress.validation_loss,
+                            progress.validation_accuracy_percent,
+                            progress.training_examples_per_second
+                        )
+                    } else {
+                        format!(
+                            "Epoch {}/{} · train response loss {:.3} · held-out response loss {:.3} · held-out next-response-token accuracy {:.1}% · {:.1} response-target examples/s",
+                            progress.epoch,
+                            progress.epochs,
+                            progress.train_loss,
+                            progress.validation_loss,
+                            progress.validation_accuracy_percent,
+                            progress.training_examples_per_second
+                        )
+                    };
+                    self.supervised_training_progress = Some(progress);
+                }
+                Ok(AppEvent::SupervisedTokenTraining(result)) => {
+                    self.corpus_training_running = false;
+                    self.corpus_training_is_tokenized = true;
+                    self.corpus_training_is_supervised = true;
+                    self.corpus_training_cancel = None;
+                    self.token_training_status =
+                        "Supervised response-only results are shown in the JSONL training panel.".into();
+                    self.corpus_training_status =
+                        "Supervised response-only metrics are shown in the JSONL training panel.".into();
+                    match *result {
+                        Ok(report) if report.cancelled && report.epochs_completed == 0 => {
+                            self.supervised_training_status =
+                                "Supervised run cancelled before the first complete epoch; the active model was left unchanged.".into();
+                            self.supervised_training_progress = None;
+                            self.supervised_training_report = None;
+                        }
+                        Ok(report) => {
+                            let action = if report.cancelled {
+                                "Supervised run cancelled"
+                            } else if report.continued_from_existing_model {
+                                "Supervised continuation finished"
+                            } else {
+                                "Supervised training finished"
+                            };
+                            self.supervised_training_status = format!(
+                                "{action} after {} epoch(s) · {} train / {} validation / {} test conversations; metrics use assistant-response targets only (bounded samples for large splits). This is not a held-out coding/chat capability result.",
+                                report.epochs_completed,
+                                report.training_conversations,
+                                report.validation_conversations,
+                                report.test_conversations
+                            );
+                            self.trained_model = Some(report.model.clone());
+                            self.supervised_training_report = Some(report);
+                        }
+                        Err(error) => {
+                            let status = format!("Supervised token training failed: {error}");
+                            self.supervised_training_status = status.clone();
+                            self.corpus_training_status = status;
+                        }
+                    }
+                }
+                Ok(AppEvent::SupervisedTokenGenerationEvaluation(result)) => {
+                    self.supervised_generation_evaluation_running = false;
+                    match *result {
+                        Ok(report) => {
+                            self.supervised_generation_evaluation_status = format!(
+                                "Generated {} of {} chronological test-tail assistant turns from {} with captured model seed {:016x}. Scores are text-overlap diagnostics, not a capability grade.",
+                                report.evaluated_assistant_turns,
+                                report.available_test_assistant_turns,
+                                report.source_label,
+                                report.model_seed
+                            );
+                            self.supervised_generation_evaluation_report = Some(report);
+                        }
+                        Err(error) => {
+                            self.supervised_generation_evaluation_status =
+                                format!("Held-out response generation failed: {error}");
+                            self.supervised_generation_evaluation_report = None;
+                        }
+                    }
+                }
                 #[cfg(not(target_os = "android"))]
                 Ok(AppEvent::PairedMediaDraftEntryValidated(result)) => {
                     self.paired_media_entry_validation_running = false;
@@ -3122,6 +4211,19 @@ impl SeedCoreApp {
                             );
                             self.corpus_training_progress = Some(progress);
                         }
+                        training::TwoPhaseProgress::DenseProjectionControl(progress) => {
+                            self.corpus_training_status = format!(
+                                "{}dense projection control epoch {}/{} · train loss {:.3} · selection-validation loss {:.3} · {:.1}% next-character accuracy · {:.1} train examples/s",
+                                if cancellation_requested { "Cancellation requested · " } else { "" },
+                                progress.epoch,
+                                progress.epochs,
+                                progress.train_loss,
+                                progress.validation_loss,
+                                progress.validation_accuracy_percent,
+                                progress.training_examples_per_second
+                            );
+                            self.corpus_training_progress = Some(progress);
+                        }
                         training::TwoPhaseProgress::Evolution(status) => {
                             self.corpus_training_progress = None;
                             self.corpus_training_status = if cancellation_requested {
@@ -3162,8 +4264,26 @@ impl SeedCoreApp {
                                 (None, Some(error)) => format!("optional evolution failed: {error}"),
                                 (None, None) => "optional seed evolution was disabled or skipped".to_string(),
                             };
+                            let projection_control_state =
+                                match &report.dense_tanh_rnn_projection_control {
+                                    Some(control) => format!(
+                                        " · same-seed dense control {} after {} epoch(s): compact/dense final-test loss {:.3}/{:.3} (Δ {:+.3}), accuracy {:.1}%/{:.1}%, raw payload {}/{} B",
+                                        if control.cancelled { "cancelled" } else { "complete" },
+                                        control.epochs_completed,
+                                        report.warmup_test.loss,
+                                        control.test.loss,
+                                        control.test.loss - report.warmup_test.loss,
+                                        report.warmup_test.accuracy_percent,
+                                        control.test.accuracy_percent,
+                                        report.warmup.model.seed_weight_storage_profile().raw_stored_model_payload_bytes(),
+                                        control.storage.raw_stored_model_payload_bytes()
+                                    ),
+                                    None if report.tanh_rnn_projection_benchmark.is_some() =>
+                                        " · dense control skipped because compact warmup was cancelled".to_string(),
+                                    None => String::new(),
+                                };
                             self.corpus_training_status = format!(
-                                "Two-phase run · {warmup_state} after {} epoch(s) · {} train / {} selection-validation examples · {:.1} measured train examples/s · final-test loss {:.3} / accuracy {:.1}% on {} examples · {evolution_state}. CPU-only: VRAM unavailable; examples/s is a character-target proxy, not tokens/s.",
+                                "Two-phase run · {warmup_state} after {} epoch(s) · {} train / {} selection-validation examples · {:.1} measured train examples/s · final-test loss {:.3} / accuracy {:.1}% on {} examples{projection_control_state} · {evolution_state}. CPU-only: VRAM unavailable; examples/s is a character-target proxy, not tokens/s.",
                                 warmup.epochs_completed,
                                 warmup.training_examples,
                                 warmup.validation_examples,
@@ -3738,8 +4858,21 @@ impl SeedCoreApp {
         ui.group(|ui| {
             ui.heading("Train on corpus · seeded ternary basis + learned subspace");
             ui.label("This basic Train on corpus path fits the legacy character-level hashed-context model: the seed generates a fixed ternary readout, while SGD learns its per-context coefficients and output bias. The separate two-phase panel below trains the selected character embedding, an editable ordered composition of 1–8 tanh-RNN, project-defined State Matrix, LIV, and/or projected Gated DeltaNet blocks at a shared hidden width, and readout rank with manual BPTT before optional procedural seed evolution. Width-compatible blocks use a residual skip; the optional seeded adapter follows the full composition.");
-            let can_train_new = !self.corpus_training_running && !self.corpus_path.trim().is_empty();
-            let can_continue = can_train_new && self.trained_model.is_some();
+            let can_train_new = !self.corpus_training_running
+                && !self.token_projection_benchmark_running
+                && !self.token_projection_cache_budget_benchmark_running
+                && !self.incremental_generation_benchmark_running
+                && !self.supervised_generation_evaluation_running
+                && !self.corpus_path.trim().is_empty();
+            let bpe_checkpoint_loaded = self
+                .trained_model
+                .as_ref()
+                .is_some_and(|model| model.tokenizer.is_some());
+            let can_continue = can_train_new
+                && self
+                    .trained_model
+                    .as_ref()
+                    .is_some_and(|model| model.tokenizer.is_none());
             ui.horizontal_wrapped(|ui| {
                 ui.label("Basis seed (hex)");
                 ui.add_enabled(!self.corpus_training_running, egui::TextEdit::singleline(&mut self.corpus_training_seed).desired_width(130.0));
@@ -3754,7 +4887,7 @@ impl SeedCoreApp {
                 if ui.add_enabled(can_continue, egui::Button::new("Continue current model")).clicked() {
                     self.spawn_corpus_continuation();
                 }
-                if self.corpus_training_running {
+                if self.corpus_training_running && !self.corpus_training_is_tokenized {
                     let cancellation_requested = self
                         .corpus_training_cancel
                         .as_ref()
@@ -3775,7 +4908,11 @@ impl SeedCoreApp {
                     }
                 }
             });
-            ui.small("The context slider and seed are for a new model. Continuing preserves the current model's seed, vocabulary, context, and learned parameters; unseen characters map to <unk>. This plain SGD loop has no optimizer buffers to save.");
+            if bpe_checkpoint_loaded {
+                ui.small("This checkpoint uses BPE tokens. The character-level continuation control above is disabled; use the dedicated BPE training panel below to continue token-level training.");
+            } else {
+                ui.small("The context slider and seed are for a new model. Continuing preserves the current model's seed, vocabulary, context, and learned parameters; unseen characters map to <unk>. This plain SGD loop has no optimizer buffers to save.");
+            }
             ui.small("Cancellation is cooperative: the active epoch finishes first, so the resulting weights always correspond to a complete epoch. A cancellation before the first epoch leaves the current model unchanged.");
             ui.label(&self.corpus_training_status);
             if let Some(progress) = &self.corpus_training_progress {
@@ -3784,7 +4921,31 @@ impl SeedCoreApp {
             if let Some(report) = &self.corpus_training_report {
                 ui.separator();
                 ui.monospace(format!("{} epochs   •   Train cross-entropy: {:.3} → {:.3}   •   Held-out loss: {:.3} → {:.3} / {:.1}% next-character accuracy", report.epochs_completed, report.initial_train_loss, report.final_train_loss, report.initial_validation_loss, report.final_validation_loss, report.final_validation_accuracy_percent));
-                ui.monospace(format!("{} train / {} held-out examples   •   vocab {}   •   context {} chars / {} buckets   •   basis rank {}   •   {} · {} learned scalars ({} f32 bytes)   •   generator seed 8 B", report.training_examples, report.validation_examples, report.model.vocabulary.len(), report.model.context_length, report.model.context_buckets, report.model.rank, report.model.architecture_label(), report.model.parameter_count(), report.model.parameter_count() * std::mem::size_of::<f32>()));
+                ui.monospace(format!("{} train / {} held-out examples   •   vocab {}   •   context {} chars / {} buckets   •   basis rank {}   •   {} · {} learned scalars ({} f32 bytes)   •   readout generator seed 8 B (+ optional layer-local projection seeds)", report.training_examples, report.validation_examples, report.model.vocabulary.len(), report.model.context_length, report.model.context_buckets, report.model.rank, report.model.architecture_label(), report.model.parameter_count(), report.model.parameter_count() * std::mem::size_of::<f32>()));
+                let storage = report.model.seed_weight_storage_profile();
+                ui.small(format!(
+                    "Full logical seed-generated readout: {} distinct ternary values can be reconstructed on demand from a {} B seed; no basis matrix is stored ({} B f32 or {} B packed at five trits/byte if materialized).",
+                    storage.generated_readout_trits,
+                    storage.seed_payload_bytes,
+                    storage.readout_dense_f32_equivalent_bytes,
+                    storage.readout_packed_ternary_equivalent_bytes
+                ));
+                if storage.generated_tanh_rnn_projection_weights > 0 {
+                    ui.small(format!(
+                        "Experimental tanh-RNN projections: {} base weights regenerated from {} B of layer seeds; trainable residual factors use {} B f32. Dense matrices are {} B versus {} B raw compact payload; each compact sequence pass temporarily materializes the dense-equivalent cache for reuse (metadata/allocator overhead excluded).",
+                        storage.generated_tanh_rnn_projection_weights,
+                        storage.tanh_rnn_projection_seed_bytes,
+                        storage.tanh_rnn_projection_residual_f32_bytes,
+                        storage.tanh_rnn_projection_dense_f32_equivalent_bytes,
+                        storage.tanh_rnn_projection_compact_payload_bytes
+                    ));
+                }
+                ui.small(format!(
+                    "Direct learned f32 tensor payload: {} B readout coefficients/bias + {} B embeddings/recurrent/adapters/media projectors = {} B total. Payload estimate only; excludes vocabulary, JSON/checkpoint overhead, activations/hidden state, runtime, allocator, and OS memory.",
+                    storage.learned_readout_f32_bytes,
+                    storage.learned_other_f32_bytes,
+                    storage.learned_total_f32_bytes
+                ));
                 let trajectory = report.history.iter().step_by((report.history.len() / 12).max(1)).map(|point| format!("{}:{:.2}/{:.2}", point.epoch, point.train_loss, point.validation_loss)).collect::<Vec<_>>().join("   ");
                 ui.small(format!("Epoch: train/held-out loss · {trajectory}"));
                 if let Some(last) = report.history.last() {
@@ -3817,7 +4978,36 @@ impl SeedCoreApp {
                     .as_ref()
                     .map(|model| model.architecture_label())
                     .unwrap_or_else(|| "unknown model".to_string());
-                ui.small(format!("In-memory {architecture}: seed {seed:016x} · {vocabulary_size} vocabulary symbols · {context_length}-character context / {context_buckets} buckets · {parameter_count} learned scalars"));
+                let context_unit = if self
+                    .trained_model
+                    .as_ref()
+                    .is_some_and(|model| model.tokenizer.is_some())
+                {
+                    "tokens"
+                } else {
+                    "characters"
+                };
+                ui.small(format!("In-memory {architecture}: seed {seed:016x} · {vocabulary_size} vocabulary symbols · {context_length} {context_unit} context / {context_buckets} buckets · {parameter_count} learned scalars"));
+                if let Some(model) = self.trained_model.as_ref() {
+                    let storage = model.seed_weight_storage_profile();
+                    ui.small(format!(
+                        "Current parameter split: {} seed-generated readout trits ({} B seed; {} B f32-equivalent) · {} B learned f32 tensors. Embeddings and all non-tanh recurrence tensors remain explicit learned values.",
+                        storage.generated_readout_trits,
+                        storage.seed_payload_bytes,
+                        storage.readout_dense_f32_equivalent_bytes,
+                        storage.learned_total_f32_bytes
+                    ));
+                    if storage.generated_tanh_rnn_projection_weights > 0 {
+                        ui.small(format!(
+                            "Seeded tanh-RNN matrices: {} generated weights · {} B seeds + {} B learned residual factors = {} B raw payload; dense equivalent {} B. Compact forward temporarily caches that dense-equivalent matrix payload per sequence.",
+                            storage.generated_tanh_rnn_projection_weights,
+                            storage.tanh_rnn_projection_seed_bytes,
+                            storage.tanh_rnn_projection_residual_f32_bytes,
+                            storage.tanh_rnn_projection_compact_payload_bytes,
+                            storage.tanh_rnn_projection_dense_f32_equivalent_bytes
+                        ));
+                    }
+                }
             } else {
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.checkpoint_path).hint_text("/path/to/model.seedcore.json").desired_width(430.0));
@@ -3925,38 +5115,675 @@ impl SeedCoreApp {
             ui.small(&self.skill_library_status);
             ui.small(&self.skill_library_names);
             let can_predict = self.trained_model.is_some() && !self.corpus_training_running;
+            let token_model = self
+                .trained_model
+                .as_ref()
+                .is_some_and(|model| model.tokenizer.is_some());
+            let prediction_kind = if token_model { "token" } else { "character" };
+            let context_unit = if token_model { "tokens" } else { "chars" };
             let mut predict_requested = false;
             let prediction_hint = format!(
-                "Type context; last {} chars are used",
+                "Type context; last {} {context_unit} are used",
                 self.trained_model
                     .as_ref()
                     .map_or(self.corpus_training_context_length, |model| model.context_length)
             );
             ui.horizontal(|ui| {
                 ui.add_enabled(can_predict, egui::TextEdit::singleline(&mut self.prediction_context).hint_text(prediction_hint).desired_width(360.0));
-                if ui.add_enabled(can_predict, egui::Button::new("Predict next character")).clicked() {
+                if ui.add_enabled(can_predict, egui::Button::new(format!("Predict next {prediction_kind}"))).clicked() {
                     predict_requested = true;
                 }
             });
             if predict_requested {
                 self.prediction_output = match self.trained_model.as_ref() {
-                    Some(model) => match training::predict_next_character(model, &self.prediction_context, 5) {
-                        Ok(predictions) => predictions.iter().map(|(token, probability)| format!("{token:?} {:.1}%", probability * 100.0)).collect::<Vec<_>>().join("   ·   "),
-                        Err(error) => error,
-                    },
+                    Some(model) => {
+                        let result = if model.tokenizer.is_some() {
+                            training::predict_next_token(model, &self.prediction_context, 5)
+                        } else {
+                            training::predict_next_character(model, &self.prediction_context, 5)
+                        };
+                        match result {
+                            Ok(predictions) => predictions.iter().map(|(token, probability)| format!("{token:?} {:.1}%", probability * 100.0)).collect::<Vec<_>>().join("   ·   "),
+                            Err(error) => error,
+                        }
+                    }
                     None => "Train or load a model first.".to_string(),
                 };
             }
             if !self.prediction_output.is_empty() {
-                ui.small(format!("Top next-character predictions: {}", self.prediction_output));
+                ui.small(format!("Top next-{prediction_kind} predictions: {}", self.prediction_output));
             }
-            ui.small("Held-out metrics are next-character prediction only. The legacy model hashes a configurable 1–8-character context into 256 buckets; the recurrent prototype processes bounded character windows through its learned ordered recurrence stack. Either active CPU model powers the Assistant, but neither is useful coding or general-answer AI yet. There is no GPU/custom SIMD kernel, and this does not show that a seed alone encodes useful AI.");
+            ui.small("The trainer above remains character-level; the separate BPE panel below provides from-scratch token training and continuation. Loaded BPE checkpoints use token-aware prediction and standard Assistant generation. Both paths are small next-symbol CPU prototypes, not useful coding or general-answer AI yet. There is no GPU/custom SIMD kernel, and this does not show that a seed alone encodes useful AI.");
         });
         ui.add_space(8.0);
-        let has_recurrent_model = self
-            .trained_model
-            .as_ref()
-            .is_some_and(|model| model.recurrent.is_some());
+        ui.group(|ui| {
+            ui.heading("Train a BPE token model · standalone from scratch");
+            ui.label("This separate path learns a bounded Unicode-scalar BPE tokenizer from the chronological training prefix only, then trains a small recurrent next-token model. It uses 70/15/15 chronological train/validation/test splits, keeps case and punctuation, and writes the same v32 checkpoint format used by token-aware prediction and Assistant generation.");
+            ui.small("Bounds: 1 MiB source snapshot, tokenizer fitting on at most 128 Ki Unicode scalars from the training prefix, at most 128 vocabulary symbols and 128 context tokens, and 1–40 epochs. Token continuation reuses the loaded tokenizer and learned weights. No imported weights are used; validation/test metrics are measurements on this corpus, not evidence of coding or chat capability.");
+            let can_train_new = !self.corpus_training_running
+                && !self.token_projection_benchmark_running
+                && !self.token_projection_cache_budget_benchmark_running
+                && !self.incremental_generation_benchmark_running
+                && !self.supervised_generation_evaluation_running
+                && !self.corpus_path.trim().is_empty();
+            let has_bpe_model = self
+                .trained_model
+                .as_ref()
+                .is_some_and(|model| model.tokenizer.is_some());
+            let can_continue = can_train_new && has_bpe_model;
+            let has_compact_bpe_model = self.trained_model.as_ref().is_some_and(|model| {
+                model.tokenizer.is_some()
+                    && model
+                        .seed_weight_storage_profile()
+                        .generated_tanh_rnn_projection_weights
+                        > 0
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Initialization seed (hex)");
+                ui.add_enabled(
+                    !self.corpus_training_running,
+                    egui::TextEdit::singleline(&mut self.corpus_training_seed).desired_width(130.0),
+                );
+                ui.add_enabled_ui(!self.corpus_training_running, |ui| {
+                    ui.add(egui::Slider::new(&mut self.token_training_epochs, 1..=40).text("epochs"));
+                    ui.add(egui::Slider::new(&mut self.token_training_context_length, 1..=training::MAX_TOKEN_CONTEXT_LENGTH).text("context tokens"));
+                    ui.add(egui::Slider::new(&mut self.token_training_vocabulary_size, 2..=training::MAX_TOKEN_VOCABULARY_SIZE).text("vocabulary cap"));
+                    ui.add(egui::Slider::new(&mut self.token_training_min_pair_frequency, 1..=8).text("minimum pair frequency"));
+                    ui.add(egui::Slider::new(&mut self.token_training_learning_rate, 0.001..=0.5).step_by(0.001).text("learning rate"));
+                    ui.checkbox(
+                        &mut self.token_seeded_projection_enabled,
+                        "PRNG-regenerated tanh-RNN bases (fresh models)",
+                    );
+                    if self.token_seeded_projection_enabled {
+                        ui.add(egui::Slider::new(
+                            &mut self.token_seeded_projection_rank,
+                            1..=architecture::MAX_RUNNABLE_HIDDEN_DIM,
+                        ).text("learned residual rank"));
+                    }
+                });
+                if ui.add_enabled(can_train_new, egui::Button::new("Train new BPE model")).clicked() {
+                    self.spawn_token_corpus_training();
+                }
+                if ui.add_enabled(can_continue, egui::Button::new("Continue loaded BPE model")).clicked() {
+                    self.spawn_token_corpus_continuation();
+                }
+                if ui
+                    .add_enabled(
+                        has_compact_bpe_model
+                            && !self.corpus_training_running
+                            && !self.token_projection_benchmark_running
+                            && !self.token_projection_cache_budget_benchmark_running
+                            && !self.incremental_generation_benchmark_running
+                            && !self.supervised_generation_evaluation_running,
+                        egui::Button::new("Benchmark PRNG ↔ dense projection"),
+                    )
+                    .clicked()
+                {
+                    self.spawn_token_projection_benchmark();
+                }
+                ui.add_enabled_ui(
+                    !self.corpus_training_running
+                        && !self.token_projection_benchmark_running
+                        && !self.token_projection_cache_budget_benchmark_running
+                        && !self.incremental_generation_benchmark_running
+                        && !self.supervised_generation_evaluation_running,
+                    |ui| {
+                        ui.add(
+                            egui::Slider::new(
+                                &mut self.token_projection_cache_budget_percent,
+                                0..=100,
+                            )
+                            .text("projection-cache budget (%)"),
+                        );
+                    },
+                );
+                if has_compact_bpe_model {
+                    if let Some(model) = self.trained_model.as_ref() {
+                        let full_cache_bytes = model
+                            .seed_weight_storage_profile()
+                            .tanh_rnn_projection_dense_f32_equivalent_bytes;
+                        let budget_percent = self.token_projection_cache_budget_percent.min(100);
+                        let budget_bytes = full_cache_bytes.saturating_mul(budget_percent) / 100;
+                        match training::estimate_tanh_rnn_projection_cache_budget(
+                            model,
+                            budget_bytes,
+                        ) {
+                            Ok(Some(estimate)) => {
+                                let strategy = match estimate.strategy {
+                                    training::TanhRnnProjectionGenerationStrategy::Cached => {
+                                        "full cache"
+                                    }
+                                    training::TanhRnnProjectionGenerationStrategy::PartiallyCached => {
+                                        "partial cache"
+                                    }
+                                    training::TanhRnnProjectionGenerationStrategy::OnDemand => {
+                                        "on-demand"
+                                    }
+                                };
+                                ui.small(format!(
+                                    "Plan preview · {strategy} · {} B selected / {} B budget / {} B full estimate · cached layers {:?} · estimated work avoided {}/{} units per step. Work units are heuristic, not FLOPs/latency; payload excludes runtime memory.",
+                                    estimate.selected_projection_cache_f32_bytes,
+                                    estimate.projection_cache_budget_bytes,
+                                    estimate.estimated_full_projection_cache_f32_bytes,
+                                    estimate.cached_projection_layer_indices,
+                                    estimate.estimated_projection_reconstruction_work_units_avoided_per_step,
+                                    estimate.estimated_projection_reconstruction_work_units_per_step
+                                ));
+                            }
+                            Ok(None) => {
+                                ui.small(
+                                    "Cache preview not applicable: requires a compact adapter-free all-tanh-RNN stack without TTT.",
+                                );
+                            }
+                            Err(error) => {
+                                ui.small(format!("Cache preview unavailable: {error}"));
+                            }
+                        }
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        has_compact_bpe_model
+                            && !self.corpus_training_running
+                            && !self.token_projection_benchmark_running
+                            && !self.token_projection_cache_budget_benchmark_running
+                            && !self.incremental_generation_benchmark_running
+                            && !self.supervised_generation_evaluation_running,
+                        egui::Button::new("Benchmark cache budget"),
+                    )
+                    .on_hover_text(
+                        "Compare the selected percentage of dense projection-cache payload with a full-cache reference. Whole-layer selection may leave some budget unused; the report shows retained bytes and layer indices. Partial/on-demand runs are capped at eight passes; this is a local CPU diagnostic, not peak RAM.",
+                    )
+                    .clicked()
+                {
+                    self.spawn_token_projection_cache_budget_benchmark();
+                }
+                if ui
+                    .add_enabled(
+                        has_compact_bpe_model
+                            && !self.corpus_training_running
+                            && !self.token_projection_benchmark_running
+                            && !self.token_projection_cache_budget_benchmark_running
+                            && !self.incremental_generation_benchmark_running
+                            && !self.supervised_generation_evaluation_running,
+                        egui::Button::new("Sweep cache budgets · 0/25/50/75/100%"),
+                    )
+                    .on_hover_text(
+                        "Run a bounded five-point comparison at 0%, 25%, 50%, 75%, and 100% of dense-equivalent projection payload. The sweep shares one full-cache reference; each point uses up to eight passes. Timings are local CPU diagnostics; the budgets do not cap peak RAM.",
+                    )
+                    .clicked()
+                {
+                    self.spawn_token_projection_cache_budget_sweep();
+                }
+                if ui
+                    .add_enabled(
+                        has_bpe_model
+                            && !self.corpus_training_running
+                            && !self.token_projection_benchmark_running
+                            && !self.token_projection_cache_budget_benchmark_running
+                            && !self.incremental_generation_benchmark_running
+                            && !self.supervised_generation_evaluation_running,
+                        egui::Button::new("Benchmark full vs incremental generation"),
+                    )
+                    .on_hover_text(
+                        "Works with dense or compact projections. Fixed synthetic token prefixes; requires context length > 1 and an adapter-free all-tanh-RNN stack. This is a local diagnostic, not generation-quality or target-device evidence.",
+                    )
+                    .clicked()
+                {
+                    self.spawn_incremental_generation_benchmark();
+                }
+                if self.corpus_training_running
+                    && self.corpus_training_is_tokenized
+                    && !self.corpus_training_is_supervised
+                {
+                    let cancellation_requested = self
+                        .corpus_training_cancel
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed));
+                    let button_text = if cancellation_requested {
+                        "Cancellation requested…"
+                    } else {
+                        "Cancel after current epoch"
+                    };
+                    if ui
+                        .add_enabled(!cancellation_requested, egui::Button::new(button_text))
+                        .clicked()
+                    {
+                        self.request_corpus_training_cancel();
+                    }
+                }
+            });
+            ui.small("Dense projections remain the default. The opt-in mode reconstructs fixed base matrices from layer-local PRNG seeds and trains low-rank residuals; at low ranks it can trade extra compute for a smaller raw projection payload, while high ranks may erase the savings. Continuation preserves the checkpoint's mode. Payload estimates exclude runtime, allocator, activations, and OS memory and do not imply a quality gain.");
+            if has_bpe_model {
+                ui.small("Continuation uses the active checkpoint's existing BPE vocabulary, merges, seed, and token context. The controls above apply only to a new model.");
+            } else {
+                ui.small("Load or train a BPE checkpoint to enable token-level continuation. The character-level trainer above remains a separate path.");
+            }
+            ui.small(&self.token_training_status);
+            ui.small(&self.token_projection_benchmark_status);
+            if let Some(benchmark) = &self.token_projection_benchmark_report {
+                ui.monospace(format!(
+                    "Captured snapshot · {} contexts × {} iterations · compact {:.2} ms ({:.1} contexts/s) · dense {:.2} ms ({:.1} contexts/s) · max base probability difference {:.3e}",
+                    benchmark.contexts,
+                    benchmark.iterations,
+                    benchmark.compact_elapsed_milliseconds,
+                    benchmark.compact_contexts_per_second,
+                    benchmark.dense_elapsed_milliseconds,
+                    benchmark.dense_contexts_per_second,
+                    benchmark.maximum_base_probability_difference
+                ));
+                if benchmark.compact_projection_cache_reused_across_contexts {
+                    ui.small(format!(
+                        "Compact generation session cache: {} B of dense f32 projections, built in {:.3} ms (outside timed batches) and reused across generated tokens. Excluded from raw checkpoint-payload estimates.",
+                        benchmark.compact_transient_projection_cache_f32_bytes,
+                        benchmark.compact_projection_cache_build_milliseconds
+                    ));
+                } else {
+                    ui.small(format!(
+                        "Compact per-context projection cache: {} B of dense f32 matrices; TTT adaptation prevents reuse across generated tokens. Excluded from raw checkpoint-payload estimates.",
+                        benchmark.compact_transient_projection_cache_f32_bytes
+                    ));
+                }
+                ui.small("CPU microbenchmark on fixed synthetic token contexts, including bounded prompt adaptation; this is not held-out quality or a target-device speed claim. Compact and dense modes may adapt differently.");
+                if let Some(regeneration) = &benchmark.on_demand_projection_reconstruction {
+                    ui.small(format!(
+                        "On-demand PRNG projection reconstruction benchmark · {} contexts × {} iterations · {:.1} contexts/s ({:.2} ms) · projection cache {} B f32 · recurrent-state payload {} B f32 · max probability Δ {:.2e}. Reconstructs each seeded base-plus-residual scalar during its multiply, trading repeated compute for no dense projection cache. Payload estimates are not peak RAM.",
+                        regeneration.contexts,
+                        regeneration.iterations,
+                        regeneration.contexts_per_second,
+                        regeneration.elapsed_milliseconds,
+                        regeneration.transient_projection_cache_f32_bytes,
+                        regeneration.recurrent_state_f32_bytes,
+                        regeneration.maximum_probability_difference
+                    ));
+                }
+                if let Some(incremental) = &benchmark.incremental_generation {
+                    ui.small(format!(
+                        "Incremental tanh-RNN stack generation · {} prefixes × {} tokens × {} passes · cached full recompute {:.1} tokens/s ({:.2} ms) vs recurrent-state reuse {:.1} tokens/s ({:.2} ms) · state {} B f32 + projection cache {} B f32 (built {:.3} ms outside timed batches) · max probability Δ {:.2e}. Synthetic prefix growth only, before context sliding; local microbenchmark, not capability evidence.",
+                        incremental.contexts,
+                        incremental.generated_tokens_per_context,
+                        incremental.iterations,
+                        incremental.full_recompute_tokens_per_second,
+                        incremental.full_recompute_elapsed_milliseconds,
+                        incremental.incremental_tokens_per_second,
+                        incremental.incremental_elapsed_milliseconds,
+                        incremental.state_f32_bytes,
+                        incremental.projection_cache_f32_bytes,
+                        incremental.projection_cache_build_milliseconds,
+                        incremental.maximum_probability_difference
+                    ));
+                } else {
+                    ui.small("Incremental-generation benchmark is not applicable: it requires context length > 1 and an all-tanh-RNN stack without adapters or TTT.");
+                }
+            }
+            ui.small(&self.token_projection_cache_budget_benchmark_status);
+            if let Some(benchmark) = &self.token_projection_cache_budget_benchmark_report {
+                let strategy = match benchmark.strategy {
+                    training::TanhRnnProjectionGenerationStrategy::Cached => "full cache",
+                    training::TanhRnnProjectionGenerationStrategy::PartiallyCached => {
+                        "partial cache"
+                    }
+                    training::TanhRnnProjectionGenerationStrategy::OnDemand => "on-demand",
+                };
+                ui.small(format!(
+                    "Cache-budget comparison · {strategy} · {} contexts × {} passes · {} B budget / {} B full estimate / {} B selected · cached layers {:?} · budget plan/materialization {:.3}/{:.3} ms · full-reference materialization {:.3} ms · fixed-context full/budget {:.1}/{:.1} contexts/s ({:.2}/{:.2} ms) · max probability Δ {:.2e} · estimated work not regenerated {}/{} units per step. Selected payload excludes the full-cache reference and is not peak RAM.",
+                    benchmark.contexts,
+                    benchmark.iterations,
+                    benchmark.projection_cache_budget_bytes,
+                    benchmark.estimated_full_projection_cache_f32_bytes,
+                    benchmark.selected_projection_cache_f32_bytes,
+                    benchmark.cached_projection_layer_indices,
+                    benchmark.budget_plan_milliseconds,
+                    benchmark.budgeted_cache_build_milliseconds,
+                    benchmark.full_cache_build_milliseconds,
+                    benchmark.full_cache_contexts_per_second,
+                    benchmark.budgeted_contexts_per_second,
+                    benchmark.full_cache_elapsed_milliseconds,
+                    benchmark.budgeted_elapsed_milliseconds,
+                    benchmark.maximum_probability_difference,
+                    benchmark.estimated_projection_reconstruction_work_units_avoided_per_step,
+                    benchmark.estimated_projection_reconstruction_work_units_per_step
+                ));
+                if let Some(contexts) = benchmark.full_cache_build_break_even_contexts {
+                    ui.small(format!(
+                        "Measured setup crossover · full-cache construction repays its extra cost over budget planning plus selected-cache construction after about {contexts:.1} fixed contexts. This is a local diagnostic, not a generated-token forecast."
+                    ));
+                }
+            }
+            if let Some(sweep) = &self.token_projection_cache_budget_sweep_report {
+                ui.small(format!(
+                    "Five-point cache-budget sweep · {} passes per point; timings are local CPU diagnostics.",
+                    sweep.iterations
+                ));
+                for point in &sweep.points {
+                    let benchmark = &point.benchmark;
+                    let strategy = match benchmark.strategy {
+                        training::TanhRnnProjectionGenerationStrategy::Cached => "full cache",
+                        training::TanhRnnProjectionGenerationStrategy::PartiallyCached => {
+                            "partial cache"
+                        }
+                        training::TanhRnnProjectionGenerationStrategy::OnDemand => "on-demand",
+                    };
+                    ui.monospace(format!(
+                        "{:>3}% · {strategy} · budget/selected/full {} / {} / {} B · layers {:?} · plan/selected-build/full-reference-build {:.3}/{:.3}/{:.3} ms · {:.1} budgeted contexts/s · max probability Δ {:.2e}",
+                        point.budget_percent,
+                        benchmark.projection_cache_budget_bytes,
+                        benchmark.selected_projection_cache_f32_bytes,
+                        benchmark.estimated_full_projection_cache_f32_bytes,
+                        benchmark.cached_projection_layer_indices,
+                        benchmark.budget_plan_milliseconds,
+                        benchmark.budgeted_cache_build_milliseconds,
+                        benchmark.full_cache_build_milliseconds,
+                        benchmark.budgeted_contexts_per_second,
+                        benchmark.maximum_probability_difference
+                    ));
+                    if let Some(contexts) = benchmark.full_cache_build_break_even_contexts {
+                        ui.small(format!(
+                            "Full-cache setup payback estimate: about {contexts:.1} fixed contexts; budget planning and selected-cache construction are included."
+                        ));
+                    }
+                }
+                ui.small("Whole-layer selection may leave budget unused; payload excludes runtime memory and the full-cache reference. This is not peak RAM or target-device evidence.");
+            }
+            ui.small(&self.incremental_generation_benchmark_status);
+            if let Some(benchmark) = &self.incremental_generation_benchmark_report {
+                ui.small(format!(
+                    "Standalone incremental-generation microbenchmark · {} prefixes × {} tokens × {} passes · cached full recompute {:.1} tokens/s ({:.2} ms) vs recurrent-state reuse {:.1} tokens/s ({:.2} ms) · recurrent state {} B f32 + projection cache {} B f32 (build {:.3} ms outside timed batches) · max probability Δ {:.2e}. Fixed synthetic traces stop before context sliding; local diagnostic only.",
+                    benchmark.contexts,
+                    benchmark.generated_tokens_per_context,
+                    benchmark.iterations,
+                    benchmark.full_recompute_tokens_per_second,
+                    benchmark.full_recompute_elapsed_milliseconds,
+                    benchmark.incremental_tokens_per_second,
+                    benchmark.incremental_elapsed_milliseconds,
+                    benchmark.state_f32_bytes,
+                    benchmark.projection_cache_f32_bytes,
+                    benchmark.projection_cache_build_milliseconds,
+                    benchmark.maximum_probability_difference
+                ));
+            }
+            if let Some(progress) = &self.token_training_progress {
+                ui.add(egui::ProgressBar::new(progress.epoch as f32 / progress.epochs as f32).show_percentage());
+            }
+            if let Some(report) = &self.token_training_report {
+                ui.separator();
+                ui.small("Last BPE training/continuation report; the active checkpoint may have changed since this run.");
+                ui.monospace(format!(
+                    "{} epochs · train loss {:.3} → {:.3} · validation loss {:.3} → {:.3} / {:.1}% next-token accuracy · final test loss {:.3} / {:.1}% next-token accuracy",
+                    report.epochs_completed,
+                    report.initial_train_loss,
+                    report.final_train_loss,
+                    report.initial_validation_loss,
+                    report.final_validation_loss,
+                    report.final_validation_accuracy_percent,
+                    report.final_test_loss,
+                    report.final_test_accuracy_percent
+                ));
+                ui.monospace(format!(
+                    "{} / {} / {} train/validation/test tokens · {} / {} / {} next-token examples · vocab {} · context {} tokens · {} learned scalars ({} f32 bytes)",
+                    report.training_tokens,
+                    report.validation_tokens,
+                    report.test_tokens,
+                    report.training_examples,
+                    report.validation_examples,
+                    report.test_examples,
+                    report.model.vocabulary.len(),
+                    report.model.context_length,
+                    report.model.parameter_count(),
+                    report.model.parameter_count() * std::mem::size_of::<f32>()
+                ));
+                let storage = report.model.seed_weight_storage_profile();
+                if storage.generated_tanh_rnn_projection_weights > 0 {
+                    ui.small(format!(
+                        "PRNG projection storage: {} base tanh-RNN weights regenerated from {} B of seeds + {} B learned low-rank residuals = {} B raw payload, versus {} B dense f32; each compact sequence forward temporarily caches that dense-equivalent payload. Exclude checkpoint metadata/runtime and do not infer quality from bytes.",
+                        storage.generated_tanh_rnn_projection_weights,
+                        storage.tanh_rnn_projection_seed_bytes,
+                        storage.tanh_rnn_projection_residual_f32_bytes,
+                        storage.tanh_rnn_projection_compact_payload_bytes,
+                        storage.tanh_rnn_projection_dense_f32_equivalent_bytes
+                    ));
+                } else {
+                    ui.small("Dense tanh-RNN projection storage is active; no base matrices are regenerated from layer-local seeds.");
+                }
+                let tokenizer_status = if report.continued_from_existing_model {
+                    "Existing tokenizer reused; no tokenizer-training text was consumed.".to_string()
+                } else {
+                    format!(
+                        "Tokenizer fitted on {} training-prefix characters.",
+                        report.tokenizer_training_characters
+                    )
+                };
+                ui.small(format!(
+                    "{tokenizer_status} Source snapshot {} bytes from {} file(s){}.",
+                    report.source_bytes_read,
+                    report.source_files_read,
+                    if report.source_truncated { " (bounded source was truncated)" } else { "" }
+                ));
+                if let Some(last) = report.history.last() {
+                    ui.small(format!(
+                        "Measured CPU throughput proxy: {:.1} next-token examples/s after {:.2}s. Test metrics are corpus-specific; no held-out coding/chat capability benchmark has been run.",
+                        last.training_examples_per_second,
+                        last.elapsed_seconds
+                    ));
+                }
+            }
+        });
+        ui.add_space(8.0);
+        #[cfg(not(target_os = "android"))]
+        let mut choose_supervised_dataset = false;
+        ui.group(|ui| {
+            ui.heading("Supervised JSONL training · assistant-response-only loss");
+            ui.label("Train the same standalone BPE model on bounded supervised records. Accepted JSONL lines are either prompt/response objects or conversations with system/user/assistant role messages. Non-assistant messages provide context; only assistant response tokens are targets. The tokenizer is fitted on the chronological training conversations only.");
+            ui.small("Safety and split rules: regular UTF-8 JSONL file, at most 1 MiB and 512 conversations, at least 10 conversations for chronological 70/15/15 conversation-level train/validation/test splits, at most 32 messages per conversation, and exact prompt duplicates rejected. Assistant-role prompts use `system:`, `user:`, and `assistant:` text prefixes; prompt/response records use the supplied prompt verbatim.");
+            ui.small("Fresh JSONL training uses the optional seeded tanh-RNN projection setting in the BPE panel above; dense remains the default. Supervised continuation retains the checkpoint's existing representation.");
+            let has_bpe_model = self
+                .trained_model
+                .as_ref()
+                .is_some_and(|model| model.tokenizer.is_some());
+            let can_train = !self.corpus_training_running
+                && !self.token_projection_benchmark_running
+                && !self.token_projection_cache_budget_benchmark_running
+                && !self.incremental_generation_benchmark_running
+                && !self.supervised_generation_evaluation_running
+                && !self.supervised_jsonl_path.trim().is_empty();
+            let can_evaluate_generation = !self.corpus_training_running
+                && !self.token_projection_benchmark_running
+                && !self.token_projection_cache_budget_benchmark_running
+                && !self.incremental_generation_benchmark_running
+                && !self.supervised_generation_evaluation_running
+                && has_bpe_model
+                && !self.supervised_jsonl_path.trim().is_empty();
+            let can_continue = can_train && has_bpe_model;
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled(
+                    !self.corpus_training_running,
+                    egui::TextEdit::singleline(&mut self.supervised_jsonl_path)
+                        .hint_text("/path/to/conversations.jsonl")
+                        .desired_width(430.0),
+                );
+                #[cfg(not(target_os = "android"))]
+                if ui
+                    .add_enabled(
+                        !self.corpus_training_running,
+                        egui::Button::new("Choose JSONL…"),
+                    )
+                    .clicked()
+                {
+                    choose_supervised_dataset = true;
+                }
+                #[cfg(target_os = "android")]
+                if ui
+                    .add_enabled(
+                        !self.corpus_training_running && !self.android_picker_running,
+                        egui::Button::new("Choose JSONL…"),
+                    )
+                    .clicked()
+                {
+                    self.choose_supervised_jsonl();
+                }
+                if ui
+                    .add_enabled(can_train, egui::Button::new("Train supervised BPE from scratch"))
+                    .clicked()
+                {
+                    self.spawn_supervised_token_corpus_training();
+                }
+                if ui
+                    .add_enabled(can_continue, egui::Button::new("Continue BPE with response-only loss"))
+                    .clicked()
+                {
+                    self.spawn_supervised_token_corpus_continuation();
+                }
+                let evaluation_button_label = if self.supervised_generation_evaluation_running {
+                    "Generating test-tail responses…"
+                } else {
+                    "Free-generate on JSONL test tail"
+                };
+                if ui
+                    .add_enabled(
+                        can_evaluate_generation,
+                        egui::Button::new(evaluation_button_label),
+                    )
+                    .clicked()
+                {
+                    self.spawn_supervised_generation_evaluation();
+                }
+                if self.corpus_training_running && self.corpus_training_is_supervised {
+                    let cancellation_requested = self
+                        .corpus_training_cancel
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed));
+                    let button_text = if cancellation_requested {
+                        "Cancellation requested…"
+                    } else {
+                        "Cancel after current epoch"
+                    };
+                    if ui
+                        .add_enabled(!cancellation_requested, egui::Button::new(button_text))
+                        .clicked()
+                    {
+                        self.request_corpus_training_cancel();
+                    }
+                }
+            });
+            if !has_bpe_model {
+                ui.small("From-scratch training is available now. Supervised continuation enables only after loading or training a BPE checkpoint; character checkpoints are not silently converted.");
+            } else {
+                ui.small("Continuation retains the loaded checkpoint's BPE tokenizer, token context, seed, and recurrent weights; only assistant-response examples update weights.");
+            }
+            ui.small(&self.supervised_training_status);
+            ui.small("Free-generation evaluation scores only the selected JSONL's final chronological test tail (up to 32 evenly spaced turns) and requires an active BPE model. Verify that the tail was not used by earlier training or continuation; checkpoint provenance is not tracked. Compact non-TTT evaluation reuses one transient projection cache across responses to avoid repeated reconstruction; this is compute amortization, not a peak-memory or speed claim.");
+            ui.small(&self.supervised_generation_evaluation_status);
+            if let Some(progress) = &self.supervised_training_progress {
+                ui.add(egui::ProgressBar::new(progress.epoch as f32 / progress.epochs as f32).show_percentage());
+            }
+            if let Some(report) = &self.supervised_training_report {
+                ui.separator();
+                ui.small("Last supervised run; the active checkpoint may have changed since these metrics were recorded.");
+                ui.monospace(format!(
+                    "{} epochs · response loss {:.3} → {:.3} · validation response loss {:.3} → {:.3} / {:.1}% next-response-token accuracy · final test response loss {:.3} / {:.1}% accuracy",
+                    report.epochs_completed,
+                    report.initial_train_loss,
+                    report.final_train_loss,
+                    report.initial_validation_loss,
+                    report.final_validation_loss,
+                    report.final_validation_accuracy_percent,
+                    report.final_test_loss,
+                    report.final_test_accuracy_percent
+                ));
+                ui.monospace(format!(
+                    "Conversations train/validation/test: {} / {} / {} · assistant turns: {} / {} / {} · response tokens: {} / {} / {} · sampled targets: {} / {} / {}",
+                    report.training_conversations,
+                    report.validation_conversations,
+                    report.test_conversations,
+                    report.training_assistant_turns,
+                    report.validation_assistant_turns,
+                    report.test_assistant_turns,
+                    report.training_response_tokens,
+                    report.validation_response_tokens,
+                    report.test_response_tokens,
+                    report.training_examples,
+                    report.validation_examples,
+                    report.test_examples
+                ));
+                let storage = report.model.seed_weight_storage_profile();
+                if storage.generated_tanh_rnn_projection_weights > 0 {
+                    ui.small(format!(
+                        "PRNG projection storage: {} base tanh-RNN weights regenerated from {} B of seeds + {} B learned low-rank residuals = {} B raw payload, versus {} B dense f32; each compact sequence forward temporarily caches that dense-equivalent payload. Exclude checkpoint metadata/runtime and do not infer quality from bytes.",
+                        storage.generated_tanh_rnn_projection_weights,
+                        storage.tanh_rnn_projection_seed_bytes,
+                        storage.tanh_rnn_projection_residual_f32_bytes,
+                        storage.tanh_rnn_projection_compact_payload_bytes,
+                        storage.tanh_rnn_projection_dense_f32_equivalent_bytes
+                    ));
+                } else {
+                    ui.small("Dense tanh-RNN projection storage is active; no base matrices are regenerated from layer-local seeds.");
+                }
+                ui.small(format!(
+                    "Vocab {} · context {} tokens · tokenizer-fit prefix {} scalars · source {} bytes · {} learned scalars. These metrics are next-token measurements on the supplied data, not evidence of held-out instruction following or coding ability.",
+                    report.model.vocabulary.len(),
+                    report.model.context_length,
+                    report.tokenizer_training_characters,
+                    report.source_bytes_read,
+                    report.model.parameter_count()
+                ));
+                if let Some(last) = report.history.last() {
+                    ui.small(format!(
+                        "Measured CPU throughput proxy: {:.1} assistant-response target examples/s after {:.2}s.",
+                        last.training_examples_per_second,
+                        last.elapsed_seconds
+                    ));
+                }
+            }
+            if let Some(evaluation) = &self.supervised_generation_evaluation_report {
+                ui.separator();
+                ui.monospace(format!(
+                    "Free-generation on {} · snapshot seed {:016x} · {} test conversations · {} available / {} evaluated turns{} · trimmed exact match {} / {} ({:.1}%) · mean whitespace-token F1 {:.1}%",
+                    evaluation.source_label,
+                    evaluation.model_seed,
+                    evaluation.test_conversations,
+                    evaluation.available_test_assistant_turns,
+                    evaluation.evaluated_assistant_turns,
+                    if evaluation.sampled_test_turns { " (evenly sampled)" } else { "" },
+                    evaluation.trimmed_exact_matches,
+                    evaluation.evaluated_assistant_turns,
+                    evaluation.trimmed_exact_match_percent,
+                    evaluation.mean_whitespace_token_f1_percent
+                ));
+                ui.small(format!(
+                    "Deterministic decode settings: {} character cap, temperature {:.2}, sampling seed {:016x}. Whitespace-token F1 is a case-sensitive lexical-overlap proxy; inspect outputs and do not treat it as semantic quality.",
+                    evaluation.max_new_characters,
+                    evaluation.temperature,
+                    evaluation.sampling_seed
+                ));
+                for case in evaluation.cases.iter().take(4) {
+                    ui.collapsing(
+                        format!(
+                            "Record {} turn {} · exact {} · whitespace-token F1 {:.1}%",
+                            case.conversation_index,
+                            case.assistant_turn_index,
+                            case.trimmed_exact_match,
+                            case.whitespace_token_f1_percent
+                        ),
+                        |ui| {
+                            ui.label("Prompt");
+                            ui.monospace(case.prompt.as_str());
+                            ui.label("Reference response");
+                            ui.monospace(case.reference_response.as_str());
+                            ui.label("Generated response");
+                            ui.monospace(case.generated_response.as_str());
+                        },
+                    );
+                }
+            }
+        });
+        #[cfg(not(target_os = "android"))]
+        if choose_supervised_dataset {
+            self.choose_supervised_jsonl();
+        }
+        ui.add_space(8.0);
+        let has_recurrent_model = self.trained_model.as_ref().is_some_and(|model| {
+            model.recurrent.is_some() && model.tokenizer.is_none()
+        });
         let can_edit_dataset =
             !self.corpus_training_running && !self.paired_media_entry_validation_running;
         let can_train_editor_dataset = can_edit_dataset
@@ -4178,7 +6005,7 @@ impl SeedCoreApp {
             });
             ui.small("The JSONL writer stores ordered relative paths in `media_parts`; legacy single-path `media` rows still load. Limits remain 1 MiB, 32 examples, 8 parts per example, 1,024 prompt characters, 4,096 target characters per example, 8,192 total target characters, and 1,024 projected tokens per combined stream. Strict image/audio/video decoder, duration, file-size, and timeout bounds remain in force; audio/video require FFmpeg and FFprobe.");
             if !has_recurrent_model {
-                ui.small("Train or load a recurrent checkpoint first. A legacy text-only checkpoint is rejected; neither editor training nor manifest training falls back to text-only examples.");
+                ui.small("Load or train a character-level recurrent checkpoint first. BPE token checkpoints are not compatible with this character-target paired-media trainer; neither editor nor manifest training falls back to text-only examples.");
             }
             ui.label(&self.paired_media_training_status);
             if let Some(report) = &self.paired_media_training_report {
@@ -4227,6 +6054,17 @@ impl SeedCoreApp {
             self.spawn_paired_media_training();
         }
         ui.add_space(8.0);
+        let has_tanh_rnn = self
+            .architecture_draft
+            .runnable_architecture()
+            .is_some_and(|architecture| {
+                architecture
+                    .mixer_kinds
+                    .contains(&architecture::RunnableMixerKind::TanhRnn)
+            });
+        if !has_tanh_rnn {
+            self.two_phase_seeded_rnn_projection_enabled = false;
+        }
         let mut adopt_two_phase_candidate = false;
         ui.group(|ui| {
             ui.heading("Two-phase recurrent pretraining · 70/15/15 warmup + optional seed evolution");
@@ -4243,9 +6081,27 @@ impl SeedCoreApp {
                         ui.add(egui::Slider::new(&mut self.two_phase_evolution_epochs, 1..=4).text("epochs / candidate"));
                     }
                 });
+                ui.add_enabled_ui(!self.corpus_training_running && has_tanh_rnn, |ui| {
+                    ui.checkbox(
+                        &mut self.two_phase_seeded_rnn_projection_enabled,
+                        "Regenerate tanh-RNN projection bases from seeds",
+                    );
+                    if self.two_phase_seeded_rnn_projection_enabled {
+                        ui.add(
+                            egui::Slider::new(
+                                &mut self.two_phase_seeded_rnn_residual_rank,
+                                1..=4,
+                            )
+                            .text("trainable residual rank"),
+                        );
+                    }
+                });
                 if ui
                     .add_enabled(
                         !self.corpus_training_running
+                            && !self.token_projection_benchmark_running
+                            && !self.token_projection_cache_budget_benchmark_running
+                            && !self.incremental_generation_benchmark_running
                             && !self.corpus_path.trim().is_empty()
                             && self.architecture_draft.runnable_shape().is_some(),
                         egui::Button::new("Run staged 70/15/15 training"),
@@ -4255,7 +6111,8 @@ impl SeedCoreApp {
                     self.spawn_two_phase_training();
                 }
             });
-            ui.small("The runnable design limits are embedding 1–8, hidden width 1–16, and readout rank 1–8. Cancellation uses the same flag across warmup and every candidate boundary. Warmup becomes the active model on completion; an evolved model is never installed automatically. Final-test scores are reported after selection and never guide candidate choice.");
+            ui.small("Experimental storage option: only tanh-RNN input/recurrent bases are regenerated from a layer seed; a trainable low-rank residual remains explicit. Dense tanh-RNN weights stay the default, and every other Chimera recurrence layer/adapter is unchanged. Choose a tanh-RNN block in the Architecture Designer to enable it; narrow matrices or larger residual ranks can erase the storage savings. Opting in also trains a same-seed, same-split dense control for a held-out comparison, so warmup work is approximately doubled.");
+            ui.small("The runnable design limits are embedding 1–8, hidden width 1–16, and readout rank 1–8. Cancellation uses the same flag across warmup, the optional dense control, and every candidate boundary. The selected compact or dense warmup becomes the active model on completion; the comparison control is never installed, and an evolved model is never installed automatically. Final-test scores are reported after selection and never guide candidate choice.");
             if let Some(report) = &self.two_phase_report {
                 ui.separator();
                 ui.monospace(format!(
@@ -4268,6 +6125,86 @@ impl SeedCoreApp {
                     report.warmup_test.loss,
                     report.warmup_test.accuracy_percent
                 ));
+                if let Some(control) = &report.dense_tanh_rnn_projection_control {
+                    let compact_payload = report
+                        .warmup
+                        .model
+                        .seed_weight_storage_profile()
+                        .raw_stored_model_payload_bytes();
+                    let dense_payload = control.storage.raw_stored_model_payload_bytes();
+                    ui.small(format!(
+                        "Matched dense control · same seed, corpus snapshot, split, and requested settings · compact/dense completed epochs {}/{} · {} final-test examples · selection-validation loss compact/dense {:.3}/{:.3}, accuracy {:.1}%/{:.1}% · final-test loss {:.3}/{:.3} (Δ {:+.3}), accuracy {:.1}%/{:.1}% · raw stored payload {compact_payload}/{dense_payload} B (compact saves {} B){}.",
+                        report.warmup.epochs_completed,
+                        control.epochs_completed,
+                        control.independent_test_examples,
+                        report.warmup.final_validation_loss,
+                        control.final_validation_loss,
+                        report.warmup.final_validation_accuracy_percent,
+                        control.final_validation_accuracy_percent,
+                        report.warmup_test.loss,
+                        control.test.loss,
+                        control.test.loss - report.warmup_test.loss,
+                        report.warmup_test.accuracy_percent,
+                        control.test.accuracy_percent,
+                        dense_payload.saturating_sub(compact_payload),
+                        if control.cancelled {
+                            format!(" · dense control cancelled after {} complete epoch(s)", control.epochs_completed)
+                        } else {
+                            format!(" · dense control completed {} epoch(s)", control.epochs_completed)
+                        }
+                    ));
+                } else if report.tanh_rnn_projection_benchmark.is_some() {
+                    ui.small("Dense-control quality run was skipped because compact warmup was cancelled before it could start.");
+                }
+                if let Some(benchmark) = &report.tanh_rnn_projection_benchmark {
+                    let cache_note = if benchmark.compact_projection_cache_reused_across_contexts {
+                        format!(
+                            "reusable compact cache {} B f32 (built in {:.3} ms)",
+                            benchmark.compact_transient_projection_cache_f32_bytes,
+                            benchmark.compact_projection_cache_build_milliseconds
+                        )
+                    } else {
+                        format!(
+                            "per-context compact cache {} B f32 (TTT; not shared)",
+                            benchmark.compact_transient_projection_cache_f32_bytes
+                        )
+                    };
+                    ui.small(format!(
+                        "Seeded tanh-RNN inference microbenchmark · {} fixed vocab-derived contexts × {} passes · cached compact {:.1} contexts/s ({:.2} ms) vs persistent dense {:.1} contexts/s ({:.2} ms) · {} · max base-forward probability Δ {:.2e}. Timing includes bounded prompt adaptation; synthetic windows, not held-out throughput.",
+                        benchmark.contexts,
+                        benchmark.iterations,
+                        benchmark.compact_contexts_per_second,
+                        benchmark.compact_elapsed_milliseconds,
+                        benchmark.dense_contexts_per_second,
+                        benchmark.dense_elapsed_milliseconds,
+                        cache_note,
+                        benchmark.maximum_base_probability_difference
+                    ));
+                    if let Some(regeneration) = &benchmark.on_demand_projection_reconstruction {
+                        ui.small(format!(
+                            "On-demand PRNG projection reconstruction benchmark · {:.1} contexts/s ({:.2} ms) · projection cache {} B f32 · recurrent-state payload {} B f32 · max probability Δ {:.2e}; direct scalar regeneration avoids dense cache storage at extra compute cost; payloads are not peak RAM.",
+                            regeneration.contexts_per_second,
+                            regeneration.elapsed_milliseconds,
+                            regeneration.transient_projection_cache_f32_bytes,
+                            regeneration.recurrent_state_f32_bytes,
+                            regeneration.maximum_probability_difference
+                        ));
+                    }
+                    if let Some(incremental) = &benchmark.incremental_generation {
+                        ui.small(format!(
+                            "Incremental-state microbenchmark · {} prefixes × {} tokens × {} passes · full recompute {:.1} vs state reuse {:.1} tokens/s · max probability Δ {:.2e} · state {} B f32 + projection cache {} B f32 (built {:.3} ms outside timed batches); before context sliding, local diagnostic only.",
+                            incremental.contexts,
+                            incremental.generated_tokens_per_context,
+                            incremental.iterations,
+                            incremental.full_recompute_tokens_per_second,
+                            incremental.incremental_tokens_per_second,
+                            incremental.maximum_probability_difference,
+                            incremental.state_f32_bytes,
+                            incremental.projection_cache_f32_bytes,
+                            incremental.projection_cache_build_milliseconds
+                        ));
+                    }
+                }
                 if let Some(evolution) = &report.evolution {
                     ui.monospace(format!(
                         "Seed evolution · {} / {} candidate fits · selection loss {:.3} · final test seed {:016x}: loss {:.3}, accuracy {:.1}%{}",
@@ -4365,8 +6302,11 @@ impl SeedCoreApp {
                 !report.evolutionary.candidates.is_empty(),
             )
         });
-        let can_compare_seeds =
-            !self.corpus_training_running && !self.corpus_path.trim().is_empty();
+        let can_compare_seeds = !self.corpus_training_running
+            && !self.token_projection_benchmark_running
+            && !self.token_projection_cache_budget_benchmark_running
+            && !self.incremental_generation_benchmark_running
+            && !self.corpus_path.trim().is_empty();
         let mut adopt_spsa = false;
         let mut adopt_evolutionary = false;
         ui.group(|ui| {
@@ -4475,7 +6415,7 @@ impl SeedCoreApp {
         });
         ui.add_space(8.0);
         ui.collapsing("Training roadmap · make custom kernels measurable, not magical", |ui| {
-            ui.label("Next: tokenization beyond characters, a larger semantic context/objective, bounded batches, and validation on coding and ordinary questions. Training can now be cancelled between complete epochs. The current loop is a correctness-first scalar Rust reference; add capability-gated SIMD/GPU kernels only with parity tests and measured peak RAM, energy, throughput, and quality. The project remains hardware-neutral; no GPU backend or device-specific performance is assumed.");
+            ui.label("Next: scale model capacity, optimize bounded training batches, and evaluate held-out instruction-following, conversation, and code-edit tasks with real patch application/tests. The supervised JSONL path applies loss to assistant responses, but it is training mechanics—not an instruction-following result. Training can be cancelled between complete epochs. The current loop is a correctness-first scalar Rust reference; add capability-gated SIMD/GPU kernels only with parity tests and measured peak RAM, energy, throughput, and quality. The project remains hardware-neutral; no GPU backend or device-specific performance is assumed.");
             ui.label("The seeded basis plus learned subspace is a small hybrid demonstration, not the ambitious seed-only hypothesis. Compare held-out coding/Q&A capability and complete storage/compute costs before drawing conclusions.");
         });
     }
@@ -4691,13 +6631,13 @@ impl SeedCoreApp {
                 });
         });
         ui.collapsing("Remaining systems from the full shared conversation · roadmap", |ui| {
-ui.label("Chimera is the cooperating recurrence stack inside the Procedurally Generated Seed AI, not a separate model. The editable starter is State Matrix → LIV → project-defined TTT-E2E Hidden State → SuLoRA → ROSA recurrence → Gated DeltaNet; SuLoRA follows the third block, and later recurrence layers consume its residual. State Matrix is a project-defined matrix-valued recurrence inspired at a high level by Mamba 1/2/3; it is not a Mamba model and does not claim equation parity. The GUI Hidden State rate initializes a bounded trainable effective rate included in full-stack support/query updates and outer meta-learning. ROSA uses a bounded hard suffix-automaton route and trainable binary embeddings; CPU BPTT applies its counterfactual input-gradient estimator, while support/query meta-learning differentiates the embeddings and treats hard routes as locally constant. RWKV-7/8 are high-level inspiration only; neither is a selectable standalone layer. This is not canonical/full TTT-E2E or complete Chimera. Checkpoint schema v30 stores the current State Matrix architecture. GPU inference/training is not included.");
+ui.label("Chimera is the cooperating recurrence stack inside the Procedurally Generated Seed AI, not a separate model. The editable starter is State Matrix → LIV → project-defined TTT-E2E Hidden State → SuLoRA → ROSA recurrence → Gated DeltaNet; SuLoRA follows the third block, and later recurrence layers consume its residual. State Matrix is a project-defined matrix-valued recurrence inspired at a high level by Mamba 1/2/3; it is not a Mamba model and does not claim equation parity. The GUI Hidden State rate initializes a bounded trainable effective rate included in full-stack support/query updates and outer meta-learning. ROSA uses a bounded hard suffix-automaton route and trainable binary embeddings; CPU BPTT applies its counterfactual input-gradient estimator, while support/query meta-learning differentiates the embeddings and treats hard routes as locally constant. RWKV-7/8 are high-level inspiration only; neither is a selectable standalone layer. This is not canonical/full TTT-E2E or complete Chimera. Checkpoint schema v32 stores the current State Matrix architecture, optional BPE tokenization metadata, and opt-in seed-regenerated tanh-RNN projections. Dense tanh-RNN storage remains the default; this does not change the Chimera layer composition. GPU inference/training is not included.");
 ui.label("Seed adaptation: the Training Studio compares fixed-seed coefficient SGD with SPSA-style projected seed-bit perturbations and evolutionary seed mutations on the same bounded corpus objective. A chronological 70/15/15 split uses the middle validation slice for search and evaluates finalists on the final slice only after search. Reading those final scores to choose a method or tune later runs can still overfit the fixed holdout. This is an exploratory proxy, not full-parameter MeZO or a proven training recipe. The legacy seeded multi-branch adapter remains available separately from source-faithful MoSLoRA, whose learned rank-by-rank W mixes the A/B low-rank subspaces. The separate XOR seed search is still only a toy.");
-ui.label("Memory and tools: workspace refresh persists a bounded file map and entry points plus Rust AST definitions with identifier spans and approximate name-matched syntactic path references. Python and JavaScript/TypeScript remain clearly labeled line-based heuristics. Full Rust name resolution, macro expansion, Python/JS/TS ASTs, LSP/CLM indexing, broad language support, and constrained tool-call grammar remain roadmap items. Hidden and common credential, token, and private-key paths are excluded; project retrieval remains lexical, and fixed MCP tools do not execute arbitrary commands.");
-ui.label("Feedback loop: the Assistant now has one-shot Bubblewrap-isolated Cargo/Rust and TypeScript checks on a disposable copy, with optional draft-on-copy testing and captured diagnostics. Patch application to the selected project still requires confirmation. Browser visual QA, automatic compiler-feedback retries, and broader compiler/language coverage remain roadmap items.");
+ui.label("Memory and tools: workspace refresh persists a bounded generated file map and Rust AST symbol index; a separate user-edited `.localloop/assistant_notes.md` stores bounded project decisions and facts, is available in the GUI/MCP, and is included with local context. Python and JavaScript/TypeScript remain clearly labeled line-based heuristics. Full Rust name resolution, macro expansion, Python/JS/TS ASTs, LSP/CLM indexing, broad language support, and constrained tool-call grammar remain roadmap items. Workspace reads reject symlinks everywhere and hidden/credential-like path names except for the two exact local context files; those files must still be regular files. Project retrieval remains lexical, and fixed MCP tools do not execute arbitrary commands.");
+ui.label("Feedback loop: the Assistant has one-shot Bubblewrap-isolated Cargo/Rust, TypeScript, and local static-page browser QA on a disposable copy, with optional draft-on-copy testing and captured diagnostics. Patch application to the selected project still requires confirmation. Screenshot/visual comparison, automatic compiler-feedback retries, and broader compiler/language coverage remain roadmap items.");
             ui.label("The Assistant can combine selected local image, audio, and video files in image → audio → video order. Bounded FFmpeg/FFprobe decoding converts audio to 16 kHz mono chunks and samples up to eight 192×192 video frames, with embedded video audio when present. Fixed seed-derived frontends feed identity-start, checkpointed per-modality affine projectors; paired media/text training updates only supported modalities in Training Studio. Neither path demonstrates OCR, speech recognition, or semantic media understanding. DOM/accessibility fusion remains roadmap; Gemma 4 12B informed the shared-space pattern only, with no weights or external model backend.");
             ui.label("Agent swarm: architect/worker/research/browser-QA/critic roles, shared context, AST edit locks, and speculative parallel candidates are not implemented; any agent-count or speed estimates in the chat are unverified.");
-ui.label("Training Studio: bounded 1 MiB local file/folder intake, hashed-context training, and staged 70/15/15 CPU training with editable tanh-RNN, State Matrix, LIV, TTT-E2E Hidden State, Gated DeltaNet, and ROSA recurrence blocks. SuLoRA may be inserted into the ordered stack; supported adapters remain available. Fresh sessions select State Matrix → LIV → TTT-E2E Hidden State → SuLoRA → ROSA → Gated DeltaNet → seeded readout. State Matrix is a project-defined matrix-valued recurrence inspired by Mamba 1/2/3, not a Mamba model. The GUI Hidden State rate is an initialization value; its bounded effective rate is trainable in ordinary CPU BPTT and full-stack support/query meta-learning. The bounded support/query method is distinct from the Hidden State recurrence. Checkpoint schema v30 stores the current architecture and State Matrix payload. No GPU training/inference or coordinated streaming-generation path is included.");
+ui.label("Training Studio: bounded 1 MiB local file/folder intake, hashed-context training, and staged 70/15/15 CPU training with editable tanh-RNN, State Matrix, LIV, TTT-E2E Hidden State, Gated DeltaNet, and ROSA recurrence blocks. SuLoRA may be inserted into the ordered stack; supported adapters remain available. Fresh sessions select State Matrix → LIV → TTT-E2E Hidden State → SuLoRA → ROSA → Gated DeltaNet → seeded readout. State Matrix is a project-defined matrix-valued recurrence inspired by Mamba 1/2/3, not a Mamba model. The GUI Hidden State rate is an initialization value; its bounded effective rate is trainable in ordinary CPU BPTT and full-stack support/query meta-learning. The bounded support/query method is distinct from the Hidden State recurrence. Checkpoint schema v32 stores the current architecture and State Matrix payload, optional BPE metadata, and the opt-in compact tanh-RNN projection mode. Dense weights remain the default; other Chimera layers and adapters are unchanged. No GPU training/inference or coordinated streaming-generation path is included.");
         });
         ui.colored_label(egui::Color32::from_rgb(244, 190, 90), "The original chat's broad speed and memory estimates are not benchmarks for this project. Measure model quality, RAM/VRAM, latency, and storage traffic before making performance claims.");
     }
@@ -4717,6 +6657,11 @@ ui.label("Training Studio: bounded 1 MiB local file/folder intake, hashed-contex
                 self.sandbox_report = None;
                 self.sandbox_status =
                     "Workspace path changed; run a new sandbox check for this folder.".to_string();
+                self.project_notes_status = if self.project_notes_dirty {
+                    "Workspace path changed while notes have unsaved edits; discard them before loading another project's notes.".into()
+                } else {
+                    "Workspace path changed; load saved notes for the selected project before editing.".into()
+                };
             }
             if ui.button("Refresh context").clicked() {
                 self.spawn_context_refresh();
@@ -4726,6 +6671,82 @@ ui.label("Training Studio: bounded 1 MiB local file/folder intake, hashed-contex
         if self.project_files > 0 {
             ui.small(format!("{} text files indexed. Skips .git, build outputs, dependency trees, symlinks, binary files, and oversized files.", self.project_files));
         }
+        let selected_root = workspace::canonical_root(self.project_root.trim()).ok();
+        let notes_busy = self.assistant_busy();
+        ui.group(|ui| {
+            ui.heading("User-maintained project notes");
+            ui.label(format!(
+                "Save external facts, decisions, and task-specific constraints separately from the generated file map. Notes live only in `{}` and are included in assistant context when project context is enabled (maximum {} bytes).",
+                workspace::PROJECT_NOTES_PATH,
+                workspace::MAX_PROJECT_NOTES_BYTES
+            ));
+            let notes_match_selected_root = selected_root
+                .as_ref()
+                .is_some_and(|root| self.project_notes_root.as_ref() == Some(root));
+            if notes_match_selected_root {
+                let response = ui.add_enabled(
+                    !notes_busy,
+                    egui::TextEdit::multiline(&mut self.project_notes)
+                        .desired_rows(5)
+                        .code_editor()
+                        .desired_width(f32::INFINITY)
+                        .hint_text("User-maintained facts or decisions for this project…"),
+                );
+                if response.changed() {
+                    self.project_notes_dirty = true;
+                    self.project_notes_status =
+                        "Unsaved note edits. Save before generating with project context.".into();
+                }
+            } else {
+                ui.small("Load saved notes for the selected project before viewing or editing them. Notes cannot be saved into a different project.");
+            }
+            ui.horizontal_wrapped(|ui| {
+                let can_load = !notes_busy && !self.project_notes_dirty;
+                if ui
+                    .add_enabled(can_load && selected_root.is_some(), egui::Button::new("Load saved notes"))
+                    .clicked()
+                {
+                    if let Some(root) = selected_root.as_deref() {
+                        self.load_project_notes(root);
+                    }
+                }
+                let can_save = !notes_busy
+                    && notes_match_selected_root
+                    && self.project_notes_dirty;
+                if ui
+                    .add_enabled(can_save, egui::Button::new("Save notes"))
+                    .clicked()
+                {
+                    if let Some(root) = selected_root.as_deref() {
+                        self.save_project_notes(root);
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        !notes_busy
+                            && notes_match_selected_root
+                            && !self.project_notes.is_empty(),
+                        egui::Button::new("Clear notes"),
+                    )
+                    .clicked()
+                {
+                    self.project_notes.clear();
+                    self.project_notes_dirty = true;
+                    self.project_notes_status =
+                        "Notes cleared in the editor; save to persist the empty file.".into();
+                }
+                if ui
+                    .add_enabled(
+                        !notes_busy && self.project_notes_dirty,
+                        egui::Button::new("Discard unsaved edits"),
+                    )
+                    .clicked()
+                {
+                    self.discard_project_notes();
+                }
+            });
+            ui.small(&self.project_notes_status);
+        });
         if !self.project_context_preview.is_empty() {
             egui::CollapsingHeader::new("Preview saved project_state.md")
                 .default_open(false)
@@ -4770,7 +6791,7 @@ ui.label("Training Studio: bounded 1 MiB local file/folder intake, hashed-contex
                     .text("Maximum generated characters"),
             );
         });
-        ui.small("Current inference samples from the trained procedural character model and conditions on at most its configured 1–8-character hashed context. It is a wiring prototype, not yet reliable for coding or general answers.");
+        ui.small("Current inference samples from the trained procedural model and conditions on its bounded context: character models use at most 1–8 characters, while BPE checkpoints use token IDs. It is a wiring prototype, not yet reliable for coding or general answers.");
     }
 
     fn render_assistant(&mut self, ui: &mut egui::Ui) {
@@ -5198,7 +7219,7 @@ ui.label("Training Studio: bounded 1 MiB local file/folder intake, hashed-contex
                 }
             });
             ui.small("The evaluator reads at most 1 MiB, requires a complete corpus with at least 32 final-tail examples, and compares loss plus next-character accuracy on the final 15% (up to 512 evenly spaced examples). The app cannot prove that this corpus was never used for training; it rejects overlap with the configured Training Studio source.");
-            ui.small("Only completed successful isolated Cargo check/test/Clippy or TypeScript checks qualify today. Failed, timed-out, truncated, unsupported, or non-isolated results are rejected. Headless-browser QA is not implemented; the evidence interface is ready for a future real isolated runner, but no browser result is synthesized.");
+            ui.small("Only completed successful isolated Cargo check/test/Clippy, TypeScript, or authenticated headless-browser QA checks qualify. Browser evidence comes from the actual Chromium run in the no-network disposable namespace and is fingerprinted to that project copy. Failed, timed-out, truncated, unsupported, unauthenticated, or non-isolated results are rejected.");
             if self.auto_learn_pending.is_some() && self.auto_learn_enabled {
                 let elapsed = Instant::now().saturating_duration_since(self.last_user_interaction);
                 if elapsed <= auto_learn::IDLE_DELAY {
@@ -5308,8 +7329,8 @@ impl eframe::App for SeedCoreApp {
                     }
                     ui.add_space(12.0);
                     ui.collapsing("MCP, boundaries, and architecture", |ui| {
-                        ui.label("MCP mode provides bounded workspace inspection, lexical search, file reads, and an explicit context-file refresh. It never writes project source files or runs a shell/compiler command.");
-                        ui.label("The single active procedural model powers general Q&A and coding-diff generation. It may be the legacy hashed-context model or a tiny character-level recurrent model with an ordered tanh-RNN/project-defined State Matrix/LIV/TTT-E2E Hidden State/Gated DeltaNet subset; these prototypes are not capable language models or the complete Chimera design. Semantic context, coding ability, and useful general reasoning remain research goals.");
+                        ui.label("MCP mode provides bounded workspace inspection, lexical search, safe file reads, explicit project-map refresh, and read/write access only to the dedicated `.localloop/assistant_notes.md` memory file. It never writes project source files or runs a shell/compiler command.");
+                        ui.label("The Assistant offers Q&A and code-diff prompt workflows routed through the single active procedural model; this describes UI routing, not model performance. The active model may be the legacy hashed-context model or a tiny character-level or BPE-token recurrent model with an ordered supported recurrence stack; these prototypes are not capable language models or the complete Chimera design. Standard text generation uses token-aware decoding for a loaded BPE checkpoint, but no held-out coding or conversation capability has been demonstrated. Semantic context, coding ability, and useful general reasoning remain research goals.");
                         ui.label("There is no claim of zero total RAM or VRAM: hidden state, active vectors, tokenizer/context, runtime, GUI, and OS all consume memory.");
                     });
                 });
@@ -5342,6 +7363,7 @@ mod tests {
             ttt_e2e: false,
             recurrent: None,
             media_projectors: None,
+            tokenizer: None,
         }
     }
 
@@ -5393,6 +7415,35 @@ mod tests {
     fn assistant_has_separate_q_and_a_and_coding_modes() {
         assert_ne!(AssistantMode::GeneralQuestion, AssistantMode::CodingDiff);
         assert_eq!(SeedCoreApp::default().main_tab, MainTab::CoreLab);
+    }
+
+    #[test]
+    fn project_notes_cannot_be_saved_into_a_different_workspace() {
+        let base = std::env::temp_dir().join(format!(
+            "keimkern-ui-notes-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let original_root = base.join("original");
+        let other_root = base.join("other");
+        std::fs::create_dir_all(&original_root).unwrap();
+        std::fs::create_dir_all(&other_root).unwrap();
+        let mut app = SeedCoreApp {
+            project_notes: "Do not copy these notes.".into(),
+            project_notes_root: Some(original_root.clone()),
+            project_notes_dirty: true,
+            ..Default::default()
+        };
+
+        app.save_project_notes(&other_root);
+
+        assert!(app.project_notes_dirty);
+        assert!(!other_root.join(workspace::PROJECT_NOTES_PATH).exists());
+        assert!(app.project_notes_status.contains("cannot be written to a different project"));
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]
@@ -5540,6 +7591,7 @@ mod tests {
             ttt_e2e: false,
             recurrent: None,
             media_projectors: None,
+            tokenizer: None,
         };
         let changed = training::SeededContextModel {
             seed: 2,
@@ -5590,6 +7642,7 @@ mod tests {
             ttt_e2e: false,
             recurrent: None,
             media_projectors: None,
+            tokenizer: None,
         };
         let changed_model = training::SeededContextModel {
             seed: 2,
@@ -5637,6 +7690,7 @@ mod tests {
             ttt_e2e: false,
             recurrent: None,
             media_projectors: None,
+            tokenizer: None,
         };
         let selected = training::SeededContextModel {
             seed: 2,
@@ -5721,6 +7775,7 @@ mod tests {
             ttt_e2e: false,
             recurrent: None,
             media_projectors: None,
+            tokenizer: None,
         };
         let mut app = SeedCoreApp {
             trained_model: Some(model.clone()),
