@@ -286,12 +286,23 @@ struct TraceStateMatrix {
 }
 
 #[derive(Clone)]
+struct TraceSeededTanhProjection {
+    seed: u64,
+    residual_rank: usize,
+    input_left: Vec<usize>,
+    input_right: Vec<usize>,
+    recurrent_left: Vec<usize>,
+    recurrent_right: Vec<usize>,
+}
+
+#[derive(Clone)]
 struct TraceLayer {
     mixer_kind: RunnableMixerKind,
     input_dim: usize,
     hidden_dim: usize,
     input_weights: Vec<usize>,
     recurrent_weights: Vec<usize>,
+    seeded_tanh_projection: Option<TraceSeededTanhProjection>,
     hidden_bias: Vec<usize>,
     liv: Option<TraceLiv>,
     gated_delta: Option<TraceGatedDelta>,
@@ -397,6 +408,16 @@ fn trace_layer(
 ) -> TraceLayer {
     let input_weights = take_indices(parameters, cursor, layer.input_weights.len());
     let recurrent_weights = take_indices(parameters, cursor, layer.recurrent_weights.len());
+    let seeded_tanh_projection = layer.seeded_tanh_projection.as_ref().map(|projection| {
+        TraceSeededTanhProjection {
+            seed: projection.seed,
+            residual_rank: projection.residual_rank,
+            input_left: take_indices(parameters, cursor, projection.input_left.len()),
+            input_right: take_indices(parameters, cursor, projection.input_right.len()),
+            recurrent_left: take_indices(parameters, cursor, projection.recurrent_left.len()),
+            recurrent_right: take_indices(parameters, cursor, projection.recurrent_right.len()),
+        }
+    });
     let hidden_bias = take_indices(parameters, cursor, layer.hidden_bias.len());
     let liv = layer.liv.as_ref().map(|mixer| TraceLiv {
         input_projection: take_indices(parameters, cursor, mixer.input_projection.len()),
@@ -468,6 +489,7 @@ fn trace_layer(
         hidden_dim: layer.hidden_dim,
         input_weights,
         recurrent_weights,
+        seeded_tanh_projection,
         hidden_bias,
         liv,
         gated_delta,
@@ -524,6 +546,7 @@ fn trace_model(
             hidden_dim: mixer.hidden_dim,
             input_weights: mixer.input_weights.clone(),
             recurrent_weights: mixer.recurrent_weights.clone(),
+            seeded_tanh_projection: mixer.seeded_tanh_projection.clone(),
             hidden_bias: mixer.hidden_bias.clone(),
             liv: mixer.liv.clone(),
             gated_delta: mixer.gated_delta.clone(),
@@ -639,6 +662,42 @@ fn dot(tape: &mut ScalarTape, left: &[usize], right: &[usize]) -> usize {
     sum
 }
 
+fn trace_tanh_projection_weight(
+    tape: &mut ScalarTape,
+    layer: &TraceLayer,
+    row: usize,
+    column: usize,
+    columns: usize,
+    recurrent: bool,
+) -> usize {
+    let index = row * columns + column;
+    let Some(projection) = &layer.seeded_tanh_projection else {
+        return if recurrent {
+            layer.recurrent_weights[index]
+        } else {
+            layer.input_weights[index]
+        };
+    };
+    let base = if recurrent {
+        crate::training::seeded_tanh_recurrent_base_weight(projection.seed, index)
+    } else {
+        crate::training::seeded_tanh_input_base_weight(projection.seed, index)
+    };
+    let mut weight = tape.constant(f64::from(base));
+    let (left, right) = if recurrent {
+        (&projection.recurrent_left, &projection.recurrent_right)
+    } else {
+        (&projection.input_left, &projection.input_right)
+    };
+    for rank in 0..projection.residual_rank {
+        let left_index = row * projection.residual_rank + rank;
+        let right_index = rank * columns + column;
+        let residual = tape.mul(left[left_index], right[right_index]);
+        weight = tape.add(weight, residual);
+    }
+    weight
+}
+
 fn trace_layer_forward(
     layer: &TraceLayer,
     inputs: &[Vec<usize>],
@@ -653,19 +712,29 @@ fn trace_layer_forward(
             for input in inputs {
                 let mut output = Vec::with_capacity(hidden_dim);
                 for unit in 0..hidden_dim {
-                    let input_start = unit * input_dim;
-                    let recurrent_start = unit * hidden_dim;
                     let mut preactivation = tape.constant(0.0);
                     for (dimension, &input_value) in input.iter().enumerate() {
-                        let product =
-                            tape.mul(layer.input_weights[input_start + dimension], input_value);
+                        let weight = trace_tanh_projection_weight(
+                            tape,
+                            layer,
+                            unit,
+                            dimension,
+                            input_dim,
+                            false,
+                        );
+                        let product = tape.mul(weight, input_value);
                         preactivation = tape.add(preactivation, product);
                     }
                     for (dimension, &previous_value) in previous.iter().enumerate() {
-                        let product = tape.mul(
-                            layer.recurrent_weights[recurrent_start + dimension],
-                            previous_value,
+                        let weight = trace_tanh_projection_weight(
+                            tape,
+                            layer,
+                            unit,
+                            dimension,
+                            hidden_dim,
+                            true,
                         );
+                        let product = tape.mul(weight, previous_value);
                         preactivation = tape.add(preactivation, product);
                     }
                     preactivation = tape.add(preactivation, layer.hidden_bias[unit]);

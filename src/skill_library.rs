@@ -196,6 +196,7 @@ mod tests {
             ttt_e2e: false,
             recurrent: None,
             media_projectors: None,
+            tokenizer: None,
         }
     }
 

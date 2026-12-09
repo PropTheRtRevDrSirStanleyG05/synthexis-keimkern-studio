@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,7 +11,10 @@ pub const MAX_DEPTH: usize = 12;
 pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 pub const MAX_READ_BYTES: usize = 64 * 1024;
 pub const MAX_CONTEXT_FILE_BYTES: usize = 16 * 1024;
+pub const MAX_PROJECT_NOTES_BYTES: usize = 16 * 1024;
+pub const PROJECT_NOTES_PATH: &str = ".localloop/assistant_notes.md";
 pub const MAX_SEARCH_HITS: usize = 20;
+const MAX_PROJECT_NOTES_PROMPT_BYTES: usize = 3 * 1024;
 const MAX_INDEX_BYTES: u64 = 48 * 1024 * 1024;
 const MAX_CONTEXT_PROMPT_BYTES: usize = 12 * 1024;
 const MAX_IMPORTANT_FILE_BYTES: usize = 3 * 1024;
@@ -353,6 +356,30 @@ pub fn read_project_file(root: &Path, relative_path: &str) -> Result<String, Str
     let root = fs::canonicalize(root)
         .map_err(|error| format!("Could not open project folder: {error}"))?;
     let relative = validate_relative_path(relative_path)?;
+    if !is_local_context_metadata_path(&relative)
+        && relative.components().any(|component| {
+            component
+                .as_os_str()
+                .to_str()
+                .is_some_and(is_hidden_or_sensitive_component)
+        })
+    {
+        return Err("Hidden or credential-like project paths cannot be read.".to_string());
+    }
+
+    let mut current = root.clone();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            return Err("Project file path contains an unsupported component.".to_string());
+        };
+        current.push(part);
+        let metadata = fs::symlink_metadata(&current)
+            .map_err(|error| format!("Could not read project path: {error}"))?;
+        if metadata.file_type().is_symlink() {
+            return Err("Project file paths may not traverse symlinks.".to_string());
+        }
+    }
+
     let candidate = root.join(relative);
     let canonical = fs::canonicalize(&candidate)
         .map_err(|error| format!("Could not read project file: {error}"))?;
@@ -375,6 +402,22 @@ pub fn read_project_file(root: &Path, relative_path: &str) -> Result<String, Str
     String::from_utf8(bytes).map_err(|_| "Project file is not valid UTF-8 text.".to_string())
 }
 
+fn is_local_context_metadata_path(path: &Path) -> bool {
+    let mut components = path.components();
+    let Some(Component::Normal(parent)) = components.next() else {
+        return false;
+    };
+    let Some(Component::Normal(file)) = components.next() else {
+        return false;
+    };
+    components.next().is_none()
+        && parent.to_str() == Some(".localloop")
+        && matches!(
+            file.to_str(),
+            Some("project_state.md" | "assistant_notes.md")
+        )
+}
+
 fn validate_relative_path(path: &str) -> Result<PathBuf, String> {
     if path.trim().is_empty() || path.contains('\\') {
         return Err("Provide a non-empty project-relative path using `/` separators.".to_string());
@@ -391,6 +434,72 @@ fn validate_relative_path(path: &str) -> Result<PathBuf, String> {
         );
     }
     Ok(path.to_path_buf())
+}
+
+pub fn read_project_notes(root: &Path) -> Result<String, String> {
+    let root = fs::canonicalize(root)
+        .map_err(|error| format!("Could not open project folder: {error}"))?;
+    if !root.is_dir() {
+        return Err("Project path must be an existing directory.".to_string());
+    }
+    let Some(context_dir) = existing_local_context_dir(&root)? else {
+        return Ok(String::new());
+    };
+    let path = context_dir.join("assistant_notes.md");
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(format!("Could not inspect project notes: {error}")),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err("Project notes must be a regular file, not a symlink.".to_string());
+    }
+    if metadata.len() > MAX_PROJECT_NOTES_BYTES as u64 {
+        return Err(format!(
+            "Project notes exceed the {MAX_PROJECT_NOTES_BYTES}-byte limit."
+        ));
+    }
+    let file = fs::File::open(&path)
+        .map_err(|error| format!("Could not open project notes: {error}"))?;
+    let mut limited = file.take((MAX_PROJECT_NOTES_BYTES + 1) as u64);
+    let mut bytes = Vec::new();
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Could not read project notes: {error}"))?;
+    if bytes.len() > MAX_PROJECT_NOTES_BYTES {
+        return Err(format!(
+            "Project notes exceed the {MAX_PROJECT_NOTES_BYTES}-byte limit."
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| "Project notes are not valid UTF-8 text.".to_string())
+}
+
+pub fn write_project_notes(root: &Path, notes: &str) -> Result<(), String> {
+    if notes.len() > MAX_PROJECT_NOTES_BYTES {
+        return Err(format!(
+            "Project notes exceed the {MAX_PROJECT_NOTES_BYTES}-byte limit."
+        ));
+    }
+    if notes.contains('\0') {
+        return Err("Project notes may not contain a NUL byte.".to_string());
+    }
+    write_local_context_file(root, "assistant_notes.md", notes, "project notes")
+}
+
+fn existing_local_context_dir(root: &Path) -> Result<Option<PathBuf>, String> {
+    let context_dir = root.join(".localloop");
+    let metadata = match fs::symlink_metadata(&context_dir) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Could not inspect `.localloop`: {error}")),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(
+            "Refusing to access context files through a non-directory `.localloop` path."
+                .to_string(),
+        );
+    }
+    Ok(Some(context_dir))
 }
 
 pub fn search_project(root: &Path, query: &str, limit: usize) -> Result<Vec<SearchHit>, String> {
@@ -1245,34 +1354,41 @@ pub fn refresh_project_context(root: &Path) -> Result<(ProjectSnapshot, String),
 }
 
 fn write_context_file(root: &Path, contents: &str) -> Result<(), String> {
-    let context_dir = root.join(".localloop");
-    match fs::symlink_metadata(&context_dir) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-            return Err(
-                "Refusing to write context through a non-directory `.localloop` path.".to_string(),
-            );
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir(&context_dir)
-                .map_err(|error| format!("Could not create `.localloop`: {error}"))?;
-        }
-        Err(error) => return Err(format!("Could not inspect `.localloop`: {error}")),
+    write_local_context_file(root, "project_state.md", contents, "project context")
+}
+
+fn write_local_context_file(
+    root: &Path,
+    file_name: &str,
+    contents: &str,
+    description: &str,
+) -> Result<(), String> {
+    let root = fs::canonicalize(root)
+        .map_err(|error| format!("Could not open project folder: {error}"))?;
+    if !root.is_dir() {
+        return Err("Project path must be an existing directory.".to_string());
     }
-    let metadata = fs::symlink_metadata(&context_dir)
-        .map_err(|error| format!("Could not inspect `.localloop`: {error}"))?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(
-            "Refusing to write context through a non-directory `.localloop` path.".to_string(),
-        );
-    }
-    let destination = context_dir.join("project_state.md");
+    let context_dir = match existing_local_context_dir(&root)? {
+        Some(context_dir) => context_dir,
+        None => {
+            let context_dir = root.join(".localloop");
+            match fs::create_dir(&context_dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(format!("Could not create `.localloop`: {error}")),
+            }
+            existing_local_context_dir(&root)?.ok_or_else(|| {
+                "Could not create the local project context directory.".to_string()
+            })?
+        }
+    };
+    let destination = context_dir.join(file_name);
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     let temporary = context_dir.join(format!(
-        "project_state.md.{}.{}.tmp",
+        "{file_name}.{}.{}.tmp",
         std::process::id(),
         nonce
     ));
@@ -1285,18 +1401,18 @@ fn write_context_file(root: &Path, contents: &str) -> Result<(), String> {
     }
     let mut file = options
         .open(&temporary)
-        .map_err(|error| format!("Could not create temporary context file: {error}"))?;
+        .map_err(|error| format!("Could not create temporary {description} file: {error}"))?;
     if let Err(error) = file
         .write_all(contents.as_bytes())
         .and_then(|_| file.sync_all())
     {
         let _ = fs::remove_file(&temporary);
-        return Err(format!("Could not write project context: {error}"));
+        return Err(format!("Could not write {description}: {error}"));
     }
     drop(file);
     fs::rename(&temporary, &destination).map_err(|error| {
         let _ = fs::remove_file(&temporary);
-        format!("Could not replace project context file: {error}")
+        format!("Could not replace {description} file: {error}")
     })
 }
 
@@ -1318,7 +1434,20 @@ pub fn relevant_context_with_corpus(
         0
     };
     let project_budget = budget.saturating_sub(corpus_budget);
+    let project_notes = read_project_notes(&snapshot.root)?;
     let mut output = String::new();
+    if !project_notes.trim().is_empty() {
+        let notes_header = "## User-maintained project notes (may be truncated)\n";
+        let notes_budget = project_budget.min(MAX_PROJECT_NOTES_PROMPT_BYTES);
+        if notes_budget > notes_header.len() + 2 {
+            output.push_str(notes_header);
+            output.push_str(&truncate_utf8(
+                &project_notes,
+                notes_budget - notes_header.len() - 2,
+            ));
+            output.push_str("\n\n");
+        }
+    }
     output.push_str("## Persisted project map\n");
     let saved_state = read_project_file(&snapshot.root, ".localloop/project_state.md")
         .unwrap_or_else(|_| {
@@ -1330,7 +1459,10 @@ pub fn relevant_context_with_corpus(
             }
             state
         });
-    let state_budget = project_budget.min(3_000).min(project_budget / 3);
+    let state_budget = project_budget
+        .saturating_sub(output.len())
+        .min(3_000)
+        .min(project_budget / 3);
     output.push_str(&truncate_utf8(&saved_state, state_budget));
     let symbol_index = build_code_symbol_index(&snapshot);
     let symbol_budget = project_budget
@@ -1546,6 +1678,68 @@ mod tests {
             .unwrap()
             .permissions()
             .readonly());
+    }
+
+    #[test]
+    fn project_notes_round_trip_and_are_prioritized_in_bounded_prompt_context() {
+        let project = TempProject::new();
+        fs::write(project.0.join("README.md"), "Example project README").unwrap();
+        assert!(read_project_notes(&project.0).unwrap().is_empty());
+
+        let notes = "## Decisions\nKeep the public API stable; the remote cache is intentionally disabled.\n";
+        write_project_notes(&project.0, notes).unwrap();
+        assert_eq!(read_project_notes(&project.0).unwrap(), notes);
+        assert_eq!(
+            read_project_file(&project.0, PROJECT_NOTES_PATH).unwrap(),
+            notes
+        );
+        refresh_project_context(&project.0).unwrap();
+        assert_eq!(read_project_notes(&project.0).unwrap(), notes);
+
+        let context = relevant_context(&project.0, "public API", 2_000).unwrap();
+        assert!(context.starts_with("## User-maintained project notes"));
+        assert!(context.contains("remote cache is intentionally disabled"));
+        assert!(context.len() <= 2_000);
+
+        let oversized = "é".repeat(MAX_PROJECT_NOTES_BYTES);
+        assert!(write_project_notes(&project.0, &oversized).is_err());
+        assert_eq!(read_project_notes(&project.0).unwrap(), notes);
+    }
+
+    #[test]
+    fn workspace_readers_block_hidden_credential_and_symlink_paths() {
+        let project = TempProject::new();
+        fs::write(project.0.join(".env"), "API_KEY=private\n").unwrap();
+        fs::write(project.0.join("access-token.json"), "private\n").unwrap();
+        fs::create_dir_all(project.0.join("src")).unwrap();
+        fs::write(project.0.join("src/visible.rs"), "pub fn visible() {}\n").unwrap();
+
+        assert!(read_project_file(&project.0, ".env").is_err());
+        assert!(read_project_file(&project.0, "access-token.json").is_err());
+        assert_eq!(
+            read_project_file(&project.0, "src/visible.rs").unwrap(),
+            "pub fn visible() {}\n"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink("visible.rs", project.0.join("src/alias.rs")).unwrap();
+            assert!(read_project_file(&project.0, "src/alias.rs").is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_notes_refuse_a_symlinked_localloop_directory() {
+        use std::os::unix::fs::symlink;
+
+        let project = TempProject::new();
+        let outside = TempProject::new();
+        symlink(&outside.0, project.0.join(".localloop")).unwrap();
+        assert!(read_project_notes(&project.0).is_err());
+        assert!(write_project_notes(&project.0, "private note").is_err());
+        assert!(!outside.0.join("assistant_notes.md").exists());
     }
 
     #[test]
