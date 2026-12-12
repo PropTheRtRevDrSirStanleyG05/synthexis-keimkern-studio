@@ -7,7 +7,7 @@ use crate::gated_delta::{GatedDeltaForwardCache, GatedDeltaMixer};
 use crate::low_rank::{SeededAdapterConfig, SeededAdapterGradients, SeededLowRankAdapter};
 use crate::media_input::{decode_local_audio_pcm, decode_local_video};
 use crate::moslora::{MosLoraAdapter, MosLoraConfig, MosLoraForwardCache, MosLoraGradients};
-use crate::procedural::mix64;
+use crate::procedural::{mix64, ReadoutTensorRecipe, ReconstructionPlan, WeightScheme, RNN_PROJECTION_SEED_SALT};
 use crate::multimodal::{
     project_audio_pcm, project_local_image, project_local_media_parts, project_sampled_video,
     InputModality, ProjectedMultimodalInput, SampledVideoFrame, AUDIO_SAMPLE_RATE_HZ,
@@ -167,6 +167,51 @@ impl SeedWeightStorageProfile {
         self.seed_payload_bytes
             .saturating_add(self.tanh_rnn_projection_seed_bytes)
             .saturating_add(self.learned_total_f32_bytes)
+    }
+}
+
+/// Combined view of procedural-seed reconstruction and stored learned payloads.
+#[derive(Debug, Clone)]
+pub struct ProceduralStorageReport {
+    pub manifest: crate::procedural::ProceduralReconstructionManifest,
+    pub storage_profile: SeedWeightStorageProfile,
+    /// Stored seed bytes attributed by the manifest (matches storage-profile seed totals).
+    pub procedural_seed_payload_bytes: usize,
+    /// Dense f32 equivalent if all manifest-described procedural tensors were materialized.
+    pub procedural_dense_f32_equivalent_bytes: usize,
+    /// Packed bytes where a compact codec applies; dense equivalent for continuous seed-only bases.
+    pub procedural_packed_or_dense_bytes: usize,
+}
+
+impl ProceduralStorageReport {
+    pub fn from_model(model: &SeededContextModel) -> Self {
+        let manifest = model.procedural_manifest();
+        debug_assert!(manifest.validate().is_ok(), "procedural manifest must validate");
+        let storage_profile = model.seed_weight_storage_profile();
+        debug_assert_eq!(
+            manifest.total_seed_payload_bytes(),
+            storage_profile
+                .seed_payload_bytes
+                .saturating_add(storage_profile.tanh_rnn_projection_seed_bytes),
+            "manifest seed bytes should match storage-profile seed totals"
+        );
+        Self {
+            procedural_seed_payload_bytes: manifest.total_seed_payload_bytes(),
+            procedural_dense_f32_equivalent_bytes: manifest.total_dense_f32_equivalent_bytes(),
+            procedural_packed_or_dense_bytes: manifest.total_packed_bytes(),
+            manifest,
+            storage_profile,
+        }
+    }
+
+    /// Stored learned floats plus residual factors (same basis as `SeedWeightStorageProfile`).
+    pub fn learned_total_f32_bytes(&self) -> usize {
+        self.storage_profile.learned_total_f32_bytes
+    }
+
+    /// Seeds + learned f32 payload, excluding encoded metadata/runtime.
+    pub fn raw_stored_model_payload_bytes(&self) -> usize {
+        self.storage_profile.raw_stored_model_payload_bytes()
     }
 }
 
@@ -1106,6 +1151,205 @@ impl RecurrentMixerLayer {
 }
 
 impl SeededContextModel {
+    /// Describes the seed-reconstructed procedural tensors in this model.
+    ///
+    /// Includes the readout/projection ternary tensors and, when present, the
+    /// compact tanh-RNN seed-generated base matrices (residual factors remain learned).
+    pub fn procedural_manifest(&self) -> crate::procedural::ProceduralReconstructionManifest {
+        let hidden_dim = self.recurrent.as_ref().map_or(0, |mixer| mixer.hidden_dim);
+        let mut manifest = crate::procedural::ProceduralReconstructionManifest::for_readout_model(
+            self.seed,
+            self.context_buckets,
+            self.vocabulary.len(),
+            self.rank,
+            hidden_dim,
+        );
+        if let Some(mixer) = &self.recurrent {
+            if let Some(projection) = &mixer.seeded_tanh_projection {
+                manifest.push_seeded_tanh_rnn_base(
+                    "recurrent.main",
+                    projection.seed,
+                    mixer.embedding_dim,
+                    mixer.hidden_dim,
+                );
+            }
+            for (index, layer) in mixer.additional_layers.iter().enumerate() {
+                if let Some(projection) = &layer.seeded_tanh_projection {
+                    manifest.push_seeded_tanh_rnn_base(
+                        &format!("recurrent.layer_{index}"),
+                        projection.seed,
+                        layer.input_dim,
+                        layer.hidden_dim,
+                    );
+                }
+            }
+        }
+        manifest
+    }
+
+    /// Combined procedural-seed manifest and learned/storage payload profile.
+    pub fn procedural_storage_report(&self) -> ProceduralStorageReport {
+        ProceduralStorageReport::from_model(self)
+    }
+
+    /// Reconstruction plan for the readout basis tensor (row = context bucket).
+    /// Useful for budgeted/row-blocked readout evaluation.
+    pub fn procedural_readout_plan(&self, row_block: usize) -> ReconstructionPlan {
+        let recipe = ReadoutTensorRecipe::new(
+            self.seed,
+            self.context_buckets,
+            self.vocabulary.len(),
+            self.rank,
+        );
+        ReconstructionPlan::for_shape(recipe.context_buckets, recipe.output_width(), row_block.max(1))
+    }
+
+    /// Per-entry row-block budget plan for all procedural tensors described by the manifest.
+    pub fn procedural_budget_plan(
+        &self,
+        budget_bytes: usize,
+    ) -> crate::procedural::ManifestBudgetPlan {
+        self.procedural_manifest().plan_for_budget(budget_bytes)
+    }
+
+    /// Serializable genome snapshot (manifest + optional budget plan).
+    pub fn procedural_genome_snapshot(
+        &self,
+        budget_bytes: Option<usize>,
+    ) -> Result<crate::procedural::ProceduralGenomeSnapshot, String> {
+        crate::procedural::ProceduralGenomeSnapshot::new(self.procedural_manifest(), budget_bytes)
+    }
+
+    /// JSON genome snapshot for diagnostics/export ("store seeds, not weights").
+    pub fn procedural_genome_snapshot_json(
+        &self,
+        budget_bytes: Option<usize>,
+    ) -> Result<String, String> {
+        self.procedural_genome_snapshot(budget_bytes)?.to_json()
+    }
+
+    /// Opt-in compute-for-memory benchmark for row-block readout evaluation.
+    pub fn benchmark_row_block_readout_evaluation(
+        &self,
+        row_block: usize,
+        max_contexts: usize,
+    ) -> Result<ReadoutRowBlockEvaluationReport, String> {
+        benchmark_readout_row_block_evaluation(self, row_block, max_contexts)
+    }
+
+    /// Opt-in compute-for-memory benchmark for row-block readout generation (non-recurrent only).
+    pub fn benchmark_row_block_readout_generation(
+        &self,
+        prompt: &str,
+        max_characters: usize,
+        temperature: f32,
+        sampling_seed: u64,
+        row_block: usize,
+    ) -> Result<ReadoutRowBlockGenerationBenchmark, String> {
+        benchmark_readout_row_block_generation(
+            self,
+            prompt,
+            max_characters,
+            temperature,
+            sampling_seed,
+            row_block,
+        )
+    }
+
+    /// Opt-in compute-for-memory benchmark for hidden->basis projection row-block reconstruction.
+    pub fn benchmark_projection_row_block(
+        &self,
+        row_block: usize,
+    ) -> Result<ProjectionRowBlockBenchmark, String> {
+        benchmark_projection_basis_row_block(self, row_block)
+    }
+
+    /// Opt-in compute-for-memory benchmark: recurrent readout probabilities with projection row-blocks.
+    pub fn benchmark_recurrent_projection_row_block_readout(
+        &self,
+        row_block: usize,
+        contexts: usize,
+    ) -> Result<RecurrentProjectionRowBlockReadoutBenchmark, String> {
+        benchmark_recurrent_projection_row_block_readout(self, row_block, contexts)
+    }
+
+    /// Opt-in compute-for-memory benchmark for recurrent projection-row-block generation.
+    pub fn benchmark_recurrent_projection_row_block_generation(
+        &self,
+        prompt: &str,
+        max_characters: usize,
+        temperature: f32,
+        sampling_seed: u64,
+        row_block: usize,
+    ) -> Result<RecurrentProjectionRowBlockGenerationBenchmark, String> {
+        benchmark_recurrent_projection_row_block_generation(
+            self, prompt, max_characters, temperature, sampling_seed, row_block,
+        )
+    }
+
+    /// Plan and generate recurrently with a byte budget for the projection row block.
+    pub fn generate_with_projection_memory_budget(
+        &self,
+        prompt: &str,
+        max_characters: usize,
+        temperature: f32,
+        sampling_seed: u64,
+        projection_budget_bytes: usize,
+    ) -> Result<ProjectionBudgetedGeneration, String> {
+        generate_text_with_projection_memory_budget(
+            self, prompt, max_characters, temperature, sampling_seed, projection_budget_bytes,
+        )
+    }
+
+    /// Seed-search a procedural scheme against this model's actual readout basis tensor.
+    pub fn approximate_readout_basis_with_seed_search(
+        &self,
+        scheme: crate::procedural::WeightScheme,
+        base_seed: u64,
+        candidates: usize,
+    ) -> Result<crate::procedural::SeedApproximationReport, String> {
+        approximate_model_readout_basis_with_seed_search(self, scheme, base_seed, candidates)
+    }
+
+    /// Compare procedural generation families against this model's actual readout basis tensor.
+    pub fn compare_readout_basis_approximation_schemes(
+        &self,
+        candidates: usize,
+        base_seed: u64,
+    ) -> Result<crate::procedural::SchemeApproximationComparison, String> {
+        compare_model_readout_basis_approximation_schemes(self, candidates, base_seed)
+    }
+
+    /// Compare procedural generation families against this model's hidden-to-basis projection tensor.
+    pub fn compare_projection_basis_approximation_schemes(
+        &self,
+        candidates: usize,
+        base_seed: u64,
+    ) -> Result<crate::procedural::SchemeApproximationComparison, String> {
+        compare_model_projection_basis_approximation_schemes(self, candidates, base_seed)
+    }
+
+    /// Compare procedural generation families against any named manifest entry target tensor.
+    pub fn compare_manifest_entry_approximation_schemes(
+        &self,
+        entry_name: &str,
+        candidates: usize,
+        base_seed: u64,
+    ) -> Result<crate::procedural::SchemeApproximationComparison, String> {
+        compare_model_manifest_entry_approximation_schemes(self, entry_name, candidates, base_seed)
+    }
+
+    /// JSON form of the model-shaped readout-basis scheme comparison (diagnostic/export).
+    pub fn compare_readout_basis_approximation_schemes_json(
+        &self,
+        candidates: usize,
+        base_seed: u64,
+    ) -> Result<String, String> {
+        let report = self.compare_readout_basis_approximation_schemes(candidates, base_seed)?;
+        serde_json::to_string(&report)
+            .map_err(|error| format!("Could not serialize scheme comparison: {error}"))
+    }
+
     pub fn parameter_count(&self) -> usize {
         self.coefficients.len()
             + self.bias.len()
@@ -6482,8 +6726,9 @@ fn initialize_recurrent_layer_with_projection_mode(
     layer
 }
 
-const TANH_RNN_INPUT_GENERATOR_SALT: u64 = 0x494e_5055_545f_5747;
-const TANH_RNN_RECURRENT_GENERATOR_SALT: u64 = 0x5245_4355_525f_5747;
+const TANH_RNN_INPUT_GENERATOR_SALT: u64 = crate::procedural::TANH_RNN_INPUT_GENERATOR_SALT;
+const TANH_RNN_RECURRENT_GENERATOR_SALT: u64 =
+    crate::procedural::TANH_RNN_RECURRENT_GENERATOR_SALT;
 
 pub(crate) fn seeded_tanh_input_base_weight(seed: u64, index: usize) -> f32 {
     recurrent_parameter_init(seed, index, TANH_RNN_INPUT_GENERATOR_SALT)
@@ -6520,7 +6765,7 @@ fn initialize_seeded_tanh_rnn_projection(
 }
 
 fn recurrent_parameter_init(seed: u64, index: usize, salt: u64) -> f32 {
-    ((mix64(seed ^ salt ^ index as u64) % 2001) as f32 / 1000.0 - 1.0) * 0.08
+    crate::procedural::seeded_tanh_rnn_base_weight(seed, index, salt)
 }
 
 #[cfg(test)]
@@ -6555,6 +6800,19 @@ fn recurrent_forward_with_projection_cache(
     embeddings: &[Vec<f32>],
     fast_bias: Option<&[f32]>,
     projection_cache: Option<&RecurrentTanhRnnInferenceCache>,
+) -> RecurrentForward {
+    recurrent_forward_with_projection_cache_and_readout_row_block(
+        model, example, embeddings, fast_bias, projection_cache, None,
+    )
+}
+
+fn recurrent_forward_with_projection_cache_and_readout_row_block(
+    model: &SeededContextModel,
+    example: &RecurrentExample,
+    embeddings: &[Vec<f32>],
+    fast_bias: Option<&[f32]>,
+    projection_cache: Option<&RecurrentTanhRnnInferenceCache>,
+    projection_row_block: Option<usize>,
 ) -> RecurrentForward {
     let mixer = model
         .recurrent
@@ -6652,12 +6910,23 @@ fn recurrent_forward_with_projection_cache(
         PostStackForwardCache::Rosa { input_start, .. } => Some(*input_start),
         _ => None,
     });
-    let logits = recurrent_readout_logits(
-        model,
-        example.context_bucket,
-        &readout_hidden,
-        fast_bias,
-    );
+    let logits = if let Some(row_block) = projection_row_block {
+        recurrent_readout_logits_with_projection_row_block(
+            model,
+            example.context_bucket,
+            &readout_hidden,
+            fast_bias,
+            row_block,
+        )
+        .expect("validated recurrent row-block readout inputs")
+    } else {
+        recurrent_readout_logits(
+            model,
+            example.context_bucket,
+            &readout_hidden,
+            fast_bias,
+        )
+    };
     RecurrentForward {
         logits,
         hidden_states,
@@ -6692,7 +6961,7 @@ fn recurrent_readout_logits(
             .enumerate()
             .map(|(unit, activation)| {
                 activation
-                    * generated_trit(model.seed ^ 0x524e_4e5f_5052_4f4a, unit, basis, 0) as f32
+                    * generated_trit(model.seed ^ RNN_PROJECTION_SEED_SALT, unit, basis, 0) as f32
                     * normalization
             })
             .sum::<f32>();
@@ -6709,6 +6978,90 @@ fn recurrent_readout_logits(
         }
     }
     logits
+}
+
+/// Opt-in compute-for-memory recurrent readout: materializes hidden->basis projection rows in
+/// blocks (instead of per-trit on-the-fly access). Same math as `recurrent_readout_logits`.
+/// This is a diagnostic/reference path; default inference remains unchanged.
+pub fn recurrent_readout_logits_with_projection_row_block(
+    model: &SeededContextModel,
+    context_bucket: usize,
+    readout_hidden: &[f32],
+    fast_bias: Option<&[f32]>,
+    projection_row_block: usize,
+) -> Result<Vec<f32>, String> {
+    validate_model(model)?;
+    let hidden_dim = model
+        .recurrent
+        .as_ref()
+        .map(|r| r.hidden_dim)
+        .ok_or_else(|| "Model has no recurrent mixer (hidden_dim == 0).".to_string())?;
+    if readout_hidden.len() != hidden_dim {
+        return Err(format!(
+            "Readout hidden length {} does not match model hidden_dim {}.",
+            readout_hidden.len(),
+            hidden_dim
+        ));
+    }
+    if context_bucket >= model.context_buckets {
+        return Err(format!(
+            "Context bucket {} out of range ({} buckets).",
+            context_bucket, model.context_buckets
+        ));
+    }
+    let features = projection_basis_features_with_row_block(model, readout_hidden, projection_row_block)?;
+    let mut logits = model.bias.clone();
+    let row = context_bucket * model.rank;
+    for basis in 0..model.rank {
+        let feature = features[basis];
+        for (output, logit) in logits.iter_mut().enumerate() {
+            *logit += model.coefficients[row + basis]
+                * feature
+                * generated_trit(model.seed, context_bucket, output, basis) as f32;
+        }
+    }
+    if let Some(fast_bias) = fast_bias {
+        if fast_bias.len() != logits.len() {
+            return Err(format!(
+                "Fast bias length {} does not match vocabulary size {}.",
+                fast_bias.len(),
+                logits.len()
+            ));
+        }
+        for ((logit, initial), adapted) in logits.iter_mut().zip(&model.bias).zip(fast_bias) {
+            *logit += adapted - initial;
+        }
+    }
+    Ok(logits)
+}
+
+/// Opt-in compute-for-memory recurrent probabilities: projection row-block + standard readout trits.
+pub fn recurrent_probabilities_with_projection_row_block(
+    model: &SeededContextModel,
+    context_bucket: usize,
+    readout_hidden: &[f32],
+    projection_row_block: usize,
+) -> Result<Vec<f32>, String> {
+    let mut logits = recurrent_readout_logits_with_projection_row_block(
+        model,
+        context_bucket,
+        readout_hidden,
+        None,
+        projection_row_block,
+    )?;
+    let maximum = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut total = 0.0;
+    for logit in &mut logits {
+        *logit = (*logit - maximum).exp();
+        total += *logit;
+    }
+    if !total.is_finite() || total <= 0.0 {
+        return Err("Procedural model produced an invalid probability distribution.".to_string());
+    }
+    for probability in &mut logits {
+        *probability /= total;
+    }
+    Ok(logits)
 }
 
 /// Adapt a private model clone using only next-character pairs wholly inside the observed prompt.
@@ -7381,6 +7734,56 @@ fn softmax_in_place(logits: &mut [f32]) {
     }
 }
 
+fn recurrent_probabilities_with_projection_row_block_for_context(
+    model: &SeededContextModel,
+    context_ids: &[usize],
+    projection_row_block: usize,
+) -> Result<Vec<f32>, String> {
+    validate_model(model)?;
+    if model.recurrent.is_none() {
+        return Err("Projection row-block inference requires a recurrent model.".into());
+    }
+    let adapted_storage = model
+        .ttt_e2e
+        .then(|| ttt_adapt_model_for_context(model, context_ids, None));
+    let adapted = adapted_storage.as_ref().unwrap_or(model);
+    let mixer = adapted.recurrent.as_ref().ok_or_else(|| {
+        "Projection row-block inference requires a recurrent model.".to_string()
+    })?;
+    let embeddings = context_ids
+        .iter()
+        .map(|token| {
+            let start = token * mixer.embedding_dim;
+            mixer.embeddings[start..start + mixer.embedding_dim].to_vec()
+        })
+        .collect::<Vec<_>>();
+    let context_id = context_bucket(
+        context_ids,
+        adapted.context_length,
+        adapted.context_buckets,
+        adapted.vocabulary.len(),
+    );
+    let example = RecurrentExample {
+        context_ids: context_ids.to_vec(),
+        context_bucket: context_id,
+        target: 0,
+    };
+    let mut probabilities = recurrent_forward_with_projection_cache_and_readout_row_block(
+        adapted,
+        &example,
+        &embeddings,
+        None,
+        None,
+        Some(projection_row_block.max(1)),
+    )
+    .logits;
+    softmax_in_place(&mut probabilities);
+    if probabilities.iter().any(|p| !p.is_finite()) {
+        return Err("Procedural model produced an invalid probability distribution.".into());
+    }
+    Ok(probabilities)
+}
+
 fn recurrent_probabilities(model: &SeededContextModel, context_ids: &[usize]) -> Vec<f32> {
     // The common non-TTT path is immutable; avoid cloning all tensors on every generated token.
     if !model.ttt_e2e {
@@ -7640,7 +8043,7 @@ fn train_recurrent_one_raw(
                 .enumerate()
                 .map(|(unit, activation)| {
                     activation
-                        * generated_trit(model.seed ^ 0x524e_4e5f_5052_4f4a, unit, basis, 0) as f32
+                        * generated_trit(model.seed ^ RNN_PROJECTION_SEED_SALT, unit, basis, 0) as f32
                         * normalization
                 })
                 .sum::<f32>()
@@ -7666,7 +8069,7 @@ fn train_recurrent_one_raw(
     for (unit, gradient) in d_hidden.iter_mut().enumerate() {
         for (basis, d_feature) in d_features.iter().copied().enumerate() {
             *gradient += d_feature
-                * generated_trit(model.seed ^ 0x524e_4e5f_5052_4f4a, unit, basis, 0) as f32
+                * generated_trit(model.seed ^ RNN_PROJECTION_SEED_SALT, unit, basis, 0) as f32
                 * normalization;
         }
     }
@@ -8525,6 +8928,110 @@ fn predict_next_symbols(
     Ok(rank_next_symbols(model, probabilities, limit))
 }
 
+/// Opt-in compute-for-memory prediction path for non-recurrent models.
+/// Uses row-block readout reconstruction instead of per-weight on-the-fly generation.
+pub fn predict_next_symbols_with_readout_row_block(
+    model: &SeededContextModel,
+    context: &str,
+    limit: usize,
+    row_block: usize,
+) -> Result<Vec<(String, f32)>, String> {
+    validate_model(model)?;
+    if model.recurrent.is_some() {
+        return Err(
+            "Row-block readout prediction currently supports non-recurrent models only.".into(),
+        );
+    }
+    let context_ids = context_ids_from_text(model, context);
+    let context_id = context_bucket(
+        &context_ids,
+        model.context_length,
+        model.context_buckets,
+        model.vocabulary.len(),
+    );
+    let probabilities = probabilities_with_readout_row_block(model, context_id, row_block)?;
+    Ok(rank_next_symbols(model, probabilities, limit))
+}
+
+/// Opt-in row-block readout prediction for non-recurrent character models.
+pub fn predict_next_character_with_readout_row_block(
+    model: &SeededContextModel,
+    context: &str,
+    limit: usize,
+    row_block: usize,
+) -> Result<Vec<(String, f32)>, String> {
+    if model.tokenizer.is_some() {
+        return Err(
+            "This checkpoint predicts BPE tokens; use predict_next_token_with_readout_row_block instead."
+                .into(),
+        );
+    }
+    predict_next_symbols_with_readout_row_block(model, context, limit, row_block)
+}
+
+/// Opt-in row-block readout prediction for non-recurrent BPE token models.
+pub fn predict_next_token_with_readout_row_block(
+    model: &SeededContextModel,
+    context: &str,
+    limit: usize,
+    row_block: usize,
+) -> Result<Vec<(String, f32)>, String> {
+    if model.tokenizer.is_none() {
+        return Err(
+            "This checkpoint is character-level; use predict_next_character_with_readout_row_block instead."
+                .into(),
+        );
+    }
+    predict_next_symbols_with_readout_row_block(model, context, limit, row_block)
+}
+
+/// Opt-in recurrent prediction using row-block materialization for the hidden->basis projection.
+/// This is a compute-for-memory diagnostic path; standard prediction is unchanged.
+pub fn predict_next_symbols_with_projection_row_block(
+    model: &SeededContextModel,
+    context: &str,
+    limit: usize,
+    projection_row_block: usize,
+) -> Result<Vec<(String, f32)>, String> {
+    validate_model(model)?;
+    if model.recurrent.is_none() {
+        return Err("Projection row-block prediction currently supports recurrent models only.".into());
+    }
+    let context_ids = context_ids_from_text(model, context);
+    let probabilities = recurrent_probabilities_with_projection_row_block_for_context(
+        model,
+        &context_ids,
+        projection_row_block,
+    )?;
+    Ok(rank_next_symbols(model, probabilities, limit))
+}
+
+/// Opt-in recurrent prediction wrapper for character-level checkpoints.
+pub fn predict_next_character_with_projection_row_block(
+    model: &SeededContextModel,
+    context: &str,
+    limit: usize,
+    projection_row_block: usize,
+) -> Result<Vec<(String, f32)>, String> {
+    if model.tokenizer.is_some() {
+        return Err("This checkpoint predicts BPE tokens; use predict_next_token_with_projection_row_block instead.".into());
+    }
+    predict_next_symbols_with_projection_row_block(model, context, limit, projection_row_block)
+}
+
+/// Opt-in recurrent prediction wrapper for BPE token checkpoints.
+pub fn predict_next_token_with_projection_row_block(
+    model: &SeededContextModel,
+    context: &str,
+    limit: usize,
+    projection_row_block: usize,
+) -> Result<Vec<(String, f32)>, String> {
+    if model.tokenizer.is_none() {
+        return Err("This checkpoint is character-level; use predict_next_character_with_projection_row_block instead.".into());
+    }
+    predict_next_symbols_with_projection_row_block(model, context, limit, projection_row_block)
+}
+
 fn rank_next_symbols(
     model: &SeededContextModel,
     probabilities: Vec<f32>,
@@ -8564,6 +9071,299 @@ pub fn generate_text(
         None,
         true,
     )
+}
+
+/// Opt-in compute-for-memory generation path for non-recurrent models.
+/// Uses row-block readout reconstruction per step instead of per-weight on-the-fly generation.
+pub fn generate_text_with_readout_row_block(
+    model: &SeededContextModel,
+    prompt: &str,
+    max_characters: usize,
+    temperature: f32,
+    sampling_seed: u64,
+    row_block: usize,
+) -> Result<String, String> {
+    validate_model(model)?;
+    validate_generation_arguments(max_characters, temperature)?;
+    if model.recurrent.is_some() {
+        return Err(
+            "Row-block readout generation currently supports non-recurrent models only.".into(),
+        );
+    }
+    let mut context_ids = context_ids_from_text(model, prompt);
+    let prompt_hash = prompt.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    let mut random = SplitMix64(model.seed ^ sampling_seed ^ prompt_hash);
+    let mut output = String::with_capacity(max_characters);
+
+    for _ in 0..max_characters {
+        let context_id = context_bucket(
+            &context_ids,
+            model.context_length,
+            model.context_buckets,
+            model.vocabulary.len(),
+        );
+        let probabilities_for_step =
+            probabilities_with_readout_row_block(model, context_id, row_block)?;
+        let mut probabilities = probabilities_for_step
+            .into_iter()
+            .map(|probability| probability.powf(1.0 / temperature))
+            .collect::<Vec<_>>();
+        let total = probabilities.iter().sum::<f32>();
+        if !total.is_finite() || total <= 0.0 {
+            return Err("Procedural model produced an invalid sampling distribution.".to_string());
+        }
+        for probability in &mut probabilities {
+            *probability /= total;
+        }
+
+        let draw = (random.next() as f64 / (u64::MAX as f64 + 1.0)) as f32;
+        let mut cumulative = 0.0;
+        let mut selected = probabilities.len().saturating_sub(1);
+        for (index, probability) in probabilities.iter().copied().enumerate() {
+            cumulative += probability;
+            if draw < cumulative {
+                selected = index;
+                break;
+            }
+        }
+
+        if let Some(tokenizer) = &model.tokenizer {
+            let generated_text = tokenizer.decode(&[selected]);
+            let remaining_characters = max_characters.saturating_sub(output.chars().count());
+            output.extend(generated_text.chars().take(remaining_characters));
+            context_ids.push(selected);
+        } else {
+            let token = &model.vocabulary[selected];
+            let generated_character = token.chars().next().filter(|_| token != "<unk>");
+            output.push(generated_character.unwrap_or('?'));
+            let context_token = if generated_character.is_some() {
+                selected
+            } else {
+                0
+            };
+            context_ids.push(context_token);
+        }
+        if context_ids.len() > model.context_length {
+            context_ids.remove(0);
+        }
+        if output.chars().count() >= max_characters {
+            break;
+        }
+    }
+
+    Ok(output)
+}
+
+/// Opt-in recurrent text generation using row-block materialization for the hidden->basis
+/// projection on each token step. This bounds projection reconstruction to `row_block * rank`
+/// f32 values per step; default generation and its projection cache strategy are unchanged.
+pub fn generate_text_with_projection_row_block(
+    model: &SeededContextModel,
+    prompt: &str,
+    max_characters: usize,
+    temperature: f32,
+    sampling_seed: u64,
+    projection_row_block: usize,
+) -> Result<String, String> {
+    validate_model(model)?;
+    validate_generation_arguments(max_characters, temperature)?;
+    if model.recurrent.is_none() {
+        return Err("Projection row-block generation currently supports recurrent models only.".into());
+    }
+    let mut context_ids = context_ids_from_text(model, prompt);
+    let prompt_hash = prompt.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    let mut random = SplitMix64(model.seed ^ sampling_seed ^ prompt_hash);
+    let mut output = String::with_capacity(max_characters);
+
+    for _ in 0..max_characters {
+        let probabilities_for_step = recurrent_probabilities_with_projection_row_block_for_context(
+            model,
+            &context_ids,
+            projection_row_block,
+        )?;
+        let mut probabilities = probabilities_for_step
+            .into_iter()
+            .map(|probability| probability.powf(1.0 / temperature))
+            .collect::<Vec<_>>();
+        let total = probabilities.iter().sum::<f32>();
+        if !total.is_finite() || total <= 0.0 {
+            return Err("Procedural model produced an invalid sampling distribution.".to_string());
+        }
+        for probability in &mut probabilities {
+            *probability /= total;
+        }
+        let draw = (random.next() as f64 / (u64::MAX as f64 + 1.0)) as f32;
+        let mut cumulative = 0.0;
+        let mut selected = probabilities.len().saturating_sub(1);
+        for (index, probability) in probabilities.iter().copied().enumerate() {
+            cumulative += probability;
+            if draw < cumulative {
+                selected = index;
+                break;
+            }
+        }
+
+        if let Some(tokenizer) = &model.tokenizer {
+            let generated_text = tokenizer.decode(&[selected]);
+            let remaining_characters = max_characters.saturating_sub(output.chars().count());
+            output.extend(generated_text.chars().take(remaining_characters));
+            context_ids.push(selected);
+        } else {
+            let token = &model.vocabulary[selected];
+            let generated_character = token.chars().next().filter(|_| token != "<unk>");
+            output.push(generated_character.unwrap_or('?'));
+            context_ids.push(if generated_character.is_some() { selected } else { 0 });
+        }
+        if context_ids.len() > model.context_length {
+            context_ids.remove(0);
+        }
+        if output.chars().count() >= max_characters {
+            break;
+        }
+    }
+    Ok(output)
+}
+
+/// Explicit transient-memory plan for reconstructing the recurrent hidden->basis projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectionRowBlockPlan {
+    pub hidden_dim: usize,
+    pub rank: usize,
+    pub requested_budget_bytes: usize,
+    pub row_block: usize,
+    pub row_block_count: usize,
+    pub transient_projection_bytes: usize,
+    pub dense_projection_f32_bytes: usize,
+    /// False only when the requested budget is smaller than one complete projection row.
+    pub budget_satisfied: bool,
+}
+
+/// Plan a recurrent projection row block under a transient f32 payload budget.
+/// A single row is the minimum possible allocation, so a sub-row budget is reported as unsatisfied.
+pub fn plan_projection_row_block_for_budget(
+    model: &SeededContextModel,
+    budget_bytes: usize,
+) -> Result<ProjectionRowBlockPlan, String> {
+    validate_model(model)?;
+    let hidden_dim = model
+        .recurrent
+        .as_ref()
+        .map(|mixer| mixer.hidden_dim)
+        .filter(|dimension| *dimension > 0)
+        .ok_or_else(|| "Projection row-block planning requires a recurrent model with hidden_dim > 0.".to_string())?;
+    let rank = model.rank.max(1);
+    let row_block = crate::procedural::plan_row_block_for_budget(hidden_dim, rank, budget_bytes);
+    let transient_projection_bytes = row_block
+        .saturating_mul(rank)
+        .saturating_mul(std::mem::size_of::<f32>());
+    let dense_projection_f32_bytes = hidden_dim
+        .saturating_mul(rank)
+        .saturating_mul(std::mem::size_of::<f32>());
+    Ok(ProjectionRowBlockPlan {
+        hidden_dim,
+        rank,
+        requested_budget_bytes: budget_bytes,
+        row_block,
+        row_block_count: hidden_dim.div_ceil(row_block),
+        transient_projection_bytes,
+        dense_projection_f32_bytes,
+        budget_satisfied: transient_projection_bytes <= budget_bytes,
+    })
+}
+
+/// Text plus the projection-buffer plan selected from an explicit memory budget.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectionBudgetedGeneration {
+    pub text: String,
+    pub plan: ProjectionRowBlockPlan,
+}
+
+/// Recurrent generation with a projection-row-block size selected from a byte budget.
+/// The budget applies only to the materialized projection row block, not total process memory.
+pub fn generate_text_with_projection_memory_budget(
+    model: &SeededContextModel,
+    prompt: &str,
+    max_characters: usize,
+    temperature: f32,
+    sampling_seed: u64,
+    projection_budget_bytes: usize,
+) -> Result<ProjectionBudgetedGeneration, String> {
+    let plan = plan_projection_row_block_for_budget(model, projection_budget_bytes)?;
+    let text = generate_text_with_projection_row_block(
+        model,
+        prompt,
+        max_characters,
+        temperature,
+        sampling_seed,
+        plan.row_block,
+    )?;
+    Ok(ProjectionBudgetedGeneration { text, plan })
+}
+
+#[derive(Debug, Clone)]
+pub struct RecurrentProjectionRowBlockGenerationBenchmark {
+    pub row_block: usize,
+    pub hidden_dim: usize,
+    pub rank: usize,
+    pub row_block_payload_bytes: usize,
+    pub dense_projection_f32_payload_bytes: usize,
+    pub max_characters: usize,
+    pub output_matches: bool,
+    pub on_the_fly_elapsed: std::time::Duration,
+    pub row_block_elapsed: std::time::Duration,
+}
+
+/// Compare standard recurrent generation with the opt-in projection-row-block path.
+pub fn benchmark_recurrent_projection_row_block_generation(
+    model: &SeededContextModel,
+    prompt: &str,
+    max_characters: usize,
+    temperature: f32,
+    sampling_seed: u64,
+    projection_row_block: usize,
+) -> Result<RecurrentProjectionRowBlockGenerationBenchmark, String> {
+    validate_model(model)?;
+    validate_generation_arguments(max_characters, temperature)?;
+    let hidden_dim = model
+        .recurrent
+        .as_ref()
+        .map(|mixer| mixer.hidden_dim)
+        .ok_or_else(|| "Projection row-block generation requires a recurrent model.".to_string())?;
+    let row_block = projection_row_block.max(1).min(hidden_dim);
+
+    let start = std::time::Instant::now();
+    let standard = generate_text(model, prompt, max_characters, temperature, sampling_seed)?;
+    let on_the_fly_elapsed = start.elapsed();
+    let start = std::time::Instant::now();
+    let blocked = generate_text_with_projection_row_block(
+        model,
+        prompt,
+        max_characters,
+        temperature,
+        sampling_seed,
+        row_block,
+    )?;
+    let row_block_elapsed = start.elapsed();
+
+    Ok(RecurrentProjectionRowBlockGenerationBenchmark {
+        row_block,
+        hidden_dim,
+        rank: model.rank,
+        row_block_payload_bytes: row_block
+            .saturating_mul(model.rank)
+            .saturating_mul(std::mem::size_of::<f32>()),
+        dense_projection_f32_payload_bytes: hidden_dim
+            .saturating_mul(model.rank)
+            .saturating_mul(std::mem::size_of::<f32>()),
+        max_characters,
+        output_matches: standard == blocked,
+        on_the_fly_elapsed,
+        row_block_elapsed,
+    })
 }
 
 const MAX_ON_DEMAND_TANH_RNN_GENERATION_CHARACTERS: usize = 512;
@@ -9113,12 +9913,569 @@ fn probabilities(model: &SeededContextModel, context: usize) -> Vec<f32> {
     logits
 }
 
+#[derive(Debug, Clone)]
+pub struct ReadoutRowBlockEvaluationReport {
+    pub context_buckets: usize,
+    pub vocabulary_size: usize,
+    pub rank: usize,
+    pub row_block: usize,
+    pub contexts_evaluated: usize,
+    pub max_probability_difference: f32,
+    pub on_the_fly_elapsed: std::time::Duration,
+    pub row_block_elapsed: std::time::Duration,
+    pub row_block_payload_bytes: usize,
+    pub dense_basis_f32_payload_bytes: usize,
+    pub seed_payload_bytes: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReadoutRowBlockGenerationBenchmark {
+    pub row_block: usize,
+    pub max_characters: usize,
+    pub default_elapsed: std::time::Duration,
+    pub row_block_elapsed: std::time::Duration,
+    pub output_matches: bool,
+    pub row_block_payload_bytes: usize,
+    pub dense_basis_f32_payload_bytes: usize,
+}
+
+/// Diagnostic: seed-search a procedural 2D scheme against the model's actual readout basis tensor.
+/// This is a compute-for-memory / "store seed not weights" approximation probe, not training.
+pub fn approximate_model_readout_basis_with_seed_search(
+    model: &SeededContextModel,
+    scheme: crate::procedural::WeightScheme,
+    base_seed: u64,
+    candidates: usize,
+) -> Result<crate::procedural::SeedApproximationReport, String> {
+    validate_model(model)?;
+    let mut target = Vec::with_capacity(
+        model
+            .context_buckets
+            .saturating_mul(model.vocabulary.len())
+            .saturating_mul(model.rank),
+    );
+    for context in 0..model.context_buckets {
+        for output in 0..model.vocabulary.len() {
+            for basis in 0..model.rank {
+                target.push(generated_trit(model.seed, context, output, basis) as f32);
+            }
+        }
+    }
+    crate::procedural::approximate_target_with_seed_search(
+        model.context_buckets.saturating_mul(model.vocabulary.len()),
+        model.rank,
+        &target,
+        scheme,
+        base_seed,
+        candidates,
+    )
+}
+
+/// Diagnostic: compare procedural seed-generation families against the model's actual readout basis.
+/// Bounded deterministic probe (not training): reports MSE/payload tradeoffs on a real model-shaped target.
+pub fn compare_model_readout_basis_approximation_schemes(
+    model: &SeededContextModel,
+    candidates: usize,
+    base_seed: u64,
+) -> Result<crate::procedural::SchemeApproximationComparison, String> {
+    validate_model(model)?;
+    let mut target = Vec::with_capacity(
+        model
+            .context_buckets
+            .saturating_mul(model.vocabulary.len())
+            .saturating_mul(model.rank),
+    );
+    for context in 0..model.context_buckets {
+        for output in 0..model.vocabulary.len() {
+            for basis in 0..model.rank {
+                target.push(generated_trit(model.seed, context, output, basis) as f32);
+            }
+        }
+    }
+    crate::procedural::compare_approximation_schemes_for_target(
+        model.context_buckets.saturating_mul(model.vocabulary.len()),
+        model.rank,
+        &target,
+        candidates,
+        base_seed,
+    )
+}
+
+/// Diagnostic: compute hidden->basis projection features using row-block reconstruction.
+/// Same math as the recurrent readout projection, but materializes projection rows in blocks.
+/// Opt-in compute-for-memory reference path (not wired into the forward pass).
+pub fn projection_basis_features_with_row_block(
+    model: &SeededContextModel,
+    hidden: &[f32],
+    row_block: usize,
+) -> Result<Vec<f32>, String> {
+    validate_model(model)?;
+    let hidden_dim = model
+        .recurrent
+        .as_ref()
+        .map(|r| r.hidden_dim)
+        .unwrap_or(0);
+    if hidden_dim == 0 {
+        return Err("Model has no hidden-to-basis projection (hidden_dim == 0).".into());
+    }
+    if hidden.len() != hidden_dim {
+        return Err(format!(
+            "Hidden length {} does not match model hidden_dim {}.",
+            hidden.len(),
+            hidden_dim
+        ));
+    }
+    let recipe = ReadoutTensorRecipe::new(model.seed ^ RNN_PROJECTION_SEED_SALT, hidden_dim, model.rank, 1);
+    let normalization = (hidden_dim as f32).sqrt().recip();
+    let mut features = vec![0.0_f32; model.rank];
+    let mut row_start = 0usize;
+    let row_block = row_block.max(1);
+    while row_start < hidden_dim {
+        let row_count = row_block.min(hidden_dim - row_start);
+        let block = recipe.materialize_row_block(row_start, row_count);
+        for (local, unit) in (row_start..row_start + row_count).enumerate() {
+            let activation = hidden[unit] * normalization;
+            let off = local * model.rank;
+            for basis in 0..model.rank {
+                features[basis] += activation * block[off + basis];
+            }
+        }
+        row_start += row_count;
+    }
+    Ok(features)
+}
+
+/// Diagnostic: compute hidden->basis projection features on-the-fly (reference).
+pub fn projection_basis_features_on_the_fly(
+    model: &SeededContextModel,
+    hidden: &[f32],
+) -> Result<Vec<f32>, String> {
+    validate_model(model)?;
+    let hidden_dim = model
+        .recurrent
+        .as_ref()
+        .map(|r| r.hidden_dim)
+        .unwrap_or(0);
+    if hidden_dim == 0 {
+        return Err("Model has no hidden-to-basis projection (hidden_dim == 0).".into());
+    }
+    if hidden.len() != hidden_dim {
+        return Err(format!(
+            "Hidden length {} does not match model hidden_dim {}.",
+            hidden.len(),
+            hidden_dim
+        ));
+    }
+    let normalization = (hidden_dim as f32).sqrt().recip();
+    let mut features = vec![0.0_f32; model.rank];
+    for basis in 0..model.rank {
+        let mut sum = 0.0_f32;
+        for (unit, activation) in hidden.iter().copied().enumerate() {
+            sum += activation
+                * generated_trit(model.seed ^ RNN_PROJECTION_SEED_SALT, unit, basis, 0) as f32
+                * normalization;
+        }
+        features[basis] = sum;
+    }
+    Ok(features)
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectionRowBlockBenchmark {
+    pub hidden_dim: usize,
+    pub rank: usize,
+    pub row_block: usize,
+    pub row_block_payload_bytes: usize,
+    pub dense_projection_f32_payload_bytes: usize,
+    pub on_the_fly_elapsed: std::time::Duration,
+    pub row_block_elapsed: std::time::Duration,
+    pub max_difference: f32,
+}
+
+/// Diagnostic: compare on-the-fly vs row-block hidden->basis projection feature computation.
+pub fn benchmark_projection_basis_row_block(
+    model: &SeededContextModel,
+    row_block: usize,
+) -> Result<ProjectionRowBlockBenchmark, String> {
+    validate_model(model)?;
+    let hidden_dim = model
+        .recurrent
+        .as_ref()
+        .map(|r| r.hidden_dim)
+        .unwrap_or(0);
+    if hidden_dim == 0 {
+        return Err("Model has no hidden-to-basis projection (hidden_dim == 0).".into());
+    }
+    let hidden = (0..hidden_dim)
+        .map(|i| ((i as f32 * 0.13).sin() * 0.5) + 0.1)
+        .collect::<Vec<_>>();
+    let row_block = row_block.max(1).min(hidden_dim);
+
+    let start = std::time::Instant::now();
+    let on_the_fly = projection_basis_features_on_the_fly(model, &hidden)?;
+    let on_the_fly_elapsed = start.elapsed();
+
+    let start = std::time::Instant::now();
+    let blocked = projection_basis_features_with_row_block(model, &hidden, row_block)?;
+    let row_block_elapsed = start.elapsed();
+
+    let max_difference = on_the_fly
+        .iter()
+        .zip(&blocked)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+
+    Ok(ProjectionRowBlockBenchmark {
+        hidden_dim,
+        rank: model.rank,
+        row_block,
+        row_block_payload_bytes: row_block
+            .saturating_mul(model.rank)
+            .saturating_mul(std::mem::size_of::<f32>()),
+        dense_projection_f32_payload_bytes: hidden_dim
+            .saturating_mul(model.rank)
+            .saturating_mul(std::mem::size_of::<f32>()),
+        on_the_fly_elapsed,
+        row_block_elapsed,
+        max_difference,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct RecurrentProjectionRowBlockReadoutBenchmark {
+    pub hidden_dim: usize,
+    pub rank: usize,
+    pub context_buckets_evaluated: usize,
+    pub row_block: usize,
+    pub row_block_payload_bytes: usize,
+    pub dense_projection_f32_payload_bytes: usize,
+    pub on_the_fly_elapsed: std::time::Duration,
+    pub row_block_elapsed: std::time::Duration,
+    pub max_probability_difference: f32,
+}
+
+/// Diagnostic: compare recurrent readout probabilities when hidden->basis projection is
+/// materialized on-the-fly (default math) vs in row blocks (compute-for-memory reference).
+pub fn benchmark_recurrent_projection_row_block_readout(
+    model: &SeededContextModel,
+    row_block: usize,
+    contexts: usize,
+) -> Result<RecurrentProjectionRowBlockReadoutBenchmark, String> {
+    validate_model(model)?;
+    let hidden_dim = model
+        .recurrent
+        .as_ref()
+        .map(|r| r.hidden_dim)
+        .ok_or_else(|| "Model has no hidden-to-basis projection (hidden_dim == 0).".to_string())?;
+    let hidden = (0..hidden_dim)
+        .map(|i| ((i as f32 * 0.13).sin() * 0.5) + 0.1)
+        .collect::<Vec<_>>();
+    let row_block = row_block.max(1).min(hidden_dim);
+    let contexts = contexts.max(1).min(model.context_buckets.max(1));
+    let mut max_probability_difference = 0.0_f32;
+
+    let start = std::time::Instant::now();
+    let mut on_the_fly_probs = Vec::with_capacity(contexts);
+    for context_bucket in 0..contexts {
+        let mut logits = recurrent_readout_logits(model, context_bucket, &hidden, None);
+        let maximum = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut total = 0.0;
+        for logit in &mut logits {
+            *logit = (*logit - maximum).exp();
+            total += *logit;
+        }
+        for p in &mut logits {
+            *p /= total;
+        }
+        on_the_fly_probs.push(logits);
+    }
+    let on_the_fly_elapsed = start.elapsed();
+
+    let start = std::time::Instant::now();
+    let mut row_block_probs = Vec::with_capacity(contexts);
+    for context_bucket in 0..contexts {
+        row_block_probs.push(recurrent_probabilities_with_projection_row_block(
+            model,
+            context_bucket,
+            &hidden,
+            row_block,
+        )?);
+    }
+    let row_block_elapsed = start.elapsed();
+
+    for (a, b) in on_the_fly_probs.iter().flatten().zip(row_block_probs.iter().flatten()) {
+        max_probability_difference = max_probability_difference.max((a - b).abs());
+    }
+
+    Ok(RecurrentProjectionRowBlockReadoutBenchmark {
+        hidden_dim,
+        rank: model.rank,
+        context_buckets_evaluated: contexts,
+        row_block,
+        row_block_payload_bytes: row_block
+            .saturating_mul(model.rank)
+            .saturating_mul(std::mem::size_of::<f32>()),
+        dense_projection_f32_payload_bytes: hidden_dim
+            .saturating_mul(model.rank)
+            .saturating_mul(std::mem::size_of::<f32>()),
+        on_the_fly_elapsed,
+        row_block_elapsed,
+        max_probability_difference,
+    })
+}
+
+/// Diagnostic: compare procedural seed-generation families against the model's hidden-to-basis projection tensor.
+/// Only available when the model has a recurrent hidden state (hidden_dim > 0).
+pub fn compare_model_projection_basis_approximation_schemes(
+    model: &SeededContextModel,
+    candidates: usize,
+    base_seed: u64,
+) -> Result<crate::procedural::SchemeApproximationComparison, String> {
+    validate_model(model)?;
+    let hidden_dim = model
+        .recurrent
+        .as_ref()
+        .map(|r| r.hidden_dim)
+        .unwrap_or(0);
+    if hidden_dim == 0 {
+        return Err("Model has no hidden-to-basis projection (hidden_dim == 0).".into());
+    }
+    let mut target = Vec::with_capacity(hidden_dim.saturating_mul(model.rank));
+    for unit in 0..hidden_dim {
+        for basis in 0..model.rank {
+            target.push(
+                generated_trit(model.seed ^ RNN_PROJECTION_SEED_SALT, unit, basis, 0) as f32,
+            );
+        }
+    }
+    crate::procedural::compare_approximation_schemes_for_target(
+        hidden_dim,
+        model.rank,
+        &target,
+        candidates,
+        base_seed,
+    )
+}
+
+/// Diagnostic: compare procedural seed-generation families against any named manifest entry's
+/// reconstructed target tensor. Generic model-shaped probe (read-only, not training).
+pub fn compare_model_manifest_entry_approximation_schemes(
+    model: &SeededContextModel,
+    entry_name: &str,
+    candidates: usize,
+    base_seed: u64,
+) -> Result<crate::procedural::SchemeApproximationComparison, String> {
+    validate_model(model)?;
+    let manifest = model.procedural_manifest();
+    let entry = manifest
+        .entries
+        .iter()
+        .find(|entry| entry.name == entry_name)
+        .ok_or_else(|| format!("No procedural manifest entry named '{entry_name}'."))?;
+    let (rows, width) = entry.kind.reconstruction_shape();
+    let mut target = Vec::with_capacity(rows.saturating_mul(width));
+    let mut row_start = 0usize;
+    while row_start < rows {
+        let row_count = (rows - row_start).min(64).max(1);
+        let block = entry.kind.materialize_row_block_f32(row_start, row_count);
+        target.extend_from_slice(&block);
+        row_start += row_count;
+        if rows == 0 {
+            break;
+        }
+    }
+    crate::procedural::compare_approximation_schemes_for_target(rows, width, &target, candidates, base_seed)
+}
+
+/// Diagnostic: compare default vs row-block readout generation for a non-recurrent model.
+/// Behavior-preserving opt-in compute-for-memory measurement.
+pub fn benchmark_readout_row_block_generation(
+    model: &SeededContextModel,
+    prompt: &str,
+    max_characters: usize,
+    temperature: f32,
+    sampling_seed: u64,
+    row_block: usize,
+) -> Result<ReadoutRowBlockGenerationBenchmark, String> {
+    if model.recurrent.is_some() {
+        return Err(
+            "Row-block readout generation benchmark currently supports non-recurrent models only."
+                .into(),
+        );
+    }
+    validate_model(model)?;
+    let recipe = ReadoutTensorRecipe::new(
+        model.seed,
+        model.context_buckets,
+        model.vocabulary.len(),
+        model.rank,
+    );
+    let plan = ReconstructionPlan::for_shape(recipe.context_buckets, recipe.output_width(), row_block.max(1));
+    let row_block_payload_bytes = plan
+        .row_block
+        .saturating_mul(recipe.output_width())
+        .saturating_mul(std::mem::size_of::<f32>());
+
+    let start = std::time::Instant::now();
+    let default_output = generate_text(model, prompt, max_characters, temperature, sampling_seed)?;
+    let default_elapsed = start.elapsed();
+
+    let start = std::time::Instant::now();
+    let blocked_output =
+        generate_text_with_readout_row_block(model, prompt, max_characters, temperature, sampling_seed, plan.row_block)?;
+    let row_block_elapsed = start.elapsed();
+
+    Ok(ReadoutRowBlockGenerationBenchmark {
+        row_block: plan.row_block,
+        max_characters,
+        default_elapsed,
+        row_block_elapsed,
+        output_matches: default_output == blocked_output,
+        row_block_payload_bytes,
+        dense_basis_f32_payload_bytes: recipe.dense_f32_equivalent_bytes(),
+    })
+}
+
+/// Diagnostic: compare on-the-fly readout probabilities vs row-block reconstructed
+/// probabilities for the model's actual readout tensor. Behavior-preserving reference
+/// path for compute-for-memory tradeoff measurement.
+///
+/// The row-block pass amortizes one materialized block across contexts in that block.
+pub fn benchmark_readout_row_block_evaluation(
+    model: &SeededContextModel,
+    row_block: usize,
+    max_contexts: usize,
+) -> Result<ReadoutRowBlockEvaluationReport, String> {
+    let contexts_evaluated = model.context_buckets.min(max_contexts.max(1));
+    let row_block = row_block.max(1).min(model.context_buckets.max(1));
+    let recipe = ReadoutTensorRecipe::new(
+        model.seed,
+        model.context_buckets,
+        model.vocabulary.len(),
+        model.rank,
+    );
+    let plan = ReconstructionPlan::for_shape(recipe.context_buckets, recipe.output_width(), row_block);
+    let row_block_payload_bytes = plan
+        .row_block
+        .saturating_mul(recipe.output_width())
+        .saturating_mul(std::mem::size_of::<f32>());
+
+    let start = std::time::Instant::now();
+    let mut on_the_fly = Vec::with_capacity(contexts_evaluated);
+    for context in 0..contexts_evaluated {
+        on_the_fly.push(probabilities(model, context));
+    }
+    let on_the_fly_elapsed = start.elapsed();
+
+    let start = std::time::Instant::now();
+    let mut blocked = Vec::with_capacity(contexts_evaluated);
+    let mut block_start = 0usize;
+    while block_start < contexts_evaluated {
+        let block_count = plan.row_block.min(contexts_evaluated - block_start);
+        let block = recipe.materialize_row_block(block_start, block_count);
+        let row_width = recipe.output_width();
+        for context in block_start..(block_start + block_count) {
+            let row_in_block = context - block_start;
+            let row_offset = row_in_block * row_width;
+            let mut logits = model.bias.clone();
+            for (output, logit) in logits.iter_mut().enumerate() {
+                for basis in 0..model.rank {
+                    let weight = block[row_offset + output * model.rank + basis];
+                    *logit += model.coefficients[context * model.rank + basis] * weight;
+                }
+            }
+            let maximum = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut total = 0.0_f32;
+            for logit in &mut logits {
+                *logit = (*logit - maximum).exp();
+                total += *logit;
+            }
+            for probability in &mut logits {
+                *probability /= total;
+            }
+            blocked.push(logits);
+        }
+        block_start += block_count;
+    }
+    let row_block_elapsed = start.elapsed();
+
+    let mut max_probability_difference = 0.0_f32;
+    for (lhs, rhs) in on_the_fly.iter().zip(&blocked) {
+        for (l, r) in lhs.iter().zip(rhs) {
+            max_probability_difference = max_probability_difference.max((l - r).abs());
+        }
+    }
+
+    Ok(ReadoutRowBlockEvaluationReport {
+        context_buckets: model.context_buckets,
+        vocabulary_size: model.vocabulary.len(),
+        rank: model.rank,
+        row_block: plan.row_block,
+        contexts_evaluated,
+        max_probability_difference,
+        on_the_fly_elapsed,
+        row_block_elapsed,
+        row_block_payload_bytes,
+        dense_basis_f32_payload_bytes: recipe.dense_f32_equivalent_bytes(),
+        seed_payload_bytes: recipe.seed_payload_bytes(),
+    })
+}
+
+/// Budgeted/procedural readout logits for one context bucket, reconstructed in row blocks.
+///
+/// Same math as `probabilities()` but materializes readout rows via `ReadoutTensorRecipe`
+/// row-block reconstruction (compute-for-memory tradeoff). This is a diagnostic/reference
+/// path; it does not change model behavior.
+pub fn probabilities_with_readout_row_block(
+    model: &SeededContextModel,
+    context: usize,
+    row_block: usize,
+) -> Result<Vec<f32>, String> {
+    if context >= model.context_buckets {
+        return Err(format!(
+            "Context bucket {} out of range ({} buckets).",
+            context, model.context_buckets
+        ));
+    }
+    let recipe = ReadoutTensorRecipe::new(
+        model.seed,
+        model.context_buckets,
+        model.vocabulary.len(),
+        model.rank,
+    );
+    let plan = ReconstructionPlan::for_shape(recipe.context_buckets, recipe.output_width(), row_block.max(1));
+    let block_start = (context / plan.row_block) * plan.row_block;
+    let block_count = (plan.row_block).min(model.context_buckets.saturating_sub(block_start));
+    let block = recipe.materialize_row_block(block_start, block_count);
+    let row_in_block = context - block_start;
+    let row_width = recipe.output_width();
+    let row_offset = row_in_block * row_width;
+
+    let mut logits = model.bias.clone();
+    for (output, logit) in logits.iter_mut().enumerate() {
+        for basis in 0..model.rank {
+            let weight = block[row_offset + output * model.rank + basis];
+            *logit += model.coefficients[context * model.rank + basis] * weight;
+        }
+    }
+    let maximum = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut total = 0.0;
+    for logit in &mut logits {
+        *logit = (*logit - maximum).exp();
+        total += *logit;
+    }
+    for probability in &mut logits {
+        *probability /= total;
+    }
+    logits
+}
+
 pub(crate) fn generated_trit(seed: u64, context: usize, output: usize, basis: usize) -> i8 {
     let key = seed
         ^ (context as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
         ^ (output as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
         ^ (basis as u64).wrapping_mul(0x94d0_49bb_1331_11eb);
-    (mix64(key) % 3) as i8 - 1
+    WeightScheme::BalancedTernary.decode_mixed(mix64(key))
 }
 
 /// Save a compact, versioned checkpoint containing context, readout, and optional recurrent state.
@@ -10998,6 +12355,143 @@ mod tests {
             media_projectors: None,
             tokenizer: None,
         }
+    }
+
+    #[test]
+    fn model_projection_basis_scheme_comparison_runs_on_recurrent_model_shape() {
+        let model = recurrent_test_model();
+        let report = model.compare_projection_basis_approximation_schemes(8, 0x1234).unwrap();
+        let hidden_dim = model.recurrent.as_ref().unwrap().hidden_dim;
+        assert_eq!(report.input_width, hidden_dim);
+        assert_eq!(report.output_width, model.rank);
+        assert_eq!(report.reports.len(), 7);
+    }
+
+    #[test]
+    fn projection_memory_budget_plan_and_generation_report_actual_payload() {
+        let model = recurrent_test_model();
+        let hidden_dim = model.recurrent.as_ref().unwrap().hidden_dim;
+        let bytes_per_row = model.rank * std::mem::size_of::<f32>();
+        let plan = super::plan_projection_row_block_for_budget(&model, bytes_per_row * 2).unwrap();
+        assert_eq!(plan.row_block, 2.min(hidden_dim));
+        assert!(plan.budget_satisfied);
+        assert!(plan.transient_projection_bytes <= bytes_per_row * 2);
+
+        let generated = super::generate_text_with_projection_memory_budget(
+            &model, "a", 6, 1.0, 19, bytes_per_row,
+        ).unwrap();
+        assert_eq!(generated.plan.row_block, 1);
+        assert_eq!(generated.plan.transient_projection_bytes, bytes_per_row);
+        let direct = super::generate_text_with_projection_row_block(&model, "a", 6, 1.0, 19, 1).unwrap();
+        assert_eq!(generated.text, direct);
+
+        let undersized = super::plan_projection_row_block_for_budget(&model, 0).unwrap();
+        assert!(!undersized.budget_satisfied);
+        assert_eq!(undersized.row_block, 1);
+    }
+
+    #[test]
+    fn recurrent_projection_row_block_prediction_matches_default() {
+        let model = recurrent_test_model();
+        let default = super::predict_next_symbols(&model, "ab", 3).unwrap();
+        let blocked = super::predict_next_symbols_with_projection_row_block(&model, "ab", 3, 2).unwrap();
+        assert_eq!(default.len(), blocked.len());
+        for ((left_token, left_p), (right_token, right_p)) in default.iter().zip(&blocked) {
+            assert_eq!(left_token, right_token);
+            assert!((left_p - right_p).abs() <= 1e-5, "prob mismatch: {left_p} vs {right_p}");
+        }
+    }
+
+    #[test]
+    fn recurrent_projection_row_block_generation_matches_default_and_reports_payload() {
+        let model = recurrent_test_model();
+        let default = super::generate_text(&model, "a", 12, 1.0, 42).unwrap();
+        let blocked = super::generate_text_with_projection_row_block(&model, "a", 12, 1.0, 42, 2).unwrap();
+        assert_eq!(default, blocked);
+        let report = super::benchmark_recurrent_projection_row_block_generation(
+            &model, "a", 8, 1.0, 42, 2,
+        ).unwrap();
+        assert!(report.output_matches);
+        assert_eq!(report.row_block, 2);
+        assert!(report.row_block_payload_bytes <= report.dense_projection_f32_payload_bytes);
+    }
+
+    #[test]
+    fn projection_basis_row_block_matches_on_the_fly() {
+        let model = recurrent_test_model();
+        let hidden_dim = model.recurrent.as_ref().unwrap().hidden_dim;
+        let hidden = (0..hidden_dim).map(|i| (i as f32 * 0.1) - 0.2).collect::<Vec<_>>();
+        let on_the_fly = super::projection_basis_features_on_the_fly(&model, &hidden).unwrap();
+        let blocked = super::projection_basis_features_with_row_block(&model, &hidden, 3).unwrap();
+        assert_eq!(on_the_fly.len(), model.rank);
+        assert_eq!(blocked.len(), model.rank);
+        for (a, b) in on_the_fly.iter().zip(&blocked) {
+            assert!((a - b).abs() <= 1e-5, "mismatch: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn projection_basis_row_block_benchmark_reports_match() {
+        let model = recurrent_test_model();
+        let report = model.benchmark_projection_row_block(3).unwrap();
+        assert_eq!(report.rank, model.rank);
+        assert!(report.hidden_dim > 0);
+        assert!(report.max_difference <= 1e-5);
+        assert!(report.row_block_payload_bytes <= report.dense_projection_f32_payload_bytes);
+    }
+
+    #[test]
+    fn recurrent_projection_row_block_logits_match_default() {
+        let model = recurrent_test_model();
+        let hidden_dim = model.recurrent.as_ref().unwrap().hidden_dim;
+        let hidden = (0..hidden_dim)
+            .map(|i| ((i as f32 * 0.17).cos() * 0.25) - 0.1)
+            .collect::<Vec<_>>();
+        let context_bucket = 0usize % model.context_buckets.max(1);
+        let default = super::recurrent_readout_logits(&model, context_bucket, &hidden, None);
+        let blocked = super::recurrent_readout_logits_with_projection_row_block(
+            &model,
+            context_bucket,
+            &hidden,
+            None,
+            3,
+        )
+        .unwrap();
+        assert_eq!(default.len(), blocked.len());
+        for (a, b) in default.iter().zip(&blocked) {
+            assert!((a - b).abs() <= 1e-5, "logit mismatch: {a} vs {b}");
+        }
+        let probs_default = {
+            let mut logits = default.clone();
+            let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut total = 0.0;
+            for l in &mut logits { *l = (*l - max).exp(); total += *l; }
+            for l in &mut logits { *l /= total; }
+            logits
+        };
+        let probs_blocked = super::recurrent_probabilities_with_projection_row_block(
+            &model,
+            context_bucket,
+            &hidden,
+            3,
+        )
+        .unwrap();
+        for (a, b) in probs_default.iter().zip(&probs_blocked) {
+            assert!((a - b).abs() <= 1e-5, "prob mismatch: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn recurrent_projection_row_block_readout_benchmark_reports_match() {
+        let model = recurrent_test_model();
+        let report = model
+            .benchmark_recurrent_projection_row_block_readout(3, 4)
+            .unwrap();
+        assert_eq!(report.rank, model.rank);
+        assert!(report.hidden_dim > 0);
+        assert!(report.context_buckets_evaluated > 0);
+        assert!(report.max_probability_difference <= 1e-5);
+        assert!(report.row_block_payload_bytes <= report.dense_projection_f32_payload_bytes);
     }
 
     #[test]
@@ -18138,5 +19632,149 @@ mod auto_learn_regression_tests {
         };
         assert!(evaluate_seed_candidate_on_regression_set(&path, &baseline, &candidate).is_err());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn readout_row_block_evaluation_matches_on_the_fly() {
+        let model = test_model();
+        let report = super::benchmark_readout_row_block_evaluation(&model, 2, 8).unwrap();
+        assert!(report.contexts_evaluated > 0);
+        assert!(report.max_probability_difference <= 1e-5);
+        assert_eq!(report.seed_payload_bytes, 8);
+        assert_eq!(report.dense_basis_f32_payload_bytes, model.context_buckets * model.vocabulary.len() * model.rank * 4);
+        assert!(report.row_block_payload_bytes <= report.dense_basis_f32_payload_bytes);
+    }
+
+    #[test]
+    fn procedural_budget_plan_covers_model_manifest_entries() {
+        let model = test_model();
+        let manifest = model.procedural_manifest();
+        let plan = model.procedural_budget_plan(256);
+        assert_eq!(plan.entries.len(), manifest.entries.len());
+        assert!(plan.max_transient_buffer_bytes() > 0);
+        // Every entry should have a sane shape and at least one-row buffer.
+        for entry in &plan.entries {
+            assert!(entry.row_count > 0);
+            assert!(entry.row_width > 0);
+            assert!(entry.row_block > 0);
+            assert!(entry.pass_count > 0);
+            assert!(entry.transient_buffer_bytes >= entry.row_width * 4);
+            // If one row fits in budget, the plan should not exceed budget.
+            if entry.row_width * 4 <= 256 {
+                assert!(entry.transient_buffer_bytes <= 256);
+            }
+        }
+    }
+
+    #[test]
+    fn procedural_genome_snapshot_json_round_trips() {
+        let model = test_model();
+        let json = model.procedural_genome_snapshot_json(Some(256)).unwrap();
+        let snapshot = crate::procedural::ProceduralGenomeSnapshot::from_json_compatible(&json).unwrap();
+        assert_eq!(snapshot.manifest, model.procedural_manifest());
+        assert_eq!(snapshot.budget_plan.unwrap().budget_bytes, 256);
+    }
+
+    #[test]
+    fn row_block_prediction_matches_default_for_non_recurrent_model() {
+        let model = test_model();
+        let default = super::predict_next_symbols(&model, "a", 3).unwrap();
+        let blocked = super::predict_next_symbols_with_readout_row_block(&model, "a", 3, 1).unwrap();
+        assert_eq!(default.len(), blocked.len());
+        for ((lhs_token, lhs_p), (rhs_token, rhs_p)) in default.iter().zip(&blocked) {
+            assert_eq!(lhs_token, rhs_token);
+            assert!((lhs_p - rhs_p).abs() <= 1e-5, "prob mismatch: {lhs_p} vs {rhs_p}");
+        }
+    }
+
+    #[test]
+    fn row_block_character_token_wrappers_match_model_kind() {
+        let model = test_model();
+        let chars = super::predict_next_character_with_readout_row_block(&model, "a", 2, 1).unwrap();
+        assert!(!chars.is_empty());
+        let err = super::predict_next_token_with_readout_row_block(&model, "a", 2, 1).unwrap_err();
+        assert!(err.contains("character-level"));
+    }
+
+    #[test]
+    fn row_block_generation_matches_default_for_non_recurrent_model() {
+        let model = test_model();
+        let default = super::generate_text(&model, "a", 16, 1.0, 42).unwrap();
+        let blocked = super::generate_text_with_readout_row_block(&model, "a", 16, 1.0, 42, 1).unwrap();
+        assert_eq!(default, blocked);
+    }
+
+    #[test]
+    fn row_block_generation_benchmark_reports_match() {
+        let model = test_model();
+        let report = super::benchmark_readout_row_block_generation(&model, "a", 8, 1.0, 42, 1).unwrap();
+        assert!(report.output_matches);
+        assert_eq!(report.max_characters, 8);
+        assert!(report.row_block_payload_bytes > 0);
+        assert!(report.dense_basis_f32_payload_bytes > 0);
+    }
+
+    #[test]
+    fn model_readout_basis_seed_search_runs_on_actual_model_shape() {
+        let model = test_model();
+        let report = model
+            .approximate_readout_basis_with_seed_search(crate::procedural::WeightScheme::Quinary, 0x1234, 16)
+            .unwrap();
+        assert_eq!(report.input_width, model.context_buckets * model.vocabulary.len());
+        assert_eq!(report.output_width, model.rank);
+        assert_eq!(report.candidates_evaluated, 16);
+        assert!(report.best_mean_squared_error <= report.initial_mean_squared_error);
+    }
+
+    #[test]
+    fn model_readout_basis_scheme_comparison_runs_on_actual_model_shape() {
+        let model = test_model();
+        let report = model
+            .compare_readout_basis_approximation_schemes(8, 0x1234)
+            .unwrap();
+        assert_eq!(report.input_width, model.context_buckets * model.vocabulary.len());
+        assert_eq!(report.output_width, model.rank);
+        assert_eq!(report.reports.len(), 7);
+        for candidate in &report.reports {
+            assert_eq!(candidate.candidates_evaluated, 8);
+            assert_eq!(candidate.seed_payload_bytes, 8);
+            assert_eq!(candidate.dense_f32_payload_bytes, report.input_width * report.output_width * 4);
+            assert!(candidate.best_mean_squared_error <= candidate.initial_mean_squared_error);
+        }
+    }
+
+    #[test]
+    fn model_projection_basis_scheme_comparison_requires_hidden_dim() {
+        let model = test_model(); // non-recurrent
+        let err = model
+            .compare_projection_basis_approximation_schemes(8, 0x1234)
+            .unwrap_err();
+        assert!(err.contains("hidden_dim"));
+    }
+
+    #[test]
+    fn model_manifest_entry_scheme_comparison_runs() {
+        let model = test_model();
+        let manifest = model.procedural_manifest();
+        let name = manifest.entries[0].name.clone();
+        let report = model
+            .compare_manifest_entry_approximation_schemes(&name, 8, 0x1234)
+            .unwrap();
+        assert_eq!(report.reports.len(), 7);
+        assert_eq!(
+            report.input_width * report.output_width,
+            model.context_buckets * model.vocabulary.len() * model.rank
+        );
+    }
+
+    #[test]
+    fn model_readout_basis_scheme_comparison_json_round_trips() {
+        let model = test_model();
+        let json = model
+            .compare_readout_basis_approximation_schemes_json(4, 0x1234)
+            .unwrap();
+        let report: crate::procedural::SchemeApproximationComparison =
+            serde_json::from_str(&json).unwrap();
+        assert_eq!(report.reports.len(), 7);
     }
 }

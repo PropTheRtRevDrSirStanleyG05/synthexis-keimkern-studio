@@ -38,15 +38,41 @@ pub use training::{
     continue_supervised_token_jsonl_from_model_cancellable,
     continue_tokenized_training_from_model_cancellable,
     evaluate_supervised_token_generation_on_test_tail, generate_text,
+    generate_text_with_readout_row_block,
+    generate_text_with_projection_row_block,
+    generate_text_with_projection_memory_budget,
+    plan_projection_row_block_for_budget,
+    ProjectionBudgetedGeneration,
+    ProjectionRowBlockPlan,
+    benchmark_recurrent_projection_row_block_generation,
+    RecurrentProjectionRowBlockGenerationBenchmark,
     generate_text_with_on_demand_tanh_rnn_projections,
     generate_text_with_tanh_rnn_projection_cache_budget, load_checkpoint, predict_next_token,
     predict_next_token_with_on_demand_tanh_rnn_projections,
     predict_next_token_with_tanh_rnn_projection_cache_budget,
-    predict_next_tokens_with_tanh_rnn_projection_cache_budget, save_checkpoint,
+    predict_next_symbols_with_readout_row_block,
+    predict_next_character_with_readout_row_block,
+    predict_next_token_with_readout_row_block,
+    predict_next_symbols_with_projection_row_block,
+    predict_next_character_with_projection_row_block,
+    predict_next_token_with_projection_row_block,
+    approximate_model_readout_basis_with_seed_search,
+    compare_model_readout_basis_approximation_schemes,
+    compare_model_projection_basis_approximation_schemes,
+    compare_model_manifest_entry_approximation_schemes,
+    projection_basis_features_with_row_block,
+    projection_basis_features_on_the_fly,
+    benchmark_projection_basis_row_block,
+    ProjectionRowBlockBenchmark,
+    benchmark_recurrent_projection_row_block_readout,
+    RecurrentProjectionRowBlockReadoutBenchmark,
+    recurrent_readout_logits_with_projection_row_block,
+    recurrent_probabilities_with_projection_row_block,
+    predict_next_tokens_with_tanh_rnn_projection_cache_budget, probabilities_with_readout_row_block, benchmark_readout_row_block_evaluation, benchmark_readout_row_block_generation, ReadoutRowBlockEvaluationReport, ReadoutRowBlockGenerationBenchmark, save_checkpoint,
     train_supervised_token_jsonl_cancellable,
     train_supervised_token_jsonl_with_projection_mode_cancellable,
     train_tokenized_corpus_file_cancellable,
-    train_tokenized_corpus_file_with_projection_mode_cancellable, SeedWeightStorageProfile,
+    train_tokenized_corpus_file_with_projection_mode_cancellable, ProceduralStorageReport, SeedWeightStorageProfile,
     SeededContextModel, SupervisedTokenGenerationEvaluationCase,
     SupervisedTokenGenerationEvaluationReport, SupervisedTokenTrainingReport,
     IncrementalTanhRnnGenerationBenchmark, TanhRnnProjectionCacheBudgetBenchmark,
@@ -57,6 +83,18 @@ pub use training::{
     TanhRnnProjectionMode,
     TanhRnnProjectionRegenerationBenchmark, TokenTrainingConfig,
     TokenTrainingReport, TrainingProgress,
+};
+
+pub use procedural::{
+    approximate_target_with_hypernetwork_search, approximate_target_with_hypernetwork_search_with_features, approximate_target_with_seed_search, compare_approximation_schemes_for_target, pack_readout_ternary, pack_scheme_weights,
+    pack_seeded_ternary, plan_row_block_for_budget, run_approximation_scheme_comparison, run_readout_reconstruction_benchmark,
+    run_hypernetwork_approximation_demo, run_hypernetwork_reconstruction_benchmark, run_reconstruction_tradeoff_benchmark, run_scheme_comparison, run_seed_approximation_demo,
+    run_weight_benchmark, seeded_tanh_rnn_base_weight, train_xor_with_seed_search,
+    unpack_scheme_weight, ApproximationCandidateReport, BenchmarkReport, BlockScaledRecipe, HypernetworkApproximationReport, HypernetworkCoordinateFeatures, HypernetworkRecipe, HypernetworkReconstructionBenchmark, ManifestBudgetPlan, ManifestBudgetPlanEntry, ManifestSummary, ProceduralGenomeSnapshot, ProceduralManifestEntry,
+    ProceduralReconstructionManifest, ProceduralTensorKind, ProceduralTensorRecipe,
+    ReadoutReconstructionBenchmark, ReadoutTensorRecipe, ReconstructionPlan, ReconstructionTradeoffReport, SchemeBenchmark,
+    SchemeApproximationComparison, SchemeComparisonReport, SeedApproximationReport, SeedTrainingReport, SeededTernaryLinear, WeightScheme,
+    RNN_PROJECTION_SEED_SALT, TANH_RNN_INPUT_GENERATOR_SALT, TANH_RNN_RECURRENT_GENERATOR_SALT,
 };
 
 use eframe::egui;
@@ -289,6 +327,17 @@ struct SeedCoreApp {
     benchmark_report: Option<procedural::BenchmarkReport>,
     seed_search_running: bool,
     seed_report: Option<procedural::SeedTrainingReport>,
+    approximation_comparison_report: Option<procedural::SchemeApproximationComparison>,
+    hypernetwork_benchmark_report: Option<procedural::HypernetworkReconstructionBenchmark>,
+    readout_row_block_generation_benchmark_report: Option<training::ReadoutRowBlockGenerationBenchmark>,
+    model_readout_scheme_comparison_report: Option<procedural::SchemeApproximationComparison>,
+    model_projection_scheme_comparison_report: Option<procedural::SchemeApproximationComparison>,
+    model_manifest_entry_scheme_comparison_reports: Vec<(String, procedural::SchemeApproximationComparison)>,
+    model_projection_row_block_benchmark_report: Option<training::ProjectionRowBlockBenchmark>,
+    model_recurrent_projection_row_block_readout_benchmark_report:
+        Option<training::RecurrentProjectionRowBlockReadoutBenchmark>,
+    model_recurrent_projection_row_block_generation_benchmark_report:
+        Option<training::RecurrentProjectionRowBlockGenerationBenchmark>,
     streaming_running: bool,
     streaming_report: Option<streaming::StreamingReport>,
     hyperdimensional_running: bool,
@@ -455,6 +504,15 @@ impl Default for SeedCoreApp {
             benchmark_report: None,
             seed_search_running: false,
             seed_report: None,
+            approximation_comparison_report: None,
+            hypernetwork_benchmark_report: None,
+            readout_row_block_generation_benchmark_report: None,
+            model_readout_scheme_comparison_report: None,
+            model_projection_scheme_comparison_report: None,
+            model_manifest_entry_scheme_comparison_reports: Vec::new(),
+            model_projection_row_block_benchmark_report: None,
+            model_recurrent_projection_row_block_readout_benchmark_report: None,
+            model_recurrent_projection_row_block_generation_benchmark_report: None,
             streaming_running: false,
             streaming_report: None,
             hyperdimensional_running: false,
@@ -5007,6 +5065,31 @@ impl SeedCoreApp {
                             storage.tanh_rnn_projection_dense_f32_equivalent_bytes
                         ));
                     }
+                    let report = model.procedural_storage_report();
+                    let manifest_names = report
+                        .manifest
+                        .entries
+                        .iter()
+                        .map(|entry| entry.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    ui.small(format!(
+                        "Procedural manifest (v{}): {} tensors / {} logical weights [{}] · {} B seed payload · {} B packed/procedural bytes · {} B dense-f32 equivalent (reconstruct-on-demand view; excludes runtime/metadata).",
+                        report.manifest.schema_version,
+                        report.manifest.entries.len(),
+                        report.manifest.total_logical_weight_count(),
+                        manifest_names,
+                        report.procedural_seed_payload_bytes,
+                        report.procedural_packed_or_dense_bytes,
+                        report.procedural_dense_f32_equivalent_bytes,
+                    ));
+                    let budget_plan = report.manifest.plan_for_budget(256);
+                    ui.small(format!(
+                        "Compute-for-memory budget plan (@256 B/entry): max transient {} B · total transient {} B across {} planned tensors (row-block reconstruction).",
+                        budget_plan.max_transient_buffer_bytes(),
+                        budget_plan.total_transient_buffer_bytes(),
+                        budget_plan.entries.len(),
+                    ));
                 }
             } else {
                 ui.horizontal(|ui| {
@@ -6469,6 +6552,306 @@ impl SeedCoreApp {
                 ui.monospace(format!("{} layers × {} trits/layer   •   File: {} bytes   •   Layer payload: {} bytes   •   Max app-owned layer buffers: {} bytes", report.layer_count, report.weights_per_layer, report.total_file_bytes, report.bytes_per_layer, report.max_application_layer_buffer_bytes));
                 ui.monospace(format!("Read + touch: {:.3} ms   •   Checksum: {:016x}", report.elapsed.as_secs_f64() * 1000.0, report.checksum));
                 ui.small("This exercises bounded asynchronous file reads, not a full model inference loop. The OS page cache, thread stack, runtime, and allocator are outside the buffer count; repeated reads can be served from cache.");
+            }
+        });
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            ui.heading("4 · Seed-approximation and hypernetwork diagnostics (bounded)");
+            ui.label("Deterministic local demos: compare seed-search MSE/payload across PRNG integer schemes, block-scaled quinary, and a coordinate hypernetwork; then measure hypernetwork on-the-fly vs row-block vs dense reconstruction. Not training, not a compression/model-quality claim.");
+            if ui.button("Run approximation comparison (16×12, 128 candidates)").clicked() {
+                match procedural::run_approximation_scheme_comparison() {
+                    Ok(report) => {
+                        self.approximation_comparison_report = Some(report);
+                        self.core_status = "Seed-approximation comparison complete (deterministic bounded demo).".to_string();
+                    }
+                    Err(error) => {
+                        self.core_status = format!("Seed-approximation comparison failed: {error}");
+                    }
+                }
+            }
+            if let Some(report) = &self.approximation_comparison_report {
+                ui.separator();
+                ui.monospace(format!(
+                    "Target: {}×{}   •   candidates/scheme: {}   •   seed payload: 8 B per family",
+                    report.input_width, report.output_width, report.candidates_per_scheme
+                ));
+                for candidate in &report.reports {
+                    ui.monospace(format!(
+                        "{}: best MSE {:.6} (initial {:.6})   •   dense {} B   •   seed {:016x}",
+                        candidate.name,
+                        candidate.best_mean_squared_error,
+                        candidate.initial_mean_squared_error,
+                        candidate.dense_f32_payload_bytes,
+                        candidate.best_seed
+                    ));
+                }
+            }
+            ui.add_space(6.0);
+            if ui.button("Run hypernetwork reconstruction benchmark (16×12, hidden=4)").clicked() {
+                match procedural::run_hypernetwork_reconstruction_benchmark(16, 12, 4, 4) {
+                    Ok(report) => {
+                        self.hypernetwork_benchmark_report = Some(report);
+                        self.core_status = "Hypernetwork reconstruction benchmark complete (local CPU microbenchmark).".to_string();
+                    }
+                    Err(error) => {
+                        self.core_status = format!("Hypernetwork reconstruction benchmark failed: {error}");
+                    }
+                }
+            }
+            if let Some(report) = &self.hypernetwork_benchmark_report {
+                ui.separator();
+                ui.monospace(format!(
+                    "Hypernetwork: {}→{} (hidden {}, features {})   •   weights {}   •   generator params {}   •   seed {} B   •   dense {} B",
+                    report.input_width,
+                    report.output_width,
+                    report.generator_hidden_width,
+                    report.coordinate_features.label(),
+                    report.weight_count,
+                    report.generator_parameter_count,
+                    report.seed_payload_bytes,
+                    report.dense_f32_payload_bytes
+                ));
+                ui.monospace(format!(
+                    "Row block {} ({} B transient)   •   max diff vs dense: on-the-fly {:.6}, row-block {:.6}",
+                    report.row_block,
+                    report.row_block_payload_bytes,
+                    report.maximum_on_the_fly_difference,
+                    report.maximum_row_block_difference
+                ));
+                ui.monospace(format!(
+                    "8 runs: on-the-fly {:.3} ms   •   row-block materialized {:.3} ms   •   dense materialized {:.3} ms",
+                    report.on_the_fly_elapsed.as_secs_f64() * 1000.0,
+                    report.row_block_elapsed.as_secs_f64() * 1000.0,
+                    report.dense_materialized_elapsed.as_secs_f64() * 1000.0
+                ));
+                ui.small("The hypernetwork generator is seed-derived and deterministic here (not trained meta-learning). Timings are local host measurements, not peak-RAM or model-quality evidence.");
+            }
+            ui.add_space(6.0);
+            let has_model = self.trained_model.is_some();
+            if ui.add_enabled(has_model, egui::Button::new("Run model-shaped readout-basis scheme comparison (64 candidates)")).clicked() {
+                if let Some(model) = self.trained_model.clone() {
+                    match training::compare_model_readout_basis_approximation_schemes(&model, 64, 0x5EED_0000_0000_0001) {
+                        Ok(report) => {
+                            self.model_readout_scheme_comparison_report = Some(report);
+                            self.core_status = "Model readout-basis scheme comparison complete (read-only diagnostic).".to_string();
+                        }
+                        Err(error) => {
+                            self.core_status = format!("Model readout-basis scheme comparison failed: {error}");
+                        }
+                    }
+                }
+            }
+            if let Some(report) = &self.model_readout_scheme_comparison_report {
+                ui.separator();
+                ui.monospace(format!(
+                    "Model readout basis: {}×{}   •   candidates/scheme: {}",
+                    report.input_width, report.output_width, report.candidates_per_scheme
+                ));
+                for candidate in &report.reports {
+                    ui.monospace(format!(
+                        "{}: best MSE {:.6} (initial {:.6})   •   dense {} B   •   seed {:016x}",
+                        candidate.name,
+                        candidate.best_mean_squared_error,
+                        candidate.initial_mean_squared_error,
+                        candidate.dense_f32_payload_bytes,
+                        candidate.best_seed
+                    ));
+                }
+            }
+            if ui.add_enabled(has_model, egui::Button::new("Run model-shaped projection-basis scheme comparison (64 candidates)")).clicked() {
+                if let Some(model) = self.trained_model.clone() {
+                    match training::compare_model_projection_basis_approximation_schemes(&model, 64, 0x5EED_0000_0000_0001) {
+                        Ok(report) => {
+                            self.model_projection_scheme_comparison_report = Some(report);
+                            self.core_status = "Model projection-basis scheme comparison complete (read-only diagnostic).".to_string();
+                        }
+                        Err(error) => {
+                            self.core_status = format!("Model projection-basis scheme comparison failed: {error}");
+                        }
+                    }
+                }
+            }
+            if let Some(report) = &self.model_projection_scheme_comparison_report {
+                ui.separator();
+                ui.monospace(format!(
+                    "Model projection basis: {}×{}   •   candidates/scheme: {}",
+                    report.input_width, report.output_width, report.candidates_per_scheme
+                ));
+                for candidate in &report.reports {
+                    ui.monospace(format!(
+                        "{}: best MSE {:.6} (initial {:.6})   •   dense {} B   •   seed {:016x}",
+                        candidate.name,
+                        candidate.best_mean_squared_error,
+                        candidate.initial_mean_squared_error,
+                        candidate.dense_f32_payload_bytes,
+                        candidate.best_seed
+                    ));
+                }
+            }
+            if ui.add_enabled(has_model, egui::Button::new("Run manifest-entry scheme comparison (up to 8 entries, 32 candidates)")).clicked() {
+                if let Some(model) = self.trained_model.clone() {
+                    let manifest = model.procedural_manifest();
+                    let mut reports = Vec::new();
+                    let mut errors = Vec::new();
+                    for entry in manifest.entries.iter().take(8) {
+                        match training::compare_model_manifest_entry_approximation_schemes(
+                            &model,
+                            &entry.name,
+                            32,
+                            0x5EED_0000_0000_0001,
+                        ) {
+                            Ok(report) => reports.push((entry.name.clone(), report)),
+                            Err(error) => errors.push(format!("{}: {error}", entry.name)),
+                        }
+                    }
+                    self.model_manifest_entry_scheme_comparison_reports = reports;
+                    if errors.is_empty() {
+                        self.core_status = "Manifest-entry scheme comparison complete (read-only diagnostic).".to_string();
+                    } else {
+                        self.core_status = format!("Manifest-entry comparison completed with errors: {}", errors.join(" | "));
+                    }
+                }
+            }
+            if !self.model_manifest_entry_scheme_comparison_reports.is_empty() {
+                ui.separator();
+                ui.monospace("Model manifest-entry scheme comparisons (real model-shaped targets):");
+                for (name, report) in &self.model_manifest_entry_scheme_comparison_reports {
+                    ui.monospace(format!(
+                        "  {name} ({}×{}, {} candidates):",
+                        report.input_width, report.output_width, report.candidates_per_scheme
+                    ));
+                    for candidate in &report.reports {
+                        ui.monospace(format!(
+                            "    {}: best MSE {:.6}   •   dense {} B   •   seed {} B",
+                            candidate.name,
+                            candidate.best_mean_squared_error,
+                            candidate.dense_f32_payload_bytes,
+                            candidate.seed_payload_bytes
+                        ));
+                    }
+                }
+            }
+            if ui.add_enabled(has_model, egui::Button::new("Run projection row-block benchmark (recurrent model)")).clicked() {
+                if let Some(model) = self.trained_model.clone() {
+                    match training::benchmark_projection_basis_row_block(&model, 8) {
+                        Ok(report) => {
+                            self.model_projection_row_block_benchmark_report = Some(report);
+                            self.core_status = "Projection row-block benchmark complete (read-only diagnostic).".to_string();
+                        }
+                        Err(error) => {
+                            self.core_status = format!("Projection row-block benchmark failed: {error}");
+                        }
+                    }
+                }
+            }
+            if let Some(report) = &self.model_projection_row_block_benchmark_report {
+                ui.separator();
+                ui.monospace(format!(
+                    "Projection row-block: hidden {} × rank {}   •   row block {}   •   transient {} B   •   dense {} B   •   max diff {:.6}",
+                    report.hidden_dim,
+                    report.rank,
+                    report.row_block,
+                    report.row_block_payload_bytes,
+                    report.dense_projection_f32_payload_bytes,
+                    report.max_difference
+                ));
+                ui.monospace(format!(
+                    "Timing (1 pass): on-the-fly {:.3} ms   •   row-block {:.3} ms",
+                    report.on_the_fly_elapsed.as_secs_f64() * 1000.0,
+                    report.row_block_elapsed.as_secs_f64() * 1000.0
+                ));
+            }
+            if ui.add_enabled(has_model, egui::Button::new("Run recurrent projection-row-block readout benchmark")).clicked() {
+                if let Some(model) = self.trained_model.clone() {
+                    match training::benchmark_recurrent_projection_row_block_readout(&model, 8, 16) {
+                        Ok(report) => {
+                            self.model_recurrent_projection_row_block_readout_benchmark_report = Some(report);
+                            self.core_status = "Recurrent projection-row-block readout benchmark complete (read-only diagnostic).".to_string();
+                        }
+                        Err(error) => {
+                            self.core_status = format!("Recurrent projection-row-block readout benchmark failed: {error}");
+                        }
+                    }
+                }
+            }
+            if let Some(report) = &self.model_recurrent_projection_row_block_readout_benchmark_report {
+                ui.separator();
+                ui.monospace(format!(
+                    "Recurrent projection row-block readout: hidden {} × rank {}   •   contexts {}   •   row block {}   •   transient {} B   •   dense {} B   •   max prob diff {:.6}",
+                    report.hidden_dim,
+                    report.rank,
+                    report.context_buckets_evaluated,
+                    report.row_block,
+                    report.row_block_payload_bytes,
+                    report.dense_projection_f32_payload_bytes,
+                    report.max_probability_difference
+                ));
+                ui.monospace(format!(
+                    "Timing: on-the-fly {:.3} ms   •   row-block {:.3} ms",
+                    report.on_the_fly_elapsed.as_secs_f64() * 1000.0,
+                    report.row_block_elapsed.as_secs_f64() * 1000.0
+                ));
+            }
+            let has_recurrent_model = self.trained_model.as_ref().is_some_and(|model| model.recurrent.is_some());
+            if ui.add_enabled(has_recurrent_model, egui::Button::new("Run recurrent projection-row-block generation benchmark")).clicked() {
+                if let Some(model) = self.trained_model.clone() {
+                    match training::benchmark_recurrent_projection_row_block_generation(&model, "the ", 16, 1.0, 42, 8) {
+                        Ok(report) => {
+                            self.model_recurrent_projection_row_block_generation_benchmark_report = Some(report);
+                            self.core_status = "Recurrent projection-row-block generation benchmark complete (read-only diagnostic).".to_string();
+                        }
+                        Err(error) => {
+                            self.core_status = format!("Recurrent projection-row-block generation benchmark failed: {error}");
+                        }
+                    }
+                }
+            }
+            if let Some(report) = &self.model_recurrent_projection_row_block_generation_benchmark_report {
+                ui.separator();
+                ui.monospace(format!(
+                    "Recurrent projection row-block generation: hidden {} × rank {}   •   row block {}   •   chars {}   •   matches {}   •   transient {} B   •   dense {} B",
+                    report.hidden_dim,
+                    report.rank,
+                    report.row_block,
+                    report.max_characters,
+                    report.output_matches,
+                    report.row_block_payload_bytes,
+                    report.dense_projection_f32_payload_bytes
+                ));
+                ui.monospace(format!(
+                    "Timing: standard {:.3} ms   •   row-block {:.3} ms",
+                    report.on_the_fly_elapsed.as_secs_f64() * 1000.0,
+                    report.row_block_elapsed.as_secs_f64() * 1000.0
+                ));
+            }
+            if ui.add_enabled(has_model, egui::Button::new("Run readout row-block generation benchmark (non-recurrent)")).clicked() {
+                if let Some(model) = self.trained_model.clone() {
+                    match training::benchmark_readout_row_block_generation(&model, "the ", 32, 1.0, 42, 4) {
+                        Ok(report) => {
+                            self.readout_row_block_generation_benchmark_report = Some(report);
+                            self.core_status = "Readout row-block generation benchmark complete (read-only diagnostic).".to_string();
+                        }
+                        Err(error) => {
+                            self.core_status = format!("Readout row-block generation benchmark failed: {error}");
+                        }
+                    }
+                }
+            }
+            if let Some(report) = &self.readout_row_block_generation_benchmark_report {
+                ui.separator();
+                ui.monospace(format!(
+                    "Readout row-block generation: row block {}   •   chars {}   •   matches {}   •   transient {} B   •   dense {} B",
+                    report.row_block,
+                    report.max_characters,
+                    report.output_matches,
+                    report.row_block_payload_bytes,
+                    report.dense_basis_f32_payload_bytes
+                ));
+                ui.monospace(format!(
+                    "Timing: default {:.3} ms   •   row-block {:.3} ms",
+                    report.default_elapsed.as_secs_f64() * 1000.0,
+                    report.row_block_elapsed.as_secs_f64() * 1000.0
+                ));
             }
         });
         ui.add_space(8.0);
