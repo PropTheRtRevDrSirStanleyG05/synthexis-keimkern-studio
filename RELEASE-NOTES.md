@@ -16,33 +16,51 @@ guards; parity is the exact-answer/template slice, not overall LLM parity.
 
 **Chimera is the cooperating recurrence-layer stack inside the Procedurally Generated Seed AI, not a separate model.** The editable starter combines a project-defined, matrix-valued State Matrix; LFM2-style LIV convolution; TTT-E2E-inspired Hidden State; Subspace-LoRA (SuLoRA); 1-bit ROSA recurrence; and Gated DeltaNet, followed by a seeded ternary readout.
 
-The State Matrix is a project-defined recurrence inspired at a high level by matrix/selective-state ideas from Mamba 1/2/3. It is not a Mamba model, has its own project-defined equations and implementation, and makes no parity claim. The project is procedural-only: no third-party model weights, GGUF files, or external inference backend are included. RWKV-7/8 and Gemma 4 12B are architectural inspirations only; no standalone RWKV layer or Gemma weights are included.
+The State Matrix is a project-defined recurrence inspired at a high level by matrix/selective-state ideas from Mamba 1/2/3. It is not a Mamba model, has its own project-defined equations and implementation, and makes no parity claim. No third-party model weights, sources, or seeded-model licenses are included; optional seedification of user-supplied GGUF/Safetensors is supported (seedify-your-own). RWKV-7/8 and Gemma 4 12B are architectural inspirations only; no standalone RWKV layer or Gemma weights are included.
 
-The prototype does not claim canonical reproduction of its component inspiration papers. Its corpus index is exact phrase lookup, not semantic retrieval; Auto-Learn is a guarded, seed-only experiment. GPU inference and training are not included.
+The prototype does not claim canonical reproduction of its component inspiration papers. Its corpus index is exact phrase lookup, not semantic retrieval; Auto-Learn is a guarded, seed-only experiment. Optional wgpu GPU kernels (inference/training payloads, seedification screening) are included behind the default-on `gpu` feature with CPU fallback, but are not yet proven on a real GPU adapter (build host has none).
 
-## Platform artifacts
+## Platform artifacts — honest status at audit (2026-12-12)
+
+Release target artifacts: Linux .deb + AppImage, Windows .exe, Android
+APK, plus source. An artifact counts as shipped only when attached to
+the GitHub release with checksums; status below is what was verified
+locally at audit time, while the release round was still building.
 
 ### Linux x86_64
 
-- `synthexis-keimkern-studio_0.1.0_amd64.deb`
-- `Synthexis-KeimKern-Studio-0.1.0-x86_64.AppImage`
-
-The Debian package was built on Ubuntu 24.04 and declares `libc6 (>= 2.39)` and `libgcc-s1`. The release executable's `--help` path was smoke-tested, and package structure and embedded executable identity were checked. No cross-distribution runtime test was performed.
+- `Synthexis-KeimKern-Studio-0.1.0-linux-x86_64` — built and staged locally.
+- `Synthexis-KeimKern-Studio-0.1.0-x86_64.AppImage` — built and staged locally.
+- `synthexis-keimkern-studio_0.1.0_amd64.deb` — **not yet staged at audit**;
+  packaging in progress in the release round. No cross-distribution
+  runtime test has been performed.
 
 ### Windows x86_64
 
-- `Synthexis-KeimKern-Studio-0.1.0-windows-x86_64.exe`
-
-This executable is unsigned and has not been run on a Windows host.
+- `Synthexis-KeimKern-Studio-0.1.0-windows-x86_64.exe` — **not yet built/staged
+  at audit** (cross-compile in progress). Any shipped .exe will be unsigned
+  and untested on a Windows host unless stated otherwise on the release.
 
 ### Android arm64-v8a
 
-- `Synthexis-KeimKern-Studio-0.1.0-android-arm64-debug.apk`
-
-This is an aligned, debug-signed validation APK (`com.synthexis.keimkernstudio`, minimum SDK 23, target SDK 34), not a production-signed or store-ready release. It is debuggable. No Android device or emulator was available, so installation, rendering, and picker interaction were not tested.
+- `Synthexis-KeimKern-Studio-0.1.0-android-arm64-debug.apk` — **current-code
+  APK not yet built at audit**; an older debug APK exists locally but
+  predates the pseudo-AI rounds and must not ship as this release.
+  Target metadata: `com.synthexis.keimkernstudio`, minimum SDK 23, target
+  SDK 34, debug-signed validation build, not production/store-ready.
+  No device/emulator runtime test has been performed.
 
 ## Validation
 
-`cargo fmt --all -- --check` and `cargo check --all-targets` passed. The Linux executable's help path, Linux package structure, and packaged executable identity were checked. Android archive integrity, alignment, signature, package metadata, and Java/Rust JNI linkage checks passed; this does not establish device runtime behavior.
-
-All 202 tests passed across the observed runs, but **no single complete invocation passed all 202 tests**. One run passed 199 and missed 3: two isolated Cargo checks hit the host process limit and one TypeScript diagnostic assertion failed. Each of those three passed when rerun individually. A separate run passed 201 but could not run browser QA because Playwright was unavailable in that environment; browser QA passed in another run.
+Integration pass (2026-12-12): `cargo check --all-targets` exit 0
+(GUI included) and `cargo test --lib` **628 passed / 0 failed**
+(docs/integration-pass-2026-12-12.md). Pseudo-AI benches (authored
+in-repo suites with held-out guards, exact-answer/template slice):
+small-LLM parity 48/48, medium slice 62/62, conversational 44/44,
+coding 40/40, MCP routing 9/9 held-out, natural intent 41/41,
+IR-round tests 11/11 in-module (22/22 runs incl. cascade path-include).
+Eval harness real predictor: 0.333 exact-match on 60 held-out tasks
+(arithmetic 15/15 rules; recall/tool 0/15 core; code_patch 1/15 by
+execution). GPU kernels are mirror/gradient-checked only — no real
+adapter proof yet. Conductor mixing is paused research (checkpoint
+preserved); combined flagship intelligence is not claimed.

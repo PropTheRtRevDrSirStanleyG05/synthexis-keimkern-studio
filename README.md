@@ -3,7 +3,7 @@
 **Repository slug:** `synthexis-keimkern-studio`  
 **Current package version:** `0.1.0`
 
-Synthexis KeimKern Studio is a GUI-first research project for a **standalone Procedurally Generated Seed AI** and the development harness it is intended to power. This repository contains an early, bounded CPU prototype—not a completed general-purpose language model, semantic coding agent, or finished harness.
+Synthexis KeimKern Studio is a GUI-first research project for a **standalone Procedurally Generated Seed AI** and the development harness it is intended to power. This repository contains an early, bounded prototype (CPU, with optional wgpu GPU kernels)—not a completed general-purpose language model, semantic coding agent, or finished harness. Pseudo-AI carries this release; seeded flagship AI is held back (below).
 
 ## Orion-Synthexis: pseudo-AI first, seeded AI on escalation
 
@@ -54,15 +54,15 @@ intelligence is not claimed in this release.
 
 `src/keimkern.rs` is the evolved core: BPE token-level (existing
 `BpeTokenizer`, merges learned from training data only; byte-level is Orion,
-a different project), hidden 128, full Chimera stack (State Matrix, LIV, TTT-E2E Hidden
+a different project), default hidden 128 / vocab 1024 (scaled checkpoint config: hidden 192 / vocab 2048, basis_k 3, rank 12, 582,436 B learned payload, 122,944 B state/agent, measured 45.5 tok/s at 4,696 KiB peak RSS on the build host), full Chimera stack (State Matrix, LIV, TTT-E2E Hidden
 State, ROSA, Gated DeltaNet, SuLoRA; heterogeneously scheduled) looped
 inside the procedural core. Every projection is learned coefficients x seeded ternary
 basis tiles + learned low-rank residual; basis tiles are generated inside
 the inference matvec and discarded. Checkpoint = seeds + BPE tokenizer +
 learned coefficients (231,948 B learned payload + 19,296 B tokenizer at
 vocab 1024; 57,408 B state per agent). Also in the Procedural core tab:
-seedify import (GGUF/Safetensors -> seeds + quantized coefficients,
-~1 bit/weight, reconstruct/export back to Safetensors; derivative of the
+seedify import (GGUF/Safetensors -> seeds + quantized coefficients;
+tiers: flagship entropy-coded 4-bit + G128 grouping ~3.24 effective bpw target, archive seed ~3 bpw, native binary/ternary seeded at native bpw; Q4_K_M minimum source quant, no Q3/Q2; reconstruct/export; derivative of the
 source weights, source license travels), teacher distillation (teacher
 checkpoint or teacher JSONL), and the middle path (fit alpha/U/V to
 imported tensors, then distill fine-tune), seedified-teacher training
@@ -77,7 +77,7 @@ evidence only — not general chat/coding capability, not zero RAM.
 
 ## Final product goal
 
-The model is intended to power the Studio's own in-app coding and research harness. It is procedural. The target day-to-day workflow is GUI-first/zero-CLI: in-app corpus and project ingestion; visual layer/seed design; two-phase backbone training; optional seed evolution; verified Auto-Learn; durable skill snapshots; and an embedded harness runner.
+The core model is intended to power the Studio's own in-app coding and research harness and is procedural/standalone by itself. Separately, the Studio can optionally seedify user-supplied third-party models (GGUF/Safetensors) into seeded experts; no such weights, sources, or seeded-model licenses ship in this release, and users seedify their own (source license travels). The target day-to-day workflow is GUI-first/zero-CLI: in-app corpus and project ingestion; visual layer/seed design; two-phase backbone training; optional seed evolution; verified Auto-Learn; durable skill snapshots; and an embedded harness runner.
 
 **Chimera is the cooperating recurrence-layer stack inside the Procedurally Generated Seed AI, not a separate model.** Its intended editable layers are:
 
@@ -92,11 +92,11 @@ The selectable State Matrix is a project-defined, matrix-valued recurrence insid
 
 RWKV-7 and RWKV-8 are architectural inspirations, not selectable standalone RWKV layers. Gemma 4 12B is used only as multimodal architecture inspiration; its weights are not included or used.
 
-The planned work order is deliberate: **finish the full Chimera stack first; then implement the remaining harness features; only after those are complete consider GPU inference and training.** GPU work is not part of this release.
+GPU kernels (wgpu Vulkan/DX12/Metal, `gpu` feature default-on for non-Android, CPU fallback with `--no-default-features`) cover seeded-projection inference/training payloads and GPU seedification screening; Chimera state, norms, sampling, and optimizer remain CPU. GPU paths are mirror/gradient-checked in tests but **not yet proven on a real adapter** (build host has no GPU/Vulkan ICD; GUI self-test on target hardware is the proof). See [docs/gpu-vram.md](docs/gpu-vram.md) and [docs/gpu-seedify.md](docs/gpu-seedify.md).
 
 ## What is implemented in this repository
 
-This version is a bounded, clean-room CPU research prototype with an editable recurrence architecture, a native desktop GUI, and an arm64 Android APK target. Fresh GUI sessions select this starter sequence:
+This version is a bounded, clean-room research prototype with an editable recurrence architecture, a native desktop GUI, optional wgpu GPU kernels (unproven on real hardware, above), and an arm64 Android APK target (debug-signed validation build; see RELEASE-NOTES for artifact status). Fresh GUI sessions select this starter sequence:
 
 **State Matrix → LIV convolution → TTT-E2E Hidden State → SuLoRA → ROSA recurrence → Gated DeltaNet → seeded ternary readout**
 
@@ -127,9 +127,9 @@ The project has not completed the canonical/full Chimera architecture. Several c
 
 The staged support/query trainer updates a broad set of continuous parameters in the implemented stack, including recurrence and enabled adapter parameters, but remains a bounded project-defined method—not the complete canonical TTT-E2E recipe or the full final-model meta-learning goal. Discrete seeds and hard route identities are not differentiated.
 
-This is not evidence of semantic coding ability or production-quality code generation. The local phrase index is not semantic retrieval, and the verified Auto-Learn path varies one seed bit rather than learning semantic fixes from code or QA transcripts. No performance, zero-RAM, or zero-VRAM claim is made. The current app has no GPU inference/training, no external model weights/backend/GGUF integration, and no coordinated streaming-generation path.
+This is not evidence of semantic coding ability or production-quality code generation. The local phrase index is not semantic retrieval, and the verified Auto-Learn path varies one seed bit rather than learning semantic fixes from code or QA transcripts. No performance, zero-RAM, or zero-VRAM claim is made. No external model weights or seeded-model licenses ship; optional user seedification of GGUF/Safetensors is supported (above). Streaming generation exists in the core inference panel/API (SSE). GPU kernels exist but are unproven on a real adapter.
 
-The next standalone milestones are greater model capacity and held-out coding/conversation evaluation; no pretrained weights or external inference backend are used. The bounded BPE tokenizer has from-scratch recurrent training, token-aware prediction/generation, continuation, and checkpoint schema v32. Fresh raw-corpus or supervised runs can opt into seed-regenerated tanh-RNN base projections with learned low-rank residuals; dense projections remain the default, and continuation preserves the loaded representation. Training Studio reports raw projection-payload estimates (high residual ranks can erase the savings) but does not claim lower total RAM, better quality, or demonstrated coding/chat ability from this trade-off. The tokenizer preserves case and punctuation, learns merges from training data only, and supports up to 128-token context. The Training Studio exposes raw-corpus BPE next-token training/continuation, supervised JSONL BPE training/continuation, and a bounded free-generation diagnostic on the selected JSONL's chronological test tail (up to 32 turns, with visible samples and trimmed exact/whitespace-token-overlap metrics; compact non-TTT runs reuse one transient projection cache across sampled responses; test-data provenance still requires manual verification). JSONL accepts prompt/response pairs or system/user/assistant messages; only assistant response tokens contribute to loss, conversations stay within chronological 70/15/15 splits, and exact duplicate prompts are rejected. The path is bounded to a 1 MiB file and 10–512 conversation records; these next-token measurements are not held-out capability results. Public library APIs include `TokenTrainingConfig`, `TokenTrainingReport`, `SupervisedTokenTrainingReport`, `train_tokenized_corpus_file_cancellable`, `continue_tokenized_training_from_model_cancellable`, `train_tokenized_corpus_file_with_projection_mode_cancellable`, `train_supervised_token_jsonl_cancellable`, `train_supervised_token_jsonl_with_projection_mode_cancellable`, `continue_supervised_token_jsonl_from_model_cancellable`, `evaluate_supervised_token_generation_on_test_tail`, `SupervisedTokenGenerationEvaluationCase`, `SupervisedTokenGenerationEvaluationReport`, `TanhRnnProjectionMode`, `SeedWeightStorageProfile`, `benchmark_seeded_tanh_rnn_projection_inference`, `TanhRnnProjectionInferenceBenchmark`, `benchmark_tanh_rnn_projection_cache_budget`, `TanhRnnProjectionCacheBudgetBenchmark`, `benchmark_tanh_rnn_projection_cache_budget_sweep`, `TanhRnnProjectionCacheBudgetSweep`, `TanhRnnProjectionCacheBudgetSweepPoint`, `estimate_tanh_rnn_projection_cache_budget`, `TanhRnnProjectionCacheBudgetEstimate`, `TanhRnnProjectionRegenerationBenchmark`, `TanhRnnProjectionBudgetedGeneration`, `TanhRnnProjectionBudgetedPrediction`, `TanhRnnProjectionGenerationStrategy`, `benchmark_incremental_tanh_rnn_generation`, `IncrementalTanhRnnGenerationBenchmark`, `predict_next_token`, `predict_next_token_with_on_demand_tanh_rnn_projections`, `predict_next_token_with_tanh_rnn_projection_cache_budget`, `predict_next_tokens_with_tanh_rnn_projection_cache_budget`, `generate_text_with_on_demand_tanh_rnn_projections`, `generate_text_with_tanh_rnn_projection_cache_budget`, and shared save/load/generation. The small BPE model is still not a demonstrated coding or conversational model. See the [standalone capability roadmap](docs/standalone-capability-roadmap.md) and [supervised JSONL format and limits](docs/supervised-jsonl.md).
+The next standalone milestones are greater model capacity and held-out coding/conversation evaluation; no pretrained weights ship in this release. The bounded BPE tokenizer has from-scratch recurrent training, token-aware prediction/generation, continuation, and checkpoint schema v32. Fresh raw-corpus or supervised runs can opt into seed-regenerated tanh-RNN base projections with learned low-rank residuals; dense projections remain the default, and continuation preserves the loaded representation. Training Studio reports raw projection-payload estimates (high residual ranks can erase the savings) but does not claim lower total RAM, better quality, or demonstrated coding/chat ability from this trade-off. The tokenizer preserves case and punctuation, learns merges from training data only, and supports up to 128-token context. The Training Studio exposes raw-corpus BPE next-token training/continuation, supervised JSONL BPE training/continuation, and a bounded free-generation diagnostic on the selected JSONL's chronological test tail (up to 32 turns, with visible samples and trimmed exact/whitespace-token-overlap metrics; compact non-TTT runs reuse one transient projection cache across sampled responses; test-data provenance still requires manual verification). JSONL accepts prompt/response pairs or system/user/assistant messages; only assistant response tokens contribute to loss, conversations stay within chronological 70/15/15 splits, and exact duplicate prompts are rejected. The path is bounded to a 1 MiB file and 10–512 conversation records; these next-token measurements are not held-out capability results. Public library APIs include `TokenTrainingConfig`, `TokenTrainingReport`, `SupervisedTokenTrainingReport`, `train_tokenized_corpus_file_cancellable`, `continue_tokenized_training_from_model_cancellable`, `train_tokenized_corpus_file_with_projection_mode_cancellable`, `train_supervised_token_jsonl_cancellable`, `train_supervised_token_jsonl_with_projection_mode_cancellable`, `continue_supervised_token_jsonl_from_model_cancellable`, `evaluate_supervised_token_generation_on_test_tail`, `SupervisedTokenGenerationEvaluationCase`, `SupervisedTokenGenerationEvaluationReport`, `TanhRnnProjectionMode`, `SeedWeightStorageProfile`, `benchmark_seeded_tanh_rnn_projection_inference`, `TanhRnnProjectionInferenceBenchmark`, `benchmark_tanh_rnn_projection_cache_budget`, `TanhRnnProjectionCacheBudgetBenchmark`, `benchmark_tanh_rnn_projection_cache_budget_sweep`, `TanhRnnProjectionCacheBudgetSweep`, `TanhRnnProjectionCacheBudgetSweepPoint`, `estimate_tanh_rnn_projection_cache_budget`, `TanhRnnProjectionCacheBudgetEstimate`, `TanhRnnProjectionRegenerationBenchmark`, `TanhRnnProjectionBudgetedGeneration`, `TanhRnnProjectionBudgetedPrediction`, `TanhRnnProjectionGenerationStrategy`, `benchmark_incremental_tanh_rnn_generation`, `IncrementalTanhRnnGenerationBenchmark`, `predict_next_token`, `predict_next_token_with_on_demand_tanh_rnn_projections`, `predict_next_token_with_tanh_rnn_projection_cache_budget`, `predict_next_tokens_with_tanh_rnn_projection_cache_budget`, `generate_text_with_on_demand_tanh_rnn_projections`, `generate_text_with_tanh_rnn_projection_cache_budget`, and shared save/load/generation. The small BPE model is still not a demonstrated coding or conversational model. See the [standalone capability roadmap](docs/standalone-capability-roadmap.md) and [supervised JSONL format and limits](docs/supervised-jsonl.md).
 
 ## Current implementation details
 
@@ -137,7 +137,7 @@ The next standalone milestones are greater model capacity and held-out coding/co
 
 The current editable starter is **State Matrix → LIV convolution → TTT-E2E Hidden State → SuLoRA → ROSA recurrence → Gated DeltaNet → seeded ternary readout**. RWKV-7 and RWKV-8 are architectural inspirations only, not selectable standalone layers. See [the component research notes](docs/chimera-component-research.md) for implemented scope and limitations.
 
-This is a bounded, cooperating subset of Chimera inside the Procedurally Generated Seed AI, not a separate model or completed canonical architecture. It adds no GPU inference/training, external model weights, GGUF/external backend, or coordinated streaming-generation path.
+This is a bounded, cooperating subset of Chimera inside the Procedurally Generated Seed AI, not a separate model or completed canonical architecture.
 
 ### TTT-E2E-inspired Hidden State recurrence
 
@@ -205,7 +205,7 @@ The stdio-only MCP server exposes bounded `read_project_notes` and explicit `wri
 
 ### Isolated harness checks and verified idle Auto-Learn
 
-The Assistant tab runs Cargo check, Cargo tests, Cargo Clippy, TypeScript checks, and Playwright-controlled Chromium QA for an existing local `.html`/`.htm` entrypoint, all against bounded disposable copies. Browser QA can include existing root `dist/` or `build/` output, captures bounded console/runtime/request failures, and does not build or modify the live project. Generated diffs, when selected, are applied only to the temporary copy; applying a patch to the selected project remains a separate, explicit confirmation. A successful fingerprinted compiler or browser result can queue a seed-only Auto-Learn candidate after more than 10 seconds without UI input. The candidate is evaluated against a separately selected held-out regression corpus (up to 512 examples) and adopted only when both loss and next-character accuracy pass the no-regression guard. Adoption is in-memory and session-rollbackable; use the existing **Lock Skill** action for a durable snapshot. The model remains standalone/procedural-only, with no GPU work. See the [sandbox runner guide](docs/sandbox-runner.md) for exact limits, evidence freshness, corpus-overlap caveats, rollback behavior, and unsupported features.
+The Assistant tab runs Cargo check, Cargo tests, Cargo Clippy, TypeScript checks, and Playwright-controlled Chromium QA for an existing local `.html`/`.htm` entrypoint, all against bounded disposable copies. Browser QA can include existing root `dist/` or `build/` output, captures bounded console/runtime/request failures, and does not build or modify the live project. Generated diffs, when selected, are applied only to the temporary copy; applying a patch to the selected project remains a separate, explicit confirmation. A successful fingerprinted compiler or browser result can queue a seed-only Auto-Learn candidate after more than 10 seconds without UI input. The candidate is evaluated against a separately selected held-out regression corpus (up to 512 examples) and adopted only when both loss and next-character accuracy pass the no-regression guard. Adoption is in-memory and session-rollbackable; use the existing **Lock Skill** action for a durable snapshot. The core model remains standalone/procedural; GPU kernels are optional acceleration, unproven on real hardware. See the [sandbox runner guide](docs/sandbox-runner.md) for exact limits, evidence freshness, corpus-overlap caveats, rollback behavior, and unsupported features.
 
 Browser QA uses a distinct Chromium resource profile: its 2 TiB per-process address-space ceiling accommodates V8's 1 TiB virtual reservation and is **not** a physical-memory cap; it requests one renderer and a 256 MiB V8 old-space limit. The guide documents the remaining process and file limits.
 
@@ -225,6 +225,25 @@ cargo fmt --all -- --check
 ```
 
 These commands are for building and validating the application, not for the intended GUI-first training workflow. See [`RELEASE-NOTES.md`](RELEASE-NOTES.md) for the exact locally prepared v0.1.0 package matrix and known platform limits.
+
+## Release artifacts and validation (v0.1.0)
+
+Pseudo-AI first; seeded AI files, sources, and seeded-model licenses are
+held back (project MIT only) — seedify your own:
+[docs/seedify-your-own.md](docs/seedify-your-own.md). Craft Anything is
+plan-only (below). Artifact status is stated honestly in
+[RELEASE-NOTES.md](RELEASE-NOTES.md): Linux x86_64 binary and AppImage
+were built/staged locally; .deb, Windows .exe, and a current-code Android
+APK were still being built in the release round at last audit — do not
+treat an artifact as shipped until it is attached to the GitHub release
+with checksums. The older debug APK predates the pseudo-AI rounds.
+
+Validation: integration pass `cargo check --all-targets` exit 0 and
+`cargo test --lib` **628 passed / 0 failed**
+([docs/integration-pass-2026-12-12.md](docs/integration-pass-2026-12-12.md));
+pseudo-AI suites/benches are authored in-repo with held-out guards (numbers
+and caveats above), not independent benchmarks. Eval harness real predictor:
+0.333 exact-match on 60 held-out tasks (arithmetic 15/15, recall/tool 0/15).
 
 ## Craft Anything (planned)
 
