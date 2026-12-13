@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 
 pub const MAX_BPE_VOCABULARY_SIZE: usize = 4096;
-pub const MAX_BPE_MERGES: usize = 512;
-pub const MAX_BPE_TRAINING_CHARS: usize = 128 * 1024;
+pub const MAX_BPE_MERGES: usize = 3072;
+pub const MAX_BPE_TRAINING_CHARS: usize = 512 * 1024;
 /// Caps merge-token size so prompt suffix tokenization and generated output stay bounded.
 pub const MAX_BPE_TOKEN_CHARS: usize = 256;
 
@@ -22,6 +22,9 @@ pub struct BpeTokenizer {
     base_vocabulary_size: usize,
     merges: Vec<(usize, usize)>,
     base_character_ids: HashMap<char, usize>,
+    /// Cached merge ranks for encode(); rebuilding this HashMap per encode
+    /// call dominated pool-encoding time at scale.
+    ranks: HashMap<(usize, usize), usize>,
 }
 
 impl BpeTokenizer {
@@ -168,11 +171,13 @@ impl BpeTokenizer {
             }
         }
 
+        let ranks = merges.iter().enumerate().map(|(i, &pair)| (pair, i)).collect();
         Ok(Self {
             vocabulary,
             base_vocabulary_size,
             merges,
             base_character_ids,
+            ranks,
         })
     }
 
@@ -189,12 +194,30 @@ impl BpeTokenizer {
     }
 
     pub fn encode(&self, text: &str) -> Vec<usize> {
+        // Rank-ordered BPE encode: repeatedly apply the lowest-rank merge
+        // present (right-to-left within that pair, matching merge_pair).
+        // Equivalent to sweeping merges in rank order, but O(len^2) instead
+        // of O(merges * len), which matters at vocab ~1024.
         let mut encoded = text
             .chars()
             .map(|character| self.base_character_ids.get(&character).copied().unwrap_or(0))
             .collect::<Vec<_>>();
-        for (index, &(left, right)) in self.merges.iter().enumerate() {
-            let merged_id = self.base_vocabulary_size + index + 1;
+        if self.merges.is_empty() {
+            return encoded;
+        }
+        let ranks = &self.ranks;
+        loop {
+            let mut best: Option<usize> = None;
+            for pair in encoded.windows(2) {
+                if let Some(&rank) = ranks.get(&(pair[0], pair[1])) {
+                    if best.map_or(true, |b| rank < b) {
+                        best = Some(rank);
+                    }
+                }
+            }
+            let Some(rank) = best else { break };
+            let (left, right) = self.merges[rank];
+            let merged_id = self.base_vocabulary_size + rank + 1;
             encoded = merge_pair(&encoded, left, right, merged_id);
         }
         encoded
