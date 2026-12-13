@@ -1,8 +1,10 @@
-# Build and publish desktop + Android artifacts as a GitHub Release.
+# Build and publish Synthexis KeimKern Studio release artifacts.
 #
-# IMPORTANT: This file is intentionally stored under docs/ci/ in this repo snapshot.
-# To enable GitHub Actions, copy it to .github/workflows/release.yml in the repo
-# (GitHub web UI: Add file -> Create new file -> paste this content).
+# NOTE: This file lives in docs/ci/ in the repo so the initial push can be made
+# without GitHub's `workflow` OAuth scope. To enable it, copy this file to:
+#   .github/workflows/release.yml
+# (GitHub web UI: Add file -> Create new file -> paste contents), or push with
+# a token that has the `workflow` scope.
 #
 # Triggers:
 # - Manual run (workflow_dispatch) with a tag input (default v0.1.0)
@@ -30,7 +32,7 @@ env:
 
 jobs:
   linux:
-    name: Linux (AppImage + .deb)
+    name: Linux (x86_64 .tar.gz + .deb)
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -39,125 +41,118 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
+            build-essential \
+            pkg-config \
+            libssl-dev \
             libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
             patchelf \
-            build-essential \
-            curl wget file libssl-dev
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
+            curl wget file
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Rust
         uses: swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri -> target
 
-      - name: Install frontend deps
-        run: npm ci
+      - name: Build (release)
+        run: cargo build --release -p seedcore-lab
 
-      - name: Ensure placeholder icons exist
-        shell: bash
-        run: |
-          mkdir -p src-tauri/icons
-          if [ ! -f src-tauri/icons/icon.png ]; then
-            python3 -c "import base64,sys; open(sys.argv[1],'wb').write(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII='))" src-tauri/icons/icon.png
-            cp src-tauri/icons/icon.png src-tauri/icons/32x32.png
-            cp src-tauri/icons/icon.png src-tauri/icons/128x128.png
-            cp src-tauri/icons/icon.png src-tauri/icons/128x128@2x.png
-            cp src-tauri/icons/icon.png src-tauri/icons/icon.ico
-            cp src-tauri/icons/icon.png src-tauri/icons/icon.icns
-          fi
-
-      - name: Build Tauri bundles
-        run: npm run tauri:build
-
-      - name: Collect artifacts
+      - name: Package .tar.gz
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p dist-artifacts
-          find src-tauri/target/release/bundle -type f \( -name '*.AppImage' -o -name '*.deb' \) -print -exec cp -v {} dist-artifacts/ \;
-          ls -la dist-artifacts
+          mkdir -p dist
+          BIN="target/release/seedcore-lab"
+          PKG="synthexis-keimkern-studio_${VERSION}_linux_x86_64"
+          mkdir -p "dist/${PKG}"
+          cp "$BIN" "dist/${PKG}/seedcore-lab"
+          cp README.md "dist/${PKG}/README.md" || true
+          cp LICENSE "dist/${PKG}/LICENSE" || true
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          ls -la dist
+
+      - name: Package .deb
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKGDIR="dist/deb/synthexis-keimkern-studio_${VERSION}_amd64"
+          mkdir -p "$PKGDIR/DEBIAN" "$PKGDIR/usr/bin" "$PKGDIR/usr/share/applications" "$PKGDIR/usr/share/icons/hicolor/256x256/apps"
+          cp target/release/seedcore-lab "$PKGDIR/usr/bin/seedcore-lab"
+          python3 -c "import base64,sys; open(sys.argv[1],'wb').write(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII='))" \
+            "$PKGDIR/usr/share/icons/hicolor/256x256/apps/synthexis-keimkern-studio.png"
+          cat > "$PKGDIR/usr/share/applications/synthexis-keimkern-studio.desktop" <<'DESKTOP'
+          [Desktop Entry]
+          Name=Synthexis KeimKern Studio
+          Comment=Local-first AI creation studio (seedcore-lab)
+          Exec=seedcore-lab
+          Icon=synthexis-keimkern-studio
+          Terminal=false
+          Type=Application
+          Categories=Development;Utility;
+          DESKTOP
+          cat > "$PKGDIR/DEBIAN/control" <<CONTROL
+          Package: synthexis-keimkern-studio
+          Version: ${VERSION}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Maintainer: Prop. the Rt. Rev. Dr. Sir Stanley Garland, O.S.B., F.R.S.A.
+          Description: Synthexis KeimKern Studio (seedcore-lab)
+           Pseudo-AI tiers + symbolic kernel + KeimKern Studio workflow tooling.
+          CONTROL
+          dpkg-deb --build "$PKGDIR" "dist/synthexis-keimkern-studio_${VERSION}_amd64.deb"
+          ls -la dist
 
       - uses: actions/upload-artifact@v4
         with:
           name: linux
-          path: dist-artifacts/**
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
           if-no-files-found: error
 
   windows:
-    name: Windows (MSI + NSIS)
+    name: Windows (x86_64 .zip)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Rust
         uses: swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri -> target
 
-      - name: Install frontend deps
-        run: npm ci
+      - name: Build (release)
+        run: cargo build --release -p seedcore-lab
 
-      - name: Ensure placeholder icons exist
-        shell: bash
+      - name: Package .zip
+        shell: pwsh
         run: |
-          mkdir -p src-tauri/icons
-          if [ ! -f src-tauri/icons/icon.png ]; then
-            python -c "import base64,sys; open(sys.argv[1],'wb').write(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII='))" src-tauri/icons/icon.png
-            cp src-tauri/icons/icon.png src-tauri/icons/32x32.png
-            cp src-tauri/icons/icon.png src-tauri/icons/128x128.png
-            cp src-tauri/icons/icon.png src-tauri/icons/128x128@2x.png
-            cp src-tauri/icons/icon.png src-tauri/icons/icon.ico
-            cp src-tauri/icons/icon.png src-tauri/icons/icon.icns
-          fi
-
-      - name: Build Tauri bundles
-        run: npm run tauri:build
-
-      - name: Collect artifacts
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p dist-artifacts
-          find src-tauri/target/release/bundle -type f \( -name '*.msi' -o -name '*-setup.exe' -o -name '*.exe' \) -print -exec cp -v {} dist-artifacts/ \;
-          ls -la dist-artifacts
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $pkg = "synthexis-keimkern-studio_$env:VERSION`_windows_x86_64"
+          New-Item -ItemType Directory -Force -Path "dist/$pkg" | Out-Null
+          Copy-Item "target/release/seedcore-lab.exe" "dist/$pkg/seedcore-lab.exe"
+          if (Test-Path README.md) { Copy-Item README.md "dist/$pkg/README.md" }
+          if (Test-Path LICENSE) { Copy-Item LICENSE "dist/$pkg/LICENSE" }
+          Compress-Archive -Path "dist/$pkg/*" -DestinationPath "dist/$pkg.zip" -Force
+          Get-ChildItem dist
 
       - uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: dist-artifacts/**
+          path: dist/*.zip
           if-no-files-found: error
 
   android:
-    name: Android (APK/AAB if configured)
+    name: Android (APK best-effort)
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
 
       - name: Setup Java
         uses: actions/setup-java@v4
@@ -173,43 +168,27 @@ jobs:
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
 
-      - name: Install frontend deps
-        run: npm ci
+      - name: Install cargo-apk
+        run: cargo install cargo-apk --locked || true
 
-      - name: Ensure placeholder icons exist
+      - name: Build APK (best effort)
         shell: bash
         run: |
-          mkdir -p src-tauri/icons
-          if [ ! -f src-tauri/icons/icon.png ]; then
-            python3 -c "import base64,sys; open(sys.argv[1],'wb').write(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII='))" src-tauri/icons/icon.png
-            cp src-tauri/icons/icon.png src-tauri/icons/32x32.png
-            cp src-tauri/icons/icon.png src-tauri/icons/128x128.png
-            cp src-tauri/icons/icon.png src-tauri/icons/128x128@2x.png
-            cp src-tauri/icons/icon.png src-tauri/icons/icon.ico
-            cp src-tauri/icons/icon.png src-tauri/icons/icon.icns
+          set -euo pipefail
+          mkdir -p dist
+          # This repo may not yet include an Android app crate / manifest.
+          # If APK build fails, we still publish desktop artifacts.
+          if cargo apk build --release -p seedcore-lab; then
+            find target -name '*.apk' -print -exec cp -v {} dist/ \;
+          else
+            echo "Android APK build not configured yet; skipping." > dist/ANDROID_SKIPPED.txt
           fi
-
-      - name: Build Android (best effort)
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Tauri Android requires generated Android project + NDK config.
-          # If not initialized, this step will fail; we still want desktop releases.
-          npm run tauri -- android init || true
-          npm run tauri -- android build --apk || npm run tauri -- android build
-
-      - name: Collect artifacts
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p dist-artifacts
-          find src-tauri -type f \( -name '*.apk' -o -name '*.aab' \) -print -exec cp -v {} dist-artifacts/ \; || true
-          ls -la dist-artifacts || true
+          ls -la dist || true
 
       - uses: actions/upload-artifact@v4
         with:
           name: android
-          path: dist-artifacts/**
+          path: dist/**
           if-no-files-found: warn
 
   release:
@@ -244,11 +223,9 @@ jobs:
           body: |
             Synthexis KeimKern Studio — ${{ steps.tag.outputs.tag }}
 
-            Desktop:
-            - Linux: AppImage + .deb
-            - Windows: MSI + NSIS installer
-
-            Android:
-            - APK/AAB if the Android build succeeded (best effort in CI)
+            Downloads:
+            - Linux: .tar.gz + .deb (amd64)
+            - Windows: .zip (x86_64)
+            - Android: APK if configured (best effort)
 
             Maintainer: Prop. the Rt. Rev. Dr. Sir Stanley Garland, O.S.B., F.R.S.A.
