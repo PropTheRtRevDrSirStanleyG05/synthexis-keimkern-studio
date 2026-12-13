@@ -630,6 +630,8 @@ pub mod pseudo_fluency;
 // IR fallback, Gate1/2/3 scoring.
 #[path = "pseudo_ir.rs"]
 pub mod pseudo_ir;
+#[path = "pseudo_symbolic2.rs"]
+pub mod pseudo_symbolic2;
 pub use pseudo_tools::{ExecOutcome, ExecPolicy, Plan as ToolPlan,
     SearchResult, SlotReply, ToolCall, ToolExecutor, ToolRouter,
     ToolSession, WebSummary};
@@ -736,6 +738,7 @@ pub struct Thresholds {
     pub tools: ToolRouter,
     /// IR-round engine (pseudo_ir); explicit shapes only.
     pub ir_engine: pseudo_ir::IrEngine,
+    pub sym2_engine: pseudo_symbolic2::Symbolic2Engine,
 }
 impl Default for Thresholds {
     fn default() -> Self { Thresholds { ngram: 0.85, hdc: 0.25,
@@ -746,7 +749,8 @@ impl Default for Thresholds {
         pseudo_enabled: true, natural_enabled: true,
         pseudo_conf_min: 0.8,
         tools: ToolRouter::with_builtins(),
-        ir_engine: pseudo_ir::IrEngine::new() } }
+        ir_engine: pseudo_ir::IrEngine::new(),
+        sym2_engine: pseudo_symbolic2::Symbolic2Engine::new() } }
 }
 
 pub struct Cascade<C: Responder, E: Responder> {
@@ -774,7 +778,8 @@ impl<C: Responder, E: Responder> Cascade<C, E> {
                 + pseudo_more_media::resident_bytes()
                 + pseudo_fluency::resident_bytes()
                 + natural_intent::resident_bytes()
-                + self.thresholds.ir_engine.resident_bytes(),
+                + self.thresholds.ir_engine.resident_bytes()
+                + self.thresholds.sym2_engine.resident_bytes(),
             Tier::Ngram => self.suffix.bytes,
             Tier::Hdc => self.hdc.bytes(),
             Tier::Retrieval => self.retrieval.bytes,
@@ -935,6 +940,15 @@ impl<C: Responder, E: Responder> Cascade<C, E> {
             // aiml:/fm count:/ir:/gate:/case:/similar:/experience:).
             if let Some((text, conf)) =
                 self.thresholds.ir_engine.answer(q) {
+                if conf >= self.thresholds.pseudo_conf_min {
+                    let (e, s) = self.gate_sample(q, ctx);
+                    return (text, Tier::Pseudo, conf, e, s);
+                }
+            }
+            // Symbolic2 round explicit shapes (ontology:/megahal:/
+            // jepa predict:/ttt predict:/ttt learn:/reservoir:).
+            if let Some((text, conf)) =
+                self.thresholds.sym2_engine.answer(q) {
                 if conf >= self.thresholds.pseudo_conf_min {
                     let (e, s) = self.gate_sample(q, ctx);
                     return (text, Tier::Pseudo, conf, e, s);

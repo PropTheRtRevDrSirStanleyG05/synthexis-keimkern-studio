@@ -8,6 +8,7 @@ pub mod cascade;
 pub mod conversational;
 pub mod pseudo_tools;
 pub mod pseudo_ir;
+pub mod pseudo_symbolic2;
 pub mod pseudo_ai;
 pub mod natural_intent;
 pub mod pseudo_more_ml;

@@ -4,8 +4,7 @@
 Pseudo-AI/Real-AI engine: deterministic pseudo-AI tiers (symbolic,
 conversational, coding, adaptive tool-calling/MCP, extractive web summaries,
 classical ML/media, planners, expert systems, FM-index/Random Indexing/
-e-graph/CEGIS/ATN/AIML/case-based/experience-cache IR round, Gate1/2/3
-confidence cascade) answer first in kilobytes with tier attribution; seeded
+e-graph/CEGIS/ATN/AIML/case-based/experience-cache IR round, Gate1/2/3 confidence cascade, symbolic round 2 HDC-JEPA/non-neural-TTT/MegaHAL/ontology/reservoir) answer first in kilobytes with tier attribution; seeded
 AI escalates only on low confidence. **Seeded AI files, sources, and
 seeded-model licenses are held back** (project MIT only) — seedify on your
 own machine/GPU per docs/seedify-your-own.md (flagship entropy-4bit+G128,

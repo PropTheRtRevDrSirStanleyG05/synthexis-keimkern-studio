@@ -18,7 +18,7 @@ mechanisms, planners, expert systems, and an IR round
 simplification, CEGIS sketch synthesis, ATN command parsing,
 AIML patterns, case-based reasoning, HDC experience cache,
 compact-IR seeded-fallback protocol, Gate1/2/3 confidence
-scoring; [docs/pseudo-ir.md](docs/pseudo-ir.md)) — resident
+scoring; [docs/pseudo-ir.md](docs/pseudo-ir.md); symbolic round 2: HDC-JEPA predictor, non-neural TTT CTW/PPM+HDC loss-gated, MegaHAL, lexical ontology, reservoir spike; [docs/pseudo-symbolic2.md](docs/pseudo-symbolic2.md)) — resident
 in kilobytes,
 exact where they answer, declining honestly outside coverage.
 Only genuinely open-ended work escalates to the KeimKern core /
