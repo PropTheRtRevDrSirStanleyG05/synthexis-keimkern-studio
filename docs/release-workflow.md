@@ -7,9 +7,9 @@ The `.exe` is unsigned.
 
 Trigger it either way:
 
-- Push a version tag, e.g. `v0.1.0`, or
+- Push a version tag, e.g. `v0.2.0`, or
 - GitHub → Actions → Release → Run workflow, with the tag input
-  (default `v0.1.0`).
+  (default `v0.2.0`).
 
 The release job creates/updates the GitHub release for that tag and
 attaches every artifact. Seeded AI files, model sources, and

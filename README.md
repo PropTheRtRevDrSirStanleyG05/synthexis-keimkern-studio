@@ -1,7 +1,7 @@
 # Synthexis KeimKern Studio
 
 **Repository slug:** `synthexis-keimkern-studio`  
-**Current package version:** `0.1.0`
+**Current package version:** `0.2.0`
 
 Synthexis KeimKern Studio is a GUI-first research project for a **standalone Procedurally Generated Seed AI** and the development harness it is intended to power. This repository contains an early, bounded prototype (CPU, with optional wgpu GPU kernels)—not a completed general-purpose language model, semantic coding agent, or finished harness. Pseudo-AI carries this release; seeded flagship AI is held back (below).
 
@@ -224,9 +224,9 @@ cargo test --locked --no-fail-fast
 cargo fmt --all -- --check
 ```
 
-These commands are for building and validating the application, not for the intended GUI-first training workflow. See [`RELEASE-NOTES.md`](RELEASE-NOTES.md) for the exact locally prepared v0.1.0 package matrix and known platform limits.
+These commands are for building and validating the application, not for the intended GUI-first training workflow. See [`RELEASE-NOTES.md`](RELEASE-NOTES.md) for the exact locally prepared v0.2.0 package matrix and known platform limits.
 
-## Release artifacts and validation (v0.1.0)
+## Release artifacts and validation (v0.2.0)
 
 Pseudo-AI first; seeded AI files, sources, and seeded-model licenses are
 held back (project MIT only) — seedify your own:

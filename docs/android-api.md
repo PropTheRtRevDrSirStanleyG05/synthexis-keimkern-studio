@@ -66,7 +66,7 @@ Install: tap-install of dev/unsigned APKs is blocked on Stanley's Pixel by
 developer verification. Use adb instead:
 
 ```sh
-adb install -r path/to/Synthexis-KeimKern-Studio-0.1.0.apk
+adb install -r path/to/Synthexis-KeimKern-Studio-0.2.0.apk
 ```
 
 This is a development build, not Play-store ready (no release signing

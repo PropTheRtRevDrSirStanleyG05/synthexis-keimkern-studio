@@ -1,4 +1,4 @@
-# Synthexis KeimKern Studio v0.1.0
+# Synthexis KeimKern Studio v0.2.0
 
 **Pseudo-AI pulls the weight in this release.** Orion-Synthexis is a hybrid
 Pseudo-AI/Real-AI engine: deterministic pseudo-AI tiers (symbolic,
@@ -24,28 +24,23 @@ The prototype does not claim canonical reproduction of its component inspiration
 
 Release target artifacts: Linux .deb + AppImage, Windows .exe, Android
 APK, plus source. An artifact counts as shipped only when attached to
-the GitHub release with checksums; status below is what was verified
-locally at audit time, while the release round was still building.
+the GitHub release with checksums; status below is what was verified locally; v0.1.0 was the first build, this release is v0.2.0.
 
 ### Linux x86_64
 
-- `Synthexis-KeimKern-Studio-0.1.0-linux-x86_64` — built and staged locally.
-- `Synthexis-KeimKern-Studio-0.1.0-x86_64.AppImage` — built and staged locally.
-- `synthexis-keimkern-studio_0.1.0_amd64.deb` — **not yet staged at audit**;
-  packaging in progress in the release round. No cross-distribution
+- `Synthexis-KeimKern-Studio-0.2.0-linux-x86_64` — built and staged locally.
+- `Synthexis-KeimKern-Studio-0.2.0-x86_64.AppImage` — built and staged locally.
+- `synthexis-keimkern-studio_0.2.0_amd64.deb` — built and staged locally; No cross-distribution
   runtime test has been performed.
 
 ### Windows x86_64
 
-- `Synthexis-KeimKern-Studio-0.1.0-windows-x86_64.exe` — **not yet built/staged
-  at audit** (cross-compile in progress). Any shipped .exe will be unsigned
+- `Synthexis-KeimKern-Studio-0.2.0-windows-x86_64.exe` — built and staged locally (cross-compiled). Any shipped .exe will be unsigned
   and untested on a Windows host unless stated otherwise on the release.
 
 ### Android arm64-v8a
 
-- `Synthexis-KeimKern-Studio-0.1.0-android-arm64-debug.apk` — **current-code
-  APK not yet built at audit**; an older debug APK exists locally but
-  predates the pseudo-AI rounds and must not ship as this release.
+- `Synthexis-KeimKern-Studio-0.2.0-android-arm64.apk` — built and staged locally, debug-key signed.
   Target metadata: `com.synthexis.keimkernstudio`, minimum SDK 23, target
   SDK 34, debug-signed validation build, not production/store-ready.
   No device/emulator runtime test has been performed.

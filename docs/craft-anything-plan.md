@@ -1,7 +1,7 @@
 # Craft Anything — integration plan (later, not in this release)
 
 Status: **plan only** (Stanley, 2026-12-12). No Craft Anything code ships in
-v0.1.0. This document records the intended integration so it can be built
+v0.2.0. This document records the intended integration so it can be built
 next round without re-deciding scope.
 
 ## What it is
