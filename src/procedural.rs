@@ -181,6 +181,15 @@ impl ReadoutTensorRecipe {
             .saturating_mul(self.rank)
     }
 
+    /// Width of one context-bucket row when the readout is viewed as a 2D
+    /// tensor of shape `(context_buckets, vocabulary_size * rank)`.
+    ///
+    /// Within a row, entries are ordered `(output, basis)`, matching the
+    /// canonical flat index `(context_bucket * vocabulary_size + output) * rank + basis`.
+    pub fn output_width(&self) -> usize {
+        self.vocabulary_size.saturating_mul(self.rank)
+    }
+
     pub fn seed_payload_bytes(&self) -> usize {
         std::mem::size_of::<u64>()
     }
@@ -239,6 +248,34 @@ impl ReadoutTensorRecipe {
     /// Order is canonical flat index `(context, output, basis)`.
     pub fn pack_ternary(&self) -> Vec<u8> {
         pack_readout_ternary(*self)
+    }
+
+    /// Materialize a contiguous block of context-bucket rows as f32 values.
+    ///
+    /// Rows are context buckets (`row_start..row_start + row_count`, clamped to
+    /// `context_buckets`, like the other recipes' row-block materializers), and
+    /// each row is `output_width() == vocabulary_size * rank` wide with entries
+    /// ordered `(output, basis)`. This is the compute-for-memory knob for the
+    /// readout: only `row_count * output_width()` f32 values are resident.
+    pub fn materialize_row_block(&self, row_start: usize, row_count: usize) -> Vec<f32> {
+        let row_end = row_start
+            .saturating_add(row_count)
+            .min(self.context_buckets);
+        let actual_rows = row_end.saturating_sub(row_start);
+        let mut block = Vec::with_capacity(actual_rows.saturating_mul(self.output_width()));
+        for context_bucket in row_start..row_end {
+            for output in 0..self.vocabulary_size {
+                for basis in 0..self.rank {
+                    block.push(self.weight_at(context_bucket, output, basis) as f32);
+                }
+            }
+        }
+        block
+    }
+
+    /// Alias matching the other recipes' `materialize_row_block_f32` naming.
+    pub fn materialize_row_block_f32(&self, row_start: usize, row_count: usize) -> Vec<f32> {
+        self.materialize_row_block(row_start, row_count)
     }
 }
 
@@ -694,8 +731,14 @@ impl ProceduralTensorKind {
     /// Row-block reconstruction plan for a transient byte budget.
     pub fn plan_for_budget(&self, budget_bytes: usize) -> ReconstructionPlan {
         let (rows, row_width) = self.reconstruction_shape();
-        let row_block = plan_row_block_for_budget(rows, row_width, budget_bytes);
-        ReconstructionPlan::for_shape(rows, row_width, row_block)
+        ReconstructionPlan::for_shape(
+            rows,
+            row_width,
+            self.seed_payload_bytes(),
+            self.packed_bytes(),
+            self.dense_f32_equivalent_bytes(),
+            budget_bytes,
+        )
     }
 
     pub fn kind_label(&self) -> &'static str {
@@ -1121,8 +1164,8 @@ impl ProceduralReconstructionManifest {
                     row_count,
                     row_width,
                     row_block: plan.row_block,
-                    pass_count: plan.passes,
-                    transient_buffer_bytes: plan.row_block.saturating_mul(plan.row_width).saturating_mul(std::mem::size_of::<f32>()),
+                    pass_count: plan.passes(),
+                    transient_buffer_bytes: plan.row_block.saturating_mul(plan.row_width()).saturating_mul(std::mem::size_of::<f32>()),
                     seed_payload_bytes: entry.stored_seed_bytes,
                     dense_f32_equivalent_bytes: entry.kind.dense_f32_equivalent_bytes(),
                 }
@@ -1578,7 +1621,20 @@ pub struct ReconstructionPlan {
 }
 
 impl ReconstructionPlan {
-    /// Plan row-blocked reconstruction for an arbitrary 2D shape.
+    /// Number of row-block passes needed to reconstruct the whole tensor.
+    /// Alias for `row_block_count`, in the vocabulary of the budget planners.
+    pub fn passes(&self) -> usize {
+        self.row_block_count
+    }
+
+    /// Width of one reconstructed row. Alias for `output_width`, in the
+    /// vocabulary of the budget planners.
+    pub fn row_width(&self) -> usize {
+        self.output_width
+    }
+
+    /// Plan row-blocked reconstruction for an arbitrary 2D shape under a
+    /// transient-buffer budget (`budget_bytes` caps the f32 row buffer).
     pub fn for_shape(
         input_width: usize,
         output_width: usize,
@@ -1588,10 +1644,32 @@ impl ReconstructionPlan {
         budget_bytes: usize,
     ) -> Self {
         let row_block = plan_row_block_for_budget(input_width, output_width, budget_bytes);
+        Self::for_shape_with_row_block(
+            input_width,
+            output_width,
+            row_block,
+            persistent_seed_bytes,
+            persistent_packed_bytes,
+            dense_f32_bytes,
+        )
+    }
+
+    /// Plan row-blocked reconstruction for an arbitrary 2D shape with an
+    /// explicit `row_block` (rows materialized per pass), clamped to
+    /// `1..=input_width.max(1)` like the budget planner.
+    pub fn for_shape_with_row_block(
+        input_width: usize,
+        output_width: usize,
+        row_block: usize,
+        persistent_seed_bytes: usize,
+        persistent_packed_bytes: usize,
+        dense_f32_bytes: usize,
+    ) -> Self {
+        let row_block = row_block.clamp(1, input_width.max(1));
         let row_block_count = if input_width == 0 {
             0
         } else {
-            input_width.div_ceil(row_block.max(1))
+            input_width.div_ceil(row_block)
         };
         let transient_f32_bytes = row_block
             .saturating_mul(output_width)
@@ -1633,6 +1711,21 @@ impl ReconstructionPlan {
             recipe.packed_ternary_bytes(),
             recipe.dense_f32_equivalent_bytes(),
             budget_bytes,
+        )
+    }
+
+    /// Plan reconstruction for a readout tensor viewed as
+    /// `context_buckets x (vocabulary_size * rank)` rows — one row per context
+    /// bucket, matching `ReadoutTensorRecipe::materialize_row_block` — with an
+    /// explicit `row_block` of context buckets materialized per pass.
+    pub fn for_readout_row_block(recipe: ReadoutTensorRecipe, row_block: usize) -> Self {
+        Self::for_shape_with_row_block(
+            recipe.context_buckets,
+            recipe.output_width(),
+            row_block,
+            recipe.seed_payload_bytes(),
+            recipe.packed_ternary_bytes(),
+            recipe.dense_f32_equivalent_bytes(),
         )
     }
 
@@ -2891,7 +2984,7 @@ mod tests {
         assert_eq!(report.rank, 3);
         assert_eq!(report.weight_count, 4 * 8 * 3);
         assert_eq!(report.seed_payload_bytes, 8);
-        assert_eq!(report.packed_payload_bytes, (4 * 8 * 3).div_ceil(5));
+        assert_eq!(report.packed_payload_bytes, (4usize * 8 * 3).div_ceil(5));
         assert_eq!(report.dense_f32_payload_bytes, 4 * 8 * 3 * 4);
         assert_eq!(report.row_block, 5);
         assert_eq!(report.row_block_payload_bytes, 5 * 3 * 4);
@@ -2931,7 +3024,7 @@ mod tests {
         let recipe = ProceduralTensorRecipe::new(128, 64, 7, WeightScheme::Bipolar);
         assert_eq!(recipe.seed_payload_bytes(), 8);
         assert_eq!(recipe.dense_f32_weight_bytes(), 128 * 64 * 4);
-        assert_eq!(recipe.packed_weight_bytes(), (128 * 64).div_ceil(8));
+        assert_eq!(recipe.packed_weight_bytes(), (128usize * 64).div_ceil(8));
         // Reconstructing a row does not imply storing the full matrix.
         let row = recipe.reconstruct_row(3);
         assert_eq!(row.len(), 64);
@@ -2979,7 +3072,7 @@ mod tests {
 
         assert!(minimal.transient_f32_bytes < budgeted.transient_f32_bytes);
         assert!(budgeted.transient_f32_bytes < full.transient_f32_bytes);
-        assert_eq!(budgeted.persistent_packed_bytes, (128 * 64).div_ceil(5));
+        assert_eq!(budgeted.persistent_packed_bytes, (128usize * 64).div_ceil(5));
         assert_eq!(budgeted.dense_f32_bytes, 128 * 64 * 4);
     }
 
@@ -2994,7 +3087,7 @@ mod tests {
         assert_eq!(plan.transient_f32_bytes, 16 * 4 * 4);
         assert_eq!(plan.persistent_seed_bytes, 8);
         assert_eq!(plan.dense_f32_bytes, 8 * 32 * 4 * 4);
-        assert_eq!(plan.persistent_packed_bytes, (8 * 32 * 4).div_ceil(5));
+        assert_eq!(plan.persistent_packed_bytes, (8usize * 32 * 4).div_ceil(5));
     }
 
     #[test]
@@ -3069,7 +3162,7 @@ mod tests {
         assert_eq!(recipe.weight_count(), 16 * 32 * 4);
         assert_eq!(recipe.seed_payload_bytes(), 8);
         assert_eq!(recipe.dense_f32_equivalent_bytes(), 16 * 32 * 4 * 4);
-        assert_eq!(recipe.packed_ternary_bytes(), (16 * 32 * 4).div_ceil(5));
+        assert_eq!(recipe.packed_ternary_bytes(), (16usize * 32 * 4).div_ceil(5));
 
         for context in 0..4_usize {
             for output in 0..6_usize {
@@ -3730,7 +3823,7 @@ mod tests {
         let bias = (0..vocab).map(|i| (i as f32) * 0.001).collect::<Vec<_>>();
 
         for context in 0..context_buckets {
-            let plan = ReconstructionPlan::for_shape(context_buckets, recipe.output_width(), 2);
+            let plan = ReconstructionPlan::for_readout_row_block(recipe, 2);
             let block_start = (context / plan.row_block) * plan.row_block;
             let block_count = plan.row_block.min(context_buckets - block_start);
             let block = recipe.materialize_row_block(block_start, block_count);
