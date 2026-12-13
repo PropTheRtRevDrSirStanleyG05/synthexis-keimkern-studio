@@ -1,0 +1,138 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: synthexis-keimkern-studio-windows-x64
+          - os: ubuntu-22.04
+            artifact: synthexis-keimkern-studio-linux-x64
+          - os: macos-14
+            artifact: synthexis-keimkern-studio-macos-arm64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Ensure placeholder icons exist
+        shell: bash
+        run: |
+          mkdir -p src-tauri/icons
+          if [ ! -f src-tauri/icons/icon.png ]; then
+            python3 -c "import base64,sys; open(sys.argv[1],'wb').write(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII='))" \
+              src-tauri/icons/icon.png
+            cp src-tauri/icons/icon.png src-tauri/icons/32x32.png
+            cp src-tauri/icons/icon.png src-tauri/icons/128x128.png
+            cp src-tauri/icons/icon.png src-tauri/icons/128x128@2x.png
+            cp src-tauri/icons/icon.png src-tauri/icons/icon.ico
+            cp src-tauri/icons/icon.png src-tauri/icons/icon.icns
+          fi
+
+      - name: Build Tauri app
+        run: npm run tauri:build
+
+      - name: Collect artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-artifacts
+          # Copy common bundle outputs if present
+          find src-tauri/target/release/bundle -type f \( -name '*.msi' -o -name '*.exe' -o -name '*.dmg' -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.tar.gz' \) -print -exec cp -v {} dist-artifacts/ \; || true
+          # Also include raw binary if present
+          if [ -f src-tauri/target/release/synthexis-keimkern-studio ]; then cp -v src-tauri/target/release/synthexis-keimkern-studio dist-artifacts/; fi
+          if [ -f src-tauri/target/release/synthexis-keimkern-studio.exe ]; then cp -v src-tauri/target/release/synthexis-keimkern-studio.exe dist-artifacts/; fi
+          ls -la dist-artifacts
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist-artifacts/**
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+
+      - name: List assets
+        run: find release-assets -type f -print
+
+      - name: Determine tag
+        id: tag
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: Synthexis KeimKern Studio ${{ steps.tag.outputs.tag }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            release-assets/**
+          body: |
+            Synthexis KeimKern Studio ${{ steps.tag.outputs.tag }}
+
+            Downloads:
+            - Windows: .msi / .exe (if produced)
+            - macOS: .dmg (Apple Silicon runner)
+            - Linux: .AppImage / .deb (if produced)
+
+            Notes:
+            - This is an early build. The app is local-first; project data is stored locally (SQLite).
+            - If your OS warns about an unsigned app, you may need to allow it in security settings.
