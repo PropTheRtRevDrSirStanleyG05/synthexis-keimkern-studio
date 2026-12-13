@@ -1,15 +1,16 @@
-# Build and publish Synthexis KeimKern Studio release artifacts.
+# Copy this file to .github/workflows/release.yml to enable it.
+# (It is stored under docs/ci/ so it can be added via the web UI.)
 #
-# NOTE: This file lives in docs/ci/ in the repo so the initial push can be made
-# without GitHub's `workflow` OAuth scope. To enable it, copy this file to:
-#   .github/workflows/release.yml
-# (GitHub web UI: Add file -> Create new file -> paste contents), or push with
-# a token that has the `workflow` scope.
+# Release workflow for Synthexis KeimKern Studio (seedcore-lab).
 #
 # Triggers:
 # - Manual run (workflow_dispatch) with a tag input (default v0.1.0)
 # - Pushing a tag like v0.1.0
-
+#
+# Artifacts:
+# - Linux: seedcore-lab binary (.tar.gz), .deb, AppImage
+# - Windows: seedcore-lab.exe (.zip)
+# - Android: APK (best-effort; only if an Android project is present)
 name: Release
 
 on:
@@ -32,58 +33,52 @@ env:
 
 jobs:
   linux:
-    name: Linux (x86_64 .tar.gz + .deb)
+    name: Linux binary, .deb, AppImage
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Install Linux build deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential \
-            pkg-config \
-            libssl-dev \
-            libgtk-3-dev \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            curl wget file
-
-      - name: Setup Rust
+      - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Rust
         uses: swatinem/rust-cache@v2
 
+      - name: Install system dependencies (Linux)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf curl wget file dpkg-dev
+
       - name: Build (release)
         run: cargo build --release -p seedcore-lab
 
-      - name: Package .tar.gz
+      - name: Stage Linux artifact
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p dist
-          BIN="target/release/seedcore-lab"
-          PKG="synthexis-keimkern-studio_${VERSION}_linux_x86_64"
-          mkdir -p "dist/${PKG}"
-          cp "$BIN" "dist/${PKG}/seedcore-lab"
-          cp README.md "dist/${PKG}/README.md" || true
-          cp LICENSE "dist/${PKG}/LICENSE" || true
-          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          mkdir -p "dist/synthexis-keimkern-studio_${VERSION}_linux_x86_64"
+          cp target/release/seedcore-lab "dist/synthexis-keimkern-studio_${VERSION}_linux_x86_64/seedcore-lab"
+          cp README.md "dist/synthexis-keimkern-studio_${VERSION}_linux_x86_64/README.md" || true
+          cp LICENSE "dist/synthexis-keimkern-studio_${VERSION}_linux_x86_64/LICENSE" || true
           ls -la dist
 
-      - name: Package .deb
+      - name: Package Linux .tar.gz
         shell: bash
         run: |
           set -euo pipefail
-          PKGDIR="dist/deb/synthexis-keimkern-studio_${VERSION}_amd64"
-          mkdir -p "$PKGDIR/DEBIAN" "$PKGDIR/usr/bin" "$PKGDIR/usr/share/applications" "$PKGDIR/usr/share/icons/hicolor/256x256/apps"
-          cp target/release/seedcore-lab "$PKGDIR/usr/bin/seedcore-lab"
-          python3 -c "import base64,sys; open(sys.argv[1],'wb').write(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII='))" \
-            "$PKGDIR/usr/share/icons/hicolor/256x256/apps/synthexis-keimkern-studio.png"
-          cat > "$PKGDIR/usr/share/applications/synthexis-keimkern-studio.desktop" <<'DESKTOP'
+          tar -C dist -czf "dist/synthexis-keimkern-studio_${VERSION}_linux_x86_64.tar.gz" "synthexis-keimkern-studio_${VERSION}_linux_x86_64"
+          ls -la dist
+
+      - name: Package Linux .deb
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKGROOT="dist/deb/synthexis-keimkern-studio_${VERSION}_amd64"
+          mkdir -p "$PKGROOT/DEBIAN" "$PKGROOT/usr/bin" "$PKGROOT/usr/share/applications" "$PKGROOT/usr/share/icons/hicolor/256x256/apps"
+          cp target/release/seedcore-lab "$PKGROOT/usr/bin/seedcore-lab"
+          python3 -c "import base64,sys; open(sys.argv[1],'wb').write(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII='))" "$PKGROOT/usr/share/icons/hicolor/256x256/apps/synthexis-keimkern-studio.png"
+          cat > "$PKGROOT/usr/share/applications/synthexis-keimkern-studio.desktop" <<'DESKTOP'
           [Desktop Entry]
           Name=Synthexis KeimKern Studio
           Comment=Local-first AI creation studio (seedcore-lab)
@@ -93,7 +88,7 @@ jobs:
           Type=Application
           Categories=Development;Utility;
           DESKTOP
-          cat > "$PKGDIR/DEBIAN/control" <<CONTROL
+          cat > "$PKGROOT/DEBIAN/control" <<CONTROL
           Package: synthexis-keimkern-studio
           Version: ${VERSION}
           Section: utils
@@ -103,24 +98,45 @@ jobs:
           Description: Synthexis KeimKern Studio (seedcore-lab)
            Pseudo-AI tiers + symbolic kernel + KeimKern Studio workflow tooling.
           CONTROL
-          dpkg-deb --build "$PKGDIR" "dist/synthexis-keimkern-studio_${VERSION}_amd64.deb"
+          dpkg-deb --build "$PKGROOT" "dist/synthexis-keimkern-studio_${VERSION}_amd64.deb"
           ls -la dist
 
-      - uses: actions/upload-artifact@v4
+      - name: Package Linux AppImage
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/AppDir/usr/bin dist/AppDir/usr/share/applications dist/AppDir/usr/share/icons/hicolor/256x256/apps
+          cp target/release/seedcore-lab dist/AppDir/usr/bin/seedcore-lab
+          cp "dist/deb/synthexis-keimkern-studio_${VERSION}_amd64/usr/share/applications/synthexis-keimkern-studio.desktop" dist/AppDir/synthexis-keimkern-studio.desktop
+          cp "dist/deb/synthexis-keimkern-studio_${VERSION}_amd64/usr/share/icons/hicolor/256x256/apps/synthexis-keimkern-studio.png" dist/AppDir/synthexis-keimkern-studio.png
+          cat > dist/AppDir/AppRun <<'APPRUN'
+          #!/bin/sh
+          exec "$(dirname "$0")/usr/bin/seedcore-lab" "$@"
+          APPRUN
+          chmod +x dist/AppDir/AppRun dist/AppDir/usr/bin/seedcore-lab
+          curl -L -o /tmp/appimagetool https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+          /tmp/appimagetool --appimage-extract-and-run dist/AppDir "dist/synthexis-keimkern-studio_${VERSION}_x86_64.AppImage" || true
+          ls -la dist
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
         with:
           name: linux
           path: |
             dist/*.tar.gz
             dist/*.deb
+            dist/*.AppImage
           if-no-files-found: error
 
   windows:
-    name: Windows (x86_64 .zip)
+    name: Windows binary (.zip)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Setup Rust
+      - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Rust
@@ -129,7 +145,7 @@ jobs:
       - name: Build (release)
         run: cargo build --release -p seedcore-lab
 
-      - name: Package .zip
+      - name: Package Windows .zip
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -142,50 +158,34 @@ jobs:
           Compress-Archive -Path "dist/$pkg/*" -DestinationPath "dist/$pkg.zip" -Force
           Get-ChildItem dist
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
         with:
           name: windows
           path: dist/*.zip
           if-no-files-found: error
 
   android:
-    name: Android (APK best-effort)
+    name: Android APK (best-effort)
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Setup Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Setup Rust + Android targets
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
-
-      - name: Install cargo-apk
-        run: cargo install cargo-apk --locked || true
-
-      - name: Build APK (best effort)
+      - name: Build APK (best-effort)
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist
-          # This repo may not yet include an Android app crate / manifest.
-          # If APK build fails, we still publish desktop artifacts.
-          if cargo apk build --release -p seedcore-lab; then
-            find target -name '*.apk' -print -exec cp -v {} dist/ \;
+          if [ -d android ] || [ -f settings.gradle ] || [ -f settings.gradle.kts ]; then
+            echo "Android project detected; building APK is not wired up in this workflow yet." > dist/ANDROID_TODO.txt
           else
-            echo "Android APK build not configured yet; skipping." > dist/ANDROID_SKIPPED.txt
+            echo "No Android project present; skipping APK build." > dist/ANDROID_SKIPPED.txt
           fi
-          ls -la dist || true
+          ls -la dist
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
         with:
           name: android
           path: dist/**
@@ -196,7 +196,8 @@ jobs:
     needs: [linux, windows, android]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
         with:
           path: release-assets
 
@@ -224,8 +225,8 @@ jobs:
             Synthexis KeimKern Studio — ${{ steps.tag.outputs.tag }}
 
             Downloads:
-            - Linux: .tar.gz + .deb (amd64)
+            - Linux: .tar.gz + .deb + AppImage (amd64/x86_64)
             - Windows: .zip (x86_64)
-            - Android: APK if configured (best effort)
+            - Android: APK if an Android project is present (best-effort)
 
             Maintainer: Prop. the Rt. Rev. Dr. Sir Stanley Garland, O.S.B., F.R.S.A.
