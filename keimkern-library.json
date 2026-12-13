@@ -1,0 +1,74 @@
+{
+  "entries": [
+    {
+      "id": "general-7b",
+      "name": "general-7b",
+      "source_model": "general-7b",
+      "family": "synthetic",
+      "params": 7000000000,
+      "bits_per_weight": 3.0,
+      "license": "synthetic-fixture",
+      "roles": [
+        "general"
+      ],
+      "path": "general-7b.keimseed",
+      "checkpoint_bytes": 2600000000,
+      "recon_mse": 0.001,
+      "recon_cosine": 0.98,
+      "context_tokens": 32768
+    },
+    {
+      "id": "coder-3b",
+      "name": "coder-3b",
+      "source_model": "coder-3b",
+      "family": "synthetic",
+      "params": 3000000000,
+      "bits_per_weight": 3.0,
+      "license": "synthetic-fixture",
+      "roles": [
+        "coding",
+        "tool"
+      ],
+      "path": "coder-3b.keimseed",
+      "checkpoint_bytes": 1100000000,
+      "recon_mse": 0.001,
+      "recon_cosine": 0.97,
+      "context_tokens": 32768
+    },
+    {
+      "id": "coder-32b",
+      "name": "coder-32b",
+      "source_model": "coder-32b",
+      "family": "synthetic",
+      "params": 32000000000,
+      "bits_per_weight": 3.0,
+      "license": "synthetic-fixture",
+      "roles": [
+        "coding"
+      ],
+      "path": "coder-32b.keimseed",
+      "checkpoint_bytes": 12000000000,
+      "recon_mse": 0.001,
+      "recon_cosine": 0.99,
+      "context_tokens": 32768
+    },
+    {
+      "id": "reasoner-14b",
+      "name": "reasoner-14b",
+      "source_model": "reasoner-14b",
+      "family": "synthetic",
+      "params": 14000000000,
+      "bits_per_weight": 3.0,
+      "license": "synthetic-fixture",
+      "roles": [
+        "reasoning",
+        "general"
+      ],
+      "path": "reasoner-14b.keimseed",
+      "checkpoint_bytes": 5200000000,
+      "recon_mse": 0.001,
+      "recon_cosine": 0.985,
+      "context_tokens": 32768
+    }
+  ]
+}
