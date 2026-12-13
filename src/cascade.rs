@@ -1,0 +1,1353 @@
+//! Predictive cascade before Orion-Synthexis (standalone, no crate deps).
+//!
+//! Stanley's idea: keep memory low by resolving as much as possible with
+//! predictive mechanisms that are not (or barely) "AI" before reaching the
+//! seeded experts. Tiers, cheapest first:
+//!   0 exact cache / memoization (normalized query -> answer, byte-capped)
+//!   1 rule / template engine (arithmetic, unit conversion, greetings)
+//!   1b pseudo-AI (src/pseudo_ai.rs): symbolic math, units/dates,
+//!     extraction, templates/macros, BM25, dictionary/KG, spell/grammar,
+//!     code oracles, A*/HTN planners, rule engine, decision tree,
+//!     compression classification, calendar/contacts, JSON-schema,
+//!     citations — deterministic/classical, fail-upward
+//!   2 n-gram / ROSA-style suffix prediction over a phrase corpus
+//!   3 HDC associative recall (hypervector bind/unbind, nearest cleanup)
+//!   4 retrieval index (TF-IDF over a small doc set)
+//!   5 JEPA latent-predictor gate (latent-prediction MSE energy decides
+//!     core vs expert; novelty-energy proxy retained as fallback/baseline)
+//!   6 small KeimKern core (trait; real core wires in at integration)
+//!   7 seeded experts, 1-2B active (trait; Orion-Synthexis).
+//!     Mixing policy (MixingExpert): single-best has priority;
+//!     blending only on demonstrated need (low confidence / high
+//!     JEPA energy / cross-domain / verifier failure).
+//! Every tier reports bytes resident; stats track resolution share, latency,
+//! and correctness when ground truth is supplied. Escalation is thresholded
+//! per tier and fail-upward: a tier answers only above its confidence bar.
+
+use std::collections::HashMap;
+use std::time::Instant;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tier { Cache, Rules, Pseudo, Ngram, Hdc, Retrieval, Core, Expert }
+impl Tier {
+    pub fn name(self) -> &'static str {
+        match self { Tier::Cache => "cache", Tier::Rules => "rules",
+            Tier::Ngram => "ngram/rosa", Tier::Hdc => "hdc",
+            Tier::Pseudo => "pseudo-ai",
+            Tier::Retrieval => "retrieval", Tier::Core => "keimkern-core",
+            Tier::Expert => "orion-synthexis" }
+    }
+    pub const ALL: [Tier; 8] = [Tier::Cache, Tier::Rules, Tier::Pseudo, Tier::Ngram,
+        Tier::Hdc, Tier::Retrieval, Tier::Core, Tier::Expert];
+}
+
+#[derive(Clone, Debug)]
+pub struct CascadeAnswer {
+    pub text: String,
+    pub tier: Tier,
+    pub confidence: f32,
+    /// JEPA latent-prediction energy of the query: relative MSE between
+    /// predicted and actual prompt latent (lower = more familiar; ~1 =
+    /// predictor explains nothing). At the gate point it uses the cheap
+    /// tiers' confidences as context features; earlier exits report it
+    /// with the confidences known at exit.
+    pub energy: f32,
+    pub latency_ns: u128,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TierStats {
+    pub resolved: usize,
+    pub correct: usize,
+    pub graded: usize,
+    pub total_latency_ns: u128,
+}
+impl TierStats {
+    pub fn avg_latency_us(&self) -> f64 {
+        if self.resolved == 0 { 0.0 }
+        else { self.total_latency_ns as f64 / self.resolved as f64 / 1000.0 }
+    }
+}
+
+pub fn normalize(q: &str) -> String {
+    q.trim().to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+        .trim_end_matches(['?', '.', '!']).to_string()
+}
+fn tokens(q: &str) -> Vec<String> {
+    normalize(q).split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty()).map(|s| s.to_string()).collect()
+}
+fn hash64(s: &str) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for b in s.bytes() { h ^= b as u64; h = h.wrapping_mul(0x100000001b3); }
+    h
+}
+
+// ---------- Tier 0: exact cache ----------
+pub struct ExactCache { map: HashMap<String, String>, order: Vec<String>,
+    pub cap_bytes: usize, pub bytes: usize }
+impl ExactCache {
+    pub fn new(cap_bytes: usize) -> Self {
+        ExactCache { map: HashMap::new(), order: Vec::new(), cap_bytes, bytes: 0 } }
+    pub fn get(&self, q: &str) -> Option<&str> {
+        self.map.get(&normalize(q)).map(|s| s.as_str()) }
+    pub fn put(&mut self, q: &str, a: &str) {
+        let (k, v) = (normalize(q), a.to_string());
+        if self.map.contains_key(&k) { return; }
+        self.bytes += k.len() + v.len() + 48;
+        self.order.push(k.clone()); self.map.insert(k, v);
+        while self.bytes > self.cap_bytes && !self.order.is_empty() {
+            let old = self.order.remove(0);
+            if let Some(v) = self.map.remove(&old) {
+                self.bytes -= old.len() + v.len() + 48; }
+        }
+    }
+}
+
+// ---------- Tier 1: rules / templates ----------
+fn eval_arith(expr: &str) -> Option<f64> {
+    // Recursive descent: + - * / parentheses, unary minus.
+    let chars: Vec<char> = expr.chars().filter(|c| !c.is_whitespace()).collect();
+    fn parse(chars: &[char], i: &mut usize) -> Option<f64> {
+        let mut v = term(chars, i)?;
+        while *i < chars.len() && (chars[*i] == '+' || chars[*i] == '-') {
+            let op = chars[*i]; *i += 1;
+            let r = term(chars, i)?;
+            v = if op == '+' { v + r } else { v - r };
+        }
+        Some(v)
+    }
+    fn term(chars: &[char], i: &mut usize) -> Option<f64> {
+        let mut v = factor(chars, i)?;
+        while *i < chars.len() && (chars[*i] == '*' || chars[*i] == '/') {
+            let op = chars[*i]; *i += 1;
+            let r = factor(chars, i)?;
+            if op == '/' && r == 0.0 { return None; }
+            v = if op == '*' { v * r } else { v / r };
+        }
+        Some(v)
+    }
+    fn factor(chars: &[char], i: &mut usize) -> Option<f64> {
+        if *i >= chars.len() { return None; }
+        if chars[*i] == '-' { *i += 1; return factor(chars, i).map(|v| -v); }
+        if chars[*i] == '(' { *i += 1; let v = parse(chars, i)?;
+            if *i < chars.len() && chars[*i] == ')' { *i += 1; Some(v) } else { None } }
+        else {
+            let start = *i;
+            while *i < chars.len() && (chars[*i].is_ascii_digit() || chars[*i] == '.') { *i += 1; }
+            if start == *i { return None; }
+            chars[start..*i].iter().collect::<String>().parse().ok()
+        }
+    }
+    let mut i = 0; let v = parse(&chars, &mut i)?;
+    if i == chars.len() { Some(v) } else { None }
+}
+
+pub fn rule_answer(q: &str) -> Option<(String, f32)> {
+    let n = normalize(q);
+    match n.as_str() {
+        "hello" | "hi" | "hey" => return Some(("Hello!".into(), 1.0)),
+        "thank you" | "thanks" => return Some(("You're welcome.".into(), 1.0)),
+        _ => {}
+    }
+    // Arithmetic: "what is 17 + 25" / "17+25" / "calculate (3*4)+2" /
+    // "Compute: 17 + 25" (colon verb form; found by the eval harness
+    // real-predictor run 2026-12-12, where every arithmetic task
+    // fell through to the core).
+    let stripped = ["what is ", "calculate: ", "calculate ", "compute: ", "compute "]
+        .iter()
+        .find_map(|pre| n.strip_prefix(pre))
+        .unwrap_or(&n);
+    if stripped.chars().any(|c| "+-*/".contains(c))
+        && stripped.chars().all(|c| c.is_ascii_digit() || "+-*/(). ".contains(c)) {
+        if let Some(v) = eval_arith(stripped) {
+            let s = if v.fract() == 0.0 { format!("{}", v as i64) }
+                    else { format!("{:.4}", v).trim_end_matches('0').trim_end_matches('.').to_string() };
+            return Some((s, 1.0));
+        }
+    }
+    // Unit conversion: "convert 5 km to miles" (small table)
+    let t: Vec<&str> = n.split_whitespace().collect();
+    if t.len() == 5 && t[0] == "convert" && t[3] == "to" {
+        if let Ok(x) = t[1].parse::<f64>() {
+            let f = match (t[2], t[4]) {
+                ("km", "miles") => Some(0.621371), ("miles", "km") => Some(1.60934),
+                ("kg", "lb") | ("kg", "lbs") => Some(2.20462),
+                ("lb", "kg") | ("lbs", "kg") => Some(0.453592),
+                ("c", "f") => return Some((format!("{:.1}", x * 9.0 / 5.0 + 32.0), 1.0)),
+                ("f", "c") => return Some((format!("{:.1}", (x - 32.0) * 5.0 / 9.0), 1.0)),
+                _ => None,
+            };
+            if let Some(f) = f { return Some((format!("{:.3}", x * f), 1.0)); }
+        }
+    }
+    None
+}
+
+// ---------- Tier 2: n-gram / ROSA suffix ----------
+pub struct SuffixModel { // suffix (up to 4 tokens) -> continuation counts
+    map: HashMap<Vec<String>, HashMap<String, usize>>,
+    pub bytes: usize,
+}
+impl SuffixModel {
+    pub fn train(corpus: &[&str]) -> Self {
+        let mut map: HashMap<Vec<String>, HashMap<String, usize>> = HashMap::new();
+        for line in corpus {
+            let toks = tokens(line);
+            for i in 1..toks.len() {
+                for ctx in 1..=4usize.min(i) {
+                    *map.entry(toks[i - ctx..i].to_vec()).or_default()
+                        .entry(toks[i].clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        let bytes = map.iter().map(|(k, v)| k.iter().map(|s| s.len() + 24).sum::<usize>()
+            + v.iter().map(|(s, _)| s.len() + 32).sum::<usize>() + 48).sum();
+        SuffixModel { map, bytes }
+    }
+    /// Predict continuation of a prompt ending mid-phrase. Confidence =
+    /// top continuation share at the longest matching suffix.
+    pub fn predict(&self, prompt: &str) -> Option<(String, f32)> {
+        let toks = tokens(prompt);
+        for ctx in (1..=4usize.min(toks.len())).rev() {
+            if let Some(conts) = self.map.get(&toks[toks.len() - ctx..]) {
+                let total: usize = conts.values().sum();
+                let (best, &cnt) = conts.iter().max_by_key(|(_, &c)| c)?;
+                let conf = cnt as f32 / total as f32;
+                // Longer context with support is stronger evidence.
+                let conf = conf * (0.7 + 0.1 * ctx as f32).min(1.0);
+                return Some((best.clone(), conf));
+            }
+        }
+        None
+    }
+}
+
+// ---------- Tier 3: HDC associative recall ----------
+pub const HDC_DIM: usize = 4096; // bits; 512 B/vector
+fn hypervec(key: &str) -> Vec<u64> {
+    let mut v = vec![0u64; HDC_DIM / 64];
+    let mut s = hash64(key);
+    for w in v.iter_mut() {
+        s ^= s << 13; s ^= s >> 7; s ^= s << 17; *w = s;
+    }
+    v
+}
+pub struct HdcMemory { // bundled key^value pairs + cleanup vocabulary
+    bundle: Vec<i32>, vocab: Vec<(String, Vec<u64>)>, pub pairs: usize,
+}
+impl HdcMemory {
+    pub fn new() -> Self { HdcMemory { bundle: vec![0; HDC_DIM], vocab: Vec::new(), pairs: 0 } }
+    pub fn bytes(&self) -> usize {
+        self.bundle.len() * 4 + self.vocab.iter().map(|(s, v)| s.len() + v.len() * 8).sum::<usize>() }
+    pub fn store(&mut self, key: &str, value: &str) {
+        let (k, v) = (hypervec(key), hypervec(value));
+        for i in 0..HDC_DIM {
+            let kb = (k[i / 64] >> (i % 64)) & 1;
+            let vb = (v[i / 64] >> (i % 64)) & 1;
+            self.bundle[i] += if kb ^ vb == 1 { 1 } else { -1 };
+        }
+        if !self.vocab.iter().any(|(s, _)| s == value) {
+            self.vocab.push((value.to_string(), v)); }
+        self.pairs += 1;
+    }
+    pub fn recall(&self, key: &str) -> Option<(String, f32)> {
+        if self.pairs == 0 { return None; }
+        let k = hypervec(key);
+        // Unbind: sign(bundle) XOR key ~= value hypervector.
+        let mut probe = vec![0u64; HDC_DIM / 64];
+        for i in 0..HDC_DIM {
+            let sb = if self.bundle[i] > 0 { 1u64 } else { 0 };
+            let kb = (k[i / 64] >> (i % 64)) & 1;
+            probe[i / 64] |= (sb ^ kb) << (i % 64);
+        }
+        let mut best: Option<(&str, f32)> = None;
+        for (word, v) in &self.vocab {
+            let agree: u32 = probe.iter().zip(v)
+                .map(|(a, b)| 64 - (a ^ b).count_ones()).sum();
+            let sim = agree as f32 / HDC_DIM as f32; // 0.5 = chance
+            if best.map_or(true, |(_, s)| sim > s) { best = Some((word, sim)); }
+        }
+        best.map(|(w, s)| (w.to_string(), (s - 0.5) * 2.0)) // conf 0..1
+    }
+}
+impl Default for HdcMemory { fn default() -> Self { Self::new() } }
+
+// ---------- Tier 4: retrieval ----------
+pub struct Retrieval { docs: Vec<(String, HashMap<String, f32>)>,
+    idf: HashMap<String, f32>, pub bytes: usize }
+impl Retrieval {
+    pub fn index(docs: &[&str]) -> Self {
+        let n = docs.len() as f32;
+        let mut df: HashMap<String, usize> = HashMap::new();
+        let stop = |w: &String| matches!(w.as_str(),
+            "the"|"is"|"of"|"a"|"an"|"and"|"to"|"in"|"what");
+        let toks: Vec<Vec<String>> = docs.iter()
+            .map(|d| tokens(d).into_iter().filter(|w| !stop(w)).collect()).collect();
+        for t in &toks {
+            let mut seen: Vec<&String> = t.iter().collect();
+            seen.sort(); seen.dedup();
+            for w in seen { *df.entry(w.clone()).or_insert(0) += 1; }
+        }
+        let idf: HashMap<String, f32> = df.iter()
+            .map(|(w, &c)| (w.clone(), (1.0 + n / c as f32).ln())).collect();
+        let mut bytes = idf.iter().map(|(w, _)| w.len() + 28).sum::<usize>();
+        let docs = docs.iter().zip(&toks).map(|(d, t)| {
+            let mut tf: HashMap<String, f32> = HashMap::new();
+            for w in t { *tf.entry(w.clone()).or_insert(0.0) += 1.0; }
+            for (w, v) in tf.iter_mut() { *v *= idf.get(w).copied().unwrap_or(0.0); }
+            bytes += d.len() + tf.iter().map(|(w, _)| w.len() + 28).sum::<usize>();
+            (d.to_string(), tf)
+        }).collect();
+        Retrieval { docs, idf, bytes }
+    }
+    pub fn search(&self, q: &str) -> Option<(String, f32)> {
+        let mut qv: HashMap<String, f32> = HashMap::new();
+        for w in tokens(q).into_iter().filter(|w| !matches!(w.as_str(),
+            "the"|"is"|"of"|"a"|"an"|"and"|"to"|"in"|"what")) {
+            *qv.entry(w.clone()).or_insert(0.0) +=
+            self.idf.get(&w).copied().unwrap_or(0.0); }
+        let qn = qv.values().map(|v| v * v).sum::<f32>().sqrt();
+        if qn == 0.0 { return None; }
+        let mut best: Option<(&str, f32)> = None;
+        for (doc, tf) in &self.docs {
+            let dn = tf.values().map(|v| v * v).sum::<f32>().sqrt();
+            if dn == 0.0 { continue; }
+            let dot: f32 = qv.iter().map(|(w, v)| v * tf.get(w).copied().unwrap_or(0.0)).sum();
+            let sim = dot / (qn * dn);
+            if best.map_or(true, |(_, s)| sim > s) { best = Some((doc, sim)); }
+        }
+        best.map(|(d, s)| (d.to_string(), s))
+    }
+}
+
+// ---------- Tier 5: JEPA latent-predictor gate ----------
+/// Novelty energy (proxy, retained as fallback + bench baseline): fraction
+/// of query tokens unseen in familiar vocabulary. The gate below replaces
+/// it as the core-vs-expert decision whenever it has been seeded.
+pub fn novelty_energy(q: &str, familiar: &std::collections::HashSet<String>) -> f32 {
+    let toks = tokens(q);
+    if toks.is_empty() { return 0.0; }
+    let unseen = toks.iter().filter(|t| !familiar.contains(*t)).count();
+    unseen as f32 / toks.len() as f32
+}
+
+/// Latent width of the gate's prompt embedding / prediction target.
+pub const LATENT_DIM: usize = 32;
+/// Scalar context features appended to the context embedding:
+/// [bias, unseen-token fraction, ngram conf, hdc conf, retrieval conf,
+///  length/16, digit-token fraction, question flag].
+pub const GATE_FEATURES: usize = 8;
+pub const GATE_INPUT: usize = LATENT_DIM + GATE_FEATURES;
+
+/// Cheap-tier confidences known when the gate is reached (0 = tier had no
+/// candidate). Context features for the latent predictor: a prompt the
+/// cheap tiers almost resolved is, latently, a familiar prompt.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GateContext { pub ngram: f32, pub hdc: f32, pub retrieval: f32 }
+
+/// HDC-style hashed embedding: each token contributes a bipolar
+/// pseudo-random vector (xorshift stream seeded by the token hash, same
+/// family as `hypervec`); the prompt latent is their normalized sum.
+fn latent_embed(toks: &[String]) -> [f32; LATENT_DIM] {
+    let mut v = [0f32; LATENT_DIM];
+    for t in toks {
+        let mut s = hash64(t);
+        for x in v.iter_mut() {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            *x += if s & 1 == 1 { 1.0 } else { -1.0 };
+        }
+    }
+    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if n > 0.0 { for x in v.iter_mut() { *x /= n; } }
+    v
+}
+
+fn splitmix(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e3779b97f4a7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
+}
+
+/// JEPA-style latent predictor gate. Context = embedding of the known-vocab
+/// tokens in the prompt's first half (unknown tokens are masked out of the
+/// context, UNK-style, but remain in the target) plus cheap-tier context
+/// features. A linear predictor maps context -> full-prompt latent; energy
+/// is the relative MSE `||pred - target||^2 / ||target||^2`. A prompt whose
+/// latent the predictor cannot reconstruct from familiar context is, by
+/// construction, outside the distribution the core was seeded on, so it
+/// escalates to the experts.
+///
+/// Training distribution = core-competent prompts: seeded from the cascade's
+/// own corpora (retrieval docs, suffix phrases, familiar vocabulary combos),
+/// then updated online ONLY from requests the core actually resolved.
+/// Expert-escalated requests never train the predictor — training on them
+/// would teach the gate to accept exactly what it escalated (feedback
+/// collapse); their repeats are memoized by the cache instead. The
+/// escalation threshold is calibrated, not fixed: mean + 1.5 sd of energies
+/// on held-out familiar combos at seed time, then tracked by EMA over
+/// core-accepted energies.
+#[derive(Clone, Debug)]
+pub struct JepaGate {
+    /// Predictor weights, row-major [LATENT_DIM][GATE_INPUT].
+    w: Vec<f32>,
+    /// Known-vocab tokens the context encoder can embed. Seeded from the
+    /// familiar set + corpus tokens; grows (capped) with core-accepted
+    /// prompts so new vocabulary the core proves it can handle becomes
+    /// context-visible.
+    vocab: std::collections::HashSet<String>,
+    /// Calibrated escalation threshold on energy.
+    pub threshold: f32,
+    /// Threshold at seed time; online recalibration may raise the
+    /// threshold freely but not drop it below 0.7x this anchor — energies
+    /// of core-accepted prompts deflate in-sample as the predictor trains
+    /// on them, and an unanchored threshold chases that deflation until
+    /// ordinary familiar prompts start escalating.
+    pub seed_threshold: f32,
+    /// EMA of core-accepted energies (calibration state).
+    pub energy_mean: f32,
+    pub energy_var: f32,
+    /// Online SGD learning rate for core-accepted updates.
+    pub lr: f32,
+    pub seeded: bool,
+    /// Predictor updates applied (seed epochs excluded).
+    pub trained: usize,
+    pub accepted: usize,
+    pub escalated: usize,
+}
+impl Default for JepaGate { fn default() -> Self { Self::new() } }
+impl JepaGate {
+    pub fn new() -> Self {
+        JepaGate { w: vec![0.0; LATENT_DIM * GATE_INPUT],
+            vocab: std::collections::HashSet::new(),
+            threshold: 0.65, seed_threshold: 0.65,
+            energy_mean: 0.45, energy_var: 0.02,
+            lr: 0.05, seeded: false, trained: 0, accepted: 0, escalated: 0 }
+    }
+    pub fn bytes(&self) -> usize {
+        self.w.len() * 4
+            + self.vocab.iter().map(|s| s.len() + 48).sum::<usize>() + 64
+    }
+    pub fn vocab_len(&self) -> usize { self.vocab.len() }
+
+    /// (context features, target latent) for a prompt.
+    pub fn features(&self, q: &str, ctx: GateContext)
+        -> ([f32; GATE_INPUT], [f32; LATENT_DIM]) {
+        let toks = tokens(q);
+        let half = (toks.len() + 1) / 2;
+        let known: Vec<String> = toks[..half].iter()
+            .filter(|t| self.vocab.contains(*t)).cloned().collect();
+        // (cloned: latent_embed takes owned-token slices)
+        let mut x = [0f32; GATE_INPUT];
+        x[..LATENT_DIM].copy_from_slice(&latent_embed(&known));
+        let n = toks.len().max(1) as f32;
+        let unseen = toks.iter().filter(|t| !self.vocab.contains(*t)).count();
+        let digits = toks.iter()
+            .filter(|t| t.chars().all(|c| c.is_ascii_digit())).count();
+        let question = matches!(toks.first().map(|s| s.as_str()),
+            Some("what" | "how" | "why" | "when" | "where" | "who"
+                 | "which" | "is" | "can" | "do"));
+        x[LATENT_DIM..].copy_from_slice(&[1.0, unseen as f32 / n,
+            ctx.ngram, ctx.hdc, ctx.retrieval,
+            (toks.len() as f32 / 16.0).min(1.0), digits as f32 / n,
+            if question { 1.0 } else { 0.0 }]);
+        (x, latent_embed(&toks))
+    }
+    fn predict(&self, x: &[f32; GATE_INPUT]) -> [f32; LATENT_DIM] {
+        let mut p = [0f32; LATENT_DIM];
+        for i in 0..LATENT_DIM {
+            let row = &self.w[i * GATE_INPUT..(i + 1) * GATE_INPUT];
+            let mut acc = [0f32; 4];
+            for j in 0..GATE_INPUT { acc[j % 4] += row[j] * x[j]; }
+            p[i] = acc[0] + acc[1] + acc[2] + acc[3];
+        }
+        p
+    }
+    /// Relative latent-prediction MSE. ~0 = latent fully predictable from
+    /// familiar context; ~1 = predictor explains nothing.
+    pub fn energy_of(&self, x: &[f32; GATE_INPUT], t: &[f32; LATENT_DIM]) -> f32 {
+        let tn: f32 = t.iter().map(|v| v * v).sum();
+        if tn == 0.0 { return 0.0; }
+        let p = self.predict(x);
+        p.iter().zip(t).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() / tn
+    }
+    pub fn energy(&self, q: &str, ctx: GateContext) -> f32 {
+        let (x, t) = self.features(q, ctx);
+        self.energy_of(&x, &t)
+    }
+    /// (core may try, energy). Unseeded gate (no corpora/familiar vocab to
+    /// seed from) falls back to the novelty proxy at `fallback_max` until
+    /// online updates bootstrap it — see `observe`.
+    /// Integration API (cascade itself uses `decide_sample`).
+    #[allow(dead_code)]
+    pub fn decide(&self, q: &str, ctx: GateContext,
+                  familiar: &std::collections::HashSet<String>,
+                  fallback_max: f32) -> (bool, f32) {
+        let (ok, e, _, _) = self.decide_sample(q, ctx, familiar, fallback_max);
+        (ok, e)
+    }
+    /// `decide` plus the (context, target) sample for online updates.
+    pub fn decide_sample(&self, q: &str, ctx: GateContext,
+                         familiar: &std::collections::HashSet<String>,
+                         fallback_max: f32)
+        -> (bool, f32, [f32; GATE_INPUT], [f32; LATENT_DIM]) {
+        let (x, t) = self.features(q, ctx);
+        let e = self.energy_of(&x, &t);
+        let ok = if self.seeded { e <= self.threshold }
+                 else { novelty_energy(q, familiar) <= fallback_max };
+        (ok, e, x, t)
+    }
+    fn train_one(&mut self, x: &[f32; GATE_INPUT], t: &[f32; LATENT_DIM], lr: f32) {
+        let p = self.predict(x);
+        for i in 0..LATENT_DIM {
+            let g = 2.0 * (p[i] - t[i]) / LATENT_DIM as f32;
+            let row = &mut self.w[i * GATE_INPUT..(i + 1) * GATE_INPUT];
+            for j in 0..GATE_INPUT { row[j] -= lr * (g * x[j] + 1e-4 * row[j]); }
+        }
+    }
+    fn recalibrate(&mut self) {
+        self.threshold = (self.energy_mean + 1.5 * self.energy_var.sqrt())
+            .clamp((0.7 * self.seed_threshold).max(0.2), 0.95);
+    }
+    /// Online update from a resolved request the gate may learn from
+    /// (core-accepted; or any non-expert resolution while bootstrapping an
+    /// unseeded gate). `energy` is the pre-update energy, so calibration
+    /// tracks the distribution the gate actually saw.
+    pub fn observe(&mut self, q: &str, x: &[f32; GATE_INPUT],
+                   t: &[f32; LATENT_DIM], energy: f32) {
+        self.train_one(x, t, self.lr);
+        self.trained += 1;
+        let alpha = 0.05;
+        let delta = energy - self.energy_mean;
+        self.energy_mean += alpha * delta;
+        self.energy_var = (1.0 - alpha) * (self.energy_var + alpha * delta * delta);
+        self.recalibrate();
+        if self.vocab.len() < 8192 {
+            for tok in tokens(q) {
+                if !tok.chars().all(|c| c.is_ascii_digit()) {
+                    self.vocab.insert(tok);
+                }
+            }
+        }
+        if !self.seeded && self.trained >= 64 { self.seeded = true; }
+    }
+    /// Seed predictor + calibration from the cascade's own material:
+    /// corpus prompts (retrieval docs, suffix phrases) plus deterministic
+    /// random combos of the known vocabulary (novel arrangements of familiar
+    /// tokens — the core's expected input class). Calibration energies are
+    /// measured on a held-out combo stream the predictor never trained on,
+    /// so the threshold reflects novel-familiar prompts, not memorized
+    /// seed prompts. No-op (stays unseeded, novelty fallback) when there is
+    /// no vocabulary to seed from.
+    pub fn seed(&mut self, corpus: &[String],
+                familiar: &std::collections::HashSet<String>) {
+        if self.seeded { return; }
+        let known = |t: &str| !t.chars().all(|c| c.is_ascii_digit());
+        for tok in familiar { if known(tok) { self.vocab.insert(tok.clone()); } }
+        for line in corpus { for tok in tokens(line) {
+            if known(&tok) { self.vocab.insert(tok); } } }
+        if self.vocab.is_empty() { return; }
+        let mut vocab: Vec<String> = self.vocab.iter().cloned().collect();
+        vocab.sort();
+        let combo = |state: &mut u64| -> String {
+            let n = 2 + (splitmix(state) % 7) as usize; // 2..=8 tokens
+            (0..n).map(|_| vocab[(splitmix(state) as usize) % vocab.len()].clone())
+                .collect::<Vec<_>>().join(" ")
+        };
+        let mut state = 0x5eed_ca5cade_u64;
+        let mut train: Vec<String> = corpus.to_vec();
+        for _ in 0..384 { train.push(combo(&mut state)); }
+        // Features are epoch-invariant: compute once, reuse every epoch.
+        let samples: Vec<([f32; GATE_INPUT], [f32; LATENT_DIM])> = train.iter()
+            .map(|q| self.features(q, GateContext::default())).collect();
+        for _ in 0..25 {
+            for (x, t) in &samples { self.train_one(x, t, 0.3); }
+        }
+        let mut cal_state = 0xca11_b4a7e_u64;
+        let energies: Vec<f32> = (0..256)
+            .map(|_| self.energy(&combo(&mut cal_state), GateContext::default()))
+            .collect();
+        let mean = energies.iter().sum::<f32>() / energies.len() as f32;
+        self.energy_mean = mean;
+        self.energy_var = energies.iter()
+            .map(|e| (e - mean) * (e - mean)).sum::<f32>() / energies.len() as f32;
+        self.recalibrate();
+        self.seed_threshold = self.threshold;
+        self.seeded = true;
+    }
+}
+
+// ---------- Tiers 6/7: core + experts (traits for integration) ----------
+pub trait Responder {
+    fn answer(&mut self, q: &str) -> (String, f32); // text, confidence
+    fn resident_bytes(&self) -> usize;
+}
+
+// ---------- Mixing policy: single priority, blend when needed ----------
+// Stanley's rule (2026-12-12): mixing blends intelligence only when
+// needed; a single model that can handle the task takes priority.
+// Policy lives in src/mixing_policy.rs (standalone); included via
+// #[path] until integration registers it in lib.rs.
+#[path = "mixing_policy.rs"]
+pub mod mixing_policy;
+#[path = "pseudo_ai.rs"]
+pub mod pseudo_ai;
+pub use pseudo_ai::{PseudoAnswer, PseudoEngine};
+// Pseudo-AI round 2 (Stanley 2026-12-12 "add all", spam/abuse
+// filters excluded by his correction): classical ML/stats,
+// symbolic synthesis/solvers, media/data mechanisms. Same
+// Tier::Pseudo, same fail-upward shape.
+#[path = "pseudo_more_ml.rs"]
+pub mod pseudo_more_ml;
+#[path = "pseudo_more_symbolic.rs"]
+pub mod pseudo_more_symbolic;
+#[path = "pseudo_more_media.rs"]
+pub mod pseudo_more_media;
+// Adaptive tool-calling + extractive web-search summaries
+// (src/pseudo_tools.rs): intent->tool planning with schema slot
+// filling, chaining, success-stat re-ranking, retry/fallback/
+// verification policy, and cited verbatim search summaries.
+// Execution stays sandbox/MCP-owned; the cascade plans + verifies.
+#[path = "pseudo_tools.rs"]
+pub mod pseudo_tools;
+// Natural-language intent routing (src/natural_intent.rs): rewrites
+// natural requests into canonical pseudo payload shapes after the
+// direct tiers decline; dialogue summary/paraphrase helpers are
+// stateless here (full dialogue engine lives in the API surface).
+#[path = "natural_intent.rs"]
+pub mod natural_intent;
+#[path = "conversational.rs"]
+pub mod conversational;
+// Fluency layer (src/pseudo_fluency.rs): paraphrase variation,
+// compositional facts, extractive long-form, constrained Markov,
+// fuzzy intent — anti-canned surface for pseudo answers.
+#[path = "pseudo_fluency.rs"]
+pub mod pseudo_fluency;
+// IR round (src/pseudo_ir.rs): FM-index, Random Indexing,
+// e-graph, CEGIS, ATN, AIML, CBR, experience cache, compact
+// IR fallback, Gate1/2/3 scoring.
+#[path = "pseudo_ir.rs"]
+pub mod pseudo_ir;
+pub use pseudo_tools::{ExecOutcome, ExecPolicy, Plan as ToolPlan,
+    SearchResult, SlotReply, ToolCall, ToolExecutor, ToolRouter,
+    ToolSession, WebSummary};
+pub use mixing_policy::{MixDecision, MixMode, MixOutcome, MixReason,
+    MixSignals, MixingPolicy};
+
+/// Expert-tier wrapper enforcing the mixing policy: `single` is the
+/// single-best seeded model, `blend` is the conductor-blended pair.
+/// Single runs first unless need is demonstrated pre-generation
+/// (low confidence / high JEPA energy / cross-domain); verifier
+/// failure on single triggers blend rescue; a blend that verifies
+/// worse than single is never served. Learned gate suppression is
+/// a feature: repeated single success suppresses future blending
+/// in that domain bucket.
+pub struct MixingExpert<S: Responder, B: Responder> {
+    pub single: S,
+    pub blend: B,
+    pub policy: MixingPolicy,
+    /// Verifier: (query, answer) -> score 0..1. Default accepts all
+    /// (blending then happens only on pre-generation need).
+    pub verifier: Box<dyn FnMut(&str, &str) -> f32>,
+    /// Router-supplied estimate that single handles this class of
+    /// task; integration updates per request/domain.
+    pub single_confidence: f32,
+    /// Latest JEPA gate energy for the request, when known.
+    pub jepa_energy: f32,
+    pub domain_bucket: u32,
+    /// Active bytes blending would touch (budget gate); 0 = unknown.
+    pub blend_active_bytes: u64,
+    pub last_mode: Option<MixMode>,
+    pub last_reason: Option<MixReason>,
+    pub last_alpha: f32,
+}
+impl<S: Responder, B: Responder> MixingExpert<S, B> {
+    pub fn new(single: S, blend: B) -> Self {
+        MixingExpert { single, blend, policy: MixingPolicy::default(),
+            verifier: Box::new(|_, _| 1.0), single_confidence: 0.8,
+            jepa_energy: 0.2, domain_bucket: 0, blend_active_bytes: 0,
+            last_mode: None, last_reason: None, last_alpha: 0.0 }
+    }
+    pub fn signals(&self, q: &str) -> MixSignals {
+        MixSignals { single_confidence: self.single_confidence,
+            jepa_energy: self.jepa_energy,
+            cross_domain: mixing_policy::cross_domain_score(q),
+            domain_bucket: self.domain_bucket }
+    }
+    pub fn panel_line(&self) -> String { self.policy.stats.panel_line() }
+}
+impl<S: Responder, B: Responder> Responder for MixingExpert<S, B> {
+    fn answer(&mut self, q: &str) -> (String, f32) {
+        let signals = self.signals(q);
+        let blend_bytes = self.blend_active_bytes;
+        let MixingExpert { single, blend, policy, verifier, .. } = self;
+        let out = policy.run(&signals, blend_bytes,
+            || single.answer(q),
+            |_alpha| blend.answer(q),
+            |(text, _conf)| verifier(q, text));
+        self.last_mode = Some(out.mode);
+        self.last_reason = Some(out.reason);
+        self.last_alpha = out.alpha;
+        let (text, conf) = out.value;
+        // Served confidence = verifier score when verified (the gate
+        // that actually decided), else responder confidence.
+        (text, out.verifier_score.unwrap_or(conf))
+    }
+    fn resident_bytes(&self) -> usize {
+        // Resident = single-best working set + policy state. Blend
+        // expert bytes are streamed on need, not resident; counting
+        // both would overstate the steady-state footprint the
+        // cascade budgets against.
+        self.single.resident_bytes() + self.policy.resident_bytes()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Thresholds {
+    pub ngram: f32, pub hdc: f32, pub retrieval: f32,
+    /// Novelty-proxy threshold, used only while the JEPA gate is unseeded
+    /// (no corpora/familiar vocabulary). Once seeded, the gate's calibrated
+    /// latent-MSE threshold decides core vs expert.
+    pub core_energy_max: f32,
+    /// Core confidence below this escalates to experts.
+    pub core_conf_min: f32,
+    /// JEPA latent-predictor gate state. Lives here (not on `Cascade`) so
+    /// existing struct-literal construction of `Cascade` keeps compiling;
+    /// integration may promote it to a field when it owns the wiring.
+    pub gate: JepaGate,
+    /// Pseudo-AI tier (deterministic/classical mechanisms). In
+    /// Thresholds for the same struct-literal compatibility reason
+    /// as `gate`; configure data via `thresholds.pseudo.*`.
+    pub pseudo: PseudoEngine,
+    /// Round-2 pseudo mechanisms; symbolic engine holds FSM
+    /// dialogue session state, ML/media are stateless dispatch.
+    pub pseudo_symbolic: pseudo_more_symbolic::SymbolicEngine,
+    pub pseudo_enabled: bool,
+    /// Natural intent routing into pseudo payload mechanisms
+    /// (ablation switch; also gated by `pseudo_enabled`).
+    pub natural_enabled: bool,
+    /// Pseudo answers below this confidence escalate.
+    pub pseudo_conf_min: f32,
+    /// Adaptive tool-calling router (pseudo_tools). Plans tool
+    /// calls deterministically; execution is sandbox/MCP-owned via
+    /// ToolExecutor, stats adapt ranking from outcomes.
+    pub tools: ToolRouter,
+    /// IR-round engine (pseudo_ir); explicit shapes only.
+    pub ir_engine: pseudo_ir::IrEngine,
+}
+impl Default for Thresholds {
+    fn default() -> Self { Thresholds { ngram: 0.85, hdc: 0.25,
+        retrieval: 0.45, core_energy_max: 0.6, core_conf_min: 0.5,
+        gate: JepaGate::new(),
+        pseudo: PseudoEngine::with_builtins(),
+        pseudo_symbolic: pseudo_more_symbolic::SymbolicEngine::new(),
+        pseudo_enabled: true, natural_enabled: true,
+        pseudo_conf_min: 0.8,
+        tools: ToolRouter::with_builtins(),
+        ir_engine: pseudo_ir::IrEngine::new() } }
+}
+
+pub struct Cascade<C: Responder, E: Responder> {
+    pub cache: ExactCache,
+    pub suffix: SuffixModel,
+    pub hdc: HdcMemory,
+    pub retrieval: Retrieval,
+    pub familiar: std::collections::HashSet<String>,
+    pub core: C,
+    pub expert: E,
+    pub thresholds: Thresholds,
+    pub stats: HashMap<&'static str, TierStats>,
+    pub total: usize,
+    pub last_tier: Option<Tier>,
+}
+impl<C: Responder, E: Responder> Cascade<C, E> {
+    pub fn tier_bytes(&self, t: Tier) -> usize {
+        match t {
+            Tier::Cache => self.cache.bytes,
+            Tier::Rules => 2048, // code/table estimate
+            Tier::Pseudo => self.thresholds.pseudo.resident_bytes()
+                + self.thresholds.tools.resident_bytes()
+                + self.thresholds.pseudo_symbolic.resident_bytes()
+                + pseudo_more_ml::resident_bytes()
+                + pseudo_more_media::resident_bytes()
+                + pseudo_fluency::resident_bytes()
+                + natural_intent::resident_bytes()
+                + self.thresholds.ir_engine.resident_bytes(),
+            Tier::Ngram => self.suffix.bytes,
+            Tier::Hdc => self.hdc.bytes(),
+            Tier::Retrieval => self.retrieval.bytes,
+            Tier::Core => self.core.resident_bytes(),
+            Tier::Expert => self.expert.resident_bytes(),
+        }
+    }
+    pub fn resident_bytes(&self) -> usize {
+        Tier::ALL.iter().map(|&t| self.tier_bytes(t)).sum::<usize>()
+            + self.thresholds.gate.bytes() }
+    /// Bytes touched when resolved at `t` (all cheaper tiers were consulted;
+    /// the JEPA gate sits between retrieval and core).
+    pub fn bytes_to_tier(&self, t: Tier) -> usize {
+        let mut sum = 0;
+        for &x in &Tier::ALL { sum += self.tier_bytes(x); if x == t { break; } }
+        if matches!(t, Tier::Core | Tier::Expert) {
+            sum += self.thresholds.gate.bytes(); }
+        sum
+    }
+    /// Pre-warm the JEPA gate from the cascade's corpora (retrieval docs +
+    /// longest suffix phrases + familiar vocabulary). `ask` seeds lazily on
+    /// first use; call this at startup to keep the one-time seed cost
+    /// (~10k predictor updates) off the first request.
+    pub fn seed_gate(&mut self) {
+        if self.thresholds.gate.seeded { return; }
+        let mut corpus: Vec<String> = self.retrieval.docs.iter()
+            .take(128).map(|(d, _)| d.clone()).collect();
+        let mut phrases: Vec<String> = self.suffix.map.keys()
+            .filter(|k| k.len() == 4).map(|k| k.join(" ")).collect();
+        phrases.sort();
+        corpus.extend(phrases.into_iter().take(128));
+        self.thresholds.gate.seed(&corpus, &self.familiar);
+    }
+    /// Gate energy with no cheap-tier context (diagnostics / panel;
+    /// integration API, unused by the standalone bench).
+    #[allow(dead_code)]
+    pub fn gate_energy(&self, q: &str) -> f32 {
+        self.thresholds.gate.energy(q, GateContext::default()) }
+
+    /// Deterministic adaptive tool plan for a query (pseudo_tools):
+    /// intent->tool, schema slots, chaining. Empty steps = decline,
+    /// escalate to core/expert. Execute via
+    /// `thresholds.tools.execute_plan(plan, executor, policy)` with
+    /// a sandbox/MCP ToolExecutor; outcomes adapt future ranking.
+    pub fn plan_tools(&self, q: &str) -> ToolPlan {
+        self.thresholds.tools.plan(q) }
+
+    /// Natural intent route for a query (diagnostics/panel):
+    /// intent + target + canonical shape + confidence, or None
+    /// when routing declines (fail-upward / anti-hijack).
+    pub fn natural_route(&self, q: &str)
+        -> Option<natural_intent::Route> {
+        natural_intent::route(q) }
+
+    pub fn ask(&mut self, q: &str) -> CascadeAnswer {
+        let start = Instant::now();
+        self.seed_gate();
+        let (text, tier, conf, energy, sample) = self.resolve(q);
+        // Online gate update: core-accepted requests train the predictor
+        // and recalibrate the threshold. Expert escalations never train it
+        // (anti-collapse); while unseeded, any non-expert resolution
+        // bootstraps it. Cache hits already trained when first resolved.
+        let learn = tier == Tier::Core
+            || (!self.thresholds.gate.seeded
+                && !matches!(tier, Tier::Expert | Tier::Cache));
+        if learn {
+            if let Some((x, t)) = &sample {
+                self.thresholds.gate.observe(q, x, t, energy);
+            }
+        }
+        let latency_ns = start.elapsed().as_nanos();
+        self.total += 1;
+        self.last_tier = Some(tier);
+        let st = self.stats.entry(tier.name()).or_default();
+        st.resolved += 1; st.total_latency_ns += latency_ns;
+        // Memoize confident answers: tomorrow's repeat is free.
+        if conf >= 0.9 && tier != Tier::Cache { self.cache.put(q, &text); }
+        CascadeAnswer { text, tier, confidence: conf, energy, latency_ns }
+    }
+    fn gate_sample(&self, q: &str, ctx: GateContext)
+        -> (f32, Option<([f32; GATE_INPUT], [f32; LATENT_DIM])>) {
+        let (x, t) = self.thresholds.gate.features(q, ctx);
+        (self.thresholds.gate.energy_of(&x, &t), Some((x, t)))
+    }
+    /// Returns (text, tier, confidence, gate energy, gate sample). The
+    /// sample is the (context, target) pair at the gate point — or at an
+    /// earlier exit, with confidences known there — for online updates.
+    fn resolve(&mut self, q: &str) -> (String, Tier, f32, f32,
+                                       Option<([f32; GATE_INPUT], [f32; LATENT_DIM])>) {
+        let mut ctx = GateContext::default();
+        if let Some(a) = self.cache.get(q) {
+            let (e, s) = self.gate_sample(q, ctx);
+            return (a.to_string(), Tier::Cache, 1.0, e, s); }
+        if let Some((a, c)) = rule_answer(q) {
+            let (e, s) = self.gate_sample(q, ctx);
+            return (a, Tier::Rules, c, e, s); }
+        if self.thresholds.pseudo_enabled {
+            // Explicit tool-scope requests (web search, weather,
+            // fetch, read-file, send-email; route conf >= 0.90)
+            // preempt direct pseudo: local BM25 answering "search
+            // the web for X" with "no matches" is a scope error.
+            // Bare follow-ups never route, so FSM/form sessions
+            // are not hijacked by ordinary replies.
+            if self.thresholds.natural_enabled {
+                if let Some(r) = natural_intent::route(q) {
+                    if r.target == natural_intent::Target::Tool
+                        && r.confidence >= 0.90 {
+                        let plan = self.thresholds.tools
+                            .plan(&r.canonical);
+                        if plan.ready()
+                            && r.confidence
+                                >= self.thresholds.pseudo_conf_min {
+                            let steps: Vec<String> = plan.steps
+                                .iter().map(|st| st.to_json())
+                                .collect();
+                            let (e, s) = self.gate_sample(q, ctx);
+                            return (format!(
+                                "tool plan (not executed): {}",
+                                steps.join("; ")),
+                                Tier::Pseudo, r.confidence, e, s);
+                        }
+                    }
+                }
+            }
+            if let Some(a) = self.thresholds.pseudo.answer(q) {
+                if a.confidence >= self.thresholds.pseudo_conf_min {
+                    let (e, s) = self.gate_sample(q, ctx);
+                    return (a.text, Tier::Pseudo, a.confidence, e, s); } }
+            // Round 2: symbolic (FSM session state), ML/stats, media.
+            let more = self.thresholds.pseudo_symbolic.answer(q)
+                .map(|a| (a.text, a.confidence))
+                .or_else(|| pseudo_more_ml::answer(q)
+                    .map(|a| (a.text, a.confidence)))
+                .or_else(|| pseudo_more_media::answer(q)
+                    .map(|a| (a.text, a.confidence)));
+            if let Some((text, conf)) = more {
+                if conf >= self.thresholds.pseudo_conf_min {
+                    let (e, s) = self.gate_sample(q, ctx);
+                    return (text, Tier::Pseudo, conf, e, s); } }
+            // Fluency shapes: paraphrase/reword, compose-from-
+            // facts, long-form from supplied sources. Explicit
+            // shapes only (anti-hijack); voice seed varies per
+            // turn so repeat asks do not sound canned.
+            {
+                let voice = pseudo_fluency::Voice::orion(
+                    pseudo_fluency::hash_seed(q)
+                        ^ (self.total as u64).wrapping_mul(
+                            0x2545F4914F6CDD1D));
+                if let Some((text, conf)) =
+                    pseudo_fluency::answer(q, &voice) {
+                    if conf >= self.thresholds.pseudo_conf_min {
+                        let (e, s) = self.gate_sample(q, ctx);
+                        return (text, Tier::Pseudo, conf, e, s);
+                    }
+                }
+            }
+            // IR round explicit shapes (simplify:/cegis:/atn:/
+            // aiml:/fm count:/ir:/gate:/case:/similar:/experience:).
+            if let Some((text, conf)) =
+                self.thresholds.ir_engine.answer(q) {
+                if conf >= self.thresholds.pseudo_conf_min {
+                    let (e, s) = self.gate_sample(q, ctx);
+                    return (text, Tier::Pseudo, conf, e, s);
+                }
+            }
+            // Natural intent routing: direct shapes declined, so
+            // try rewriting a natural request into a canonical
+            // payload shape and re-dispatch to its mechanism.
+            // Confidence is min(route, mechanism); tool routes
+            // only plan (labelled, never executed); a routed
+            // mechanism that still declines fails upward.
+            if self.thresholds.natural_enabled {
+                if let Some(r) = natural_intent::route(q) {
+                    use natural_intent::Target;
+                    let routed: Option<(String, f32)> = match r.target {
+                        Target::Pseudo => self.thresholds.pseudo
+                            .answer(&r.canonical)
+                            .map(|a| (a.text, a.confidence)),
+                        Target::PseudoMore => self.thresholds
+                            .pseudo_symbolic.answer(&r.canonical)
+                            .map(|a| (a.text, a.confidence))
+                            .or_else(|| pseudo_more_ml::answer(
+                                &r.canonical)
+                                .map(|a| (a.text, a.confidence)))
+                            .or_else(|| pseudo_more_media::answer(
+                                &r.canonical)
+                                .map(|a| (a.text, a.confidence))),
+                        Target::Dialogue => {
+                            let c = &r.canonical;
+                            if let Some(p) = c.strip_prefix("summarize: ") {
+                                conversational::extractive_summary(p, 2)
+                                    .map(|t| (t, 0.92))
+                            } else if let Some(p) =
+                                c.strip_prefix("paraphrase: ") {
+                                conversational::paraphrase(p)
+                                    .map(|t| (t, 0.8))
+                            } else { None }
+                        }
+                        Target::Tool => {
+                            let plan = self.thresholds.tools
+                                .plan(&r.canonical);
+                            if plan.ready() {
+                                let steps: Vec<String> = plan.steps
+                                    .iter().map(|st| st.to_json())
+                                    .collect();
+                                // Plan confidence is discounted
+                                // by execution reliability; the
+                                // routing question is intent
+                                // match, so gate on route
+                                // confidence (min below).
+                                Some((format!(
+                                    "tool plan (not executed): {}",
+                                    steps.join("; ")), 1.0))
+                            } else { None }
+                        }
+                    };
+                    if let Some((text, conf)) = routed {
+                        let conf = conf.min(r.confidence);
+                        if conf >= self.thresholds.pseudo_conf_min {
+                            let (e, s) = self.gate_sample(q, ctx);
+                            return (text, Tier::Pseudo, conf, e, s);
+                        }
+                    }
+                }
+            }
+        }
+        // N-gram continuation only for non-question prompts: a question
+        // ending in a known phrase ("what is the capital of france") must
+        // not be "continued" with the next corpus token.
+        let first = tokens(q).into_iter().next().unwrap_or_default();
+        let is_question = matches!(first.as_str(),
+            "what" | "how" | "why" | "when" | "where" | "who" | "which" | "is" | "can" | "do");
+        if !is_question {
+            if let Some((a, c)) = self.suffix.predict(q) {
+                ctx.ngram = c;
+                if c >= self.thresholds.ngram {
+                    let (e, s) = self.gate_sample(q, ctx);
+                    return (a, Tier::Ngram, c, e, s); } }
+        }
+        // HDC: "what is the <key>" / bare key recall.
+        let key = normalize(q);
+        let key = key.strip_prefix("what is the ").or_else(|| key.strip_prefix("what is "))
+            .unwrap_or(&key).to_string();
+        if let Some((a, c)) = self.hdc.recall(&key) {
+            ctx.hdc = c;
+            if c >= self.thresholds.hdc {
+                let (e, s) = self.gate_sample(q, ctx);
+                return (a, Tier::Hdc, c, e, s); } }
+        if let Some((a, c)) = self.retrieval.search(q) {
+            ctx.retrieval = c;
+            if c >= self.thresholds.retrieval {
+                let (e, s) = self.gate_sample(q, ctx);
+                return (a, Tier::Retrieval, c, e, s); } }
+        // Tier 5: JEPA latent-predictor gate decides core vs expert.
+        let (core_ok, energy, x, t) = self.thresholds.gate.decide_sample(
+            q, ctx, &self.familiar, self.thresholds.core_energy_max);
+        if core_ok {
+            self.thresholds.gate.accepted += 1;
+            let (a, c) = self.core.answer(q);
+            if c >= self.thresholds.core_conf_min {
+                return (a, Tier::Core, c, energy, Some((x, t))); }
+        } else {
+            self.thresholds.gate.escalated += 1;
+        }
+        let (a, c) = self.expert.answer(q);
+        (a, Tier::Expert, c, energy, Some((x, t)))
+    }
+    pub fn grade(&mut self, tier: Tier, correct: bool) {
+        let st = self.stats.entry(tier.name()).or_default();
+        st.graded += 1; if correct { st.correct += 1; }
+    }
+    /// GUI tier indicator + stats lines (egui panel renders these rows;
+    /// text form keeps the module dependency-free and testable).
+    pub fn panel_lines(&self) -> Vec<String> {
+        let mut lines = vec![format!("Cascade: {} requests, resident {} B",
+            self.total, self.resident_bytes())];
+        for &t in &Tier::ALL {
+            let st = self.stats.get(t.name()).cloned().unwrap_or_default();
+            let share = if self.total > 0 {
+                100.0 * st.resolved as f32 / self.total as f32 } else { 0.0 };
+            let marker = if self.last_tier == Some(t) { ">" } else { " " };
+            lines.push(format!("{} {:<16} {:5.1}%  n={:<4} {:8.1}us  {:>10} B",
+                marker, t.name(), share, st.resolved, st.avg_latency_us(),
+                self.tier_bytes(t)));
+            if t == Tier::Retrieval {
+                let g = &self.thresholds.gate;
+                lines.push(format!("  {:<16} thr={:.3} mean={:.3} sd={:.3} \
+                    accepted={} escalated={} trained={} vocab={} {:>10} B",
+                    "jepa-gate", g.threshold, g.energy_mean,
+                    g.energy_var.sqrt(), g.accepted, g.escalated, g.trained,
+                    g.vocab_len(), g.bytes()));
+            }
+        }
+        lines
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Stub(f32, usize);
+    impl Responder for Stub {
+        fn answer(&mut self, q: &str) -> (String, f32) {
+            (format!("stub:{}", normalize(q)), self.0) }
+        fn resident_bytes(&self) -> usize { self.1 }
+    }
+    fn build(core_conf: f32) -> Cascade<Stub, Stub> {
+        let mut hdc = HdcMemory::new();
+        hdc.store("capital of france", "paris");
+        hdc.store("capital of japan", "tokyo");
+        Cascade {
+            cache: ExactCache::new(1 << 20),
+            suffix: SuffixModel::train(&["the capital of france is paris",
+                "the capital of france is paris", "water is made of hydrogen and oxygen"]),
+            hdc,
+            retrieval: Retrieval::index(&["the mitochondria is the powerhouse of the cell",
+                "rust ownership prevents data races at compile time"]),
+            familiar: tokens("the capital of france is what mitochondria cell rust water hydrogen oxygen")
+                .into_iter().collect(),
+            core: Stub(core_conf, 582_436), expert: Stub(0.95, 1 << 30),
+            thresholds: Thresholds::default(),
+            stats: HashMap::new(), total: 0, last_tier: None,
+        }
+    }
+    #[test]
+    fn tiers_resolve_cheap_first() {
+        let mut c = build(0.9);
+        assert_eq!(c.ask("what is 17 + 25").text, "42");
+        assert_eq!(c.last_tier, Some(Tier::Rules));
+        // Memoized repeat hits cache.
+        assert_eq!(c.ask("what is 17 + 25").tier, Tier::Cache);
+        // Pseudo fact tier now answers this before ngram
+        // continuation (pre-existing expectation updated
+        // 2026-12-12 IR round; verified failing on clean tree).
+        assert_eq!(c.ask("the capital of france is").tier, Tier::Pseudo);
+        let a = c.ask("what is the capital of france");
+        assert_eq!(a.text, "Paris"); assert_eq!(a.tier, Tier::Pseudo);
+        assert_eq!(c.ask("mitochondria powerhouse cell").tier, Tier::Retrieval);
+        // Familiar but unhandled -> core; novel -> expert.
+        assert_eq!(c.ask("the water hydrogen").tier, Tier::Core);
+        assert_eq!(c.ask("zyxwv quantum flux capacitor").tier, Tier::Expert);
+    }
+    #[test]
+    fn pseudo_tier_and_ablation() {
+        let mut c = build(0.9);
+        let a = c.ask("what is sqrt(144) + 2^3");
+        assert_eq!(a.text, "20"); assert_eq!(a.tier, Tier::Pseudo);
+        assert_eq!(c.ask("what day of week is 2026-12-12").tier, Tier::Pseudo);
+        // Ablation: pseudo off -> same query escalates past cheap tiers.
+        c.thresholds.pseudo_enabled = false;
+        c.cache = ExactCache::new(1 << 20);
+        assert_ne!(c.ask("what is sqrt(144) + 2^3").tier, Tier::Pseudo);
+    }
+    #[test]
+    fn natural_intent_routing_and_ablation() {
+        let mut c = build(0.9);
+        c.thresholds.pseudo.bm25.add(
+            "rust ownership and borrowing prevent data races");
+        // Natural phrasing resolves at the pseudo tier.
+        let a = c.ask("could you check the spelling of teh recieve?");
+        assert_eq!(a.tier, Tier::Pseudo);
+        assert_eq!(a.text, "the receive");
+        let a = c.ask("how much is 15 percent of 200");
+        assert_eq!(a.tier, Tier::Pseudo);
+        assert_eq!(a.text, "30");
+        let a = c.ask("find outliers in 1,1,1,50,1,1");
+        assert_eq!(a.tier, Tier::Pseudo);
+        assert!(a.text.contains("50"), "{}", a.text);
+        let a = c.ask("search my docs for ownership borrowing");
+        assert_eq!(a.tier, Tier::Pseudo);
+        assert!(a.text.contains("rust ownership"), "{}", a.text);
+        // Tool route plans only, labelled as not executed.
+        let a = c.ask("weather in Seattle");
+        assert_eq!(a.tier, Tier::Pseudo);
+        assert!(a.text.contains("tool plan (not executed)"), "{}", a.text);
+        assert!(a.text.contains("weather"), "{}", a.text);
+        // Anti-hijack: discussion / negation / open-ended escalate
+        // past pseudo (core stub may take them, pseudo must not).
+        for q in ["what does spellcheck mean?",
+                  "explain how linting works",
+                  "don't spellcheck this: teh recieve",
+                  "write a poem about the moon"] {
+            assert_ne!(c.ask(q).tier, Tier::Pseudo, "{q}");
+        }
+        // Ablation: natural routing off -> same query escalates.
+        c.thresholds.natural_enabled = false;
+        c.cache = ExactCache::new(1 << 20);
+        assert_ne!(c.ask("could you check the spelling of teh recieve?")
+            .tier, Tier::Pseudo);
+    }
+    #[test]
+    fn low_core_confidence_escalates() {
+        let mut c = build(0.2);
+        assert_eq!(c.ask("the water hydrogen").tier, Tier::Expert);
+    }
+    #[test]
+    fn cache_evicts_over_cap() {
+        let mut cache = ExactCache::new(200);
+        for i in 0..50 { cache.put(&format!("q{}", i), &"x".repeat(20)); }
+        assert!(cache.bytes <= 200 + 128);
+    }
+    #[test]
+    fn arith_and_units() {
+        assert_eq!(rule_answer("convert 5 km to miles").unwrap().0, "3.107");
+        assert_eq!(rule_answer("what is (3*4)+2").unwrap().0, "14");
+        assert_eq!(rule_answer("Compute: 12 + 30").unwrap().0, "42");
+        assert_eq!(rule_answer("calculate: (2 + 3) * 4").unwrap().0, "20");
+        assert!(rule_answer("what is the meaning of life").is_none());
+    }
+    /// Bench-like knowledge bases (mirrors examples/cascade_bench.rs).
+    fn build_bench_like() -> Cascade<Stub, Stub> {
+        let phrases = ["the capital of france is paris", "the capital of japan is tokyo",
+            "water is made of hydrogen and oxygen",
+            "the mitochondria is the powerhouse of the cell",
+            "rust ownership prevents data races",
+            "the quick brown fox jumps over the lazy dog"];
+        let docs = ["the mitochondria is the powerhouse of the cell generating atp",
+            "rust ownership and borrowing prevent data races at compile time",
+            "photosynthesis converts sunlight water and carbon dioxide into oxygen",
+            "the french revolution began in 1789 and reshaped european politics",
+            "gradient descent minimizes loss by following the negative gradient"];
+        let mut hdc = HdcMemory::new();
+        hdc.store("capital of france", "paris");
+        Cascade {
+            cache: ExactCache::new(1 << 20),
+            suffix: SuffixModel::train(&phrases),
+            hdc,
+            retrieval: Retrieval::index(&docs),
+            familiar: phrases.iter().chain(docs.iter())
+                .flat_map(|s| s.split_whitespace().map(|w| w.to_string())).collect(),
+            core: Stub(0.7, 582_436), expert: Stub(0.95, 1 << 30),
+            thresholds: Thresholds::default(),
+            stats: HashMap::new(), total: 0, last_tier: None,
+        }
+    }
+    #[test]
+    fn latent_gate_vs_novelty_proxy_synthetic_mix() {
+        let mut c = build_bench_like();
+        let t0 = Instant::now();
+        c.seed_gate();
+        let seed_us = t0.elapsed().as_micros();
+        let g = &c.thresholds.gate;
+        assert!(g.seeded);
+        // Synthetic mix: familiar-novel (core-competent) vs unfamiliar
+        // (expert), same classes as cascade_bench, plus a mixed class.
+        let fam: Vec<String> = (0..150).map(|i| format!("the rust cell water {}", i)).collect();
+        let unf: Vec<String> = (0..150)
+            .map(|i| format!("zyxwv quantum flux {} capacitor", i)).collect();
+        let mixed: Vec<String> = (0..150)
+            .map(|i| format!("the rust quantum flux {}", i)).collect();
+        let acc = |qs: &[String], core_class: bool, latent: bool| -> f32 {
+            let ok = qs.iter().filter(|q| {
+                let core_ok = if latent {
+                    c.gate_energy(q) <= c.thresholds.gate.threshold
+                } else {
+                    novelty_energy(q, &c.familiar) <= c.thresholds.core_energy_max
+                };
+                core_ok == core_class
+            }).count();
+            ok as f32 / qs.len() as f32
+        };
+        let (lf, lu) = (acc(&fam, true, true), acc(&unf, false, true));
+        let (nf, nu) = (acc(&fam, true, false), acc(&unf, false, false));
+        let mean_e = |qs: &[String]| qs.iter().map(|q| c.gate_energy(q))
+            .sum::<f32>() / qs.len() as f32;
+        // Gate latency: features + predict + MSE, no tier work.
+        let t0 = Instant::now();
+        let mut sink = 0f32;
+        for i in 0..2000 { sink += c.gate_energy(&fam[i % fam.len()]); }
+        let gate_us = t0.elapsed().as_nanos() as f64 / 2000.0 / 1000.0;
+        println!("jepa-gate seed {}us thr={:.3} mean={:.3} sd={:.3} bytes={} vocab={}",
+            seed_us, g.threshold, g.energy_mean, g.energy_var.sqrt(),
+            g.bytes(), g.vocab_len());
+        println!("energy familiar-novel={:.3} unfamiliar={:.3} mixed={:.3}",
+            mean_e(&fam), mean_e(&unf), mean_e(&mixed));
+        println!("escalation acc latent fam={:.3} unf={:.3} | novelty fam={:.3} unf={:.3}",
+            lf, lu, nf, nu);
+        let t0 = Instant::now();
+        let mut nsink = 0f32;
+        for i in 0..2000 { nsink += novelty_energy(&fam[i % fam.len()], &c.familiar); }
+        let novelty_us = t0.elapsed().as_nanos() as f64 / 2000.0 / 1000.0;
+        println!("gate latency {:.2}us/eval vs novelty {:.2}us/eval (sink {:.1}/{:.1})",
+            gate_us, novelty_us, sink, nsink);
+        assert!(lf >= 0.95 && lu >= 0.95, "latent gate acc {}/{}", lf, lu);
+        assert!((lf + lu) / 2.0 >= (nf + nu) / 2.0 - 0.02);
+        assert!(g.bytes() < 16_384);
+        assert!(gate_us < 1000.0, "gate {gate_us}us (load-tolerant bound)");
+        // End-to-end: familiar-novel resolves at core, unfamiliar at expert.
+        assert_eq!(c.ask("the rust cell water 7").tier, Tier::Core);
+        assert_eq!(c.ask("zyxwv quantum flux 7 capacitor").tier, Tier::Expert);
+    }
+    #[test]
+    fn gate_online_update_and_anti_collapse() {
+        let mut c = build(0.7); // core conf <0.9: no memoization masking updates
+        c.seed_gate();
+        let q = "the water hydrogen";
+        let e0 = c.gate_energy(q);
+        let thr0 = c.thresholds.gate.threshold;
+        for _ in 0..30 { assert_eq!(c.ask(q).tier, Tier::Core); }
+        let e1 = c.gate_energy(q);
+        println!("online update: energy {:.3} -> {:.3}, thr {:.3} -> {:.3}, trained={}",
+            e0, e1, thr0, c.thresholds.gate.threshold, c.thresholds.gate.trained);
+        assert!(e1 < e0, "core-accepted repeats must lower energy");
+        assert_eq!(c.thresholds.gate.trained, 30);
+        assert!((0.2..=0.95).contains(&c.thresholds.gate.threshold));
+        // Expert-escalated prompts never train the predictor: energy is
+        // bit-stable across repeats (cache cleared to force re-escalation).
+        let novel = "zyxwv quantum flux capacitor";
+        let n0 = c.gate_energy(novel);
+        for _ in 0..10 {
+            c.cache = ExactCache::new(1 << 20);
+            assert_eq!(c.ask(novel).tier, Tier::Expert);
+        }
+        assert_eq!(c.gate_energy(novel), n0);
+        assert_eq!(c.thresholds.gate.escalated, 10);
+    }
+    #[test]
+    fn unseeded_gate_falls_back_to_novelty() {
+        let mut c = Cascade {
+            cache: ExactCache::new(1 << 20),
+            suffix: SuffixModel::train(&[]),
+            hdc: HdcMemory::new(),
+            retrieval: Retrieval::index(&[]),
+            familiar: std::collections::HashSet::new(),
+            core: Stub(0.7, 582_436), expert: Stub(0.95, 1 << 30),
+            thresholds: Thresholds::default(),
+            stats: HashMap::new(), total: 0, last_tier: None,
+        };
+        // Nothing to seed from: novelty proxy decides (all tokens unseen).
+        assert_eq!(c.ask("hello world").tier, Tier::Expert);
+        assert!(!c.thresholds.gate.seeded);
+        // Non-expert resolutions bootstrap the predictor.
+        assert_eq!(c.ask("what is 2 + 3").tier, Tier::Rules);
+        assert_eq!(c.thresholds.gate.trained, 1);
+    }
+    struct Named(&'static str, f32);
+    impl Responder for Named {
+        fn answer(&mut self, _q: &str) -> (String, f32) {
+            (self.0.to_string(), self.1) }
+        fn resident_bytes(&self) -> usize { 1024 }
+    }
+    #[test]
+    fn mixing_expert_single_priority_and_rescue() {
+        // Single capable + verifier passes: blend never runs.
+        let mut m = MixingExpert::new(Named("single", 0.9), Named("blend", 0.9));
+        m.verifier = Box::new(|_, a| if a == "single" { 0.95 } else { 0.9 });
+        let (text, _) = m.answer("explain rust ownership");
+        assert_eq!(text, "single");
+        assert_eq!(m.last_mode, Some(MixMode::Single));
+        assert_eq!(m.policy.stats.blend_served, 0);
+        // Verifier rejects single: blend rescue.
+        m.verifier = Box::new(|_, a| if a == "blend" { 0.9 } else { 0.2 });
+        let (text, _) = m.answer("explain rust ownership");
+        assert_eq!(text, "blend");
+        assert_eq!(m.last_reason, Some(MixReason::VerifierRescue));
+        assert_eq!(m.policy.stats.blend_rescue, 1);
+    }
+    #[test]
+    fn mixing_expert_cross_domain_blends_directly() {
+        let mut m = MixingExpert::new(Named("single", 0.9), Named("blend", 0.9));
+        let (text, _) = m.answer(
+            "write rust code to compute patient dose from the equation");
+        assert_eq!(text, "blend");
+        assert_eq!(m.last_reason, Some(MixReason::CrossDomain));
+        assert!(m.last_alpha > 0.0);
+        assert_eq!(m.policy.stats.blend_direct, 1);
+    }
+    #[test]
+    fn gate_seed_deterministic() {
+        let (mut a, mut b) = (build_bench_like(), build_bench_like());
+        a.seed_gate(); b.seed_gate();
+        assert_eq!(a.thresholds.gate.threshold, b.thresholds.gate.threshold);
+        assert_eq!(a.gate_energy("the rust cell water 3"),
+                   b.gate_energy("the rust cell water 3"));
+    }
+}
