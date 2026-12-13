@@ -33,23 +33,19 @@ env:
 
 jobs:
   linux:
-    name: Linux binary, .deb, AppImage
+    name: Linux (tar.gz, deb, AppImage)
     runs-on: ubuntu-22.04
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust
-        uses: swatinem/rust-cache@v2
-
-      - name: Install system dependencies (Linux)
+      - uses: actions/checkout@v4
+      - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf curl wget file dpkg-dev
 
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust
+        uses: swatinem/rust-cache@v2
       - name: Build (release)
         run: cargo build --release -p seedcore-lab
 
@@ -62,14 +58,12 @@ jobs:
           cp README.md "dist/synthexis-keimkern-studio_${VERSION}_linux_x86_64/README.md" || true
           cp LICENSE "dist/synthexis-keimkern-studio_${VERSION}_linux_x86_64/LICENSE" || true
           ls -la dist
-
       - name: Package Linux .tar.gz
         shell: bash
         run: |
           set -euo pipefail
           tar -C dist -czf "dist/synthexis-keimkern-studio_${VERSION}_linux_x86_64.tar.gz" "synthexis-keimkern-studio_${VERSION}_linux_x86_64"
           ls -la dist
-
       - name: Package Linux .deb
         shell: bash
         run: |
@@ -100,7 +94,6 @@ jobs:
           CONTROL
           dpkg-deb --build "$PKGROOT" "dist/synthexis-keimkern-studio_${VERSION}_amd64.deb"
           ls -la dist
-
       - name: Package Linux AppImage
         shell: bash
         run: |
@@ -118,7 +111,6 @@ jobs:
           chmod +x /tmp/appimagetool
           /tmp/appimagetool --appimage-extract-and-run dist/AppDir "dist/synthexis-keimkern-studio_${VERSION}_x86_64.AppImage" || true
           ls -la dist
-
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -130,21 +122,16 @@ jobs:
           if-no-files-found: error
 
   windows:
-    name: Windows binary (.zip)
+    name: Windows (zip)
     runs-on: windows-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
+      - uses: actions/checkout@v4
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
-
       - name: Cache Rust
         uses: swatinem/rust-cache@v2
-
       - name: Build (release)
         run: cargo build --release -p seedcore-lab
-
       - name: Package Windows .zip
         shell: pwsh
         run: |
@@ -157,7 +144,6 @@ jobs:
           if (Test-Path LICENSE) { Copy-Item LICENSE "dist/$pkg/LICENSE" }
           Compress-Archive -Path "dist/$pkg/*" -DestinationPath "dist/$pkg.zip" -Force
           Get-ChildItem dist
-
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -166,24 +152,21 @@ jobs:
           if-no-files-found: error
 
   android:
-    name: Android APK (best-effort)
+    name: Android (best-effort APK)
     runs-on: ubuntu-22.04
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
+      - uses: actions/checkout@v4
       - name: Build APK (best-effort)
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist
           if [ -d android ] || [ -f settings.gradle ] || [ -f settings.gradle.kts ]; then
-            echo "Android project detected; building APK is not wired up in this workflow yet." > dist/ANDROID_TODO.txt
+            echo "Android project detected; APK build is not wired up yet." > dist/ANDROID_TODO.txt
           else
             echo "No Android project present; skipping APK build." > dist/ANDROID_SKIPPED.txt
           fi
           ls -la dist
-
       - name: Upload Android artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -196,11 +179,9 @@ jobs:
     needs: [linux, windows, android]
     runs-on: ubuntu-latest
     steps:
-      - name: Download artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           path: release-assets
-
       - name: Determine tag
         id: tag
         shell: bash
@@ -210,7 +191,6 @@ jobs:
           else
             echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           fi
-
       - name: Create/update release
         uses: softprops/action-gh-release@v2
         with:
