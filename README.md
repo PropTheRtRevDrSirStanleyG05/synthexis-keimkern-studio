@@ -77,7 +77,7 @@ evidence only — not general chat/coding capability, not zero RAM.
 
 ## Final product goal
 
-The model is intended to power the Studio's own in-app coding and research harness. It is procedural-only and standalone: the design does not use third-party model weights, GGUF files, or external inference backends. The target day-to-day workflow is GUI-first/zero-CLI: in-app corpus and project ingestion; visual layer/seed design; two-phase backbone training; optional seed evolution; verified Auto-Learn; durable skill snapshots; and an embedded harness runner.
+The model is intended to power the Studio's own in-app coding and research harness. It is procedural. The target day-to-day workflow is GUI-first/zero-CLI: in-app corpus and project ingestion; visual layer/seed design; two-phase backbone training; optional seed evolution; verified Auto-Learn; durable skill snapshots; and an embedded harness runner.
 
 **Chimera is the cooperating recurrence-layer stack inside the Procedurally Generated Seed AI, not a separate model.** Its intended editable layers are:
 
