@@ -2,19 +2,67 @@
 
 mod agent;
 mod alternatives;
+pub mod agent_memory;
+pub mod api;
+pub mod cascade;
+pub mod conversational;
+pub mod pseudo_tools;
+pub mod pseudo_ir;
+pub mod pseudo_ai;
+pub mod natural_intent;
+pub mod pseudo_more_ml;
+pub mod pseudo_more_symbolic;
+pub mod pseudo_more_media;
+pub mod mixing_policy;
+pub mod session_state;
+pub mod universal_tokenizer;
+pub mod jepa_bridge;
+pub mod conductor_host;
+pub mod eval_harness;
+pub mod paradigms_dynamics;
+pub mod paradigms_memory;
+pub mod paradigms_planning;
+pub mod paradigms_training;
+pub mod provenance;
+pub mod self_improve;
+pub mod speculative;
+pub mod tool_sandbox;
+pub mod ttt_bridge;
+pub mod update_channel;
+pub mod calibration;
+pub mod combined;
 #[cfg(target_os = "android")]
 mod android_picker;
 mod architecture;
 mod auto_learn;
 mod corpus_index;
+pub mod core_multimodal;
 pub mod gated_delta;
+pub mod gguf_dequant;
+pub mod gpu;
+pub mod gpu_seedify;
 mod image_input;
+pub mod jepa;
+pub mod keimkern;
+pub mod library;
+pub mod library_tiering;
+pub mod lit_tech;
+pub mod lowram_coding;
+pub mod seedify;
+pub mod seedify_frontier;
+pub mod seedify_g128;
+pub mod seedify_predict;
+pub mod seedify_shared_vocab;
+pub mod seedify_v3;
+pub mod shrink_policies;
 mod low_rank;
 mod mcp;
 mod media_input;
 mod micro_moe;
 mod moslora;
 pub mod multimodal;
+pub mod native_lowbit;
+pub mod native_seed;
 mod procedural;
 mod reservoir;
 mod rosa;
@@ -23,6 +71,7 @@ mod skill_library;
 pub mod state_matrix;
 mod streaming;
 pub mod sulora;
+pub mod teacher;
 mod training;
 mod ttt_e2e;
 mod ttt_hidden_state;
@@ -116,11 +165,49 @@ pub fn desktop_main() -> Result<(), Box<dyn std::error::Error>> {
             mcp::serve().map_err(std::io::Error::other)?;
             Ok(())
         }
+        Some("--serve") => {
+            // Headless OpenAI-compatible API: --serve [addr] [--checkpoint PATH] [--token TOKEN]
+            let mut config = api::ApiConfig::default();
+            let rest: Vec<String> = args.collect();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--checkpoint" => {
+                        i += 1;
+                        config.checkpoint = rest
+                            .get(i)
+                            .cloned()
+                            .ok_or("--checkpoint needs a path")?;
+                    }
+                    "--library" => {
+                        i += 1;
+                        config.library_dir = Some(
+                            rest.get(i).cloned()
+                                .ok_or("--library needs a directory")?,
+                        );
+                    }
+                    "--token" => {
+                        i += 1;
+                        config.token = Some(
+                            rest.get(i).cloned().ok_or("--token needs a value")?,
+                        );
+                    }
+                    addr if !addr.starts_with("--") => config.addr = addr.to_string(),
+                    other => return Err(format!("Unknown --serve argument {other:?}").into()),
+                }
+                i += 1;
+            }
+            api::serve(&config).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            Ok(())
+        }
         Some("--help") | Some("-h") => {
-            println!("Usage: seedcore-lab [--mcp]");
+            println!("Usage: seedcore-lab [--mcp | --serve [addr] [--checkpoint PATH] [--library DIR] [--token TOKEN]]");
             println!("Without arguments, open Synthexis KeimKern Studio (SeedCore Lab).");
             println!(
                 "--mcp starts bounded project-context tools over stdio (no network listener)."
+            );
+            println!(
+                "--serve starts the local OpenAI-compatible API (default 127.0.0.1:8765, checkpoint keimkern-scaled.ckpt; --library DIR of .keimseed/.keimnsd experts, else KEIMKERN_LIBRARY_DIR / ./seedify-library / ~/workspace/seedify-library)."
             );
             Ok(())
         }
@@ -324,6 +411,29 @@ struct SeedCoreApp {
     confirmation: Option<Confirmation>,
     core_status: String,
     benchmark_running: bool,
+    keimkern_status: Arc<std::sync::Mutex<String>>,
+    seedify_path: String,
+    teacher_path: String,
+    teacher2_path: String,
+    merge_path: String,
+    library_role: String,
+    gpu_panel: gpu::GpuPanelState,
+    core_mm_panel: core_multimodal::CoreMultimodalPanel,
+    combined_registry: combined::LayerRegistry,
+    combined_budget_gb: f32,
+    combined_role: String,
+    chat_ckpt_path: String,
+    chat_prompt: String,
+    chat_role: String,
+    chat_project_path: String,
+    chat_temperature: f32,
+    chat_top_p: f32,
+    chat_transcript: Arc<std::sync::Mutex<String>>,
+    chat_session: Arc<std::sync::Mutex<Option<(keimkern::KeimModel, keimkern::KeimState)>>>,
+    api_addr: String,
+    api_token: String,
+    api_server: Arc<std::sync::Mutex<Option<api::ApiServer>>>,
+    api_status: Arc<std::sync::Mutex<String>>,
     benchmark_report: Option<procedural::BenchmarkReport>,
     seed_search_running: bool,
     seed_report: Option<procedural::SeedTrainingReport>,
@@ -501,6 +611,32 @@ impl Default for SeedCoreApp {
             core_status: "The procedural core is an experiment, not a capable language model yet."
                 .to_string(),
             benchmark_running: false,
+            keimkern_status: Arc::new(std::sync::Mutex::new("KeimKern core not trained yet this session.".to_string())),
+            seedify_path: String::new(),
+            teacher_path: String::new(),
+            teacher2_path: String::new(),
+            merge_path: String::new(),
+            library_role: "coding".to_string(),
+            gpu_panel: gpu::GpuPanelState::default(),
+            core_mm_panel: core_multimodal::CoreMultimodalPanel::default(),
+            combined_registry: combined::LayerRegistry::default(),
+            combined_budget_gb: 8.0,
+            combined_role: "coding".to_string(),
+            chat_ckpt_path: "keimkern-scaled.ckpt".to_string(),
+            chat_prompt: String::new(),
+            chat_role: "chat".to_string(),
+            chat_project_path: String::new(),
+            chat_temperature: 0.7,
+            chat_top_p: 0.95,
+            chat_transcript: Arc::new(std::sync::Mutex::new(String::new())),
+            chat_session: Arc::new(std::sync::Mutex::new(None)),
+            api_addr: "127.0.0.1:8765".to_string(),
+            api_token: String::new(),
+            api_server: Arc::new(std::sync::Mutex::new(None)),
+            api_status: Arc::new(std::sync::Mutex::new(
+                "API stopped. Localhost only by default; set a token before any LAN bind."
+                    .to_string(),
+            )),
             benchmark_report: None,
             seed_search_running: false,
             seed_report: None,
@@ -6512,6 +6648,562 @@ impl SeedCoreApp {
         );
         ui.add_space(8.0);
         ui.group(|ui| {
+            gpu::gpu_panel(ui, &mut self.gpu_panel);
+        });
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            let role = match self.chat_role.trim() {
+                "code" => keimkern::ROLE_CODE,
+                "tool" => keimkern::ROLE_TOOL,
+                "text" => keimkern::ROLE_TEXT,
+                _ => keimkern::ROLE_CHAT,
+            };
+            core_multimodal::core_multimodal_panel(ui, &mut self.core_mm_panel, &self.chat_session, role);
+        });
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            combined::combined_panel(
+                ui,
+                &self.combined_registry,
+                &mut self.combined_budget_gb,
+                &mut self.combined_role,
+            );
+            combined::agent_panel(ui, &self.combined_registry, &[], self.combined_budget_gb);
+        });
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            ui.heading("0 · KeimKern core — trainable procedural seed AI (BPE token-level, full Chimera)");
+            ui.label("Every Chimera projection is W = sum of learned coefficients x seeded ternary basis tiles + learned low-rank residual. Basis tiles are generated inside the inference matvec and discarded; checkpoint = seeds + BPE tokenizer + learned coefficients. Training data here is procedurally generated tasks; see docs/keimkern-core.md for measured held-out results and limits.");
+            ui.label("Role conditioning: gate-only by default; checkpoints with alpha_hyper_rank>0 use the alpha-hypernetwork — role latent generates per-projection/per-basis FiLM (gamma,beta) over alpha coefficients over the shared seed basis (chat/code/tool/text mixtures, zero-init identity). See docs/alpha-hypernetwork.md.");
+            let status = self.keimkern_status.lock().map(|g| g.clone()).unwrap_or_default();
+            ui.monospace(status);
+            if ui.button("Train KeimKern core in background (300 steps) + save keimkern.ckpt").clicked() {
+                let slot = self.keimkern_status.clone();
+                std::thread::spawn(move || {
+                    let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
+                    set("Training KeimKern core...".to_string());
+                    let tasks = keimkern::gen_tasks(8000, false, 111);
+                    let tok_text: String = tasks.iter().take(3000).map(|t| format!("{}{}\n", t.prompt, t.answer)).collect();
+                    let tok = match keimkern::train_tokenizer(&tok_text, 1024) {
+                        Ok(tok) => tok,
+                        Err(e) => { set(format!("Tokenizer training failed: {e}")); return; }
+                    };
+                    let mut cfg = keimkern::KeimConfig::default();
+                    cfg.vocab = tok.vocabulary().len();
+                    let mut model = keimkern::KeimModel::new(cfg);
+                    model.tokenizer = Some(tok.clone());
+                    let pool: Vec<keimkern::Example> = tasks.iter().map(|t| t.example(&tok)).collect();
+                    let rep = keimkern::train(&mut model, &pool, 300, 32, 4e-3, 42, 0);
+                    let held = keimkern::gen_tasks(120, true, 999_999);
+                    let held_ex: Vec<keimkern::Example> = held.iter().map(|t| t.example(&tok)).collect();
+                    let (loss, _) = keimkern::eval_loss_fast(&model, &held_ex);
+                    match keimkern::save_checkpoint(&model, "keimkern.ckpt") {
+                        Ok(bytes) => set(format!("Done: {} steps in {:.0}s, held-out loss {:.3} nats/token, checkpoint {} bytes (learned {} B, logical generated weights {}).", rep.steps, rep.seconds, loss, bytes, model.learned_bytes(), model.logical_weights)),
+                        Err(e) => set(format!("Training done (held-out loss {loss:.3}) but checkpoint save failed: {e}")),
+                    }
+                });
+            }
+
+            ui.separator();
+            ui.heading("Chat / coding harness · core inference (streaming, persistent Chimera state)");
+            ui.label("Loads a KeimKern checkpoint and chats with streaming tokens. Per-agent Chimera state persists across turns at constant bytes (no KV growth); switching role re-conditions the hypernetwork latent without resetting state. Role=code with a project folder uses the coding-harness prompt (retrieved context, unified-diff contract); generated patches can be checked with the existing sandbox/agent patch checker. Tool-role JSON output is parsed and shown, never executed without your action.");
+            ui.horizontal(|ui| {
+                ui.label("Checkpoint:");
+                ui.text_edit_singleline(&mut self.chat_ckpt_path);
+                ui.label("Role (chat/code/tool/text):");
+                ui.text_edit_singleline(&mut self.chat_role);
+            });
+            ui.horizontal(|ui| {
+                ui.label("Project folder (code role, optional):");
+                ui.text_edit_singleline(&mut self.chat_project_path);
+            });
+            ui.horizontal(|ui| {
+                ui.add(egui::Slider::new(&mut self.chat_temperature, 0.0..=1.5).text("temperature"));
+                ui.add(egui::Slider::new(&mut self.chat_top_p, 0.1..=1.0).text("top-p"));
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Load checkpoint + reset state").clicked() {
+                    let slot = self.keimkern_status.clone();
+                    let session = self.chat_session.clone();
+                    let path = self.chat_ckpt_path.clone();
+                    std::thread::spawn(move || {
+                        let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
+                        match keimkern::load_checkpoint(&path) {
+                            Ok(model) => {
+                                let state = model.new_state(keimkern::ROLE_CHAT);
+                                let msg = format!("Loaded {path}: learned {} B, logical weights {}, state {} B/agent, vocab {}.",
+                                    model.learned_bytes(), model.logical_weights,
+                                    model.state_bytes_per_agent(),
+                                    model.tokenizer.as_ref().map(|t| t.vocabulary().len()).unwrap_or(0));
+                                if let Ok(mut g) = session.lock() { *g = Some((model, state)); }
+                                set(msg);
+                            }
+                            Err(e) => set(format!("Checkpoint load failed: {e}")),
+                        }
+                    });
+                }
+                if ui.button("Save checkpoint").clicked() {
+                    let slot = self.keimkern_status.clone();
+                    let session = self.chat_session.clone();
+                    let path = self.chat_ckpt_path.clone();
+                    std::thread::spawn(move || {
+                        let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
+                        match session.lock() {
+                            Ok(g) => match g.as_ref() {
+                                Some((model, _)) => match keimkern::save_checkpoint(model, &path) {
+                                    Ok(bytes) => set(format!("Saved {path} ({bytes} bytes).")),
+                                    Err(e) => set(format!("Save failed: {e}")),
+                                },
+                                None => set("No checkpoint loaded.".to_string()),
+                            },
+                            Err(_) => set("Session lock poisoned.".to_string()),
+                        }
+                    });
+                }
+                if ui.button("Clear transcript").clicked() {
+                    if let Ok(mut g) = self.chat_transcript.lock() { g.clear(); }
+                }
+            });
+            ui.text_edit_multiline(&mut self.chat_prompt);
+            if ui.button("Send (streaming)").clicked() {
+                let slot = self.keimkern_status.clone();
+                let session = self.chat_session.clone();
+                let transcript = self.chat_transcript.clone();
+                let user_prompt = self.chat_prompt.clone();
+                let role_name = self.chat_role.clone();
+                let project = self.chat_project_path.clone();
+                let temperature = self.chat_temperature;
+                let top_p = self.chat_top_p;
+                std::thread::spawn(move || {
+                    let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
+                    let role = match role_name.as_str() {
+                        "code" => keimkern::ROLE_CODE,
+                        "tool" => keimkern::ROLE_TOOL,
+                        "text" => keimkern::ROLE_TEXT,
+                        _ => keimkern::ROLE_CHAT,
+                    };
+                    let prompt = if role == keimkern::ROLE_CODE && !project.is_empty() {
+                        match agent::make_coding_prompt(std::path::Path::new(&project), &user_prompt) {
+                            Ok(p) => p,
+                            Err(e) => { set(format!("Coding prompt failed: {e}")); return; }
+                        }
+                    } else {
+                        format!("{user_prompt}\n")
+                    };
+                    if let Ok(mut g) = transcript.lock() {
+                        g.push_str(&format!("\n[{role_name}] {user_prompt}\n> "));
+                    }
+                    let mut guard = match session.lock() {
+                        Ok(g) => g,
+                        Err(_) => { set("Session lock poisoned.".to_string()); return; }
+                    };
+                    let Some((model, state)) = guard.as_mut() else {
+                        set("Load a checkpoint first.".to_string());
+                        return;
+                    };
+                    let params = keimkern::SamplingParams {
+                        temperature, top_p, max_tokens: 160,
+                        stop: vec!["\n\n".into()],
+                        ..Default::default()
+                    };
+                    let tr = transcript.clone();
+                    let rep = keimkern::generate_streaming(
+                        model, state, Some(role), &prompt, &params,
+                        |piece| {
+                            if let Ok(mut g) = tr.lock() { g.push_str(piece); }
+                            true
+                        },
+                    );
+                    if let Ok(mut g) = transcript.lock() {
+                        if role == keimkern::ROLE_TOOL {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(rep.text.trim()) {
+                                g.push_str(&format!("\n[parsed tool call, not executed: {v}]"));
+                            }
+                        }
+                        g.push('\n');
+                    }
+                    set(format!("Generated {} tokens in {:.2}s ({:.1} tok/s), state {} B/agent, stopped: {}.",
+                        rep.tokens, rep.seconds, rep.tok_per_sec, rep.state_bytes, rep.stopped_by));
+                });
+            }
+            if ui.button("Check last output as patch (agent checker, no apply)").clicked() {
+                let slot = self.keimkern_status.clone();
+                let transcript = self.chat_transcript.clone();
+                let project = self.chat_project_path.clone();
+                std::thread::spawn(move || {
+                    let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
+                    let text = transcript.lock().map(|g| g.clone()).unwrap_or_default();
+                    match agent::extract_git_diff(&text)
+                        .and_then(|diff| agent::check_git_patch(std::path::Path::new(&project), &diff))
+                    {
+                        Ok(msg) => set(format!("Patch check: {msg}")),
+                        Err(e) => set(format!("Patch check failed: {e}")),
+                    }
+                });
+            }
+            {
+                let transcript = self.chat_transcript.lock().map(|g| g.clone()).unwrap_or_default();
+                ui.monospace(if transcript.is_empty() { "(transcript empty)".to_string() } else { transcript });
+                ui.ctx().request_repaint();
+            }
+
+            ui.separator();
+            ui.heading("Local API · OpenAI-compatible (chat completions + completions + models)");
+            ui.label("Serves the checkpoint above over HTTP: GET /v1/models, POST /v1/chat/completions (stream=true for SSE), POST /v1/completions. Role via model id (keimkern-chat/code/tool/text) or a \"role\" field. Localhost by default with no auth; a LAN bind (0.0.0.0) exposes it to your network — set a bearer token first.");
+            ui.horizontal(|ui| {
+                ui.label("Bind address:");
+                ui.text_edit_singleline(&mut self.api_addr);
+                ui.label("Bearer token (optional):");
+                ui.text_edit_singleline(&mut self.api_token);
+            });
+            ui.horizontal(|ui| {
+                let running = self
+                    .api_server
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false);
+                if !running && ui.button("Start API").clicked() {
+                    let config = api::ApiConfig {
+                        addr: self.api_addr.clone(),
+                        checkpoint: self.chat_ckpt_path.clone(),
+                        token: if self.api_token.trim().is_empty() {
+                            None
+                        } else {
+                            Some(self.api_token.trim().to_string())
+                        },
+                        ..Default::default()
+                    };
+                    let slot = self.api_status.clone();
+                    let server_slot = self.api_server.clone();
+                    std::thread::spawn(move || {
+                        let set = |msg: String| {
+                            if let Ok(mut g) = slot.lock() {
+                                *g = msg;
+                            }
+                        };
+                        match api::start_server(&config) {
+                            Ok(server) => {
+                                let addr = server.addr;
+                                if let Ok(mut g) = server_slot.lock() {
+                                    *g = Some(server);
+                                }
+                                set(format!(
+                                    "API running at http://{addr}/v1 (checkpoint {}). Point any OpenAI client at that base URL; model keimkern / keimkern-code / keimkern-tool / keimkern-text.",
+                                    config.checkpoint
+                                ));
+                            }
+                            Err(e) => set(format!("API start failed: {e}")),
+                        }
+                    });
+                }
+                if running && ui.button("Stop API").clicked() {
+                    if let Ok(mut g) = self.api_server.lock() {
+                        if let Some(server) = g.take() {
+                            server.stop();
+                        }
+                    }
+                    if let Ok(mut g) = self.api_status.lock() {
+                        *g = "API stopped.".to_string();
+                    }
+                }
+            });
+            {
+                let status = self
+                    .api_status
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                ui.monospace(status);
+            }
+
+            ui.separator();
+            ui.heading("Seedified teacher · library model trains the core");
+            ui.label("A seedified library model (sidecar dir with teacher.json + config.json + tokenizer.json) reconstructs and generates teacher answers natively; multi-teacher distillation then trains the core vs a no-teacher control. Teacher JSONL + report land in the working directory.");
+            if ui.button("Run seedified-teacher pipeline (SmolLM2-135M sidecar)").clicked() {
+                let slot = self.keimkern_status.clone();
+                std::thread::spawn(move || {
+                    let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
+                    set("Seedified teacher generating + distilling...".to_string());
+                    let cfg = teacher::PipelineConfig {
+                        sidecar_dir: "/home/hatch/workspace/seedify-library/teachers/SmolLM2-135M".into(),
+                        out_jsonl: "teacher-records.jsonl".into(),
+                        out_checkpoint: "keimkern-teacher-distilled.ckpt".into(),
+                        n_general: 32, n_procedural: 48, max_new_tokens: 48,
+                        steps: 200, student_vocab: 1024, reuse_records: false,
+                    };
+                    match teacher::run_teacher_pipeline(&cfg) {
+                        Ok(rep) => set(format!(
+                            "Teacher {}: {} records, {:.1} tok/s gen, held-out {:.3} -> {:.3} distilled (control {:.3}); saved keimkern-teacher-distilled.ckpt + teacher-records.jsonl.",
+                            rep.teacher, rep.records, rep.gen_tok_per_sec,
+                            rep.student_heldout_before, rep.student_heldout_after_distill,
+                            rep.student_heldout_control)),
+                        Err(e) => set(format!("Teacher pipeline failed: {e}")),
+                    }
+                });
+            }
+
+            ui.separator();
+            ui.heading("Seedify import · GGUF/Safetensors -> seeds + quantized coefficients");
+            ui.label("Compresses an existing model's weights per block (seed search + least-squares coefficients). Supported: Safetensors F32/F16/BF16, GGUF F32/F16/BF16/Q8_0; other quant types fail with a clear error. The seedified file is a derivative of the source weights — the source license travels with it. It reconstructs/exports back to Safetensors; arbitrary-architecture inference in KeimKern is not claimed.");
+            ui.horizontal(|ui| {
+                ui.label("Model file:");
+                ui.text_edit_singleline(&mut self.seedify_path);
+            });
+            ui.label("Tier default (Stanley 2026-12-12): flagship/teacher = entropy-4bit + G128 (generation-usable, ~3.24 effective bpw target); bulk archive = seed 3bpw v2; native binary/ternary = seeded at native bpw.");
+            if ui.button("Seedify FLAGSHIP tier (entropy-4bit + G128) -> seedified.keimf4g").clicked() {
+                let slot = self.keimkern_status.clone();
+                let path = self.seedify_path.clone();
+                std::thread::spawn(move || {
+                    let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
+                    match seedify::parse_model_file(&path) {
+                        Ok(tensors) => {
+                            let ft: Vec<seedify_frontier::FlagshipTensor> = tensors.into_iter()
+                                .map(|t| seedify_frontier::FlagshipTensor {
+                                    name: t.name, shape: t.shape, data: t.data }).collect();
+                            let (blob, rep) = seedify_frontier::flagship_encode(&ft);
+                            match std::fs::write("seedified.keimf4g", &blob) {
+                                Ok(()) => set(format!("Flagship tier: {} bytes, {:.3} effective bpw, cosine {:.4}, {} raw tensors. Saved seedified.keimf4g.", rep.file_bytes, rep.effective_bpw, rep.cosine, rep.raw_tensors)),
+                                Err(e) => set(format!("Flagship seedify write failed: {e}")),
+                            }
+                        }
+                        Err(e) => set(format!("Flagship seedify error: {e}")),
+                    }
+                });
+            }
+            if ui.button("Seedify archive tier (seed 3bpw) -> seedified.keimseed").clicked() {
+                let slot = self.keimkern_status.clone();
+                let path = self.seedify_path.clone();
+                std::thread::spawn(move || {
+                    let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
+                    let source_bytes = std::fs::metadata(&path).map(|m| m.len() as usize).unwrap_or(0);
+                    match seedify::parse_model_file(&path) {
+                        Ok(tensors) => {
+                            let (ckpt, report) = seedify::seedify(&tensors, &seedify::SeedifyConfig::default(), source_bytes);
+                            match std::fs::write("seedified.keimseed", seedify::serialize_seed_checkpoint(&ckpt)) {
+                                Ok(()) => set(format!("Seedified: {} -> {} bytes ({:.2} bits/weight), MSE {:.3e}, cosine {:.4}. Saved seedified.keimseed.", report.source_bytes, report.checkpoint_bytes, report.bits_per_weight, report.mse, report.cosine)),
+                                Err(e) => set(format!("Seedify write failed: {e}")),
+                            }
+                        }
+                        Err(e) => set(format!("Seedify error: {e}")),
+                    }
+                });
+            }
+            if ui.button("Reconstruct seedified.keimseed -> reconstructed.safetensors").clicked() {
+                let slot = self.keimkern_status.clone();
+                std::thread::spawn(move || {
+                    let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
+                    match std::fs::read("seedified.keimseed").map_err(|e| e.to_string())
+                        .and_then(|b| seedify::deserialize_seed_checkpoint(&b)) {
+                        Ok(ckpt) => {
+                            let tensors: Vec<seedify::Tensor> = (0..ckpt.tensors.len())
+                                .map(|i| seedify::reconstruct_tensor(&ckpt, i)).collect();
+                            match std::fs::write("reconstructed.safetensors", seedify::write_safetensors(&tensors)) {
+                                Ok(()) => set(format!("Reconstructed {} tensors -> reconstructed.safetensors", tensors.len())),
+                                Err(e) => set(format!("Reconstruct write failed: {e}")),
+                            }
+                        }
+                        Err(e) => set(format!("Reconstruct error: {e}")),
+                    }
+                });
+            }
+            ui.separator();
+            ui.heading("Seedified library + router · weight merging · multi-teacher");
+            ui.label("Library index (keimkern-library.json) lists seedified checkpoints with role tags (general/coding/reasoning/tool/multimodal), license, bpw and reconstruction error. The router selects per task for reconstruction/export/distillation-source/fit-source roles — KeimKern does not natively run arbitrary architectures. Weight merging is same-architecture only and refuses mismatches. Multi-teacher distillation mixes two teacher JSONL files with per-teacher held-out tracking in the status line.");
+            ui.horizontal(|ui| {
+                ui.label("Route role:");
+                ui.text_edit_singleline(&mut self.library_role);
+                ui.label("Merge partner / teacher 2 file:");
+                ui.text_edit_singleline(&mut self.merge_path);
+            });
+            if ui.button("Route from keimkern-library.json (under 8 GB)").clicked() {
+                let slot = self.keimkern_status.clone();
+                let role = self.library_role.clone();
+                std::thread::spawn(move || {
+                    let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
+                    match library::Library::load("keimkern-library.json") {
+                        Ok(lib) => match library::route(&lib, &library::RouteRequest {
+                            role: role.clone(), max_checkpoint_bytes: 8_000_000_000, min_context_tokens: 0,
+                        }) {
+                            Some((e, reason)) => set(format!("Routed role={role} -> {} ({}) [{}]", e.id, e.path, reason)),
+                            None => set(format!("No library entry fits role={role} under 8 GB.")),
+                        },
+                        Err(e) => set(format!("Library load error: {e} (seedify a model and add it, or run mechanisms-demo)")),
+                    }
+                });
+            }
+            if ui.button("Merge model file + merge partner (linear) -> merged.safetensors").clicked() {
+                let slot = self.keimkern_status.clone();
+                let a_path = self.seedify_path.clone();
+                let b_path = self.merge_path.clone();
+                std::thread::spawn(move || {
+                    let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
+                    let load = |p: &str| -> Result<Vec<seedify::Tensor>, String> {
+                        if p.ends_with(".keimseed") {
+                            let bytes = std::fs::read(p).map_err(|e| e.to_string())?;
+                            let ck = seedify::deserialize_seed_checkpoint(&bytes)?;
+                            Ok((0..ck.tensors.len()).map(|i| seedify::reconstruct_tensor(&ck, i)).collect())
+                        } else {
+                            seedify::parse_model_file(p)
+                        }
+                    };
+                    match (load(&a_path), load(&b_path)) {
+                        (Ok(a), Ok(b)) => match library::merge_tensors(&[a, b], &[1.0, 1.0], library::MergeMethod::Linear) {
+                            Ok((merged, rep)) => match std::fs::write("merged.safetensors", seedify::write_safetensors(&merged)) {
+                                Ok(()) => set(format!("Merged {} tensors / {} weights -> merged.safetensors; vs parents: {:?}", rep.tensors, rep.weights, rep.vs_parents)),
+                                Err(e) => set(format!("Merge write failed: {e}")),
+                            },
+                            Err(e) => set(format!("Merge refused: {e}")),
+                        },
+                        (Err(e), _) | (_, Err(e)) => set(format!("Merge import error: {e}")),
+                    }
+                });
+            }
+            if ui.button("Multi-teacher distill (teacher JSONL + merge-partner JSONL) -> keimkern-multi.ckpt").clicked() {
+                let slot = self.keimkern_status.clone();
+                let p1 = self.teacher_path.clone();
+                let p2 = self.merge_path.clone();
+                std::thread::spawn(move || {
+                    let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
+                    let read_records = |p: &str| -> Vec<(String, String)> {
+                        std::fs::read_to_string(p).unwrap_or_default().lines()
+                            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                            .map(|v| (v["prompt"].as_str().unwrap_or("").to_string(),
+                                      v["answer"].as_str().unwrap_or("").to_string()))
+                            .collect()
+                    };
+                    let r1 = read_records(&p1);
+                    let r2 = read_records(&p2);
+                    if r1.is_empty() || r2.is_empty() {
+                        set("Multi-teacher needs two non-empty teacher JSONL files.".to_string());
+                        return;
+                    }
+                    let combined: Vec<(String, String, String)> = r1.iter().map(|(p, a)| ("teacher-1".into(), p.clone(), a.clone()))
+                        .chain(r2.iter().map(|(p, a)| ("teacher-2".into(), p.clone(), a.clone()))).collect();
+                    let (kept, dropped) = keimkern::dedup_teacher_records(combined);
+                    let tok_text: String = kept.iter().map(|(_, p, a)| format!("{p}{a}\n")).collect();
+                    let tok = match keimkern::train_tokenizer(&tok_text, 1024) {
+                        Ok(t) => t,
+                        Err(e) => { set(format!("Tokenizer failed: {e}")); return; }
+                    };
+                    let mut cfg = keimkern::KeimConfig::default();
+                    cfg.vocab = tok.vocabulary().len();
+                    let mut model = keimkern::KeimModel::new(cfg);
+                    model.tokenizer = Some(tok.clone());
+                    let mk_teacher = |name: &str, recs: &[(String, String)]| {
+                        let split = recs.len() / 5;
+                        let to_ex = |p: &String, a: &String| {
+                            let task = keimkern::Task { family: "distill", prompt: p.clone(), answer: a.clone(), role: keimkern::ROLE_CHAT };
+                            task.example(&tok)
+                        };
+                        keimkern::TeacherSpec {
+                            name: name.into(), source_type: "teacher-jsonl".into(), weight: 1.0,
+                            records: recs[split..].iter().map(|(p, a)| (to_ex(p, a), Vec::new())).collect(),
+                            heldout: recs[..split].iter().map(|(p, a)| to_ex(p, a)).collect(),
+                        }
+                    };
+                    let teachers = vec![mk_teacher("teacher-1", &r1), mk_teacher("teacher-2", &r2)];
+                    let rep = keimkern::train_multi_distill(&mut model, &teachers, 1.0, 300, 32, 4e-3, 5, 0);
+                    match keimkern::save_checkpoint(&model, "keimkern-multi.ckpt") {
+                        Ok(bytes) => set(format!("Multi-teacher distilled {} steps -> keimkern-multi.ckpt ({} bytes); conflicts dropped {}; per-teacher held-out: {:?}", rep.steps, bytes, dropped, rep.per_teacher)),
+                        Err(e) => set(format!("Multi-distill done but save failed: {e}")),
+                    }
+                });
+            }
+            ui.separator();
+            ui.heading("Teacher distillation + middle path (fit-then-fine-tune)");
+            ui.label("Teacher JSONL: one {\"prompt\": ..., \"answer\": ..., \"topk\": [[[token, prob], ...], ...]} per line (topk optional). External teachers (e.g. your Heretic/Huihui builds run elsewhere) teach via this file — no foreign inference engine is embedded. Loss = CE to teacher answers + KL to teacher top-k. Middle path fits alpha/U/V to tensors in the model file above whose names/shapes match core projections (sm.q, ttt.v, head, ...), then fine-tunes by distillation.");
+            ui.horizontal(|ui| {
+                ui.label("Teacher JSONL:");
+                ui.text_edit_singleline(&mut self.teacher_path);
+            });
+            if ui.button("Distill from teacher JSONL (300 steps) -> keimkern-distilled.ckpt").clicked() {
+                let slot = self.keimkern_status.clone();
+                let path = self.teacher_path.clone();
+                std::thread::spawn(move || {
+                    let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
+                    let text = match std::fs::read_to_string(&path) {
+                        Ok(t) => t,
+                        Err(e) => { set(format!("Teacher file error: {e}")); return; }
+                    };
+                    let mut records = Vec::new();
+                    for line in text.lines() {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                            records.push((v["prompt"].as_str().unwrap_or("").to_string(),
+                                          v["answer"].as_str().unwrap_or("").to_string()));
+                        }
+                    }
+                    if records.is_empty() { set("Teacher file had no usable records.".to_string()); return; }
+                    let tok_text: String = records.iter().map(|(p, a)| format!("{p}{a}\n")).collect();
+                    let tok = match keimkern::train_tokenizer(&tok_text, 1024) {
+                        Ok(t) => t,
+                        Err(e) => { set(format!("Tokenizer failed: {e}")); return; }
+                    };
+                    let mut cfg = keimkern::KeimConfig::default();
+                    cfg.vocab = tok.vocabulary().len();
+                    let mut model = keimkern::KeimModel::new(cfg);
+                    model.tokenizer = Some(tok.clone());
+                    let pool: Vec<(keimkern::Example, keimkern::SoftTargets)> = records.iter().map(|(p, a)| {
+                        let task = keimkern::Task { family: "distill", prompt: p.clone(), answer: a.clone(), role: keimkern::ROLE_CHAT };
+                        (task.example(&tok), Vec::new())
+                    }).collect();
+                    let rep = keimkern::train_distill(&mut model, &pool, 1.0, 300, 32, 4e-3, 5, 0);
+                    match keimkern::save_checkpoint(&model, "keimkern-distilled.ckpt") {
+                        Ok(bytes) => set(format!("Distilled {} steps in {:.0}s from {} teacher records -> keimkern-distilled.ckpt ({} bytes).", rep.steps, rep.seconds, records.len(), bytes)),
+                        Err(e) => set(format!("Distill done but save failed: {e}")),
+                    }
+                });
+            }
+            if ui.button("Middle path: fit projections from model file + distill fine-tune").clicked() {
+                let slot = self.keimkern_status.clone();
+                let model_path = self.seedify_path.clone();
+                let teacher_path = self.teacher_path.clone();
+                std::thread::spawn(move || {
+                    let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
+                    let tensors = match seedify::parse_model_file(&model_path) {
+                        Ok(t) => t,
+                        Err(e) => { set(format!("Fit import error: {e}")); return; }
+                    };
+                    let tasks = keimkern::gen_tasks(2000, false, 111);
+                    let tok_text: String = tasks.iter().take(1000).map(|t| format!("{}{}\n", t.prompt, t.answer)).collect();
+                    let tok = match keimkern::train_tokenizer(&tok_text, 1024) {
+                        Ok(t) => t,
+                        Err(e) => { set(format!("Tokenizer failed: {e}")); return; }
+                    };
+                    let mut cfg = keimkern::KeimConfig::default();
+                    cfg.vocab = tok.vocabulary().len();
+                    let mut model = keimkern::KeimModel::new(cfg);
+                    model.tokenizer = Some(tok.clone());
+                    let mut notes = Vec::new();
+                    for t in &tensors {
+                        match model.fit_projection(&t.name, &t.data, 8) {
+                            Ok((before, after)) => notes.push(format!("{} MSE {:.3e}->{:.3e}", t.name, before, after)),
+                            Err(e) => notes.push(format!("skip {} ({e})", t.name)),
+                        }
+                    }
+                    if let Ok(text) = std::fs::read_to_string(&teacher_path) {
+                        let pool: Vec<(keimkern::Example, keimkern::SoftTargets)> = text.lines()
+                            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                            .map(|v| {
+                                let task = keimkern::Task { family: "distill",
+                                    prompt: v["prompt"].as_str().unwrap_or("").to_string(),
+                                    answer: v["answer"].as_str().unwrap_or("").to_string(),
+                                    role: keimkern::ROLE_CHAT };
+                                (task.example(&tok), Vec::new())
+                            }).collect();
+                        if !pool.is_empty() {
+                            keimkern::train_distill(&mut model, &pool, 1.0, 300, 32, 4e-3, 5, 0);
+                            notes.push("fine-tuned 300 distill steps".to_string());
+                        }
+                    }
+                    match keimkern::save_checkpoint(&model, "keimkern-fitted.ckpt") {
+                        Ok(bytes) => set(format!("Middle path done -> keimkern-fitted.ckpt ({} bytes). {}", bytes, notes.join("; "))),
+                        Err(e) => set(format!("Fit done ({}) but save failed: {e}", notes.join("; "))),
+                    }
+                });
+            }
+        });
+        ui.add_space(8.0);
+        ui.group(|ui| {
             ui.heading("1 · Seed-generated vs. 1.6-bit packed vs. dense weights");
             ui.label("Runs one 256 × 192 ternary linear operation three ways: generate each weight from a seed, decode five packed ternary weights per byte, or use a stored f32 matrix.");
             if ui.add_enabled(!self.benchmark_running, egui::Button::new(if self.benchmark_running { "Benchmark running…" } else { "Run three-way weight benchmark" })).clicked() {
@@ -7697,7 +8389,8 @@ impl eframe::App for SeedCoreApp {
                             ui.label(egui::RichText::new("GENERATE · MEASURE · VERIFY").color(egui::Color32::from_rgb(120, 210, 180)));
                         });
                     });
-                    ui.horizontal(|ui| {
+                    // Wrapped so the tab bar stays usable on phone-width screens.
+                    ui.horizontal_wrapped(|ui| {
                         ui.selectable_value(&mut self.main_tab, MainTab::CoreLab, "Procedural core");
                         ui.selectable_value(&mut self.main_tab, MainTab::TrainingStudio, "Training Studio");
                         ui.selectable_value(&mut self.main_tab, MainTab::Architecture, "Architecture map");
