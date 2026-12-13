@@ -1201,7 +1201,7 @@ impl SeededContextModel {
             self.vocabulary.len(),
             self.rank,
         );
-        ReconstructionPlan::for_shape(recipe.context_buckets, recipe.output_width(), row_block.max(1))
+        ReconstructionPlan::for_readout_row_block(recipe, row_block.max(1))
     }
 
     /// Per-entry row-block budget plan for all procedural tensors described by the manifest.
@@ -3409,6 +3409,9 @@ fn whitespace_token_overlap_f1_percent(reference: &str, generated: &str) -> f32 
                 overlapping_tokens += 1;
             }
         }
+    }
+    if overlapping_tokens == 0 {
+        return 0.0;
     }
     let precision = overlapping_tokens as f32 / generated_token_count as f32;
     let recall = overlapping_tokens as f32 / reference_token_count as f32;
@@ -8468,10 +8471,10 @@ fn train_recurrent_layer_parameters(
         (RecurrentLayerCache::TanhRnn(cached_projection), RunnableMixerKind::TanhRnn) => {
             let input_projection_weights = cached_projection
                 .as_ref()
-                .map_or(input_weights, |cache| cache.input_weights.as_slice());
+                .map_or(&*input_weights, |cache| cache.input_weights.as_slice());
             let recurrent_projection_weights = cached_projection
                 .as_ref()
-                .map_or(recurrent_weights, |cache| cache.recurrent_weights.as_slice());
+                .map_or(&*recurrent_weights, |cache| cache.recurrent_weights.as_slice());
             let mut input_gradients = vec![vec![0.0; input_dim]; forward.inputs.len()];
             let mut input_weight_gradients = vec![0.0; input_weights.len()];
             let mut recurrent_weight_gradients = vec![0.0; recurrent_weights.len()];
@@ -10310,7 +10313,7 @@ pub fn benchmark_readout_row_block_generation(
         model.vocabulary.len(),
         model.rank,
     );
-    let plan = ReconstructionPlan::for_shape(recipe.context_buckets, recipe.output_width(), row_block.max(1));
+    let plan = ReconstructionPlan::for_readout_row_block(recipe, row_block.max(1));
     let row_block_payload_bytes = plan
         .row_block
         .saturating_mul(recipe.output_width())
@@ -10354,7 +10357,7 @@ pub fn benchmark_readout_row_block_evaluation(
         model.vocabulary.len(),
         model.rank,
     );
-    let plan = ReconstructionPlan::for_shape(recipe.context_buckets, recipe.output_width(), row_block);
+    let plan = ReconstructionPlan::for_readout_row_block(recipe, row_block);
     let row_block_payload_bytes = plan
         .row_block
         .saturating_mul(recipe.output_width())
@@ -10443,7 +10446,7 @@ pub fn probabilities_with_readout_row_block(
         model.vocabulary.len(),
         model.rank,
     );
-    let plan = ReconstructionPlan::for_shape(recipe.context_buckets, recipe.output_width(), row_block.max(1));
+    let plan = ReconstructionPlan::for_readout_row_block(recipe, row_block.max(1));
     let block_start = (context / plan.row_block) * plan.row_block;
     let block_count = (plan.row_block).min(model.context_buckets.saturating_sub(block_start));
     let block = recipe.materialize_row_block(block_start, block_count);
@@ -10467,7 +10470,7 @@ pub fn probabilities_with_readout_row_block(
     for probability in &mut logits {
         *probability /= total;
     }
-    logits
+    Ok(logits)
 }
 
 pub(crate) fn generated_trit(seed: u64, context: usize, output: usize, basis: usize) -> i8 {
