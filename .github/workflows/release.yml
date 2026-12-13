@@ -1,8 +1,8 @@
 # Build and publish Synthexis KeimKern Studio (seedcore-lab) artifacts.
 #
 # Triggered by:
-# - Actions -> Release -> Run workflow (choose a tag, default v0.1.0), or
-# - pushing a tag like v0.1.0
+# - Actions -> Release -> Run workflow (choose a tag, default v0.2.0), or
+# - pushing a tag like v0.2.0
 #
 # The release job creates/updates a GitHub Release for the tag and
 # attaches every artifact produced by the platform jobs.
@@ -19,7 +19,7 @@ on:
       tag:
         description: "Release tag to create/update"
         required: true
-        default: "v0.1.0"
+        default: "v0.2.0"
   push:
     tags:
       - "v*"
@@ -29,7 +29,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  VERSION: "0.1.0"
+  VERSION: "0.2.0"
 
 jobs:
   linux:
