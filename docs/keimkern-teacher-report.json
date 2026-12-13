@@ -1,0 +1,48 @@
+{
+  "teacher": "SmolLM2-135M",
+  "teacher_weights": 134515008,
+  "teacher_load_seconds": 9.612411706,
+  "records": 64,
+  "heldout_records": 12,
+  "gen_tokens": 1561,
+  "gen_seconds": 723.65,
+  "gen_tok_per_sec": 2.157,
+  "peak_rss_kib": 581924,
+  "topk_student_coverage": 0.5238095238095238,
+  "samples": [
+    [
+      "What is the capital of France?",
+      "The capital of France is Paris."
+    ],
+    [
+      "Explain photosynthesis in two sentences.",
+      "Photosynthesis is the process by which plants, algae, and some bacteria convert light energy into chemical energy in the presence of water."
+    ],
+    [
+      "What is 17 + 25?",
+      "To find the sum of 17 + 25, we need to add the numbers in the given order. \n17 + 25 = 40."
+    ],
+    [
+      "Write a haiku about autumn leaves.",
+      "The leaves, a tapestry of colors,\nA gentle, whisky scent, a sweet, sweet scent."
+    ],
+    [
+      "Who wrote Romeo and Juliet?",
+      "The author of the play is William Shakespeare."
+    ]
+  ],
+  "student_heldout_before": 7.5313934943676095,
+  "student_heldout_after_distill": 8.097901278654819,
+  "student_heldout_control": 11.029353766146556,
+  "procedural_heldout_after_distill": 3.577718354869466,
+  "procedural_heldout_control": 4.018307641604547,
+  "steps": 200,
+  "checkpoint_bytes": 254271,
+  "generation_note": "generation measured in first run; distillation rerun with --reuse-records after mixing procedural pool (teacher-only distill procedural held-out was 12.28)",
+  "teacher_fidelity": {
+    "library_3bpw_cosine": 0.9146,
+    "library_3bpw_generation": "garbage (measured)",
+    "teacher_6bpw_cosine": 0.9953,
+    "teacher_6bpw_generation": "The capital of France is Paris. (exact)"
+  }
+}

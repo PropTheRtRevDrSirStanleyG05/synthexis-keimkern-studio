@@ -1,6 +1,17 @@
 # Synthexis KeimKern Studio v0.1.0
 
-Synthexis KeimKern Studio is a GUI-first research project for a standalone, procedural Seed AI and the in-app coding and research harness it is intended to power. Version 0.1.0 is an early, bounded CPU prototype—not a finished general-purpose language model or complete autonomous engineering harness.
+**Pseudo-AI pulls the weight in this release.** Orion-Synthexis is a hybrid
+Pseudo-AI/Real-AI engine: deterministic pseudo-AI tiers (symbolic,
+conversational, coding, adaptive tool-calling/MCP, extractive web summaries,
+classical ML/media, planners, expert systems, FM-index/Random Indexing/
+e-graph/CEGIS/ATN/AIML/case-based/experience-cache IR round, Gate1/2/3
+confidence cascade) answer first in kilobytes with tier attribution; seeded
+AI escalates only on low confidence. **Seeded AI files, sources, and
+seeded-model licenses are held back** (project MIT only) — seedify on your
+own machine/GPU per docs/seedify-your-own.md (flagship entropy-4bit+G128,
+Q4_K_M minimum source). Craft Anything is plan-only:
+docs/craft-anything-plan.md. Bench caveats: authored suites with held-out
+guards; parity is the exact-answer/template slice, not overall LLM parity.
 
 ## Current architecture
 

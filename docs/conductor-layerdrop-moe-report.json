@@ -1,0 +1,301 @@
+{
+ "model": "SmolLM2-135M 6bpw keimseed export (teachers/SmolLM2-135M)",
+ "seq": 128,
+ "train_chunks": 6,
+ "eval_chunks": 3,
+ "corpus": "authored plain-English paragraphs embedded in examples/conductor_adapter_spike.py; train/eval disjoint",
+ "ppl": {
+  "full": 23.48,
+  "stripped": 106164.8,
+  "adapter-cur-full": 2945.68,
+  "adapter-ema-full": 179.04,
+  "adapter-ema-r64": 1732.11,
+  "adapter-ema-r32": 13668.9,
+  "adapter-ema-r128": 200.82,
+  "adapter-ema-r192": 193.86
+ },
+ "drops": {
+  "middle-2": {
+   "layers": [
+    14,
+    15
+   ],
+   "ppl": 31.9,
+   "param_frac_removed": 0.0526
+  },
+  "middle-4": {
+   "layers": [
+    13,
+    14,
+    15,
+    16
+   ],
+   "ppl": 43.49,
+   "param_frac_removed": 0.1052
+  },
+  "middle-6": {
+   "layers": [
+    12,
+    13,
+    14,
+    15,
+    16,
+    17
+   ],
+   "ppl": 47.13,
+   "param_frac_removed": 0.1579
+  },
+  "middle-10": {
+   "layers": [
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ],
+   "ppl": 264.53,
+   "param_frac_removed": 0.2631
+  },
+  "even-6": {
+   "layers": [
+    5,
+    10,
+    15,
+    20,
+    25,
+    28
+   ],
+   "ppl": 190.5,
+   "param_frac_removed": 0.1579
+  },
+  "even-10": {
+   "layers": [
+    3,
+    6,
+    9,
+    12,
+    15,
+    18,
+    21,
+    24,
+    27
+   ],
+   "ppl": 1529.73,
+   "param_frac_removed": 0.2368
+  },
+  "last-4": {
+   "layers": [
+    26,
+    27,
+    28,
+    29
+   ],
+   "ppl": 4752.66,
+   "param_frac_removed": 0.1052
+  },
+  "first-2": {
+   "layers": [
+    0,
+    1
+   ],
+   "ppl": 1236316.79,
+   "param_frac_removed": 0.0526
+  }
+ },
+ "ema_adapter_train_r2_mean": 0.979,
+ "ema_r64_train_r2_mean": 0.597,
+ "adapter_accounting": {
+  "ema-full": {
+   "adapter_params": 39813120,
+   "net_saving_params": -13271040,
+   "net_saving_frac_model": -0.0987
+  },
+  "ema-r192": {
+   "adapter_params": 16588800,
+   "net_saving_params": 9953280,
+   "net_saving_frac_model": 0.074
+  },
+  "ema-r128": {
+   "adapter_params": 11059200,
+   "net_saving_params": 15482880,
+   "net_saving_frac_model": 0.1151
+  },
+  "ema-r64": {
+   "adapter_params": 5529600,
+   "net_saving_params": 21012480,
+   "net_saving_frac_model": 0.1562
+  },
+  "ema-r32": {
+   "adapter_params": 2764800,
+   "net_saving_params": 23777280,
+   "net_saving_frac_model": 0.1768
+  },
+  "cur-full": {
+   "adapter_params": 9953280,
+   "net_saving_params": 16588800,
+   "net_saving_frac_model": 0.1233
+  }
+ },
+ "attn_params": 26542080,
+ "model_params_approx": 134515000,
+ "moe_catalog": {
+  "pass_models": 265,
+  "pass_seed_gb_3bpw": 423.191,
+  "moe_pass_models": 7,
+  "moe_seed_gb": 12.363,
+  "rows": [
+   {
+    "name": "LFM2-8B-A1B",
+    "family": "LFM",
+    "total_b": 8.34,
+    "active_b_name_derived": 1.0,
+    "seed_gb_3bpw": 3.127,
+    "expert_pool_gb_bounds": [
+     2.752,
+     3.015
+    ],
+    "save_keep50_gb": [
+     1.376,
+     1.507
+    ],
+    "save_keep25_gb": [
+     2.064,
+     2.261
+    ]
+   },
+   {
+    "name": "LFM2.5-8B-A1B",
+    "family": "LFM",
+    "total_b": 8.47,
+    "active_b_name_derived": 1.0,
+    "seed_gb_3bpw": 3.176,
+    "expert_pool_gb_bounds": [
+     2.801,
+     3.064
+    ],
+    "save_keep50_gb": [
+     1.401,
+     1.532
+    ],
+    "save_keep25_gb": [
+     2.101,
+     2.298
+    ]
+   },
+   {
+    "name": "Granite 3.0 MoE 1B-A400M",
+    "family": "Granite",
+    "total_b": 1.33,
+    "active_b_name_derived": 0.4,
+    "seed_gb_3bpw": 0.499,
+    "expert_pool_gb_bounds": [
+     0.349,
+     0.454
+    ],
+    "save_keep50_gb": [
+     0.174,
+     0.227
+    ],
+    "save_keep25_gb": [
+     0.262,
+     0.34
+    ]
+   },
+   {
+    "name": "Granite 3.0 MoE 3B-A800M",
+    "family": "Granite",
+    "total_b": 3.3,
+    "active_b_name_derived": 0.8,
+    "seed_gb_3bpw": 1.237,
+    "expert_pool_gb_bounds": [
+     0.938,
+     1.147
+    ],
+    "save_keep50_gb": [
+     0.469,
+     0.574
+    ],
+    "save_keep25_gb": [
+     0.703,
+     0.861
+    ]
+   },
+   {
+    "name": "Granite 3.1 MoE 1B-A400M",
+    "family": "Granite",
+    "total_b": 1.33,
+    "active_b_name_derived": 0.4,
+    "seed_gb_3bpw": 0.499,
+    "expert_pool_gb_bounds": [
+     0.349,
+     0.454
+    ],
+    "save_keep50_gb": [
+     0.174,
+     0.227
+    ],
+    "save_keep25_gb": [
+     0.262,
+     0.34
+    ]
+   },
+   {
+    "name": "Granite 3.1 MoE 3B-A800M",
+    "family": "Granite",
+    "total_b": 3.3,
+    "active_b_name_derived": 0.8,
+    "seed_gb_3bpw": 1.237,
+    "expert_pool_gb_bounds": [
+     0.938,
+     1.147
+    ],
+    "save_keep50_gb": [
+     0.469,
+     0.574
+    ],
+    "save_keep25_gb": [
+     0.703,
+     0.861
+    ]
+   },
+   {
+    "name": "OLMoE-1B-7B-A1B",
+    "family": "OLMo",
+    "total_b": 6.9,
+    "active_b_name_derived": 1.0,
+    "seed_gb_3bpw": 2.588,
+    "expert_pool_gb_bounds": [
+     2.213,
+     2.475
+    ],
+    "save_keep50_gb": [
+     1.106,
+     1.238
+    ],
+    "save_keep25_gb": [
+     1.659,
+     1.856
+    ]
+   }
+  ],
+  "library_save_keep50_gb": [
+   5.17,
+   5.88
+  ],
+  "library_save_keep25_gb": [
+   7.75,
+   8.82
+  ]
+ },
+ "notes": [
+  "cur adapter: dual ridge lam_rel=1e-3, N=768 tokens",
+  "ema adapter: dual ridge lam_rel=1e-2, N=384 stride-2 tokens, decays 0.5/0.9/0.99",
+  "low-rank adapters are SVD truncations of the full ridge map, not directly trained",
+  "host shared with parallel rounds; two OOM kills forced staged reruns, results incremental"
+ ]
+}

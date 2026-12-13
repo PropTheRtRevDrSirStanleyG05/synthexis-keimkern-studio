@@ -1,0 +1,408 @@
+{
+  "checkpoint_bytes": 217954,
+  "checkpoint_path": "keimkern.ckpt",
+  "config": {
+    "adaptive_halting": false,
+    "basis_k": 2,
+    "dense": false,
+    "emb_dim": 16,
+    "hidden": 128,
+    "layers": 2,
+    "loops": 2,
+    "random_loops": true,
+    "rank": 8,
+    "seed": 5423821922561774158,
+    "tokenizer_bytes": 19298,
+    "tokenizer_merges": 911,
+    "vocab": 1024
+  },
+  "data": "procedurally generated tasks (disjoint held-out pools/seeds) + repo README/docs text; no external weights/corpus",
+  "final_batch_loss": 1.4816825608815618,
+  "learned_bytes": 198544,
+  "learned_params": 49636,
+  "logical_generated_weights": 278528,
+  "peak_rss_kib_train_process": 33592,
+  "train_batch": 32,
+  "train_lr": 0.004000000189989805,
+  "train_seconds": 195.499809049,
+  "train_steps": 600,
+  "train_tokens": 117358,
+  "trained": {
+    "ext_heldout_exact": [
+      {
+        "correct": 0,
+        "family": "ext_arithmetic",
+        "total": 15
+      },
+      {
+        "correct": 2,
+        "family": "ext_code_patch",
+        "total": 15
+      },
+      {
+        "correct": 0,
+        "family": "ext_recall",
+        "total": 15
+      },
+      {
+        "correct": 0,
+        "family": "ext_tool_call",
+        "total": 15
+      }
+    ],
+    "ext_heldout_loss_nats": 4.595138818873501,
+    "ext_heldout_loss_tokens": 575,
+    "ext_heldout_samples": [
+      {
+        "expected": "847",
+        "family": "ext_recall",
+        "got": "",
+        "prompt_tail": "ode is 510.\nYuki's code is 665.\nQuestion: What is Iris's code?\nAnswer:"
+      },
+      {
+        "expected": "130",
+        "family": "ext_arithmetic",
+        "got": "26",
+        "prompt_tail": "Compute: 35 + 95\nAnswer:"
+      },
+      {
+        "expected": "    if x < 0 { -x } else { x }",
+        "family": "ext_code_patch",
+        "got": "    if x * < 0 % 2 == 0   .  .illrllooo\"}}",
+        "prompt_tail": "ed_size(5), 5);\nassert_eq!(unsigned_size(0), 0);\n```\nReplacement line:"
+      },
+      {
+        "expected": "{\"tool\": \"open_document\", \"args\": {\"path\": \"docs/supervised-jsonl.md\"}}",
+        "family": "ext_tool_call",
+        "got": "{\"tool\": \"read_file\", \"args\": {\"path\": \"sA\"}}",
+        "prompt_tail": " with exactly one JSON line: {\"tool\": \"...\", \"args\": {...}}\nTool call:"
+      },
+      {
+        "expected": "lavender",
+        "family": "ext_recall",
+        "got": "ii/",
+        "prompt_tail": "e color is magenta.\nQuestion: What is Tobias's favorite color?\nAnswer:"
+      },
+      {
+        "expected": "16",
+        "family": "ext_arithmetic",
+        "got": "24",
+        "prompt_tail": "Compute: 65 - 49\nAnswer:"
+      },
+      {
+        "expected": "    x + 7",
+        "family": "ext_code_patch",
+        "got": "    x * ",
+        "prompt_tail": "(shift_up(10), 17);\nassert_eq!(shift_up(-7), 0);\n```\nReplacement line:"
+      },
+      {
+        "expected": "{\"tool\": \"grep_workspace\", \"args\": {\"query\": \"synthexis\", \"path\": \"src/rosa.rs\"}}",
+        "family": "ext_tool_call",
+        "got": "{\"tool\": \"read_file\", \"args\": {\"path\": \"sdocnotnotnotnotnotnotnotnotnotnot\"}}",
+        "prompt_tail": " with exactly one JSON line: {\"tool\": \"...\", \"args\": {...}}\nTool call:"
+      }
+    ],
+    "heldout_exact": [
+      {
+        "correct": 0,
+        "family": "arithmetic",
+        "total": 34
+      },
+      {
+        "correct": 30,
+        "family": "code_patch",
+        "total": 34
+      },
+      {
+        "correct": 16,
+        "family": "conversation",
+        "total": 39
+      },
+      {
+        "correct": 0,
+        "family": "copy",
+        "total": 32
+      },
+      {
+        "correct": 0,
+        "family": "recall",
+        "total": 38
+      },
+      {
+        "correct": 8,
+        "family": "sequence",
+        "total": 40
+      },
+      {
+        "correct": 0,
+        "family": "tool_call",
+        "total": 23
+      }
+    ],
+    "heldout_loss_nats": 3.486264731989538,
+    "heldout_loss_tokens": 1168,
+    "heldout_samples": [
+      {
+        "expected": "You are from Nantes.",
+        "family": "conversation",
+        "got": "You are from Solia.",
+        "prompt_tail": "o Sven from Nantes. How can I help?\nUser: Where am I from?\nAssistant: "
+      },
+      {
+        "expected": "I can chat, do arithmetic, call tools, and patch code.",
+        "family": "conversation",
+        "got": "I can chat, do arithmetic, call tools, and patch code.",
+        "prompt_tail": "User: What can you do?\nAssistant: "
+      },
+      {
+        "expected": "41",
+        "family": "sequence",
+        "got": "35",
+        "prompt_tail": "Q: Next: 25, 29, 33, 37, ?\nA: "
+      },
+      {
+        "expected": "    if a < b { a } else { b }",
+        "family": "code_patch",
+        "got": "    if a < b { a } else { b }",
+        "prompt_tail": "   if a > b { a } else { b }\n}\nTest: assert_eq!(eval(3, 9), 3);\nPatch:"
+      },
+      {
+        "expected": "Amos-114",
+        "family": "copy",
+        "got": "-133",
+        "prompt_tail": "Copy exactly: Amos-114\nA: "
+      },
+      {
+        "expected": "You are from Quito.",
+        "family": "conversation",
+        "got": "You are from Solia.",
+        "prompt_tail": "o Yusuf from Quito. How can I help?\nUser: Where am I from?\nAssistant: "
+      },
+      {
+        "expected": "190",
+        "family": "arithmetic",
+        "got": "18",
+        "prompt_tail": "Q: 19*10=\nA: "
+      },
+      {
+        "expected": "115",
+        "family": "arithmetic",
+        "got": "13",
+        "prompt_tail": "Q: 78+37=\nA: "
+      },
+      {
+        "expected": "39",
+        "family": "arithmetic",
+        "got": "58",
+        "prompt_tail": "Q: 13*3=\nA: "
+      },
+      {
+        "expected": "    if a < b { a } else { b }",
+        "family": "code_patch",
+        "got": "    if a < b { a } else { b }",
+        "prompt_tail": "  if a > b { a } else { b }\n}\nTest: assert_eq!(solve(3, 9), 3);\nPatch:"
+      },
+      {
+        "expected": "Wren-255",
+        "family": "copy",
+        "got": "Dorer-135",
+        "prompt_tail": "Copy exactly: Wren-255\nA: "
+      },
+      {
+        "expected": "{\"tool\":\"read_file\",\"path\":\"parser.rs\"}",
+        "family": "tool_call",
+        "got": "{\"tool\":\"read_file\",\"path\":\"dail.py\"}",
+        "prompt_tail": "User: open parser.rs\nTool: "
+      }
+    ]
+  },
+  "untrained": {
+    "ext_heldout_exact": [
+      {
+        "correct": 0,
+        "family": "ext_arithmetic",
+        "total": 15
+      },
+      {
+        "correct": 0,
+        "family": "ext_code_patch",
+        "total": 15
+      },
+      {
+        "correct": 0,
+        "family": "ext_recall",
+        "total": 15
+      },
+      {
+        "correct": 0,
+        "family": "ext_tool_call",
+        "total": 15
+      }
+    ],
+    "ext_heldout_loss_nats": 7.111189404230128,
+    "ext_heldout_loss_tokens": 575,
+    "ext_heldout_samples": [
+      {
+        "expected": "847",
+        "family": "ext_recall",
+        "got": "cted cted cted cted cted cted cted cted cted cted  arithmet arithmet181818181818Rust fRust fRust f: i64, b: i64, b: i64, b: i64, bl l l l l l ), 9), 9)))]]]]]) ) ) ) )  exactly one 3, 9), 93, 9), 93, 9), 93, 9), 93, 9), 93, 9), 9 exactly one \", \"arg\", \"arg\", \"arg\", \"arg\", \"arg\", \"arg\", \"argavavOstOstOstOstOstOstOstOstOstOst[[[Ost",
+        "prompt_tail": "ode is 510.\nYuki's code is 665.\nQuestion: What is Iris's code?\nAnswer:"
+      },
+      {
+        "expected": "130",
+        "family": "ext_arithmetic",
+        "got": " 0 0 0 0 0 0 0 0violetvioletvioletvioletvioletvioletvioletvioletvioletvioletvioletvioletvioletoryplplplplplplplplplplplpldelete  comOstOstOstOstname is NexNexNexNexNex, ?",
+        "prompt_tail": "Compute: 35 + 95\nAnswer:"
+      },
+      {
+        "expected": "    if x < 0 { -x } else { x }",
+        "family": "ext_code_patch",
+        "got": " s spatch codepatch code s s s s s s sfavorite color is favorite color is favorite color is favorite color is favorite color is favorite color is favorite color is toolworkworkworkworkworkworkworkworkworkworkworkworkworkworkworkworkworkworkworkworkworkworkworkworkwork age age ageworkworkworkworkwork age age ageworkworkwork.... age age age age age age age age\": \"\": \"\": \"\": \"\": \"\": \"\": \" age age age ageovovd. A. A. A. A. A. A",
+        "prompt_tail": "ed_size(5), 5);\nassert_eq!(unsigned_size(0), 0);\n```\nReplacement line:"
+      },
+      {
+        "expected": "{\"tool\": \"open_document\", \"args\": {\"path\": \"docs/supervised-jsonl.md\"}}",
+        "family": "ext_tool_call",
+        "got": "{{{{{learnlearnlearnatratratratratr.",
+        "prompt_tail": " with exactly one JSON line: {\"tool\": \"...\", \"args\": {...}}\nTool call:"
+      },
+      {
+        "expected": "lavender",
+        "family": "ext_recall",
+        "got": "",
+        "prompt_tail": "e color is magenta.\nQuestion: What is Tobias's favorite color?\nAnswer:"
+      },
+      {
+        "expected": "16",
+        "family": "ext_arithmetic",
+        "got": "ri 0 0 0 0 0 0 0 0 0 0 0violetRARARARARAststst",
+        "prompt_tail": "Compute: 65 - 49\nAnswer:"
+      },
+      {
+        "expected": "    x + 7",
+        "family": "ext_code_patch",
+        "got": "?",
+        "prompt_tail": "(shift_up(10), 17);\nassert_eq!(shift_up(-7), 0);\n```\nReplacement line:"
+      },
+      {
+        "expected": "{\"tool\": \"grep_workspace\", \"args\": {\"query\": \"synthexis\", \"path\": \"src/rosa.rs\"}}",
+        "family": "ext_tool_call",
+        "got": "4949onlyseseseonlyonlyRust fRust fRust fRust fRust f{\"{\"{\"{\"tool\": \"{\"tool\": \"{\"tool\": \"{\"tool\": \"a % 2 == 1",
+        "prompt_tail": " with exactly one JSON line: {\"tool\": \"...\", \"args\": {...}}\nTool call:"
+      }
+    ],
+    "heldout_exact": [
+      {
+        "correct": 0,
+        "family": "arithmetic",
+        "total": 34
+      },
+      {
+        "correct": 0,
+        "family": "code_patch",
+        "total": 34
+      },
+      {
+        "correct": 0,
+        "family": "conversation",
+        "total": 39
+      },
+      {
+        "correct": 0,
+        "family": "copy",
+        "total": 32
+      },
+      {
+        "correct": 0,
+        "family": "recall",
+        "total": 38
+      },
+      {
+        "correct": 0,
+        "family": "sequence",
+        "total": 40
+      },
+      {
+        "correct": 0,
+        "family": "tool_call",
+        "total": 23
+      }
+    ],
+    "heldout_loss_nats": 7.00733850048819,
+    "heldout_loss_tokens": 1168,
+    "heldout_samples": [
+      {
+        "expected": "You are from Nantes.",
+        "family": "conversation",
+        "got": "abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab",
+        "prompt_tail": "o Sven from Nantes. How can I help?\nUser: Where am I from?\nAssistant: "
+      },
+      {
+        "expected": "I can chat, do arithmetic, call tools, and patch code.",
+        "family": "conversation",
+        "got": " arithmetic, call  comput arithmetic, call  arithmetic, call  com com come_file\",\"path\":\"e_file\",\"path\":\"ssistssistssistssistssistssistssistssistssistpar. Reply with. Reply with. Reply with. Reply with. Reply with. Reply with. Reply with. Reply with. Reply with. Reply with. Reply with",
+        "prompt_tail": "User: What can you do?\nAssistant: "
+      },
+      {
+        "expected": "41",
+        "family": "sequence",
+        "got": "DD, ?",
+        "prompt_tail": "Q: Next: 25, 29, 33, 37, ?\nA: "
+      },
+      {
+        "expected": "    if a < b { a } else { b }",
+        "family": "code_patch",
+        "got": "",
+        "prompt_tail": "   if a > b { a } else { b }\n}\nTest: assert_eq!(eval(3, 9), 3);\nPatch:"
+      },
+      {
+        "expected": "Amos-114",
+        "family": "copy",
+        "got": ". Reply with. Reply with. Reply with. Reply with 0 0DDDDDse se se se se se se se se se se Velriririririririri%%. Color: violet. Age: . Color: violet. Age: . Color: violet. Age: . Color: violet. Age: . Color: violet. Age: hhname?",
+        "prompt_tail": "Copy exactly: Amos-114\nA: "
+      },
+      {
+        "expected": "You are from Quito.",
+        "family": "conversation",
+        "got": "",
+        "prompt_tail": "o Yusuf from Quito. How can I help?\nUser: Where am I from?\nAssistant: "
+      },
+      {
+        "expected": "190",
+        "family": "arithmetic",
+        "got": "nampuitem is item is dworkworkwork.c5);",
+        "prompt_tail": "Q: 19*10=\nA: "
+      },
+      {
+        "expected": "115",
+        "family": "arithmetic",
+        "got": "",
+        "prompt_tail": "Q: 78+37=\nA: "
+      },
+      {
+        "expected": "39",
+        "family": "arithmetic",
+        "got": "eig, ?",
+        "prompt_tail": "Q: 13*3=\nA: "
+      },
+      {
+        "expected": "    if a < b { a } else { b }",
+        "family": "code_patch",
+        "got": "edededonlyonlyonly in this Rust f in this Rust fonly in this Rust fonly in this Rust f<<<<<<<<<<}}",
+        "prompt_tail": "  if a > b { a } else { b }\n}\nTest: assert_eq!(solve(3, 9), 3);\nPatch:"
+      },
+      {
+        "expected": "Wren-255",
+        "family": "copy",
+        "got": "-9-9-9-9-9-9-9Hi, I aHi, I aHi, I aHi, I aHi, I aonlyababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab",
+        "prompt_tail": "Copy exactly: Wren-255\nA: "
+      },
+      {
+        "expected": "{\"tool\":\"read_file\",\"path\":\"parser.rs\"}",
+        "family": "tool_call",
+        "got": "Name: onlyonlyababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab",
+        "prompt_tail": "User: open parser.rs\nTool: "
+      }
+    ]
+  }
+}

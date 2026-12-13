@@ -55,3 +55,56 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[features]
+default = ["gpu", "tree-sitter-symbols"]
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+# Real symbol parsing for non-Rust languages (Rust uses syn, already a dep).
+# Grammars are C: desktop-only, heuristic fallback on Android/feature-off.
+tree-sitter-symbols = ["dep:tree-sitter", "dep:tree-sitter-python",
+    "dep:tree-sitter-javascript", "dep:tree-sitter-typescript",
+    "dep:tree-sitter-go", "dep:tree-sitter-c", "dep:tree-sitter-cpp",
+    "dep:tree-sitter-java"]
+
+[target.'cfg(not(target_os = "android"))'.dependencies.wgpu]
+version = "24"
+optional = true
+default-features = false
+features = ["wgsl", "dx12", "metal"]
+
+[target.'cfg(not(target_os = "android"))'.dependencies.pollster]
+version = "0.4"
+optional = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies.bytemuck]
+version = "1"
+optional = true
+features = ["derive"]
+
+[dev-dependencies]
+naga = { version = "24", features = ["wgsl-in"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies.tree-sitter]
+version = "0.25"
+optional = true
+[target.'cfg(not(target_os = "android"))'.dependencies.tree-sitter-python]
+version = "0.25"
+optional = true
+[target.'cfg(not(target_os = "android"))'.dependencies.tree-sitter-javascript]
+version = "0.25"
+optional = true
+[target.'cfg(not(target_os = "android"))'.dependencies.tree-sitter-typescript]
+version = "0.23"
+optional = true
+[target.'cfg(not(target_os = "android"))'.dependencies.tree-sitter-go]
+version = "0.25"
+optional = true
+[target.'cfg(not(target_os = "android"))'.dependencies.tree-sitter-c]
+version = "0.24"
+optional = true
+[target.'cfg(not(target_os = "android"))'.dependencies.tree-sitter-cpp]
+version = "0.23"
+optional = true
+[target.'cfg(not(target_os = "android"))'.dependencies.tree-sitter-java]
+version = "0.23"
+optional = true

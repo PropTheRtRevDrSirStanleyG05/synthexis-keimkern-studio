@@ -5,6 +5,76 @@
 
 Synthexis KeimKern Studio is a GUI-first research project for a **standalone Procedurally Generated Seed AI** and the development harness it is intended to power. This repository contains an early, bounded CPU prototype—not a completed general-purpose language model, semantic coding agent, or finished harness.
 
+## Orion-Synthexis: pseudo-AI first, seeded AI on escalation
+
+The combined intelligence is **Orion-Synthexis**: a hybrid
+Pseudo-AI/Real-AI engine. Deterministic pseudo-AI tiers answer
+first — cache, rules, symbolic math/units/dates, conversational
+dialogue with entity memory, adaptive tool-calling (incl. MCP),
+extractive web-search summaries with citations, code templates /
+explain / debug / refactor across languages, classical ML/media
+mechanisms, planners, expert systems, and an IR round
+(mmap FM-index retrieval, Random Indexing semantics, e-graph
+simplification, CEGIS sketch synthesis, ATN command parsing,
+AIML patterns, case-based reasoning, HDC experience cache,
+compact-IR seeded-fallback protocol, Gate1/2/3 confidence
+scoring; [docs/pseudo-ir.md](docs/pseudo-ir.md)) — resident
+in kilobytes,
+exact where they answer, declining honestly outside coverage.
+Only genuinely open-ended work escalates to the KeimKern core /
+seeded experts (active 1–2B cap; inactive experts cost no
+RAM/VRAM). Every answer carries tier attribution. The same
+cascade is exposed over an OpenAI-compatible local API
+(`orion-synthexis`; `orion-synthexis-pseudo` never generates),
+with shared Chimera/session state across pseudo and real tiers
+under the same API id.
+
+**Seeded AI files, sources, and seeded-model licenses are not
+shipped** (they do not fit; project MIT license only). Seedify
+models on your own machine, ideally GPU:
+[docs/seedify-your-own.md](docs/seedify-your-own.md) — the source
+model's license travels with your seed. Flagship tier is
+entropy-coded 4-bit + G128 grouping; Q4_K_M is the minimum
+source quant (no Q3/Q2 support). Pseudo-AI benches: small-LLM
+parity suite 48/48, medium-LLM exact-answer slice 62/62,
+conversational 44/44, coding 40/40, tool/MCP routing 9/9
+held-out, natural intent 41/41, IR-round mechanisms 11/11
+tests (FM count/locate exact, e-graph/CEGIS/ATN/AIML/CBR/
+experience/compact-IR/gates verified in bench). Caveats: suites are authored
+in-repo with held-out paraphrase guards, not independent
+benchmarks; parity claims cover the exact-answer/template slice
+of small/medium-LLM work, not overall capability. Novel code,
+debugging, multi-hop reasoning, long-form without sources, and
+opinion escalate to generation by design. Conductor mixing of
+seeded MLP experts is still in training research (single-best
+priority, blend only on demonstrated need) — combined flagship
+intelligence is not claimed in this release.
+
+## KeimKern core (BPE token-level, trainable procedural seed AI)
+
+`src/keimkern.rs` is the evolved core: BPE token-level (existing
+`BpeTokenizer`, merges learned from training data only; byte-level is Orion,
+a different project), hidden 128, full Chimera stack (State Matrix, LIV, TTT-E2E Hidden
+State, ROSA, Gated DeltaNet, SuLoRA; heterogeneously scheduled) looped
+inside the procedural core. Every projection is learned coefficients x seeded ternary
+basis tiles + learned low-rank residual; basis tiles are generated inside
+the inference matvec and discarded. Checkpoint = seeds + BPE tokenizer +
+learned coefficients (231,948 B learned payload + 19,296 B tokenizer at
+vocab 1024; 57,408 B state per agent). Also in the Procedural core tab:
+seedify import (GGUF/Safetensors -> seeds + quantized coefficients,
+~1 bit/weight, reconstruct/export back to Safetensors; derivative of the
+source weights, source license travels), teacher distillation (teacher
+checkpoint or teacher JSONL), and the middle path (fit alpha/U/V to
+imported tensors, then distill fine-tune), seedified-teacher training
+(a seedified library model reconstructs and teaches the core natively;
+chat/coding inference panel with streaming, sampling, persistent
+Chimera state), and a direct-fit experiment testing weight-space
+transfer without distillation: [docs/seedified-teacher.md](docs/seedified-teacher.md).
+Measured held-out results,
+dense-matched comparison, loop ablation, and seedify/distill/fit demos:
+[docs/keimkern-core.md](docs/keimkern-core.md). Bounded procedural-task
+evidence only — not general chat/coding capability, not zero RAM.
+
 ## Final product goal
 
 The model is intended to power the Studio's own in-app coding and research harness. It is procedural-only and standalone: the design does not use third-party model weights, GGUF files, or external inference backends. The target day-to-day workflow is GUI-first/zero-CLI: in-app corpus and project ingestion; visual layer/seed design; two-phase backbone training; optional seed evolution; verified Auto-Learn; durable skill snapshots; and an embedded harness runner.
@@ -155,3 +225,8 @@ cargo fmt --all -- --check
 ```
 
 These commands are for building and validating the application, not for the intended GUI-first training workflow. See [`RELEASE-NOTES.md`](RELEASE-NOTES.md) for the exact locally prepared v0.1.0 package matrix and known platform limits.
+
+## Craft Anything (planned)
+
+Craft Anything integration is planned for a later round — plan only in
+this release, no code shipped: [docs/craft-anything-plan.md](docs/craft-anything-plan.md).

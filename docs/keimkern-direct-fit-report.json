@@ -1,0 +1,98 @@
+{
+  "teacher": "SmolLM2-135M",
+  "fits": [
+    [
+      "sm.q",
+      "model.layers.0.self_attn.q_proj.weight",
+      0.06866542483204072,
+      0.017206091357262643
+    ],
+    [
+      "sm.k",
+      "model.layers.0.self_attn.k_proj.weight",
+      0.16225442508484,
+      0.04459540479273787
+    ],
+    [
+      "sm.v",
+      "model.layers.0.self_attn.v_proj.weight",
+      0.009797749352825774,
+      0.00129185929890887
+    ],
+    [
+      "sm.gate",
+      "model.layers.0.mlp.gate_proj.weight",
+      0.03268076896196559,
+      4.600315218821968e-14
+    ],
+    [
+      "ttt.q",
+      "model.layers.10.self_attn.q_proj.weight",
+      0.055213563520677376,
+      0.030308326155650416
+    ],
+    [
+      "ttt.k",
+      "model.layers.10.self_attn.k_proj.weight",
+      0.0628620705360724,
+      0.040125990255904714
+    ],
+    [
+      "ttt.v",
+      "model.layers.10.self_attn.v_proj.weight",
+      0.030831771264416722,
+      0.017413658325991094
+    ],
+    [
+      "ttt.gate",
+      "model.layers.10.mlp.gate_proj.weight",
+      0.035454714853144664,
+      2.75270038575304e-16
+    ],
+    [
+      "gdn.q",
+      "model.layers.20.self_attn.q_proj.weight",
+      0.04014457981810417,
+      0.02050151349246795
+    ],
+    [
+      "gdn.k",
+      "model.layers.20.self_attn.k_proj.weight",
+      0.03247284435067005,
+      0.015751964130496635
+    ],
+    [
+      "gdn.v",
+      "model.layers.20.self_attn.v_proj.weight",
+      0.052332588809989436,
+      0.03400621189682445
+    ],
+    [
+      "gdn.gate",
+      "model.layers.20.mlp.gate_proj.weight",
+      0.031361483646540775,
+      3.836680633952003e-16
+    ],
+    [
+      "sulora.router",
+      "model.layers.0.mlp.gate_proj.weight",
+      0.03615034273002017,
+      4.603354150455649e-12
+    ],
+    [
+      "head",
+      "model.embed_tokens.weight",
+      0.023570968201482204,
+      0.008832079927119759
+    ]
+  ],
+  "procedural_heldout_before": 7.5779173257549886,
+  "procedural_heldout_after_fit": 7.230434456165219,
+  "teacher_heldout_before": 7.5313934943676095,
+  "teacher_heldout_after_fit": 7.267337218063102,
+  "notes": [
+    "crop = top-left block of teacher matrix; no learned alignment between coordinate systems",
+    "head rows are student BPE ids vs teacher vocab ids: index correspondence is meaningless",
+    "seed values themselves carry no knowledge: seed = address into a random basis; knowledge is coefficients/alphas relative to one architecture+basis"
+  ]
+}

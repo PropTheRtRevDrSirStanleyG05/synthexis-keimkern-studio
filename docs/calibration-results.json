@@ -1,0 +1,140 @@
+{
+ "model": "SmolLM2-135M (6bpw keimseed reconstruction as source)",
+ "calib": "2x64=128 repo-docs tokens",
+ "heldout": "steam paragraph first 80 tokens; tide-pool paragraph first 64 tokens",
+ "library_gb": "262 GB at 3.0 eff bpw, linear scale",
+ "results": [
+  {
+   "config": "orig_6bpw_recon",
+   "ppl_heldout": 37.99,
+   "ppl_heldout2": 131.76,
+   "eff_bpw": 6.0,
+   "library_gb_at_262raw": 524.0,
+   "generation": "The capital of France is a beautiful and bustling city.\n\nThe City of Light"
+  },
+  {
+   "config": "rtn3_g64_asym_all",
+   "ppl_heldout": 1605.05,
+   "ppl_heldout2": 2863.85,
+   "eff_bpw": 2.749,
+   "library_gb_at_262raw": 240.1,
+   "symbol_entropy": 2.676,
+   "generation": "The capital of France is Japan, Japan, Japan, Japan, Japan, Japan,"
+  },
+  {
+   "config": "rtn4_g64_asym_all",
+   "ppl_heldout": 74.28,
+   "ppl_heldout2": 320.37,
+   "eff_bpw": 3.807,
+   "library_gb_at_262raw": 332.5,
+   "symbol_entropy": 3.734,
+   "generation": "The capital of France is a place where royalty can come.\n\nThe City of"
+  },
+  {
+   "config": "gptq3s_emb4s_damp0.01",
+   "ppl_heldout": 40278490511.23,
+   "ppl_heldout2": 35302262137.48,
+   "eff_bpw": 2.677,
+   "library_gb_at_262raw": 233.8,
+   "symbol_entropy": 2.459,
+   "emb_entropy": 3.143,
+   "note": "rank-deficient Hessian catastrophe"
+  },
+  {
+   "config": "gptq3s_emb4s",
+   "ppl_heldout": 6444.98,
+   "ppl_heldout2": 24838.41,
+   "eff_bpw": 2.539,
+   "library_gb_at_262raw": 221.7,
+   "symbol_entropy": 2.284,
+   "emb_entropy": 3.143,
+   "generation": "The capital of France is the study of the  Manhattan and the 190"
+  },
+  {
+   "config": "awq3s_emb4s",
+   "ppl_heldout": 443.95,
+   "ppl_heldout2": 1724.55,
+   "eff_bpw": 2.53,
+   "library_gb_at_262raw": 220.9,
+   "symbol_entropy": 2.251,
+   "emb_entropy": 3.143,
+   "awq_alpha_mean": 0.346
+  },
+  {
+   "config": "prune_mlp20_rtn4_emb4",
+   "ppl_heldout": 270.02,
+   "ppl_heldout2": 843.85,
+   "eff_bpw": 2.905,
+   "library_gb_at_262raw": 253.7,
+   "seconds": 197.4,
+   "generation": "The capital of France is a 2.\n\n\n 2. 2",
+   "symbol_entropy": 3.742,
+   "emb_entropy": 3.704,
+   "lora_params": 0,
+   "pruned_params": 15914880,
+   "awq_alpha_mean": null
+  },
+  {
+   "config": "awq4s_emb4s",
+   "ppl_heldout": 76.74,
+   "ppl_heldout2": 235.73,
+   "eff_bpw": 3.459,
+   "library_gb_at_262raw": 302.1,
+   "seconds": 211.9,
+   "generation": "The capital of France is a wonderful place to visit.\n\nThe city has a",
+   "symbol_entropy": 3.428,
+   "emb_entropy": 3.143,
+   "lora_params": 0,
+   "pruned_params": 0,
+   "awq_alpha_mean": 0.317
+  },
+  {
+   "config": "awq3s_emb4s_lora16",
+   "ppl_heldout": 234.95,
+   "ppl_heldout2": 770.76,
+   "eff_bpw": 2.682,
+   "library_gb_at_262raw": 234.2,
+   "seconds": 1201.6,
+   "generation": "The capital of France is a city to contemplate.\n\nThis choice can also be",
+   "symbol_entropy": 2.247,
+   "emb_entropy": 3.143,
+   "lora_params": 4884480,
+   "pruned_params": 0,
+   "awq_alpha_mean": 0.35
+  },
+  {
+   "config": "prune_mlp20_awq4s_emb4s",
+   "ppl_heldout": 258.48,
+   "ppl_heldout2": 928.76,
+   "eff_bpw": 2.635,
+   "library_gb_at_262raw": 230.2,
+   "seconds": 154.5,
+   "generation": "The capital of France is a 1,000.\n\n\n\n",
+   "symbol_entropy": 3.435,
+   "emb_entropy": 3.143,
+   "lora_params": 0,
+   "pruned_params": 15914880,
+   "awq_alpha_mean": 0.312
+  },
+  {
+   "config": "seed3_recon",
+   "ppl_heldout": 11743024.18,
+   "ppl_heldout2": 32070364.25,
+   "eff_bpw": 2.733,
+   "library_gb_at_262raw": 238.7,
+   "seconds": 26.2,
+   "generation": "The capital of France isera both can:],:],:], \ufffd.\n\n\n\n",
+   "lora_params": 0
+  },
+  {
+   "config": "seed3_lora16",
+   "ppl_heldout": 53983.12,
+   "ppl_heldout2": 76043.1,
+   "eff_bpw": 2.888,
+   "library_gb_at_262raw": 252.2,
+   "seconds": 642.6,
+   "generation": "The capital of France isculesculesculesculesculesculesculesculesculesculesculescules",
+   "lora_params": 4884480
+  }
+ ]
+}

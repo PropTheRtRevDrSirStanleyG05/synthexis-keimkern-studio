@@ -1,0 +1,485 @@
+{
+  "best_heldout_loss": 4.072996034618021,
+  "best_step": 250,
+  "checkpoint_bytes": 626279,
+  "checkpoint_path": "keimkern-scaled.ckpt",
+  "chimera_schedule": [
+    "LIV+StateMatrix",
+    "LIV+TTT-E2E-HiddenState",
+    "LIV+GatedDeltaNet",
+    "LIV+ROSA+SuLoRA"
+  ],
+  "config": {
+    "adaptive_halting": false,
+    "basis_k": 3,
+    "dense": false,
+    "emb_dim": 24,
+    "hidden": 192,
+    "layers": 2,
+    "loops": 2,
+    "random_loops": true,
+    "rank": 12,
+    "seed": 5423821922561774158,
+    "tokenizer_bytes": 43723,
+    "tokenizer_merges": 1934,
+    "vocab": 2048
+  },
+  "curve": [
+    {
+      "heldout_loss": 4.072996034618021,
+      "step": 250,
+      "train_loss": 1.944226383722943
+    },
+    {
+      "heldout_loss": 4.203696517400835,
+      "step": 500,
+      "train_loss": 1.7747756086121917
+    },
+    {
+      "heldout_loss": 4.160283772725191,
+      "step": 750,
+      "train_loss": 1.5041812760461757
+    },
+    {
+      "heldout_loss": 4.290150686504225,
+      "step": 1000,
+      "train_loss": 1.5502493122284293
+    },
+    {
+      "heldout_loss": 4.445622373434993,
+      "step": 1250,
+      "train_loss": 1.6679162633928406
+    },
+    {
+      "heldout_loss": 4.42786829122123,
+      "step": 1500,
+      "train_loss": 1.3686103143396124
+    },
+    {
+      "heldout_loss": 4.523957696722714,
+      "step": 1750,
+      "train_loss": 1.2224579899078678
+    },
+    {
+      "heldout_loss": 4.654211636841606,
+      "step": 2000,
+      "train_loss": 1.111813161617329
+    }
+  ],
+  "data": "procedurally generated tasks (disjoint held-out pools/seeds) + repo README/docs text; no external weights/corpus",
+  "final_batch_loss": 1.111813161617329,
+  "final_heldout_loss": 4.654211636841606,
+  "heads": 4,
+  "learned_bytes": 582436,
+  "learned_params": 145609,
+  "logical_generated_weights": 832128,
+  "peak_rss_kib_train_process": 93576,
+  "pool_examples": 40040,
+  "state_bytes_per_agent": 122944,
+  "train_batch": 32,
+  "train_lr": 0.004999999888241291,
+  "train_seconds": 2650.218290374,
+  "train_steps": 2000,
+  "train_tokens": 312846,
+  "trained": {
+    "ext_heldout_exact": [
+      {
+        "correct": 0,
+        "family": "ext_arithmetic",
+        "total": 15
+      },
+      {
+        "correct": 0,
+        "family": "ext_code_patch",
+        "total": 15
+      },
+      {
+        "correct": 0,
+        "family": "ext_recall",
+        "total": 15
+      },
+      {
+        "correct": 0,
+        "family": "ext_tool_call",
+        "total": 15
+      }
+    ],
+    "ext_heldout_loss_nats": 7.709606714326735,
+    "ext_heldout_loss_tokens": 478,
+    "ext_heldout_samples": [
+      {
+        "expected": "847",
+        "family": "ext_recall",
+        "got": "",
+        "prompt_tail": "ode is 510.\nYuki's code is 665.\nQuestion: What is Iris's code?\nAnswer:"
+      },
+      {
+        "expected": "130",
+        "family": "ext_arithmetic",
+        "got": "80",
+        "prompt_tail": "Compute: 35 + 95\nAnswer:"
+      },
+      {
+        "expected": "    if x < 0 { -x } else { x }",
+        "family": "ext_code_patch",
+        "got": "    if a > b { a } else { b }",
+        "prompt_tail": "ed_size(5), 5);\nassert_eq!(unsigned_size(0), 0);\n```\nReplacement line:"
+      },
+      {
+        "expected": "{\"tool\": \"open_document\", \"args\": {\"path\": \"docs/supervised-jsonl.md\"}}",
+        "family": "ext_tool_call",
+        "got": "{\"tool\": \"read_file\", \"args\": {\"path\": \"src/main chat, do arithmetic, call tools, and patch code.",
+        "prompt_tail": " with exactly one JSON line: {\"tool\": \"...\", \"args\": {...}}\nTool call:"
+      },
+      {
+        "expected": "lavender",
+        "family": "ext_recall",
+        "got": "coral",
+        "prompt_tail": "e color is magenta.\nQuestion: What is Tobias's favorite color?\nAnswer:"
+      },
+      {
+        "expected": "16",
+        "family": "ext_arithmetic",
+        "got": "80",
+        "prompt_tail": "Compute: 65 - 49\nAnswer:"
+      },
+      {
+        "expected": "    x + 7",
+        "family": "ext_code_patch",
+        "got": "    if a > b { a } else { b }",
+        "prompt_tail": "(shift_up(10), 17);\nassert_eq!(shift_up(-7), 0);\n```\nReplacement line:"
+      },
+      {
+        "expected": "{\"tool\": \"grep_workspace\", \"args\": {\"query\": \"synthexis\", \"path\": \"src/rosa.rs\"}}",
+        "family": "ext_tool_call",
+        "got": "{\"tool\": \"read_file\", \"args\": {\"path\": \"src/main chat, do arithmetic, call tools, and patch code.",
+        "prompt_tail": " with exactly one JSON line: {\"tool\": \"...\", \"args\": {...}}\nTool call:"
+      }
+    ],
+    "heldout_exact": [
+      {
+        "correct": 0,
+        "family": "arithmetic",
+        "total": 29
+      },
+      {
+        "correct": 17,
+        "family": "code_patch",
+        "total": 50
+      },
+      {
+        "correct": 5,
+        "family": "conversation",
+        "total": 26
+      },
+      {
+        "correct": 0,
+        "family": "copy",
+        "total": 20
+      },
+      {
+        "correct": 8,
+        "family": "instruction",
+        "total": 24
+      },
+      {
+        "correct": 0,
+        "family": "multiturn",
+        "total": 19
+      },
+      {
+        "correct": 0,
+        "family": "recall",
+        "total": 22
+      },
+      {
+        "correct": 0,
+        "family": "sequence",
+        "total": 26
+      },
+      {
+        "correct": 0,
+        "family": "tool_call",
+        "total": 24
+      }
+    ],
+    "heldout_loss_nats": 4.072996034618021,
+    "heldout_loss_tokens": 1149,
+    "heldout_samples": [
+      {
+        "expected": "    if a < b { a } else { b }",
+        "family": "code_patch",
+        "got": "    if a < b { a } else { b }",
+        "prompt_tail": "  if a > b { a } else { b }\n}\nTest: assert_eq!(apply(3, 9), 3);\nPatch:"
+      },
+      {
+        "expected": "    if a < b { a } else { b }",
+        "family": "code_patch",
+        "got": "    if a < b { a } else { b }",
+        "prompt_tail": "   if a > b { a } else { b }\n}\nTest: assert_eq!(eval(3, 9), 3);\nPatch:"
+      },
+      {
+        "expected": "README.md",
+        "family": "copy",
+        "got": "peria.sql",
+        "prompt_tail": "Copy exactly: README.md\nA: "
+      },
+      {
+        "expected": "    a % 2 == 0",
+        "family": "code_patch",
+        "got": "    a * 15",
+        "prompt_tail": "e(a: i64) -> bool {\n    a % 2 == 1\n}\nTest: assert!(compute(8));\nPatch:"
+      },
+      {
+        "expected": "yes",
+        "family": "instruction",
+        "got": "yes",
+        "prompt_tail": "Say yes or no only. Is turquoise a color?\nA: "
+      },
+      {
+        "expected": "66",
+        "family": "arithmetic",
+        "got": "1",
+        "prompt_tail": "Q: 34+32=\nA: "
+      },
+      {
+        "expected": "38",
+        "family": "sequence",
+        "got": "41",
+        "prompt_tail": "Q: Next: 14, 20, 26, 32, ?\nA: "
+      },
+      {
+        "expected": "51",
+        "family": "sequence",
+        "got": "52",
+        "prompt_tail": "Q: Next: 19, 27, 35, 43, ?\nA: "
+      },
+      {
+        "expected": "Quinn",
+        "family": "recall",
+        "got": "Zoran",
+        "prompt_tail": "Name: Quinn. City: Mostar. Color: ochre. Age: 29.\nQ: What name?\nA: "
+      },
+      {
+        "expected": "23",
+        "family": "sequence",
+        "got": "41",
+        "prompt_tail": "Q: Next: 3, 8, 13, 18, ?\nA: "
+      },
+      {
+        "expected": "    if a < 25 { 25 } else { a }",
+        "family": "code_patch",
+        "got": "    a * 1",
+        "prompt_tail": "  if a > 25 { 25 } else { a }\n}\nTest: assert_eq!(apply(1), 25);\nPatch:"
+      },
+      {
+        "expected": "24",
+        "family": "recall",
+        "got": "80",
+        "prompt_tail": "Name: Tara. City: Quito. Color: chartreuse. Age: 24.\nQ: What age?\nA: "
+      }
+    ]
+  },
+  "trained_final": {
+    "ext_heldout_exact": [
+      {
+        "correct": 0,
+        "family": "ext_arithmetic",
+        "total": 15
+      },
+      {
+        "correct": 3,
+        "family": "ext_code_patch",
+        "total": 15
+      },
+      {
+        "correct": 0,
+        "family": "ext_recall",
+        "total": 15
+      },
+      {
+        "correct": 0,
+        "family": "ext_tool_call",
+        "total": 15
+      }
+    ],
+    "ext_heldout_loss_nats": 9.113265385825047,
+    "ext_heldout_loss_tokens": 478,
+    "ext_heldout_samples": [
+      {
+        "expected": "847",
+        "family": "ext_recall",
+        "got": "25",
+        "prompt_tail": "ode is 510.\nYuki's code is 665.\nQuestion: What is Iris's code?\nAnswer:"
+      },
+      {
+        "expected": "130",
+        "family": "ext_arithmetic",
+        "got": "56",
+        "prompt_tail": "Compute: 35 + 95\nAnswer:"
+      },
+      {
+        "expected": "    if x < 0 { -x } else { x }",
+        "family": "ext_code_patch",
+        "got": "    x + 6",
+        "prompt_tail": "ed_size(5), 5);\nassert_eq!(unsigned_size(0), 0);\n```\nReplacement line:"
+      },
+      {
+        "expected": "{\"tool\": \"open_document\", \"args\": {\"path\": \"docs/supervised-jsonl.md\"}}",
+        "family": "ext_tool_call",
+        "got": "{\"tool\": \"run_tests\", \"args\": {\"path\": \"README.md\"}}",
+        "prompt_tail": " with exactly one JSON line: {\"tool\": \"...\", \"args\": {...}}\nTool call:"
+      },
+      {
+        "expected": "lavender",
+        "family": "ext_recall",
+        "got": "teal",
+        "prompt_tail": "e color is magenta.\nQuestion: What is Tobias's favorite color?\nAnswer:"
+      },
+      {
+        "expected": "16",
+        "family": "ext_arithmetic",
+        "got": "20",
+        "prompt_tail": "Compute: 65 - 49\nAnswer:"
+      },
+      {
+        "expected": "    x + 7",
+        "family": "ext_code_patch",
+        "got": "    x + 6",
+        "prompt_tail": "(shift_up(10), 17);\nassert_eq!(shift_up(-7), 0);\n```\nReplacement line:"
+      },
+      {
+        "expected": "{\"tool\": \"grep_workspace\", \"args\": {\"query\": \"synthexis\", \"path\": \"src/rosa.rs\"}}",
+        "family": "ext_tool_call",
+        "got": "{\"tool\": \"run_tests\", \"args\": {\"path\": \"README.md\"}}",
+        "prompt_tail": " with exactly one JSON line: {\"tool\": \"...\", \"args\": {...}}\nTool call:"
+      }
+    ],
+    "heldout_exact": [
+      {
+        "correct": 0,
+        "family": "arithmetic",
+        "total": 29
+      },
+      {
+        "correct": 28,
+        "family": "code_patch",
+        "total": 50
+      },
+      {
+        "correct": 5,
+        "family": "conversation",
+        "total": 26
+      },
+      {
+        "correct": 0,
+        "family": "copy",
+        "total": 20
+      },
+      {
+        "correct": 4,
+        "family": "instruction",
+        "total": 24
+      },
+      {
+        "correct": 0,
+        "family": "multiturn",
+        "total": 19
+      },
+      {
+        "correct": 0,
+        "family": "recall",
+        "total": 22
+      },
+      {
+        "correct": 12,
+        "family": "sequence",
+        "total": 26
+      },
+      {
+        "correct": 0,
+        "family": "tool_call",
+        "total": 24
+      }
+    ],
+    "heldout_loss_nats": 4.654211636841606,
+    "heldout_loss_tokens": 1149,
+    "heldout_samples": [
+      {
+        "expected": "    if a < b { a } else { b }",
+        "family": "code_patch",
+        "got": "    if a < b { a } else { b }",
+        "prompt_tail": "  if a > b { a } else { b }\n}\nTest: assert_eq!(apply(3, 9), 3);\nPatch:"
+      },
+      {
+        "expected": "    if a < b { a } else { b }",
+        "family": "code_patch",
+        "got": "    if a < b { a } else { b }",
+        "prompt_tail": "   if a > b { a } else { b }\n}\nTest: assert_eq!(eval(3, 9), 3);\nPatch:"
+      },
+      {
+        "expected": "README.md",
+        "family": "copy",
+        "got": "521",
+        "prompt_tail": "Copy exactly: README.md\nA: "
+      },
+      {
+        "expected": "    a % 2 == 0",
+        "family": "code_patch",
+        "got": "    a % 2 == 0",
+        "prompt_tail": "e(a: i64) -> bool {\n    a % 2 == 1\n}\nTest: assert!(compute(8));\nPatch:"
+      },
+      {
+        "expected": "yes",
+        "family": "instruction",
+        "got": "yes",
+        "prompt_tail": "Say yes or no only. Is turquoise a color?\nA: "
+      },
+      {
+        "expected": "66",
+        "family": "arithmetic",
+        "got": "112",
+        "prompt_tail": "Q: 34+32=\nA: "
+      },
+      {
+        "expected": "38",
+        "family": "sequence",
+        "got": "38",
+        "prompt_tail": "Q: Next: 14, 20, 26, 32, ?\nA: "
+      },
+      {
+        "expected": "51",
+        "family": "sequence",
+        "got": "51",
+        "prompt_tail": "Q: Next: 19, 27, 35, 43, ?\nA: "
+      },
+      {
+        "expected": "Quinn",
+        "family": "recall",
+        "got": "Doril",
+        "prompt_tail": "Name: Quinn. City: Mostar. Color: ochre. Age: 29.\nQ: What name?\nA: "
+      },
+      {
+        "expected": "23",
+        "family": "sequence",
+        "got": "21",
+        "prompt_tail": "Q: Next: 3, 8, 13, 18, ?\nA: "
+      },
+      {
+        "expected": "    if a < 25 { 25 } else { a }",
+        "family": "code_patch",
+        "got": "    if a < 23 { 23 } else { a }",
+        "prompt_tail": "  if a > 25 { 25 } else { a }\n}\nTest: assert_eq!(apply(1), 25);\nPatch:"
+      },
+      {
+        "expected": "24",
+        "family": "recall",
+        "got": "681",
+        "prompt_tail": "Name: Tara. City: Quito. Color: chartreuse. Age: 24.\nQ: What age?\nA: "
+      }
+    ]
+  },
+  "untrained": {
+    "skipped": true
+  }
+}

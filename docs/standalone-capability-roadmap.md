@@ -18,3 +18,14 @@ This is still a tiny next-token demonstrator—not a coding or conversational mo
 6. **Seed-compression comparisons.** Move beyond the current raw-payload accounting and fixed-context CPU microbenchmark. Once a trained model has measurable held-out quality, compare dense, packed, and seed-generated representations at matched quality and training conditions. Track all payload bytes, reconstruction/inference time, and peak memory. Keep dense as the default until these results justify otherwise.
 
 The next work is increasing capacity and measuring data/training cost, followed by held-out instruction-following, conversation, and code-edit evaluation with real patch application/tests. The supervised path supplies training mechanics, not capability evidence; no result should be inferred from tokenizer round trips, response-only loss wiring, or passing unit tests. The opt-in tanh-RNN compact-storage experiment remains a separate research measurement, not a capability result.
+
+## GPU phase (after library mechanisms)
+
+Per Stanley (2026-12-11): the 8 GB cap exists because GPU inference and
+training kernels are planned so the whole AI fits an average GPU like his
+RTX 3070 (8 GB VRAM). Keep tile sizes, counter-based basis generation,
+dense f32 state layout, and the flat seed+coefficient checkpoint format
+GPU-viable in all design decisions. VRAM budget = learned payload +
+per-agent states + activations + harness buffers ≤ 8 GB, measured.
+Kernel approach (wgpu vs CUDA) to be decided at that phase; not part of
+the current CPU round.

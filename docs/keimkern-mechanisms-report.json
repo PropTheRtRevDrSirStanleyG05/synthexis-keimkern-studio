@@ -1,0 +1,132 @@
+{
+  "dedup": {
+    "conflicts_dropped": 1,
+    "kept": 2
+  },
+  "demo": "synthetic/local fixtures only; no external weights",
+  "distillation": {
+    "multi": {
+      "heldout_loss_all": 5.350742307101771,
+      "per_teacher": [
+        {
+          "after": 6.315324195101729,
+          "before": 7.544939170730086,
+          "teacher": "teacher-arith-recall"
+        },
+        {
+          "after": 3.546348112324603,
+          "before": 7.475141174253516,
+          "teacher": "teacher-code-tool"
+        }
+      ]
+    },
+    "single_a": {
+      "heldout_loss_all": 6.921244640158688,
+      "per_teacher": [
+        {
+          "after": 5.80265088066195,
+          "before": 7.544939170730086,
+          "teacher": "teacher-arith-recall"
+        }
+      ]
+    },
+    "single_b": {
+      "heldout_loss_all": 5.776998686312669,
+      "per_teacher": [
+        {
+          "after": 3.4277903425786236,
+          "before": 7.475141174253516,
+          "teacher": "teacher-code-tool"
+        }
+      ]
+    }
+  },
+  "fit_chain": {
+    "fit": [
+      {
+        "mse_after": 0.005065811972787925,
+        "mse_before": 0.01462989657004956,
+        "tensor": "sm.q"
+      },
+      {
+        "mse_after": 0.0008865156754916286,
+        "mse_before": 0.009119731234090886,
+        "tensor": "head"
+      }
+    ],
+    "heldout_after_distill": 5.465912305603456,
+    "heldout_after_fit": 6.932099009992748,
+    "heldout_before": 7.540369723652194,
+    "per_teacher": [
+      {
+        "after": 6.4910700138237125,
+        "before": 6.925159925689422,
+        "teacher": "teacher-arith-recall"
+      },
+      {
+        "after": 3.4527071336700854,
+        "before": 6.9349220995313265,
+        "teacher": "teacher-code-tool"
+      }
+    ]
+  },
+  "library": {
+    "entries": 4,
+    "path": "keimkern-library.json",
+    "reason": "role=coding match=true cosine=0.9700 params=3000000000 bytes=1100000000 score=1012700",
+    "routed_coding_under_8gb": "coder-3b"
+  },
+  "merge": {
+    "dare": {
+      "tensors": 2,
+      "vs_parents": [
+        {
+          "cosine": 0.9395492188186837,
+          "mse": 0.00020110488213438712,
+          "parent": 0
+        },
+        {
+          "cosine": 0.9462539227117331,
+          "mse": 0.00020033050044483548,
+          "parent": 1
+        }
+      ],
+      "weights": 147456
+    },
+    "linear": {
+      "tensors": 2,
+      "vs_parents": [
+        {
+          "cosine": 0.9684383954110186,
+          "mse": 0.0001003588457002939,
+          "parent": 0
+        },
+        {
+          "cosine": 0.9750950718644947,
+          "mse": 0.00010035884567475309,
+          "parent": 1
+        }
+      ],
+      "weights": 147456
+    },
+    "ties": {
+      "tensors": 2,
+      "vs_parents": [
+        {
+          "cosine": 0.9790982484217543,
+          "mse": 0.00006542101822986043,
+          "parent": 0
+        },
+        {
+          "cosine": 0.9456377349270546,
+          "mse": 0.00020517232800779944,
+          "parent": 1
+        }
+      ],
+      "weights": 147456
+    }
+  },
+  "merge_mismatch_refused": true,
+  "peak_rss_kib": 34468,
+  "steps_per_student": 80
+}

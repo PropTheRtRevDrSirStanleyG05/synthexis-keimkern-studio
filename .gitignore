@@ -4,3 +4,27 @@
 *.ggml
 .localloop/
 .keimkern-corpus-index/
+*.ckpt
+*.keimseed
+fixtures/*.safetensors
+fixtures/*.gguf
+/target-android/
+/target-api/
+.scratch-calib/
+__pycache__/
+# Seeded AI + sources held back from push (Stanley 2026-12-12): users seedify their own
+*.keimf4g
+*.keimnsd
+*.part
+seedify-library/
+sources/
+library/hot/
+library/full/
+# Seeded-model licenses held back with the seeds (Stanley 2026-12-12);
+# project LICENSE (MIT) is NOT ignored
+seed-licenses/
+model-licenses/
+licenses/models/
+library/**/licenses/
+MODEL-LICENSE-NOTICES.md
+MIT-MODELS.txt
