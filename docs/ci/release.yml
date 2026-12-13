@@ -1,0 +1,197 @@
+# Build and publish Synthexis KeimKern Studio release artifacts.
+#
+# Trigger either by pushing a version tag (v0.1.0) or manually via
+# Actions -> Release -> Run workflow (tag input, default v0.1.0).
+# The release job creates/updates the GitHub release for that tag and
+# attaches: Linux binary, .deb, AppImage, Windows .exe, Android APK,
+# and SHA256SUMS.txt.
+#
+# Seeded AI files, model sources, and seeded-model licenses are NOT
+# built or attached here: they are held back (project MIT only) and
+# users seedify on their own machines/GPUs (docs/seedify-your-own.md).
+# The APK is debug-signed (no release keystore in CI) and the .exe is
+# unsigned; neither is store/production signed.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create/update"
+        required: true
+        default: "v0.1.0"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  VERSION: "0.1.0"
+
+jobs:
+  linux:
+    name: Linux binary, .deb, AppImage
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libx11-dev libxkbcommon-dev \
+            libwayland-dev libgl1-mesa-dev libxcursor-dev libxrandr-dev \
+            libxi-dev libdbus-1-dev desktop-file-utils
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked --bin seedcore-lab
+      - name: Package Linux binary, .deb and AppImage
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/release/seedcore-lab \
+            "dist/Synthexis-KeimKern-Studio-${VERSION}-linux-x86_64"
+          chmod +x "dist/Synthexis-KeimKern-Studio-${VERSION}-linux-x86_64"
+
+          # .deb
+          DEB_ROOT="$(mktemp -d)"
+          mkdir -p "$DEB_ROOT/DEBIAN" "$DEB_ROOT/usr/bin" \
+            "$DEB_ROOT/usr/share/applications" \
+            "$DEB_ROOT/usr/share/doc/synthexis-keimkern-studio"
+          cp target/release/seedcore-lab "$DEB_ROOT/usr/bin/seedcore-lab"
+          cp LICENSE "$DEB_ROOT/usr/share/doc/synthexis-keimkern-studio/copyright"
+          cat > "$DEB_ROOT/usr/share/applications/synthexis-keimkern-studio.desktop" <<'DESKTOP'
+          [Desktop Entry]
+          Type=Application
+          Name=Synthexis KeimKern Studio
+          Exec=seedcore-lab
+          Icon=synthexis-keimkern-studio
+          Categories=Development;Science;
+          Terminal=false
+          DESKTOP
+          cat > "$DEB_ROOT/DEBIAN/control" <<CONTROL
+          Package: synthexis-keimkern-studio
+          Version: ${VERSION}
+          Section: science
+          Priority: optional
+          Architecture: amd64
+          Maintainer: Stanley Garland
+          Description: Synthexis KeimKern Studio - hybrid Pseudo-AI/Real-AI engine
+           Pseudo-AI tiers answer first; seeded AI is user-seedified locally.
+          CONTROL
+          dpkg-deb --build --root-owner-group "$DEB_ROOT" \
+            "dist/synthexis-keimkern-studio_${VERSION}_amd64.deb"
+
+          # AppImage
+          APPDIR="$(mktemp -d)/Synthexis-KeimKern-Studio.AppDir"
+          mkdir -p "$APPDIR/usr/bin"
+          cp target/release/seedcore-lab "$APPDIR/usr/bin/seedcore-lab"
+          cp "$DEB_ROOT/usr/share/applications/synthexis-keimkern-studio.desktop" \
+            "$APPDIR/synthexis-keimkern-studio.desktop"
+          python3 -c "import base64,sys; open(sys.argv[1],'wb').write(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII='))" \
+            "$APPDIR/synthexis-keimkern-studio.png"
+          ln -s synthexis-keimkern-studio.png "$APPDIR/.DirIcon"
+          cat > "$APPDIR/AppRun" <<'APPRUN'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/seedcore-lab" "$@"
+          APPRUN
+          chmod +x "$APPDIR/AppRun"
+          curl -fsSL -o /tmp/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+          ARCH=x86_64 /tmp/appimagetool --appimage-extract-and-run "$APPDIR" \
+            "dist/Synthexis-KeimKern-Studio-${VERSION}-x86_64.AppImage"
+          ls -lh dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*
+
+  windows:
+    name: Windows .exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked --bin seedcore-lab
+      - name: Stage .exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/seedcore-lab.exe `
+            "dist/Synthexis-KeimKern-Studio-$env:VERSION-windows-x86_64.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+
+  android:
+    name: Android APK (debug-signed)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - name: Install Android SDK/NDK components
+        run: |
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
+          echo "ANDROID_NDK_ROOT=$ANDROID_SDK_ROOT/ndk/26.3.11579264" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-apk
+        run: cargo install cargo-apk --locked
+      - name: Build APK
+        # Debug-signed: no release keystore is configured in CI.
+        run: cargo apk build --lib --target aarch64-linux-android
+      - name: Stage APK
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          APK="$(find target/aarch64-linux-android -path '*/apk/*.apk' | head -n 1)"
+          test -n "$APK"
+          cp "$APK" "dist/Synthexis-KeimKern-Studio-${VERSION}-android-arm64.apk"
+          ls -lh dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: dist/*
+
+  release:
+    name: Publish GitHub release
+    needs: [linux, windows, android]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create/update release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: Synthexis KeimKern Studio ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          body: |
+            Pseudo-AI pulls the weight in this release: deterministic
+            pseudo-AI tiers answer first, seeded AI escalates only on
+            low confidence. Seeded AI files, model sources, and
+            seeded-model licenses are held back (project MIT only) —
+            seedify on your own machine/GPU (docs/seedify-your-own.md).
+            Craft Anything is plan-only (docs/craft-anything-plan.md).
+            The APK is debug-signed and the .exe is unsigned.
+          files: artifacts/*
