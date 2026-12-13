@@ -24,6 +24,7 @@ fn cosine(a: &[f32; DIM], b: &[i8; DIM]) -> f32 {
 }
 
 // ---- Compact lexical ontology (WordNet/ConceptNet-style, builtin) ----
+#[derive(Clone, Debug)]
 pub struct Ontology { hyper: HashMap<&'static str, &'static str>,
     syn: HashMap<&'static str, &'static str>,
     ant: HashMap<&'static str, &'static str>,
@@ -77,6 +78,7 @@ impl Ontology {
 }
 
 // ---- MegaHAL bidirectional Markov ----
+#[derive(Clone, Debug)]
 pub struct MegaHal { fwd: HashMap<(String,String), Vec<String>>,
     bwd: HashMap<(String,String), Vec<String>> }
 impl MegaHal {
@@ -143,6 +145,7 @@ impl MegaHal {
 }
 
 // ---- Non-neural TTT: online CTW/PPM + HDC accumulator, loss-gated ----
+#[derive(Clone, Debug)]
 pub struct SymbolicTtt {
     ctx: HashMap<Vec<String>, HashMap<String, u32>>, // order<=2 counts
     accum: [f32; DIM], pub updates: u64, pub skipped: u64,
@@ -205,6 +208,7 @@ impl SymbolicTtt {
 }
 
 // ---- Symbolic/HDC-JEPA predictor ----
+#[derive(Clone, Debug)]
 pub struct SymbolicJepa { vocab: Vec<String>, ttt: SymbolicTtt }
 impl SymbolicJepa {
     pub fn new() -> Self {
@@ -239,6 +243,7 @@ impl SymbolicJepa {
 }
 
 // ---- Reservoir / echo-state spike ----
+#[derive(Clone, Debug)]
 pub struct Reservoir { n: usize, w: Vec<f32>, win: Vec<f32>,
     state: Vec<f32>, readout: Vec<f32> }
 impl Reservoir {
@@ -287,6 +292,7 @@ impl Reservoir {
 }
 
 // ---- Engine dispatch (explicit shapes, anti-hijack) ----
+#[derive(Clone, Debug)]
 pub struct Symbolic2Engine { ontology: Ontology, hal: MegaHal,
     ttt: SymbolicTtt, jepa: SymbolicJepa }
 impl Symbolic2Engine {
