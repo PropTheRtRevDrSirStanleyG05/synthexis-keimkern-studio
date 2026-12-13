@@ -346,7 +346,7 @@ impl MappedFile {
         #[cfg(unix)]
         unsafe {
             extern "C" {
-                fn open(p: *const i8, flags: i32, ...) -> i32;
+                fn open(p: *const std::ffi::c_char, flags: i32, ...) -> i32;
                 fn mmap(a: *mut u8, len: usize, prot: i32, flags: i32,
                         fd: i32, off: i64) -> *mut u8;
                 fn close(fd: i32) -> i32;
