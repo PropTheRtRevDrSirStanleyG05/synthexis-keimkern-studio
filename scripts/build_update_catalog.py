@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build a signed OTA catalog from explicitly curated repository assets.
 
-Required environment:
+Required environment only when assets are listed in the manifest:
   KEIMKERN_UPDATE_SIGNING_SEED_HEX: Ed25519 32-byte seed, 64 lowercase hex chars.
   KEIMKERN_UPDATE_PUBLIC_KEY_HEX: matching Ed25519 public key, 64 lowercase hex chars.
 
@@ -190,10 +190,13 @@ def main() -> None:
         fail("assets.json must contain an assets array")
     if len(config["assets"]) > MAX_CATALOG_ASSETS:
         fail("assets.json contains too many assets")
-
-    sign, public_key, key_id = load_signing_key()
     if args.output_dir.exists() and any(args.output_dir.iterdir()):
         fail("output directory must be empty so stale/unlisted assets cannot enter a release")
+    if not config["assets"]:
+        print("No curated OTA assets; no signed catalog emitted and no signing key required.")
+        return
+
+    sign, public_key, key_id = load_signing_key()
     args.output_dir.mkdir(parents=True, exist_ok=True)
     catalog_assets = []
     seen_ids: set[str] = set()

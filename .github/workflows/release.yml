@@ -1,25 +1,19 @@
-# Copy this file to .github/workflows/release.yml to enable it.
-# (It is stored under docs/ci/ so it can be added via the web UI.)
-#
 # Release workflow for Synthexis KeimKern Studio (seedcore-lab).
-#
-# Triggers:
-# - Manual run (workflow_dispatch) with a tag input (default v0.3.0)
-# - Pushing a tag like v0.3.0
-#
-# Artifacts:
-# - Linux: seedcore-lab binary (.tar.gz), .deb, AppImage
-# - Windows: seedcore-lab.exe (.zip)
-# - Android: APK (best-effort; only if an Android project is present)
+# The docs/ci/release.yml copy is kept in sync for repository setup guidance.
 name: Release
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to create/update"
+        description: "Release tag to validate or publish (vMAJOR.MINOR.PATCH)"
         required: true
-        default: "v0.3.0"
+        default: "v0.3.1"
+      publish:
+        description: "Publish after validation; leave false for a build-only preflight"
+        required: true
+        type: boolean
+        default: false
   push:
     tags:
       - "v*"
@@ -29,49 +23,96 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  VERSION: "0.3.0"
-  KEIMKERN_UPDATE_PUBLIC_KEY_HEX: ${{ vars.KEIMKERN_UPDATE_PUBLIC_KEY_HEX }}
 
 jobs:
-  linux:
-    name: Linux binary, .deb, AppImage
-    runs-on: ubuntu-22.04
+  prepare:
+    name: Validate release tag and OTA manifest
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      source_ref: ${{ steps.plan.outputs.source_ref }}
+      has_ota_assets: ${{ steps.plan.outputs.has_ota_assets }}
     steps:
-      - name: Checkout
+      - name: Checkout release source
         uses: actions/checkout@v4
-      - name: Require the OTA public trust key
+        with:
+          ref: ${{ inputs.publish == true && inputs.tag || github.ref }}
+      - name: Validate tag, package version, and curated manifest
+        id: plan
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          SOURCE_REF: ${{ inputs.publish == true && inputs.tag || github.ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RELEASE_TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            version="${BASH_REMATCH[1]}"
+          else
+            echo "::error::Release tag must use vMAJOR.MINOR.PATCH (for example v0.3.1)."
+            exit 1
+          fi
+          package_version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          if [[ "$package_version" != "$version" ]]; then
+            echo "::error::Cargo.toml version $package_version does not match tag $RELEASE_TAG."
+            exit 1
+          fi
+          printf 'tag=%s\nversion=%s\nsource_ref=%s\n' "$RELEASE_TAG" "$version" "$SOURCE_REF" >> "$GITHUB_OUTPUT"
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          from pathlib import Path
+          manifest = json.loads(Path("ota-assets/assets.json").read_text(encoding="utf-8"))
+          if not isinstance(manifest, dict) or set(manifest) != {"assets"} or not isinstance(manifest["assets"], list):
+              raise SystemExit("ota-assets/assets.json must contain an assets array")
+          print("has_ota_assets=" + ("true" if manifest["assets"] else "false"))
+          PY
+      - name: Require a valid public trust key only when OTA assets ship
+        if: ${{ steps.plan.outputs.has_ota_assets == 'true' }}
+        env:
+          KEIMKERN_UPDATE_PUBLIC_KEY_HEX: ${{ vars.KEIMKERN_UPDATE_PUBLIC_KEY_HEX }}
         shell: bash
         run: |
           if [[ ! "$KEIMKERN_UPDATE_PUBLIC_KEY_HEX" =~ ^[0-9a-f]{64}$ ]]; then
-            echo "::error::Set repository variable KEIMKERN_UPDATE_PUBLIC_KEY_HEX to the 64-character Ed25519 public key before releasing."
+            echo "::error::Curated OTA assets are present; set KEIMKERN_UPDATE_PUBLIC_KEY_HEX to the matching 64-character lowercase Ed25519 public key."
             exit 1
           fi
+
+  linux:
+    name: Linux binary, .deb, AppImage
+    needs: prepare
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      KEIMKERN_UPDATE_PUBLIC_KEY_HEX: ${{ vars.KEIMKERN_UPDATE_PUBLIC_KEY_HEX }}
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source_ref }}
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf curl wget file dpkg-dev
+          sudo apt-get install -y build-essential pkg-config libssl-dev libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libxcursor-dev libxrandr-dev libxi-dev libdbus-1-dev desktop-file-utils patchelf curl wget file dpkg-dev
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
       - name: Cache Rust
         uses: swatinem/rust-cache@v2
       - name: Build (release)
-        run: cargo build --release -p seedcore-lab
-
+        run: cargo build --release --locked -p seedcore-lab
       - name: Stage Linux artifact
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "dist/synthexis-keimkern-studio_${VERSION}_linux_x86_64"
-          cp target/release/seedcore-lab "dist/synthexis-keimkern-studio_${VERSION}_linux_x86_64/seedcore-lab"
-          cp README.md "dist/synthexis-keimkern-studio_${VERSION}_linux_x86_64/README.md" || true
-          cp LICENSE "dist/synthexis-keimkern-studio_${VERSION}_linux_x86_64/LICENSE" || true
-          ls -la dist
+          name="synthexis-keimkern-studio_${VERSION}_linux_x86_64"
+          mkdir -p "dist/$name"
+          cp target/release/seedcore-lab "dist/$name/seedcore-lab"
+          cp README.md "dist/$name/README.md"
+          cp LICENSE "dist/$name/LICENSE"
       - name: Package Linux .tar.gz
         shell: bash
         run: |
           set -euo pipefail
           tar -C dist -czf "dist/synthexis-keimkern-studio_${VERSION}_linux_x86_64.tar.gz" "synthexis-keimkern-studio_${VERSION}_linux_x86_64"
-          ls -la dist
       - name: Package Linux .deb
         shell: bash
         run: |
@@ -101,10 +142,8 @@ jobs:
           Description: Synthexis KeimKern Studio (seedcore-lab)
            Pseudo-AI tiers + symbolic kernel + KeimKern Studio workflow tooling.
           CONTROL
-          mkdir -p dist
-          dpkg-deb --build "$PKGROOT" "dist/synthexis-keimkern-studio_${VERSION}_amd64.deb"
+          dpkg-deb --build --root-owner-group "$PKGROOT" "dist/synthexis-keimkern-studio_${VERSION}_amd64.deb"
           cp -r "$PKGROOT/usr/share" dist/deb-share
-          ls -la dist
       - name: Package Linux AppImage
         shell: bash
         run: |
@@ -118,10 +157,17 @@ jobs:
           exec "$(dirname "$0")/usr/bin/seedcore-lab" "$@"
           APPRUN
           chmod +x dist/AppDir/AppRun dist/AppDir/usr/bin/seedcore-lab
-          curl -L -o /tmp/appimagetool https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
+          curl -fsSL -o /tmp/appimagetool https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x /tmp/appimagetool
-          /tmp/appimagetool --appimage-extract-and-run dist/AppDir "dist/synthexis-keimkern-studio_${VERSION}_x86_64.AppImage" || true
-          ls -la dist
+          ARCH=x86_64 /tmp/appimagetool --appimage-extract-and-run dist/AppDir "dist/synthexis-keimkern-studio_${VERSION}_x86_64.AppImage"
+      - name: Verify Linux packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -tzf "dist/synthexis-keimkern-studio_${VERSION}_linux_x86_64.tar.gz" | grep -Fx "synthexis-keimkern-studio_${VERSION}_linux_x86_64/seedcore-lab"
+          dpkg-deb --info "dist/synthexis-keimkern-studio_${VERSION}_amd64.deb"
+          test -s "dist/synthexis-keimkern-studio_${VERSION}_x86_64.AppImage"
+          file "dist/synthexis-keimkern-studio_${VERSION}_x86_64.AppImage" | grep -q 'ELF 64-bit'
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -134,92 +180,133 @@ jobs:
 
   windows:
     name: Windows binary (.zip)
+    needs: prepare
     runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      KEIMKERN_UPDATE_PUBLIC_KEY_HEX: ${{ vars.KEIMKERN_UPDATE_PUBLIC_KEY_HEX }}
     steps:
-      - name: Checkout
+      - name: Checkout release source
         uses: actions/checkout@v4
-      - name: Require the OTA public trust key
-        shell: pwsh
-        run: |
-          if ($env:KEIMKERN_UPDATE_PUBLIC_KEY_HEX -notmatch '^[0-9a-f]{64}$') {
-            throw "Set repository variable KEIMKERN_UPDATE_PUBLIC_KEY_HEX to the 64-character Ed25519 public key before releasing."
-          }
+        with:
+          ref: ${{ needs.prepare.outputs.source_ref }}
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
       - name: Cache Rust
         uses: swatinem/rust-cache@v2
       - name: Build (release)
-        run: cargo build --release -p seedcore-lab
-      - name: Package Windows .zip
+        run: cargo build --release --locked -p seedcore-lab
+      - name: Package standalone Windows .exe and .zip
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $pkg = "synthexis-keimkern-studio_$env:VERSION`_windows_x86_64"
+          $version = $env:VERSION
+          $pkg = "synthexis-keimkern-studio_${version}_windows_x86_64"
           New-Item -ItemType Directory -Force -Path "dist/$pkg" | Out-Null
           Copy-Item "target/release/seedcore-lab.exe" "dist/$pkg/seedcore-lab.exe"
-          if (Test-Path README.md) { Copy-Item README.md "dist/$pkg/README.md" }
-          if (Test-Path LICENSE) { Copy-Item LICENSE "dist/$pkg/LICENSE" }
-          Compress-Archive -Path "dist/$pkg/*" -DestinationPath "dist/$pkg.zip" -Force
-          Get-ChildItem dist
-      - name: Upload Windows artifacts
+          Copy-Item README.md "dist/$pkg/README.md"
+          Copy-Item LICENSE "dist/$pkg/LICENSE"
+          $standalone = "dist/synthexis-keimkern-studio_${version}_windows_x86_64.exe"
+          Copy-Item "target/release/seedcore-lab.exe" $standalone
+          if ((Get-Item $standalone).Length -le 0) { throw "Windows executable is empty." }
+          $archive = "dist/$pkg.zip"
+          Compress-Archive -Path "dist/$pkg/*" -DestinationPath $archive -Force
+          $verify = Join-Path $env:TEMP "keimkern-release-verify"
+          if (Test-Path $verify) { Remove-Item $verify -Recurse -Force }
+          Expand-Archive -Path $archive -DestinationPath $verify -Force
+          $exes = @(Get-ChildItem -Path $verify -Recurse -File -Filter "seedcore-lab.exe")
+          if ($exes.Count -ne 1 -or $exes[0].Length -le 0) { throw "Windows package must contain exactly one non-empty seedcore-lab.exe." }
+      - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: dist/*.zip
+          path: |
+            dist/*.zip
+            dist/*.exe
           if-no-files-found: error
 
   android:
-    name: Android APK (best-effort)
+    name: Android APK (debug-signed, arm64)
+    needs: prepare
     runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
     steps:
-      - name: Checkout
+      - name: Checkout release source
         uses: actions/checkout@v4
-      - name: Build APK (best-effort)
+        with:
+          ref: ${{ needs.prepare.outputs.source_ref }}
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+      - name: Install Android SDK and NDK components
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p dist
-          if [ -d android ] || [ -f settings.gradle ] || [ -f settings.gradle.kts ]; then
-            echo "Android project detected; building APK is not wired up in this workflow yet." > dist/ANDROID_TODO.txt
-          else
-            echo "No Android project present; skipping APK build." > dist/ANDROID_SKIPPED.txt
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
+          echo "ANDROID_NDK_ROOT=$ANDROID_SDK_ROOT/ndk/26.3.11579264" >> "$GITHUB_ENV"
+      - name: Set up Rust Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Cache Rust
+        uses: swatinem/rust-cache@v2
+      - name: Install cargo-apk
+        run: cargo install cargo-apk --locked
+      - name: Build debug APK
+        run: cargo apk build --lib --target aarch64-linux-android
+      - name: Stage and verify Android APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk="$(find target/aarch64-linux-android -type f -path '*/apk/*.apk' -print -quit)"
+          if [[ -z "$apk" ]]; then
+            echo "::error::cargo-apk completed without producing an APK."
+            exit 1
           fi
-          ls -la dist
-      - name: Upload Android artifacts
+          mkdir -p dist
+          output="dist/Synthexis-KeimKern-Studio-${VERSION}-android-arm64-debug.apk"
+          cp "$apk" "$output"
+          unzip -t "$output" >/dev/null
+          "$ANDROID_SDK_ROOT/build-tools/34.0.0/apksigner" verify --verbose "$output"
+          "$ANDROID_SDK_ROOT/build-tools/34.0.0/aapt" dump badging "$output" | grep -F "package: name='com.synthexis.keimkernstudio'"
+          apk_entries="$(unzip -Z1 "$output")"
+          grep -Fxq classes.dex <<< "$apk_entries"
+          grep -Fxq lib/arm64-v8a/libseedcore_lab.so <<< "$apk_entries"
+      - name: Upload Android APK
         uses: actions/upload-artifact@v4
         with:
           name: android
-          path: dist/**
-          if-no-files-found: warn
+          path: dist/*.apk
+          if-no-files-found: error
 
   release:
-    name: Publish GitHub Release
-    needs: [linux, windows, android]
+    name: Verify artifacts and publish GitHub Release
+    needs: [prepare, linux, windows, android]
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: Checkout release source
         uses: actions/checkout@v4
-      - name: Download artifacts
+        with:
+          ref: ${{ needs.prepare.outputs.source_ref }}
+      - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
-      - name: Determine tag
-        id: tag
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Set up Python for catalog signing
+      - name: Set up Python for OTA catalog signing
+        if: ${{ needs.prepare.outputs.has_ota_assets == 'true' }}
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Install pinned Ed25519 signer dependency
+        if: ${{ needs.prepare.outputs.has_ota_assets == 'true' }}
         run: python -m pip install --disable-pip-version-check cryptography==50.0.2
       - name: Build signed OTA catalog and curated assets
+        if: ${{ needs.prepare.outputs.has_ota_assets == 'true' }}
         env:
           KEIMKERN_UPDATE_PUBLIC_KEY_HEX: ${{ vars.KEIMKERN_UPDATE_PUBLIC_KEY_HEX }}
           KEIMKERN_UPDATE_SIGNING_SEED_HEX: ${{ secrets.KEIMKERN_UPDATE_SIGNING_SEED_HEX }}
@@ -230,24 +317,122 @@ jobs:
             --assets-dir ota-assets \
             --output-dir release-assets/ota \
             --repository "$GITHUB_REPOSITORY" \
-            --tag "${{ steps.tag.outputs.tag }}"
+            --tag "${{ needs.prepare.outputs.tag }}"
+      - name: Skip OTA signing when no curated assets are listed
+        if: ${{ needs.prepare.outputs.has_ota_assets != 'true' }}
+        run: echo "No curated OTA assets; signing keys are not required and no OTA catalog will be published."
+      - name: Verify release packages and create checksums
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          HAS_OTA_ASSETS: ${{ needs.prepare.outputs.has_ota_assets }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import subprocess
+          import tarfile
+          import zipfile
+          from pathlib import Path
+
+          root = Path("release-assets")
+          linux = root / "linux"
+          windows = root / "windows"
+          version = os.environ["VERSION"]
+          expected_linux = {
+              f"synthexis-keimkern-studio_{version}_linux_x86_64.tar.gz",
+              f"synthexis-keimkern-studio_{version}_amd64.deb",
+              f"synthexis-keimkern-studio_{version}_x86_64.AppImage",
+          }
+          expected_windows = {
+              f"synthexis-keimkern-studio_{version}_windows_x86_64.zip",
+              f"synthexis-keimkern-studio_{version}_windows_x86_64.exe",
+          }
+          tarballs = list(linux.glob("*.tar.gz"))
+          debs = list(linux.glob("*.deb"))
+          appimages = list(linux.glob("*.AppImage"))
+          win_zips = list(windows.glob("*.zip"))
+          win_exes = list(windows.glob("*.exe"))
+          android_apks = list((root / "android").glob("*.apk"))
+          if len(tarballs) != 1 or len(debs) != 1 or len(appimages) != 1 or len(win_zips) != 1 or len(win_exes) != 1 or len(android_apks) != 1:
+              raise SystemExit("Expected Linux tar.gz, .deb, AppImage, Windows .exe and .zip, and Android APK")
+          if {path.name for path in linux.iterdir() if path.is_file()} != expected_linux:
+              raise SystemExit("Linux package filenames do not match the release tag version")
+          if {path.name for path in windows.iterdir() if path.is_file()} != expected_windows:
+              raise SystemExit("Windows package filename does not match the release tag version")
+          expected_apk = f"Synthexis-KeimKern-Studio-{version}-android-arm64-debug.apk"
+          if len(android_apks) != 1 or android_apks[0].name != expected_apk:
+              raise SystemExit("Android APK filename does not match the release tag version")
+          with tarfile.open(tarballs[0], "r:gz") as archive:
+              expected = f"synthexis-keimkern-studio_{version}_linux_x86_64/seedcore-lab"
+              if expected not in archive.getnames():
+                  raise SystemExit(f"Linux tarball is missing {expected}")
+          subprocess.run(["dpkg-deb", "--info", str(debs[0])], check=True, stdout=subprocess.DEVNULL)
+          deb_version = subprocess.check_output(["dpkg-deb", "-f", str(debs[0]), "Version"], text=True).strip()
+          if deb_version != version:
+              raise SystemExit(f"Debian package version {deb_version} does not match {version}")
+          with zipfile.ZipFile(win_zips[0]) as archive:
+              exe_names = [name for name in archive.namelist() if not name.endswith("/") and name.rsplit("/", 1)[-1] == "seedcore-lab.exe"]
+              if len(exe_names) != 1 or archive.getinfo(exe_names[0]).file_size <= 0:
+                  raise SystemExit("Windows zip is missing a non-empty seedcore-lab.exe")
+          if win_exes[0].stat().st_size == 0:
+              raise SystemExit("Standalone Windows executable is empty")
+          with zipfile.ZipFile(android_apks[0]) as archive:
+              if archive.testzip() is not None:
+                  raise SystemExit("Android APK has a corrupt ZIP member")
+              entries = set(archive.namelist())
+              required = {"classes.dex", "lib/arm64-v8a/libseedcore_lab.so"}
+              if not required.issubset(entries):
+                  raise SystemExit(f"Android APK is missing required entries: {sorted(required - entries)}")
+          if not appimages[0].is_file() or appimages[0].stat().st_size == 0:
+              raise SystemExit("Linux AppImage is empty")
+          ota_dir = root / "ota"
+          if os.environ["HAS_OTA_ASSETS"] == "true":
+              if not (ota_dir / "update-catalog.json").is_file():
+                  raise SystemExit("Curated OTA assets require a signed update-catalog.json")
+          elif ota_dir.exists() and any(ota_dir.iterdir()):
+              raise SystemExit("OTA files must not be attached when the curated asset manifest is empty")
+          files = sorted(path for path in root.rglob("*") if path.is_file())
+          if not files:
+              raise SystemExit("No release artifacts were downloaded")
+          checksum_path = root / "SHA256SUMS.txt"
+          lines = []
+          for path in files:
+              digest = hashlib.sha256()
+              with path.open("rb") as source:
+                  for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              lines.append(f"{digest.hexdigest()}  {path.relative_to(root).as_posix()}")
+          checksum_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print(f"Verified {len(files)} release files; wrote {checksum_path}.")
+          PY
+      - name: Upload verified assets for preflight review
+        uses: actions/upload-artifact@v4
+        with:
+          name: verified-release-${{ needs.prepare.outputs.tag }}
+          path: release-assets/**
+          if-no-files-found: error
+          retention-days: 7
       - name: Create/update release
+        if: ${{ github.event_name == 'push' || inputs.publish == true }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.tag.outputs.tag }}
-          name: Synthexis KeimKern Studio ${{ steps.tag.outputs.tag }}
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: Synthexis KeimKern Studio ${{ needs.prepare.outputs.tag }}
           draft: false
           prerelease: false
           generate_release_notes: true
           files: |
             release-assets/**
           body: |
-            Synthexis KeimKern Studio — ${{ steps.tag.outputs.tag }}
+            Synthexis KeimKern Studio — ${{ needs.prepare.outputs.tag }}
 
             Downloads:
             - Linux: .tar.gz + .deb + AppImage (amd64/x86_64)
-            - Windows: .zip (x86_64)
-            - Android: APK if an Android project is present (best-effort)
-            - OTA: signed catalog plus only the curated checkpoint/knowledge-pack assets listed in ota-assets/assets.json
+            - Windows: unsigned standalone .exe + .zip (x86_64)
+            - Android: arm64 debug-signed .apk (not store-ready)
+            - OTA: signed catalog and curated assets only when listed in ota-assets/assets.json; omitted when the manifest is empty
+            - SHA256SUMS.txt: checksums for the verified release files
 
             Maintainer: Prop. the Rt. Rev. Dr. Sir Stanley Garland, O.S.B., F.R.S.A.

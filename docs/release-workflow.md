@@ -1,8 +1,8 @@
 # Release workflow
 
-`.github/workflows/release.yml` builds Linux and Windows application packages, then creates or updates the tagged GitHub Release. It also creates a signed OTA catalog and attaches only the curated files explicitly listed in `ota-assets/assets.json`. The catalog is signed with Ed25519; the app rejects unsigned, expired, malformed, incompatible, or untrusted catalogs.
+`.github/workflows/release.yml` builds the Linux `.deb` and AppImage, an unsigned standalone Windows `.exe`, and an arm64 Android debug-signed APK (plus Linux/Windows convenience archives). It checks the artifacts and creates a SHA-256 manifest before publishing the tagged GitHub Release. Package versions must match the `vMAJOR.MINOR.PATCH` tag. If `ota-assets/assets.json` is empty, no OTA catalog is emitted and no signing key is needed. If it lists curated assets, the workflow requires the matching Ed25519 trust key and signing seed, then publishes only those listed files with a signed catalog. The app rejects unsigned, expired, malformed, incompatible, or untrusted catalogs.
 
-The release workflow runs on a `v*` tag or from **Actions → Release → Run workflow**. Its existing `contents: write` permission is needed to attach release files.
+The release workflow runs on a `v*` tag or from **Actions → Release → Run workflow**. A manual run defaults to `publish=false`, building and uploading verified artifacts without creating a release; manual publication requires `publish=true`. A tag push is the normal release path. Publication waits for the Linux, Windows, and Android jobs, verifies the `.deb`, AppImage, standalone `.exe`, APK, package versions, and checksums, then attaches the artifacts. Its `contents: write` permission is needed to attach release files.
 
 The public v0.3.0 release is a validation release approved while production-
 readiness gates remain incomplete. Its packages must not be described as
@@ -10,7 +10,7 @@ production-ready. The public v0.2.0 release remains unchanged.
 
 ## Pre-release gates
 
-Do not treat a passing package build as production readiness. The gates below remain required before a release is represented as production-ready: run the focused OTA/store, router, API, and GGUF-lazy-load regression tests plus the full project validation suite and default-feature build. Also run a successful GGUF inference smoke that satisfies the API's structural gate; a loader-attempt test using a missing model path is not enough. Verify a signed catalog end to end with an explicitly installed and then removed local knowledge pack, and confirm the release signing key configuration below. Catalog downloads are user-triggered, each asset is individually opted into, and pack installation is a second explicit action. Curated Chimera checkpoint downloads are staged for separate user handling; they do not silently replace the active checkpoint. No raw chat, private memory snapshot, local checkpoint, or review-queue data is part of the uploader.
+Do not treat a passing package build as production readiness. The gates below remain required before a release is represented as production-ready: run the focused OTA/store, router, API, and GGUF-lazy-load regression tests plus the full project validation suite and default-feature build. Also run a successful GGUF inference smoke that satisfies the API's structural gate; a loader-attempt test using a missing model path is not enough. When OTA assets are shipped, verify a signed catalog end to end with an explicitly installed and then removed local knowledge pack, and confirm the release signing key configuration below. Catalog downloads are user-triggered, each asset is individually opted into, and pack installation is a second explicit action. Curated Chimera checkpoint downloads are staged for separate user handling; they do not silently replace the active checkpoint. No raw chat, private memory snapshot, local checkpoint, or review-queue data is part of the uploader.
 
 ## Current preparation status (2026-12-14)
 
@@ -45,9 +45,9 @@ The bounded shared byte/event `CommonEventCache` is implemented (256 entries and
 
 ## Required GitHub configuration
 
-Before the next release, configure these values in the repository’s **Settings → Secrets and variables → Actions**:
+Configure these values in the repository’s **Settings → Secrets and variables → Actions** only when `ota-assets/assets.json` lists one or more curated assets. Releases with an empty manifest do not build an OTA catalog and do not require either value:
 
-- Repository variable `KEIMKERN_UPDATE_PUBLIC_KEY_HEX`: the 32-byte Ed25519 public key encoded as 64 lowercase hexadecimal characters. Linux and Windows release builds compile this key into the app; the build fails if it is missing or malformed.
+- Repository variable `KEIMKERN_UPDATE_PUBLIC_KEY_HEX`: the 32-byte Ed25519 public key encoded as 64 lowercase hexadecimal characters. Linux and Windows release builds compile this key into the app when OTA assets are included.
 - Repository secret `KEIMKERN_UPDATE_SIGNING_SEED_HEX`: the matching 32-byte Ed25519 private seed encoded as 64 lowercase hexadecimal characters. The release job uses it only to sign the catalog. The catalog builder checks that it derives the configured public key and fails if they do not match.
 
 Keep the signing seed private and backed up securely. The app has a single compiled trust key; rotating it requires coordinating a build containing the new public key with the release catalog signed by its matching key.

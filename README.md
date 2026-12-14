@@ -1,7 +1,7 @@
 # Synthexis KeimKern Studio
 
 **Repository slug:** `synthexis-keimkern-studio`  
-**Current package version:** `0.3.0` (published validation release; not production-ready)
+**Current package version:** `0.3.1` (workflow maintenance release; still validation-only, not production-ready)
 
 Synthexis KeimKern Studio is a GUI-first research project for a **standalone Procedurally Generated Seed AI** and the development harness it is intended to power. This repository contains an early, bounded prototype (CPU, with optional wgpu GPU kernels)—not a completed general-purpose language model, semantic coding agent, or finished harness. Pseudo-AI carries this release; seeded flagship AI is held back (below).
 
@@ -303,12 +303,13 @@ only; it does not establish broader family support or semantic alignment. The
 earlier 16-token and 256-token smokes did not reach EOG and remain historical
 results. See the [API smoke record](docs/orion-synthexis-api.md).
 
-Still needed for release readiness: complete Windows and Android platform checks,
-prepare production-ready package builds, configure the Ed25519 update signing
-keys, and verify a signed OTA catalog end to end.
-`ota-assets/assets.json` is empty. GPU work remains parked; there is no physical
-GPU or RTX 3070 validation. The published v0.3.0 release is validation-only and
-does not clear these remaining production-readiness gates. See the
+Still needed for production readiness: complete Windows and Android platform
+checks and prepare production-ready package builds. Ed25519 update signing keys
+and an end-to-end signed-catalog test are required if curated OTA assets are
+published; the current `ota-assets/assets.json` is empty, so releases without
+those assets skip signing. GPU work remains parked; there is no physical GPU or
+RTX 3070 validation. The v0.3.1 workflow maintenance release remains
+validation-only and does not clear these product-readiness gates. See the
 [release workflow](docs/release-workflow.md).
 
 ## Craft Anything (planned)

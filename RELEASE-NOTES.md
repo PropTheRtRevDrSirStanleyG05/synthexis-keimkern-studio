@@ -1,4 +1,18 @@
-# Synthexis KeimKern Studio v0.3.0
+# Synthexis KeimKern Studio v0.3.1
+
+This maintenance release corrects release packaging and OTA signing behavior.
+Package versions are derived from and checked against the release tag. The
+Linux `.deb` and AppImage, standalone Windows `.exe`, and arm64 debug-signed
+Android APK are verified before publication, and a SHA-256 manifest is
+attached. The Windows executable is unsigned; the Android APK is not
+store-ready and has not been tested on a device. With an empty
+`ota-assets/assets.json`, OTA signing is skipped and no
+catalog is published; when curated OTA assets are present, a valid public trust
+key and matching private signing seed remain required. No OTA signing key was
+generated or changed for this release. The application remains a validation
+build rather than a production-ready package.
+
+## v0.3.0 package and validation record
 
 **Pseudo-AI pulls the weight in this release.** Orion-Synthexis is a hybrid
 Pseudo-AI/Real-AI engine: deterministic pseudo-AI tiers (symbolic,
@@ -20,7 +34,7 @@ The State Matrix is a project-defined recurrence inspired at a high level by mat
 
 The prototype does not claim canonical reproduction of its component inspiration papers. Its corpus index is exact phrase lookup, not semantic retrieval; Auto-Learn is a guarded, seed-only experiment. Optional wgpu GPU kernels are included behind the default-on `gpu` feature with CPU fallback. Adapter parity was exercised on llvmpipe (`PHYSICAL_DEVICE_TYPE_CPU`); no physical GPU or RTX 3070 validation is claimed. Active backpropagation and gradient production remain CPU-side; selected prepared-gradient operations can dispatch to wgpu. See `docs/gpu-vram.md`.
 
-## Package artifacts (2026-12-14)
+## v0.3.0 package artifacts (historical; 2026-12-14)
 
 Four v0.3.0 package files are published as validation builds, not
 production-ready packages. The existing public v0.2.0 release remains
