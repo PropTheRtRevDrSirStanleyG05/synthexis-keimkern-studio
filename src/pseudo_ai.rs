@@ -21,6 +21,7 @@
 //!   calendar/contacts deterministic lookup
 //!   unified-diff patch applier, JSON-schema validator (subset),
 //!   citation checker
+//!   weighted probabilistic grammars and finite-state text generation
 //! Resident bytes are reported honestly; builtins are code+small tables.
 
 use crate::community_knowledge::CommunityKnowledgeStore;
@@ -2658,6 +2659,7 @@ impl PseudoEngine {
             + self.classes.iter().flat_map(|(l, ss)| ss.iter()
                 .map(move |s| l.len() + s.len() + 32)).sum::<usize>()
             + self.generation_memory.resident_bytes()
+            + crate::pseudo_generation::resident_bytes()
             + self.tree.as_ref().map(|(_, t)| t.nodes() * 64).unwrap_or(0)
     }
     fn fill_template(&self, name: &str, args: &str) -> Option<String> {
@@ -3521,6 +3523,9 @@ impl PseudoEngine {
     pub fn answer(&self, q: &str) -> Option<PseudoAnswer> {
         let n = norm(q);
         let lower = q.to_lowercase();
+        if let Some(generated) = crate::pseudo_generation::answer(q) {
+            return ans(generated.text, generated.confidence, generated.mechanism);
+        }
         if let Some(text) = crate::procedural_qa::answer(q) {
             return ans(text, 1.0, "structured-qa");
         }

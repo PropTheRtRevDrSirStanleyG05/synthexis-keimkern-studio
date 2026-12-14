@@ -73,6 +73,7 @@ pub mod pseudo_formal;
 pub mod pseudo_foundations;
 pub mod pseudo_hypernet;
 pub mod pseudo_ir;
+pub mod pseudo_generation;
 pub mod pseudo_more_media;
 pub mod pseudo_more_ml;
 pub mod pseudo_more_reasoning;

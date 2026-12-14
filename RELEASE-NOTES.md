@@ -12,6 +12,14 @@ key and matching private signing seed remain required. No OTA signing key was
 generated or changed for this release. The application remains a validation
 build rather than a production-ready package.
 
+This release also adds bounded, training-free Pseudo-AI generation with
+weighted probabilistic context-free grammars and finite-state transducers.
+Both use explicit user-supplied rules, bounded search, and repeatable
+pseudorandom sampling controlled by a fixed RNG seed (`rng_seed` / `--rng-seed`).
+They do not use Seed AI or Seed AI weights, require neural weights, or execute
+generated code. See
+[`docs/pseudo-generative-methods.md`](docs/pseudo-generative-methods.md).
+
 ## v0.3.0 package and validation record
 
 **Pseudo-AI pulls the weight in this release.** Orion-Synthexis is a hybrid

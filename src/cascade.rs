@@ -1546,6 +1546,19 @@ mod tests {
         assert!(answer.text.starts_with("solution: "), "{}", answer.text);
     }
     #[test]
+    fn training_free_generators_resolve_in_pseudo_tier() {
+        let mut c = build(0.9);
+        let grammar = c.ask("pcfg rng_seed=7: <S> -> 1: \"Grammar-generated text.\"");
+        assert_eq!(grammar.tier, Tier::Pseudo);
+        assert_eq!(grammar.text, "Grammar-generated text.");
+
+        let transducer = c.ask(
+            "fst rng_seed=7 start=ready accept=done steps=1:\nready -> done 1: \"Finite-state text.\"",
+        );
+        assert_eq!(transducer.tier, Tier::Pseudo);
+        assert_eq!(transducer.text, "Finite-state text.");
+    }
+    #[test]
     fn new_pseudo_specialists_resolve_in_pseudo_tier() {
         let mut c = build(0.9);
         let plan = c.ask("strips: init=a; goal=b; actions=go/a/b/-");

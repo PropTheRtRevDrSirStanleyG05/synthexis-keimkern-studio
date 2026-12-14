@@ -31,6 +31,11 @@ grounded STRIPS planning, finite-state `AG`/`EF` verification with explicit
 counterexample or witness paths ([docs/pseudo-formal.md](docs/pseudo-formal.md)),
 and ground congruence-closure equality reasoning
 ([docs/pseudo-equality.md](docs/pseudo-equality.md)).
+Training-free generation also includes weighted probabilistic grammars and
+finite-state transducers, using rules supplied inline and an optional fixed
+RNG seed for repeatable pseudorandom sampling. These Pseudo-AI generators do
+not use Seed AI or Seed AI weights; see
+[the generative-method guide](docs/pseudo-generative-methods.md).
 Only genuinely open-ended work escalates to the KeimKern core /
 seeded experts (active 1–2B cap; inactive experts cost no
 RAM/VRAM). Every answer carries tier attribution. The same cascade is
