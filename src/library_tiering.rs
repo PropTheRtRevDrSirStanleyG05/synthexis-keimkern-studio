@@ -19,16 +19,23 @@ pub const FORK_DELTA_FACTOR: f64 = 0.84;
 pub const RETRAINED_DELTA_FACTOR: f64 = 0.95; // mid of measured 0.92..0.99
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Relation { TrueFork, Retrained, DifferentGeometry }
+pub enum Relation {
+    TrueFork,
+    Retrained,
+    DifferentGeometry,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ColdClass { MustKeep, RedownloadableSource }
+pub enum ColdClass {
+    MustKeep,
+    RedownloadableSource,
+}
 
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub name: String,
     pub family: String,
-    pub raw_gb: f64,          // seed GB @3bpw, or native GB for native models
+    pub raw_gb: f64, // seed GB @3bpw, or native GB for native models
     pub native: bool,
     pub frontier: bool,
     pub niche: bool,
@@ -39,16 +46,21 @@ pub struct Entry {
 }
 
 impl Entry {
-    pub fn entropy_gb(&self) -> f64 { self.raw_gb * ENTROPY_FACTOR }
+    pub fn entropy_gb(&self) -> f64 {
+        self.raw_gb * ENTROPY_FACTOR
+    }
     /// Stored GB after delta (only recommended deltas applied).
     pub fn stored_gb(&self) -> f64 {
         match self.relation {
-            Relation::TrueFork if self.delta_base.is_some() =>
-                self.entropy_gb() * FORK_DELTA_FACTOR,
+            Relation::TrueFork if self.delta_base.is_some() => {
+                self.entropy_gb() * FORK_DELTA_FACTOR
+            }
             _ => self.entropy_gb(),
         }
     }
-    pub fn delta_saved_gb(&self) -> f64 { self.entropy_gb() - self.stored_gb() }
+    pub fn delta_saved_gb(&self) -> f64 {
+        self.entropy_gb() - self.stored_gb()
+    }
     pub fn cold_class(&self) -> ColdClass {
         if self.native || self.heretic || !self.source_known {
             ColdClass::MustKeep
@@ -57,11 +69,17 @@ impl Entry {
         }
     }
     fn hot_value(&self) -> f64 {
-        let base = if self.native { 100.0 }
-            else if self.frontier { 90.0 }
-            else if self.niche { 70.0 }
-            else if self.raw_gb < 0.7 { 60.0 }
-            else { 40.0 };
+        let base = if self.native {
+            100.0
+        } else if self.frontier {
+            90.0
+        } else if self.niche {
+            70.0
+        } else if self.raw_gb < 0.7 {
+            60.0
+        } else {
+            40.0
+        };
         base + (2.0 / self.raw_gb.max(0.05)).min(20.0)
     }
 }
@@ -83,23 +101,35 @@ pub struct TierManifest {
 pub fn tier(entries: &[Entry], budget_gb: f64) -> TierManifest {
     let mut used = 0.0f64;
     let mut hot_idx: Vec<usize> = Vec::new();
-    let try_take = |i: usize, cap: f64, hot_idx: &mut Vec<usize>,
-                        used: &mut f64, fam: &mut std::collections::HashMap<String, usize>| {
+    let try_take = |i: usize,
+                    cap: f64,
+                    hot_idx: &mut Vec<usize>,
+                    used: &mut f64,
+                    fam: &mut std::collections::HashMap<String, usize>| {
         let e = &entries[i];
         if !hot_idx.contains(&i) && *used + e.stored_gb() <= cap {
-            hot_idx.push(i); *used += e.stored_gb();
+            hot_idx.push(i);
+            *used += e.stored_gb();
             *fam.entry(e.family.clone()).or_default() += 1;
             true
-        } else { false }
+        } else {
+            false
+        }
     };
     let mut fam2: std::collections::HashMap<String, usize> = Default::default();
     for i in 0..entries.len() {
-        if entries[i].native { try_take(i, budget_gb, &mut hot_idx, &mut used, &mut fam2); }
+        if entries[i].native {
+            try_take(i, budget_gb, &mut hot_idx, &mut used, &mut fam2);
+        }
     }
     for i in 0..entries.len() {
-        if entries[i].frontier { try_take(i, 0.70 * budget_gb, &mut hot_idx, &mut used, &mut fam2); }
+        if entries[i].frontier {
+            try_take(i, 0.70 * budget_gb, &mut hot_idx, &mut used, &mut fam2);
+        }
     }
-    let mut rest: Vec<usize> = (0..entries.len()).filter(|i| !hot_idx.contains(i)).collect();
+    let mut rest: Vec<usize> = (0..entries.len())
+        .filter(|i| !hot_idx.contains(i))
+        .collect();
     rest.sort_by(|&a, &b| {
         let da = entries[a].hot_value() / (0.3 + entries[a].stored_gb());
         let db = entries[b].hot_value() / (0.3 + entries[b].stored_gb());
@@ -110,9 +140,14 @@ pub fn tier(entries: &[Entry], budget_gb: f64) -> TierManifest {
             try_take(i, budget_gb, &mut hot_idx, &mut used, &mut fam2);
         }
     }
-    for &i in &rest { try_take(i, budget_gb, &mut hot_idx, &mut used, &mut fam2); }
+    for &i in &rest {
+        try_take(i, budget_gb, &mut hot_idx, &mut used, &mut fam2);
+    }
 
-    let mut m = TierManifest { hot_gb: used, ..Default::default() };
+    let mut m = TierManifest {
+        hot_gb: used,
+        ..Default::default()
+    };
     for (i, e) in entries.iter().enumerate() {
         m.delta_saved_gb += e.delta_saved_gb();
         if hot_idx.contains(&i) {
@@ -133,10 +168,18 @@ pub fn tier(entries: &[Entry], budget_gb: f64) -> TierManifest {
 mod tests {
     use super::*;
     fn e(name: &str, fam: &str, gb: f64) -> Entry {
-        Entry { name: name.into(), family: fam.into(), raw_gb: gb,
-                native: false, frontier: false, niche: false, heretic: false,
-                source_known: true, delta_base: None,
-                relation: Relation::DifferentGeometry }
+        Entry {
+            name: name.into(),
+            family: fam.into(),
+            raw_gb: gb,
+            native: false,
+            frontier: false,
+            niche: false,
+            heretic: false,
+            source_known: true,
+            delta_base: None,
+            relation: Relation::DifferentGeometry,
+        }
     }
     #[test]
     fn fork_delta_only_when_recommended() {
@@ -151,17 +194,23 @@ mod tests {
     }
     #[test]
     fn cold_class_rules() {
-        let mut h = e("heretic", "F", 1.0); h.heretic = true;
+        let mut h = e("heretic", "F", 1.0);
+        h.heretic = true;
         assert_eq!(h.cold_class(), ColdClass::MustKeep);
-        let mut u = e("unknown", "F", 1.0); u.source_known = false;
+        let mut u = e("unknown", "F", 1.0);
+        u.source_known = false;
         assert_eq!(u.cold_class(), ColdClass::MustKeep);
-        assert_eq!(e("official", "F", 1.0).cold_class(),
-                   ColdClass::RedownloadableSource);
+        assert_eq!(
+            e("official", "F", 1.0).cold_class(),
+            ColdClass::RedownloadableSource
+        );
     }
     #[test]
     fn tier_keeps_everything_and_respects_budget() {
-        let mut nat = e("native", "N", 5.0); nat.native = true;
-        let mut fr = e("frontier", "Q", 13.0); fr.frontier = true;
+        let mut nat = e("native", "N", 5.0);
+        nat.native = true;
+        let mut fr = e("frontier", "Q", 13.0);
+        fr.frontier = true;
         let entries = vec![nat, fr, e("niche-a", "A", 3.0), e("big-generic", "B", 40.0)];
         let m = tier(&entries, 20.0);
         assert!(m.hot_gb <= 20.0);

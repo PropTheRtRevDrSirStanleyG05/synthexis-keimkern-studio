@@ -459,8 +459,8 @@ pub fn read_project_notes(root: &Path) -> Result<String, String> {
             "Project notes exceed the {MAX_PROJECT_NOTES_BYTES}-byte limit."
         ));
     }
-    let file = fs::File::open(&path)
-        .map_err(|error| format!("Could not open project notes: {error}"))?;
+    let file =
+        fs::File::open(&path).map_err(|error| format!("Could not open project notes: {error}"))?;
     let mut limited = file.take((MAX_PROJECT_NOTES_BYTES + 1) as u64);
     let mut bytes = Vec::new();
     limited
@@ -1387,11 +1387,7 @@ fn write_local_context_file(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let temporary = context_dir.join(format!(
-        "{file_name}.{}.{}.tmp",
-        std::process::id(),
-        nonce
-    ));
+    let temporary = context_dir.join(format!("{file_name}.{}.{}.tmp", std::process::id(), nonce));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

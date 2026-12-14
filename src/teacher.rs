@@ -59,7 +59,11 @@ impl TeacherSidecar {
         Ok((sc, dir.to_string()))
     }
     fn resolve(&self, dir: &str, p: &str) -> String {
-        if p.starts_with('/') { p.to_string() } else { format!("{dir}/{p}") }
+        if p.starts_with('/') {
+            p.to_string()
+        } else {
+            format!("{dir}/{p}")
+        }
     }
 }
 
@@ -103,25 +107,43 @@ impl TeacherTokenizer {
             serde_json::from_str(&text).map_err(|e| format!("parse {path}: {e}"))?;
         let model = &v["model"];
         if model["type"].as_str() != Some("BPE") {
-            return Err(format!("teacher tokenizer: unsupported model type {:?}", model["type"]));
+            return Err(format!(
+                "teacher tokenizer: unsupported model type {:?}",
+                model["type"]
+            ));
         }
         let mut vocab = HashMap::new();
         let mut id_piece: Vec<String> = Vec::new();
         for (piece, id) in model["vocab"].as_object().ok_or("tokenizer: no vocab")? {
             let id = id.as_u64().ok_or("tokenizer: bad id")? as usize;
             vocab.insert(piece.clone(), id);
-            if id >= id_piece.len() { id_piece.resize(id + 1, String::new()); }
+            if id >= id_piece.len() {
+                id_piece.resize(id + 1, String::new());
+            }
             id_piece[id] = piece.clone();
         }
         let mut ranks = HashMap::new();
-        for (i, m) in model["merges"].as_array().ok_or("tokenizer: no merges")?.iter().enumerate() {
+        for (i, m) in model["merges"]
+            .as_array()
+            .ok_or("tokenizer: no merges")?
+            .iter()
+            .enumerate()
+        {
             // merges are "A B" strings (older) or ["A","B"] pairs (newer).
             let (a, b) = if let Some(s) = m.as_str() {
                 let mut it = s.splitn(2, ' ');
-                (it.next().unwrap_or("").to_string(), it.next().unwrap_or("").to_string())
+                (
+                    it.next().unwrap_or("").to_string(),
+                    it.next().unwrap_or("").to_string(),
+                )
             } else if let Some(arr) = m.as_array() {
-                (arr[0].as_str().unwrap_or("").to_string(), arr[1].as_str().unwrap_or("").to_string())
-            } else { continue };
+                (
+                    arr[0].as_str().unwrap_or("").to_string(),
+                    arr[1].as_str().unwrap_or("").to_string(),
+                )
+            } else {
+                continue;
+            };
             ranks.insert((a, b), i);
         }
         let mut added: Vec<(String, usize)> = Vec::new();
@@ -129,14 +151,25 @@ impl TeacherTokenizer {
             for a in arr {
                 if let (Some(c), Some(id)) = (a["content"].as_str(), a["id"].as_u64()) {
                     added.push((c.to_string(), id as usize));
-                    if (id as usize) >= id_piece.len() { id_piece.resize(id as usize + 1, String::new()); }
-                    if id_piece[id as usize].is_empty() { id_piece[id as usize] = c.to_string(); }
+                    if (id as usize) >= id_piece.len() {
+                        id_piece.resize(id as usize + 1, String::new());
+                    }
+                    if id_piece[id as usize].is_empty() {
+                        id_piece[id as usize] = c.to_string();
+                    }
                 }
             }
         }
         added.sort_by_key(|(c, _)| std::cmp::Reverse(c.len()));
         let (byte_fwd, byte_rev) = byte_unicode();
-        Ok(Self { vocab, id_piece, ranks, added, byte_fwd, byte_rev })
+        Ok(Self {
+            vocab,
+            id_piece,
+            ranks,
+            added,
+            byte_fwd,
+            byte_rev,
+        })
     }
 
     fn pretokenize(&self, text: &str) -> Vec<String> {
@@ -152,12 +185,16 @@ impl TeacherTokenizer {
                 i += 1;
             } else if c == ' ' && i + 1 < chars.len() && chars[i + 1].is_alphabetic() {
                 let mut j = i + 1;
-                while j < chars.len() && chars[j].is_alphabetic() { j += 1; }
+                while j < chars.len() && chars[j].is_alphabetic() {
+                    j += 1;
+                }
                 pieces.push(chars[i..j].iter().collect());
                 i = j;
             } else if c.is_alphabetic() {
                 let mut j = i;
-                while j < chars.len() && chars[j].is_alphabetic() { j += 1; }
+                while j < chars.len() && chars[j].is_alphabetic() {
+                    j += 1;
+                }
                 pieces.push(chars[i..j].iter().collect());
                 i = j;
             } else if c == ' ' && i + 1 < chars.len() && !chars[i + 1].is_whitespace() {
@@ -165,18 +202,23 @@ impl TeacherTokenizer {
                 i += 2;
             } else if c.is_whitespace() {
                 let mut j = i;
-                while j < chars.len() && chars[j].is_whitespace() { j += 1; }
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
                 // Keep trailing space attached to next word when possible:
                 // GPT-2 pattern leaves last space for the next piece.
-                let end = if j < chars.len() && j - i > 1 { j - 1 } else { j };
+                let end = if j < chars.len() && j - i > 1 {
+                    j - 1
+                } else {
+                    j
+                };
                 pieces.push(chars[i..end].iter().collect());
                 i = end;
             } else {
                 let mut j = i;
-                while j < chars.len()
-                    && !chars[j].is_alphanumeric()
-                    && !chars[j].is_whitespace()
-                { j += 1; }
+                while j < chars.len() && !chars[j].is_alphanumeric() && !chars[j].is_whitespace() {
+                    j += 1;
+                }
                 pieces.push(chars[i..j].iter().collect());
                 i = j;
             }
@@ -189,13 +231,19 @@ impl TeacherTokenizer {
             .bytes()
             .map(|b| self.byte_fwd[b as usize].to_string())
             .collect();
-        if word.is_empty() { return; }
+        if word.is_empty() {
+            return;
+        }
         loop {
-            if word.len() < 2 { break; }
+            if word.len() < 2 {
+                break;
+            }
             let mut best: Option<(usize, usize)> = None;
             for i in 0..word.len() - 1 {
                 if let Some(&r) = self.ranks.get(&(word[i].clone(), word[i + 1].clone())) {
-                    if best.map(|(br, _)| r < br).unwrap_or(true) { best = Some((r, i)); }
+                    if best.map(|(br, _)| r < br).unwrap_or(true) {
+                        best = Some((r, i));
+                    }
                 }
             }
             let Some((_, i)) = best else { break };
@@ -207,7 +255,9 @@ impl TeacherTokenizer {
                 out.push(id);
             } else {
                 for ch in w.chars() {
-                    if let Some(&id) = self.vocab.get(&ch.to_string()) { out.push(id); }
+                    if let Some(&id) = self.vocab.get(&ch.to_string()) {
+                        out.push(id);
+                    }
                 }
             }
         }
@@ -221,7 +271,10 @@ impl TeacherTokenizer {
             let mut hit: Option<(usize, usize, usize)> = None; // (byte idx, len, id)
             for (content, id) in &self.added {
                 if let Some(pos) = rest.find(content.as_str()) {
-                    if hit.map(|(p, l, _)| pos < p || (pos == p && content.len() > l)).unwrap_or(true) {
+                    if hit
+                        .map(|(p, l, _)| pos < p || (pos == p && content.len() > l))
+                        .unwrap_or(true)
+                    {
                         hit = Some((pos, content.len(), *id));
                     }
                 }
@@ -232,11 +285,15 @@ impl TeacherTokenizer {
                     rest = &rest[len..];
                 }
                 Some((pos, _, _)) => {
-                    for piece in self.pretokenize(&rest[..pos]) { self.bpe(&piece, &mut out); }
+                    for piece in self.pretokenize(&rest[..pos]) {
+                        self.bpe(&piece, &mut out);
+                    }
                     rest = &rest[pos..];
                 }
                 None => {
-                    for piece in self.pretokenize(rest) { self.bpe(&piece, &mut out); }
+                    for piece in self.pretokenize(rest) {
+                        self.bpe(&piece, &mut out);
+                    }
                     break;
                 }
             }
@@ -245,7 +302,9 @@ impl TeacherTokenizer {
     }
 
     pub fn decode_piece(&self, id: usize) -> String {
-        let Some(piece) = self.id_piece.get(id) else { return String::new() };
+        let Some(piece) = self.id_piece.get(id) else {
+            return String::new();
+        };
         if self.added.iter().any(|(_, aid)| *aid == id) {
             return piece.clone();
         }
@@ -287,7 +346,10 @@ impl LlamaConfig {
             layers: g("num_hidden_layers")? as usize,
             heads,
             kv_heads: v["num_key_value_heads"].as_u64().unwrap_or(heads as u64) as usize,
-            head_dim: v["head_dim"].as_u64().map(|d| d as usize).unwrap_or(hidden / heads),
+            head_dim: v["head_dim"]
+                .as_u64()
+                .map(|d| d as usize)
+                .unwrap_or(hidden / heads),
             intermediate: g("intermediate_size")? as usize,
             vocab: g("vocab_size")? as usize,
             rope_theta: v["rope_theta"].as_f64().unwrap_or(10000.0) as f32,
@@ -299,9 +361,14 @@ impl LlamaConfig {
 
 struct Layer {
     attn_norm: Vec<f32>,
-    wq: Vec<f32>, wk: Vec<f32>, wv: Vec<f32>, wo: Vec<f32>,
+    wq: Vec<f32>,
+    wk: Vec<f32>,
+    wv: Vec<f32>,
+    wo: Vec<f32>,
     ffn_norm: Vec<f32>,
-    w_gate: Vec<f32>, w_up: Vec<f32>, w_down: Vec<f32>,
+    w_gate: Vec<f32>,
+    w_up: Vec<f32>,
+    w_down: Vec<f32>,
 }
 
 pub struct LlamaTeacher {
@@ -317,7 +384,9 @@ pub struct LlamaTeacher {
 
 fn take(map: &mut HashMap<String, Tensor>, names: &[String]) -> Result<Vec<f32>, String> {
     for n in names {
-        if let Some(t) = map.remove(n) { return Ok(t.data); }
+        if let Some(t) = map.remove(n) {
+            return Ok(t.data);
+        }
     }
     Err(format!("teacher: missing tensor, tried {names:?}"))
 }
@@ -327,7 +396,10 @@ impl LlamaTeacher {
     pub fn load(sidecar_dir: &str) -> Result<(Self, TeacherSidecar), String> {
         let (sc, dir) = TeacherSidecar::load(sidecar_dir)?;
         if sc.arch != "llama" {
-            return Err(format!("teacher: native runner supports arch=llama, sidecar says {}", sc.arch));
+            return Err(format!(
+                "teacher: native runner supports arch=llama, sidecar says {}",
+                sc.arch
+            ));
         }
         let start = Instant::now();
         let cfg_text = std::fs::read_to_string(sc.resolve(&dir, &sc.config_path))
@@ -348,60 +420,94 @@ impl LlamaTeacher {
         let mut map: HashMap<String, Tensor> =
             tensors.into_iter().map(|t| (t.name.clone(), t)).collect();
         let interleaved_rope = map.contains_key("blk.0.attn_q.weight");
-        let embd = take(&mut map, &[
-            "token_embd.weight".into(),
-            "model.embed_tokens.weight".into(),
-            "embed_tokens.weight".into(),
-        ])?;
+        let embd = take(
+            &mut map,
+            &[
+                "token_embd.weight".into(),
+                "model.embed_tokens.weight".into(),
+                "embed_tokens.weight".into(),
+            ],
+        )?;
         if embd.len() != cfg.vocab * cfg.hidden {
             return Err(format!(
                 "teacher: embedding {} != vocab {} x hidden {}",
-                embd.len(), cfg.vocab, cfg.hidden
+                embd.len(),
+                cfg.vocab,
+                cfg.hidden
             ));
         }
         let mut layers = Vec::new();
         for l in 0..cfg.layers {
             let g = |suffix: &str| vec![format!("blk.{l}.{suffix}")];
-            let h = |suffix: &str| vec![
-                format!("model.layers.{l}.{suffix}"),
-                format!("layers.{l}.{suffix}"),
-            ];
+            let h = |suffix: &str| {
+                vec![
+                    format!("model.layers.{l}.{suffix}"),
+                    format!("layers.{l}.{suffix}"),
+                ]
+            };
             let both = |gg: &str, hh: &str| {
                 let mut v = g(gg);
                 v.extend(h(hh));
                 v
             };
             layers.push(Layer {
-                attn_norm: take(&mut map, &both("attn_norm.weight", "input_layernorm.weight"))?,
+                attn_norm: take(
+                    &mut map,
+                    &both("attn_norm.weight", "input_layernorm.weight"),
+                )?,
                 wq: take(&mut map, &both("attn_q.weight", "self_attn.q_proj.weight"))?,
                 wk: take(&mut map, &both("attn_k.weight", "self_attn.k_proj.weight"))?,
                 wv: take(&mut map, &both("attn_v.weight", "self_attn.v_proj.weight"))?,
-                wo: take(&mut map, &both("attn_output.weight", "self_attn.o_proj.weight"))?,
-                ffn_norm: take(&mut map, &both("ffn_norm.weight", "post_attention_layernorm.weight"))?,
+                wo: take(
+                    &mut map,
+                    &both("attn_output.weight", "self_attn.o_proj.weight"),
+                )?,
+                ffn_norm: take(
+                    &mut map,
+                    &both("ffn_norm.weight", "post_attention_layernorm.weight"),
+                )?,
                 w_gate: take(&mut map, &both("ffn_gate.weight", "mlp.gate_proj.weight"))?,
                 w_up: take(&mut map, &both("ffn_up.weight", "mlp.up_proj.weight"))?,
                 w_down: take(&mut map, &both("ffn_down.weight", "mlp.down_proj.weight"))?,
             });
         }
-        let final_norm = take(&mut map, &[
-            "output_norm.weight".into(),
-            "model.norm.weight".into(),
-            "norm.weight".into(),
-        ])?;
+        let final_norm = take(
+            &mut map,
+            &[
+                "output_norm.weight".into(),
+                "model.norm.weight".into(),
+                "norm.weight".into(),
+            ],
+        )?;
         // Tied embeddings assumed when no separate output head (SmolLM2);
         // a separate output.weight, if present and same shape, replaces it.
-        let embd = match map.remove("output.weight").or_else(|| map.remove("lm_head.weight")) {
+        let embd = match map
+            .remove("output.weight")
+            .or_else(|| map.remove("lm_head.weight"))
+        {
             Some(t) if t.data.len() == embd.len() => {
                 // NOTE: separate head would need separate storage; for tied
                 // models this tensor is absent. If present we keep embd for
                 // input and stash head by swapping only if shapes match and
                 // caller accepts approximation — refuse instead.
-                return Err("teacher: separate lm_head not yet supported (tied-embedding models only)".into());
+                return Err(
+                    "teacher: separate lm_head not yet supported (tied-embedding models only)"
+                        .into(),
+                );
             }
             _ => embd,
         };
         Ok((
-            Self { cfg, tok, embd, layers, final_norm, weights, load_seconds: start.elapsed().as_secs_f64(), interleaved_rope },
+            Self {
+                cfg,
+                tok,
+                embd,
+                layers,
+                final_norm,
+                weights,
+                load_seconds: start.elapsed().as_secs_f64(),
+                interleaved_rope,
+            },
             sc,
         ))
     }
@@ -412,11 +518,16 @@ impl LlamaTeacher {
         let mut acc = [0.0f32; 8];
         let mut i = 0;
         while i + 8 <= row.len() {
-            for l in 0..8 { acc[l] += row[i + l] * x[i + l]; }
+            for l in 0..8 {
+                acc[l] += row[i + l] * x[i + l];
+            }
             i += 8;
         }
         let mut s: f32 = acc.iter().sum();
-        while i < row.len() { s += row[i] * x[i]; i += 1; }
+        while i < row.len() {
+            s += row[i] * x[i];
+            i += 1;
+        }
         s
     }
 
@@ -494,15 +605,26 @@ impl LlamaTeacher {
         let total = prompt_ids.len() + max_new;
         for pos in 0..total {
             let token = ids[pos];
-            let mut x: Vec<f32> =
-                self.embd[token * cfg.hidden..(token + 1) * cfg.hidden].to_vec();
+            let mut x: Vec<f32> = self.embd[token * cfg.hidden..(token + 1) * cfg.hidden].to_vec();
             for (l, layer) in self.layers.iter().enumerate() {
                 let h = Self::rms_norm(&x, &layer.attn_norm, cfg.rms_eps);
                 let mut q = Self::matvec(&layer.wq, &h, cfg.heads * cfg.head_dim, cfg.hidden);
                 let mut k = Self::matvec(&layer.wk, &h, cfg.kv_heads * cfg.head_dim, cfg.hidden);
                 let v = Self::matvec(&layer.wv, &h, cfg.kv_heads * cfg.head_dim, cfg.hidden);
-                Self::rope(&mut q, pos, cfg.head_dim, cfg.rope_theta, self.interleaved_rope);
-                Self::rope(&mut k, pos, cfg.head_dim, cfg.rope_theta, self.interleaved_rope);
+                Self::rope(
+                    &mut q,
+                    pos,
+                    cfg.head_dim,
+                    cfg.rope_theta,
+                    self.interleaved_rope,
+                );
+                Self::rope(
+                    &mut k,
+                    pos,
+                    cfg.head_dim,
+                    cfg.rope_theta,
+                    self.interleaved_rope,
+                );
                 k_cache[l].extend_from_slice(&k);
                 v_cache[l].extend_from_slice(&v);
                 let group = cfg.heads / cfg.kv_heads;
@@ -511,29 +633,35 @@ impl LlamaTeacher {
                     let kv_head = head / group;
                     let mut scores = Vec::with_capacity(pos + 1);
                     for t in 0..=pos {
-                        let kk = &k_cache[l]
-                            [(t * cfg.kv_heads + kv_head) * cfg.head_dim
-                                ..(t * cfg.kv_heads + kv_head + 1) * cfg.head_dim];
+                        let kk = &k_cache[l][(t * cfg.kv_heads + kv_head) * cfg.head_dim
+                            ..(t * cfg.kv_heads + kv_head + 1) * cfg.head_dim];
                         let s: f32 = q[head * cfg.head_dim..(head + 1) * cfg.head_dim]
-                            .iter().zip(kk.iter()).map(|(a, b)| a * b).sum::<f32>()
+                            .iter()
+                            .zip(kk.iter())
+                            .map(|(a, b)| a * b)
+                            .sum::<f32>()
                             / (cfg.head_dim as f32).sqrt();
                         scores.push(s);
                     }
                     let max = scores.iter().cloned().fold(f32::MIN, f32::max);
                     let mut sum = 0.0f32;
-                    for s in scores.iter_mut() { *s = (*s - max).exp(); sum += *s; }
+                    for s in scores.iter_mut() {
+                        *s = (*s - max).exp();
+                        sum += *s;
+                    }
                     for t in 0..=pos {
                         let wgt = scores[t] / sum;
-                        let vv = &v_cache[l]
-                            [(t * cfg.kv_heads + kv_head) * cfg.head_dim
-                                ..(t * cfg.kv_heads + kv_head + 1) * cfg.head_dim];
+                        let vv = &v_cache[l][(t * cfg.kv_heads + kv_head) * cfg.head_dim
+                            ..(t * cfg.kv_heads + kv_head + 1) * cfg.head_dim];
                         for d in 0..cfg.head_dim {
                             attn[head * cfg.head_dim + d] += wgt * vv[d];
                         }
                     }
                 }
                 let o = Self::matvec(&layer.wo, &attn, cfg.hidden, cfg.heads * cfg.head_dim);
-                for i in 0..cfg.hidden { x[i] += o[i]; }
+                for i in 0..cfg.hidden {
+                    x[i] += o[i];
+                }
                 let h2 = Self::rms_norm(&x, &layer.ffn_norm, cfg.rms_eps);
                 let gate = Self::matvec(&layer.w_gate, &h2, cfg.intermediate, cfg.hidden);
                 let up = Self::matvec(&layer.w_up, &h2, cfg.intermediate, cfg.hidden);
@@ -543,9 +671,13 @@ impl LlamaTeacher {
                     .map(|(g, u)| (g / (1.0 + (-g).exp())) * u)
                     .collect();
                 let down = Self::matvec(&layer.w_down, &act, cfg.hidden, cfg.intermediate);
-                for i in 0..cfg.hidden { x[i] += down[i]; }
+                for i in 0..cfg.hidden {
+                    x[i] += down[i];
+                }
             }
-            if pos + 1 < prompt_ids.len() { continue; }
+            if pos + 1 < prompt_ids.len() {
+                continue;
+            }
             let h = Self::rms_norm(&x, &self.final_norm, cfg.rms_eps);
             let logits = Self::matvec(&self.embd, &h, cfg.vocab, cfg.hidden);
             let max = logits.iter().cloned().fold(f32::MIN, f32::max);
@@ -555,11 +687,17 @@ impl LlamaTeacher {
             let mut idx: Vec<usize> = Vec::with_capacity(k_want);
             for i in 0..cfg.vocab {
                 if idx.len() < k_want {
-                    let p = idx.iter().position(|&j| logits[i] > logits[j]).unwrap_or(idx.len());
+                    let p = idx
+                        .iter()
+                        .position(|&j| logits[i] > logits[j])
+                        .unwrap_or(idx.len());
                     idx.insert(p, i);
                 } else if logits[i] > logits[*idx.last().unwrap()] {
                     idx.pop();
-                    let p = idx.iter().position(|&j| logits[i] > logits[j]).unwrap_or(idx.len());
+                    let p = idx
+                        .iter()
+                        .position(|&j| logits[i] > logits[j])
+                        .unwrap_or(idx.len());
                     idx.insert(p, i);
                 }
             }
@@ -577,10 +715,14 @@ impl LlamaTeacher {
                         .collect(),
                 );
             }
-            if next == eos_id { break; }
+            if next == eos_id {
+                break;
+            }
             out_ids.push(next);
             ids.push(next);
-            if out_ids.len() >= max_new { break; }
+            if out_ids.len() >= max_new {
+                break;
+            }
         }
         (
             self.tok.decode(&out_ids),
@@ -671,7 +813,9 @@ pub const GENERAL_PROMPTS: &[&str] = &[
 fn clean_answer(raw: &str, first_line_only: bool) -> String {
     let mut s = raw.trim().to_string();
     for stop in ["<|im_end|>", "<|im_start|>", "<|endoftext|>"] {
-        if let Some(p) = s.find(stop) { s.truncate(p); }
+        if let Some(p) = s.find(stop) {
+            s.truncate(p);
+        }
     }
     let s = s.trim();
     if first_line_only {
@@ -742,12 +886,13 @@ pub fn run_teacher_pipeline(cfg: &PipelineConfig) -> Result<PipelineReport, Stri
     let (mut gen_tokens, mut gen_seconds) = (0usize, 0.0f64);
     for (prompt, first_line) in &prompts {
         let ids = teacher.chat_prompt(&sc, prompt);
-        let (text, topk, n, secs) =
-            teacher.generate(&ids, cfg.max_new_tokens, sc.eos_id, 8);
+        let (text, topk, n, secs) = teacher.generate(&ids, cfg.max_new_tokens, sc.eos_id, 8);
         gen_tokens += n;
         gen_seconds += secs;
         let answer = clean_answer(&text, *first_line);
-        if answer.is_empty() { continue; }
+        if answer.is_empty() {
+            continue;
+        }
         records.push(TeacherRecord {
             prompt: prompt.clone(),
             answer,
@@ -756,7 +901,10 @@ pub fn run_teacher_pipeline(cfg: &PipelineConfig) -> Result<PipelineReport, Stri
         });
     }
     if records.len() < 10 {
-        return Err(format!("teacher produced only {} usable records", records.len()));
+        return Err(format!(
+            "teacher produced only {} usable records",
+            records.len()
+        ));
     }
     write_teacher_jsonl(&cfg.out_jsonl, &records)?;
     distill_from_records(cfg, &sc, &teacher, records, gen_tokens, gen_seconds)
@@ -778,7 +926,9 @@ fn distill_from_records(
 
     // Student tokenizer trained on teacher text + procedural text.
     let mut tok_text = String::new();
-    for r in &records { tok_text.push_str(&format!("{}{}\n", r.prompt, r.answer)); }
+    for r in &records {
+        tok_text.push_str(&format!("{}{}\n", r.prompt, r.answer));
+    }
     for t in gen_tasks(2000, false, 111).iter() {
         tok_text.push_str(&format!("{}{}\n", t.prompt, t.answer));
     }
@@ -818,13 +968,13 @@ fn distill_from_records(
             for (i, tk) in r.topk.iter().take(answer_len - 1).enumerate() {
                 if let Some((piece, _)) = tk.first() {
                     cov_tot += 1;
-                    if vocab_map.contains_key(piece.trim()) { cov_hit += 1; }
+                    if vocab_map.contains_key(piece.trim()) {
+                        cov_hit += 1;
+                    }
                 }
                 let mapped: Vec<(usize, f32)> = tk
                     .iter()
-                    .filter_map(|(piece, p)| {
-                        vocab_map.get(piece.trim()).map(|&id| (id, *p))
-                    })
+                    .filter_map(|(piece, p)| vocab_map.get(piece.trim()).map(|&id| (id, *p)))
                     .collect();
                 if !mapped.is_empty() {
                     soft.push((prompt_len + i, mapped));
@@ -833,7 +983,11 @@ fn distill_from_records(
         }
         train_records.push((ex, soft));
     }
-    let coverage = if cov_tot > 0 { cov_hit as f64 / cov_tot as f64 } else { 0.0 };
+    let coverage = if cov_tot > 0 {
+        cov_hit as f64 / cov_tot as f64
+    } else {
+        0.0
+    };
 
     let mk_student = || {
         let mut c = KeimConfig::default();
@@ -874,7 +1028,11 @@ fn distill_from_records(
         },
     ];
     let rep = train_multi_distill(&mut student, &specs, 0.5, cfg.steps, 32, 4e-3, 5, 0);
-    let after = rep.per_teacher.first().map(|(_, _, a)| *a).unwrap_or(f64::NAN);
+    let after = rep
+        .per_teacher
+        .first()
+        .map(|(_, _, a)| *a)
+        .unwrap_or(f64::NAN);
     let (proc_after, _) = eval_loss_fast(&student, &proc_held);
     let ckpt_bytes = save_checkpoint(&student, &cfg.out_checkpoint)
         .map_err(|e| format!("save checkpoint: {e}"))?;
@@ -899,7 +1057,9 @@ fn distill_from_records(
         gen_seconds,
         gen_tok_per_sec: if gen_seconds > 0.0 {
             gen_tokens as f64 / gen_seconds
-        } else { 0.0 },
+        } else {
+            0.0
+        },
         peak_rss_kib: peak_rss_kib(),
         topk_student_coverage: coverage,
         samples,
@@ -934,7 +1094,13 @@ pub struct DirectFitReport {
     pub notes: Vec<String>,
 }
 
-fn crop_matrix(data: &[f32], rows: usize, cols: usize, want_rows: usize, want_cols: usize) -> Vec<f32> {
+fn crop_matrix(
+    data: &[f32],
+    rows: usize,
+    cols: usize,
+    want_rows: usize,
+    want_cols: usize,
+) -> Vec<f32> {
     let mut out = vec![0.0f32; want_rows * want_cols];
     for r in 0..want_rows.min(rows) {
         for c in 0..want_cols.min(cols) {
@@ -952,15 +1118,14 @@ pub fn run_direct_fit(sidecar_dir: &str, records_path: &str) -> Result<DirectFit
     } else {
         crate::seedify::parse_model_file(&seed_path)?
     };
-    let map: HashMap<String, Tensor> =
-        tensors.into_iter().map(|t| (t.name.clone(), t)).collect();
-    let get = |names: &[String]| -> Option<&Tensor> {
-        names.iter().find_map(|n| map.get(n))
-    };
+    let map: HashMap<String, Tensor> = tensors.into_iter().map(|t| (t.name.clone(), t)).collect();
+    let get = |names: &[String]| -> Option<&Tensor> { names.iter().find_map(|n| map.get(n)) };
     // Student identical in shape/init to pipeline student.
     let records = read_teacher_jsonl(records_path).unwrap_or_default();
     let mut tok_text = String::new();
-    for r in &records { tok_text.push_str(&format!("{}{}\n", r.prompt, r.answer)); }
+    for r in &records {
+        tok_text.push_str(&format!("{}{}\n", r.prompt, r.answer));
+    }
     for t in gen_tasks(2000, false, 111).iter() {
         tok_text.push_str(&format!("{}{}\n", t.prompt, t.answer));
     }
@@ -970,12 +1135,21 @@ pub fn run_direct_fit(sidecar_dir: &str, records_path: &str) -> Result<DirectFit
     let mut model = KeimModel::new(cfg);
     model.tokenizer = Some(tok.clone());
     let proc_held: Vec<Example> = gen_tasks(120, true, 999_999)
-        .iter().map(|t| t.example(&tok)).collect();
+        .iter()
+        .map(|t| t.example(&tok))
+        .collect();
     let split = records.len() / 5;
     let teacher_held: Vec<Example> = records[..split]
         .iter()
-        .map(|r| Task { family: "seedified-teacher", prompt: r.prompt.clone(),
-                        answer: r.answer.clone(), role: ROLE_CHAT }.example(&tok))
+        .map(|r| {
+            Task {
+                family: "seedified-teacher",
+                prompt: r.prompt.clone(),
+                answer: r.answer.clone(),
+                role: ROLE_CHAT,
+            }
+            .example(&tok)
+        })
         .collect();
     let (proc_before, _) = eval_loss_fast(&model, &proc_held);
     let (teach_before, _) = if teacher_held.is_empty() {
@@ -984,24 +1158,40 @@ pub fn run_direct_fit(sidecar_dir: &str, records_path: &str) -> Result<DirectFit
         eval_loss_fast(&model, &teacher_held)
     };
     // Map core projections to teacher layers spread across depth.
-    let layer_for = |comp: &str| match comp { "sm" => 0, "ttt" => 10, _ => 20 };
+    let layer_for = |comp: &str| match comp {
+        "sm" => 0,
+        "ttt" => 10,
+        _ => 20,
+    };
     let mut fits = Vec::new();
     for (name, rows, cols) in model.projection_shapes() {
         let (comp, kind) = name.split_once('.').unwrap_or((&name, ""));
         let l = layer_for(comp);
         let candidates: Vec<String> = match (comp, kind) {
-            (_, "q") => vec![format!("blk.{l}.attn_q.weight"),
-                             format!("model.layers.{l}.self_attn.q_proj.weight")],
-            (_, "k") => vec![format!("blk.{l}.attn_k.weight"),
-                             format!("model.layers.{l}.self_attn.k_proj.weight")],
-            (_, "v") => vec![format!("blk.{l}.attn_v.weight"),
-                             format!("model.layers.{l}.self_attn.v_proj.weight")],
-            (_, "gate") => vec![format!("blk.{l}.ffn_gate.weight"),
-                                format!("model.layers.{l}.mlp.gate_proj.weight")],
-            ("sulora", "router") => vec!["blk.0.ffn_gate.weight".into(),
-                                         "model.layers.0.mlp.gate_proj.weight".into()],
-            ("head", _) => vec!["token_embd.weight".into(),
-                                "model.embed_tokens.weight".into()],
+            (_, "q") => vec![
+                format!("blk.{l}.attn_q.weight"),
+                format!("model.layers.{l}.self_attn.q_proj.weight"),
+            ],
+            (_, "k") => vec![
+                format!("blk.{l}.attn_k.weight"),
+                format!("model.layers.{l}.self_attn.k_proj.weight"),
+            ],
+            (_, "v") => vec![
+                format!("blk.{l}.attn_v.weight"),
+                format!("model.layers.{l}.self_attn.v_proj.weight"),
+            ],
+            (_, "gate") => vec![
+                format!("blk.{l}.ffn_gate.weight"),
+                format!("model.layers.{l}.mlp.gate_proj.weight"),
+            ],
+            ("sulora", "router") => vec![
+                "blk.0.ffn_gate.weight".into(),
+                "model.layers.0.mlp.gate_proj.weight".into(),
+            ],
+            ("head", _) => vec![
+                "token_embd.weight".into(),
+                "model.embed_tokens.weight".into(),
+            ],
             _ => vec![],
         };
         let Some(t) = get(&candidates) else {
@@ -1016,7 +1206,12 @@ pub fn run_direct_fit(sidecar_dir: &str, records_path: &str) -> Result<DirectFit
         let target = crop_matrix(&t.data, trows, tcols, rows, cols);
         match model.fit_projection(&name, &target, 16) {
             Ok((before, after)) => fits.push((name, t.name.clone(), before, after)),
-            Err(e) => fits.push((name, format!("{} (fit error: {e})", t.name), f64::NAN, f64::NAN)),
+            Err(e) => fits.push((
+                name,
+                format!("{} (fit error: {e})", t.name),
+                f64::NAN,
+                f64::NAN,
+            )),
         }
     }
     let (proc_after, _) = eval_loss_fast(&model, &proc_held);
@@ -1104,7 +1299,9 @@ mod tests {
         let s = serde_json::to_string(&sc).unwrap();
         let back: TeacherSidecar = serde_json::from_str(&s).unwrap();
         assert_eq!(back.name, "x");
-        assert_eq!(back.resolve("/lib/teachers/x", "../../x.keimseed"),
-                   "/lib/teachers/x/../../x.keimseed");
+        assert_eq!(
+            back.resolve("/lib/teachers/x", "../../x.keimseed"),
+            "/lib/teachers/x/../../x.keimseed"
+        );
     }
 }

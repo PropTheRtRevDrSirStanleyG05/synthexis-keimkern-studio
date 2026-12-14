@@ -30,7 +30,10 @@ use std::collections::{HashMap, HashSet};
 // ---------- small utilities ----------
 pub fn hash64(s: &str) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
-    for b in s.bytes() { h ^= b as u64; h = h.wrapping_mul(0x100000001b3); }
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
     h
 }
 fn splitmix(mut x: u64) -> u64 {
@@ -41,8 +44,11 @@ fn splitmix(mut x: u64) -> u64 {
     z ^ (z >> 31)
 }
 fn toks(s: &str) -> Vec<String> {
-    s.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|t| !t.is_empty()).map(|t| t.to_string()).collect()
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_string())
+        .collect()
 }
 
 // ---------- IR ----------
@@ -71,10 +77,23 @@ impl Ir {
             Ir::Bin(op, a, b) => {
                 let (x, y) = (a.eval(env)?, b.eval(env)?);
                 match op {
-                    '+' => x.checked_add(y), '-' => x.checked_sub(y),
+                    '+' => x.checked_add(y),
+                    '-' => x.checked_sub(y),
                     '*' => x.checked_mul(y),
-                    '/' => if y != 0 && x % y == 0 { Some(x / y) } else { None },
-                    '%' => if y != 0 { Some(x % y) } else { None },
+                    '/' => {
+                        if y != 0 && x % y == 0 {
+                            Some(x / y)
+                        } else {
+                            None
+                        }
+                    }
+                    '%' => {
+                        if y != 0 {
+                            Some(x % y)
+                        } else {
+                            None
+                        }
+                    }
                     _ => None,
                 }
             }
@@ -84,10 +103,15 @@ impl Ir {
     pub fn subst_holes(&self, vals: &[i64]) -> Ir {
         match self {
             Ir::Hole(i) => Ir::Int(*vals.get(*i).unwrap_or(&0)),
-            Ir::Bin(op, a, b) => Ir::Bin(*op,
-                Box::new(a.subst_holes(vals)), Box::new(b.subst_holes(vals))),
-            Ir::Call(n, args) => Ir::Call(n.clone(),
-                args.iter().map(|a| a.subst_holes(vals)).collect()),
+            Ir::Bin(op, a, b) => Ir::Bin(
+                *op,
+                Box::new(a.subst_holes(vals)),
+                Box::new(b.subst_holes(vals)),
+            ),
+            Ir::Call(n, args) => Ir::Call(
+                n.clone(),
+                args.iter().map(|a| a.subst_holes(vals)).collect(),
+            ),
             other => other.clone(),
         }
     }
@@ -111,7 +135,9 @@ impl std::fmt::Display for Ir {
             Ir::Call(n, args) => {
                 write!(f, "{}(", n)?;
                 for (i, a) in args.iter().enumerate() {
-                    if i > 0 { write!(f, ", ")?; }
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
                     write!(f, "{}", a)?;
                 }
                 write!(f, ")")
@@ -123,22 +149,43 @@ impl std::fmt::Display for Ir {
 /// vars, ints, ? / ?n holes, "strings".
 pub fn parse_ir(s: &str) -> Option<Ir> {
     let b: Vec<char> = s.chars().collect();
-    let mut p = Parser { b: &b, i: 0, holes: 0 };
+    let mut p = Parser {
+        b: &b,
+        i: 0,
+        holes: 0,
+    };
     let e = p.expr()?;
     p.ws();
-    if p.i == p.b.len() { Some(e) } else { None }
+    if p.i == p.b.len() {
+        Some(e)
+    } else {
+        None
+    }
 }
-struct Parser<'a> { b: &'a [char], i: usize, holes: usize }
+struct Parser<'a> {
+    b: &'a [char],
+    i: usize,
+    holes: usize,
+}
 impl<'a> Parser<'a> {
-    fn ws(&mut self) { while self.i < self.b.len() && self.b[self.i].is_whitespace() { self.i += 1; } }
-    fn peek(&mut self) -> Option<char> { self.ws(); self.b.get(self.i).copied() }
+    fn ws(&mut self) {
+        while self.i < self.b.len() && self.b[self.i].is_whitespace() {
+            self.i += 1;
+        }
+    }
+    fn peek(&mut self) -> Option<char> {
+        self.ws();
+        self.b.get(self.i).copied()
+    }
     fn expr(&mut self) -> Option<Ir> {
         let mut lhs = self.term()?;
         loop {
             match self.peek() {
-                Some(op @ ('+' | '-')) => { self.i += 1;
+                Some(op @ ('+' | '-')) => {
+                    self.i += 1;
                     let rhs = self.term()?;
-                    lhs = Ir::Bin(op, Box::new(lhs), Box::new(rhs)); }
+                    lhs = Ir::Bin(op, Box::new(lhs), Box::new(rhs));
+                }
                 _ => return Some(lhs),
             }
         }
@@ -147,51 +194,99 @@ impl<'a> Parser<'a> {
         let mut lhs = self.atom()?;
         loop {
             match self.peek() {
-                Some(op @ ('*' | '/' | '%')) => { self.i += 1;
+                Some(op @ ('*' | '/' | '%')) => {
+                    self.i += 1;
                     let rhs = self.atom()?;
-                    lhs = Ir::Bin(op, Box::new(lhs), Box::new(rhs)); }
+                    lhs = Ir::Bin(op, Box::new(lhs), Box::new(rhs));
+                }
                 _ => return Some(lhs),
             }
         }
     }
     fn atom(&mut self) -> Option<Ir> {
         match self.peek()? {
-            '(' => { self.i += 1; let e = self.expr()?;
-                if self.peek() == Some(')') { self.i += 1; Some(e) } else { None } }
-            '-' => { self.i += 1; let e = self.atom()?;
-                Some(Ir::Bin('-', Box::new(Ir::Int(0)), Box::new(e))) }
-            '?' => { self.i += 1;
+            '(' => {
+                self.i += 1;
+                let e = self.expr()?;
+                if self.peek() == Some(')') {
+                    self.i += 1;
+                    Some(e)
+                } else {
+                    None
+                }
+            }
+            '-' => {
+                self.i += 1;
+                let e = self.atom()?;
+                Some(Ir::Bin('-', Box::new(Ir::Int(0)), Box::new(e)))
+            }
+            '?' => {
+                self.i += 1;
                 let start = self.i;
-                while self.i < self.b.len() && self.b[self.i].is_ascii_digit() { self.i += 1; }
+                while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                    self.i += 1;
+                }
                 if start < self.i {
                     let n: String = self.b[start..self.i].iter().collect();
                     Some(Ir::Hole(n.parse().ok()?))
-                } else { let h = self.holes; self.holes += 1; Some(Ir::Hole(h)) } }
-            '"' => { self.i += 1; let start = self.i;
-                while self.i < self.b.len() && self.b[self.i] != '"' { self.i += 1; }
-                if self.i >= self.b.len() { return None; }
+                } else {
+                    let h = self.holes;
+                    self.holes += 1;
+                    Some(Ir::Hole(h))
+                }
+            }
+            '"' => {
+                self.i += 1;
+                let start = self.i;
+                while self.i < self.b.len() && self.b[self.i] != '"' {
+                    self.i += 1;
+                }
+                if self.i >= self.b.len() {
+                    return None;
+                }
                 let s: String = self.b[start..self.i].iter().collect();
-                self.i += 1; Some(Ir::Str(s)) }
+                self.i += 1;
+                Some(Ir::Str(s))
+            }
             c if c.is_ascii_digit() => {
                 let start = self.i;
-                while self.i < self.b.len() && self.b[self.i].is_ascii_digit() { self.i += 1; }
+                while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                    self.i += 1;
+                }
                 let n: String = self.b[start..self.i].iter().collect();
-                Some(Ir::Int(n.parse().ok()?)) }
+                Some(Ir::Int(n.parse().ok()?))
+            }
             c if c.is_alphabetic() || c == '_' => {
                 let start = self.i;
                 while self.i < self.b.len()
-                    && (self.b[self.i].is_alphanumeric() || self.b[self.i] == '_') { self.i += 1; }
+                    && (self.b[self.i].is_alphanumeric() || self.b[self.i] == '_')
+                {
+                    self.i += 1;
+                }
                 let name: String = self.b[start..self.i].iter().collect();
                 if self.peek() == Some('(') {
                     self.i += 1;
                     let mut args = Vec::new();
                     if self.peek() != Some(')') {
-                        loop { args.push(self.expr()?);
-                            if self.peek() == Some(',') { self.i += 1; } else { break; } }
+                        loop {
+                            args.push(self.expr()?);
+                            if self.peek() == Some(',') {
+                                self.i += 1;
+                            } else {
+                                break;
+                            }
+                        }
                     }
-                    if self.peek() == Some(')') { self.i += 1;
-                        Some(Ir::Call(name, args)) } else { None }
-                } else { Some(Ir::Var(name)) } }
+                    if self.peek() == Some(')') {
+                        self.i += 1;
+                        Some(Ir::Call(name, args))
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(Ir::Var(name))
+                }
+            }
             _ => None,
         }
     }
@@ -204,7 +299,9 @@ impl<'a> Parser<'a> {
 /// file and search without loading (resident = page cache).
 /// `open_mmap` does a real mmap on unix, read fallback else.
 #[derive(Clone, Debug)]
-pub struct FmIndex { blob: Vec<u8> }
+pub struct FmIndex {
+    blob: Vec<u8>,
+}
 const FM_MAGIC: &[u8; 8] = b"KEIMFM1\0";
 const OCC_STEP: usize = 128;
 const SA_STEP: usize = 16;
@@ -216,16 +313,25 @@ impl FmIndex {
         let n = t.len();
         let mut sa: Vec<usize> = (0..n).collect();
         sa.sort_by(|&a, &b| t[a..].cmp(&t[b..]));
-        let bwt: Vec<u8> = sa.iter().map(|&i| if i == 0 { 0 } else { t[i - 1] }).collect();
+        let bwt: Vec<u8> = sa
+            .iter()
+            .map(|&i| if i == 0 { 0 } else { t[i - 1] })
+            .collect();
         let mut alpha: Vec<u8> = t.clone();
-        alpha.sort_unstable(); alpha.dedup();
+        alpha.sort_unstable();
+        alpha.dedup();
         let aidx = |c: u8| alpha.iter().position(|&x| x == c).unwrap();
         // C[c] = # chars in t smaller than c
         let mut counts = vec![0u32; alpha.len()];
-        for &c in &t { counts[aidx(c)] += 1; }
+        for &c in &t {
+            counts[aidx(c)] += 1;
+        }
         let mut ctab = vec![0u32; alpha.len()];
         let mut acc = 0u32;
-        for i in 0..alpha.len() { ctab[i] = acc; acc += counts[i]; }
+        for i in 0..alpha.len() {
+            ctab[i] = acc;
+            acc += counts[i];
+        }
         // Occ checkpoints: (n/OCC_STEP + 1) x alpha
         let nchk = n / OCC_STEP + 1;
         let mut occ = vec![0u32; nchk * alpha.len()];
@@ -240,76 +346,138 @@ impl FmIndex {
         if n % OCC_STEP == 0 && nchk > n / OCC_STEP {
             occ[(n / OCC_STEP) * alpha.len()..].copy_from_slice(&run);
         }
-        let sampled: Vec<(u32, u32)> = sa.iter().enumerate()
+        let sampled: Vec<(u32, u32)> = sa
+            .iter()
+            .enumerate()
             .filter(|(_, &pos)| pos % SA_STEP == 0)
-            .map(|(row, &pos)| (row as u32, pos as u32)).collect();
+            .map(|(row, &pos)| (row as u32, pos as u32))
+            .collect();
         let mut blob = Vec::new();
         blob.extend_from_slice(FM_MAGIC);
-        macro_rules! put { ($v:expr) => {
-            blob.extend_from_slice(&($v as u32).to_le_bytes()) } }
-        put!(n); put!(alpha.len());
+        macro_rules! put {
+            ($v:expr) => {
+                blob.extend_from_slice(&($v as u32).to_le_bytes())
+            };
+        }
+        put!(n);
+        put!(alpha.len());
         blob.extend_from_slice(&alpha);
-        for &v in &ctab { put!(v); }
+        for &v in &ctab {
+            put!(v);
+        }
         put!(nchk);
-        for &v in &occ { put!(v); }
+        for &v in &occ {
+            put!(v);
+        }
         blob.extend_from_slice(&bwt);
         put!(sampled.len());
-        for (r, p) in &sampled { put!(*r); put!(*p); }
+        for (r, p) in &sampled {
+            put!(*r);
+            put!(*p);
+        }
         FmIndex { blob }
     }
-    pub fn view(&self) -> FmView<'_> { FmView::parse(&self.blob).expect("own blob") }
-    pub fn bytes(&self) -> &[u8] { &self.blob }
-    pub fn resident_bytes(&self) -> usize { self.blob.len() }
+    pub fn view(&self) -> FmView<'_> {
+        FmView::parse(&self.blob).expect("own blob")
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.blob
+    }
+    pub fn resident_bytes(&self) -> usize {
+        self.blob.len()
+    }
 }
 pub struct FmView<'a> {
-    n: usize, alpha: &'a [u8], ctab: Vec<u32>, nchk: usize,
-    occ: &'a [u8], bwt: &'a [u8], sampled: HashMap<u32, u32>,
+    n: usize,
+    alpha: &'a [u8],
+    ctab: Vec<u32>,
+    nchk: usize,
+    occ: &'a [u8],
+    bwt: &'a [u8],
+    sampled: HashMap<u32, u32>,
 }
 impl<'a> FmView<'a> {
     pub fn parse(blob: &'a [u8]) -> Option<FmView<'a>> {
-        if blob.len() < 16 || &blob[..8] != FM_MAGIC { return None; }
+        if blob.len() < 16 || &blob[..8] != FM_MAGIC {
+            return None;
+        }
         let rd = |o: usize| -> Option<u32> {
-            blob.get(o..o + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap())) };
+            blob.get(o..o + 4)
+                .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+        };
         let n = rd(8)? as usize;
         let alen = rd(12)? as usize;
         let mut o = 16;
-        let alpha = blob.get(o..o + alen)?; o += alen;
+        let alpha = blob.get(o..o + alen)?;
+        o += alen;
         let mut ctab = Vec::with_capacity(alen);
-        for _ in 0..alen { ctab.push(rd(o)?); o += 4; }
-        let nchk = rd(o)? as usize; o += 4;
+        for _ in 0..alen {
+            ctab.push(rd(o)?);
+            o += 4;
+        }
+        let nchk = rd(o)? as usize;
+        o += 4;
         let occ_len = nchk.checked_mul(alen)?.checked_mul(4)?;
-        let occ = blob.get(o..o + occ_len)?; o += occ_len;
-        let bwt = blob.get(o..o + n)?; o += n;
-        let nsamp = rd(o)? as usize; o += 4;
+        let occ = blob.get(o..o + occ_len)?;
+        o += occ_len;
+        let bwt = blob.get(o..o + n)?;
+        o += n;
+        let nsamp = rd(o)? as usize;
+        o += 4;
         let mut sampled = HashMap::new();
         for _ in 0..nsamp {
-            let (r, p) = (rd(o)?, rd(o + 4)?); o += 8;
+            let (r, p) = (rd(o)?, rd(o + 4)?);
+            o += 8;
             sampled.insert(r, p);
         }
-        Some(FmView { n, alpha, ctab, nchk, occ, bwt, sampled })
+        Some(FmView {
+            n,
+            alpha,
+            ctab,
+            nchk,
+            occ,
+            bwt,
+            sampled,
+        })
     }
-    fn aidx(&self, c: u8) -> Option<usize> { self.alpha.iter().position(|&x| x == c) }
+    fn aidx(&self, c: u8) -> Option<usize> {
+        self.alpha.iter().position(|&x| x == c)
+    }
     fn occ_rank(&self, c: u8, mut i: usize) -> usize {
         // # occurrences of c in bwt[..i]
-        let ai = match self.aidx(c) { Some(v) => v, None => return 0 };
+        let ai = match self.aidx(c) {
+            Some(v) => v,
+            None => return 0,
+        };
         let chk = (i / OCC_STEP).min(self.nchk - 1);
         let base_o = (chk * self.alpha.len() + ai) * 4;
-        let mut rank = u32::from_le_bytes(
-            self.occ[base_o..base_o + 4].try_into().unwrap()) as usize;
+        let mut rank =
+            u32::from_le_bytes(self.occ[base_o..base_o + 4].try_into().unwrap()) as usize;
         let mut j = chk * OCC_STEP;
-        if i > self.n { i = self.n; }
-        while j < i { if self.bwt[j] == c { rank += 1; } j += 1; }
+        if i > self.n {
+            i = self.n;
+        }
+        while j < i {
+            if self.bwt[j] == c {
+                rank += 1;
+            }
+            j += 1;
+        }
         rank
     }
     fn range(&self, pat: &[u8]) -> Option<(usize, usize)> {
-        if pat.is_empty() || pat.contains(&0) { return None; }
+        if pat.is_empty() || pat.contains(&0) {
+            return None;
+        }
         let (mut lo, mut hi) = (0usize, self.n);
         for &c in pat.iter().rev() {
             let ai = self.aidx(c)?;
             let base = self.ctab[ai] as usize;
             lo = base + self.occ_rank(c, lo);
             hi = base + self.occ_rank(c, hi);
-            if lo >= hi { return Some((lo, lo)); }
+            if lo >= hi {
+                return Some((lo, lo));
+            }
         }
         Some((lo, hi))
     }
@@ -322,7 +490,10 @@ impl<'a> FmView<'a> {
         self.ctab[ai] as usize + self.occ_rank(c, row)
     }
     pub fn locate(&self, pat: &[u8], limit: usize) -> Vec<usize> {
-        let (lo, hi) = match self.range(pat) { Some(r) => r, None => return vec![] };
+        let (lo, hi) = match self.range(pat) {
+            Some(r) => r,
+            None => return vec![],
+        };
         let mut out = Vec::new();
         for row in lo..hi.min(lo + limit) {
             let (mut r, mut steps) = (row, 0usize);
@@ -331,8 +502,11 @@ impl<'a> FmView<'a> {
                     out.push(pos as usize + steps);
                     break;
                 }
-                r = self.lf(r); steps += 1;
-                if steps > self.n { break; }
+                r = self.lf(r);
+                steps += 1;
+                if steps > self.n {
+                    break;
+                }
             }
         }
         out.sort_unstable();
@@ -340,45 +514,77 @@ impl<'a> FmView<'a> {
     }
 }
 /// Real mmap on unix (no extra dep); owned-read fallback.
-pub struct MappedFile { ptr: *mut u8, len: usize, owned: Vec<u8> }
+pub struct MappedFile {
+    ptr: *mut u8,
+    len: usize,
+    owned: Vec<u8>,
+}
 impl MappedFile {
     pub fn open(path: &str) -> Option<MappedFile> {
         #[cfg(unix)]
         unsafe {
             extern "C" {
                 fn open(p: *const std::ffi::c_char, flags: i32, ...) -> i32;
-                fn mmap(a: *mut u8, len: usize, prot: i32, flags: i32,
-                        fd: i32, off: i64) -> *mut u8;
+                fn mmap(
+                    a: *mut u8,
+                    len: usize,
+                    prot: i32,
+                    flags: i32,
+                    fd: i32,
+                    off: i64,
+                ) -> *mut u8;
                 fn close(fd: i32) -> i32;
             }
             let meta = std::fs::metadata(path).ok()?;
             let len = meta.len() as usize;
-            if len == 0 { return None; }
+            if len == 0 {
+                return None;
+            }
             let cpath = std::ffi::CString::new(path).ok()?;
             let fd = open(cpath.as_ptr(), 0);
-            if fd < 0 { return None; }
+            if fd < 0 {
+                return None;
+            }
             // PROT_READ=1, MAP_PRIVATE=2
             let ptr = mmap(std::ptr::null_mut(), len, 1, 2, fd, 0);
             close(fd);
-            if ptr.is_null() || ptr as isize == -1 { return None; }
-            return Some(MappedFile { ptr, len, owned: Vec::new() });
+            if ptr.is_null() || ptr as isize == -1 {
+                return None;
+            }
+            return Some(MappedFile {
+                ptr,
+                len,
+                owned: Vec::new(),
+            });
         }
         #[allow(unreachable_code)]
         std::fs::read(path).ok().map(|owned| {
             let len = owned.len();
-            MappedFile { ptr: std::ptr::null_mut(), len, owned } })
+            MappedFile {
+                ptr: std::ptr::null_mut(),
+                len,
+                owned,
+            }
+        })
     }
     pub fn as_slice(&self) -> &[u8] {
-        if self.ptr.is_null() { &self.owned }
-        else { unsafe { std::slice::from_raw_parts(self.ptr, self.len) } }
+        if self.ptr.is_null() {
+            &self.owned
+        } else {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
     }
 }
 impl Drop for MappedFile {
     fn drop(&mut self) {
         #[cfg(unix)]
         if !self.ptr.is_null() {
-            extern "C" { fn munmap(a: *mut u8, len: usize) -> i32; }
-            unsafe { munmap(self.ptr, self.len); }
+            extern "C" {
+                fn munmap(a: *mut u8, len: usize) -> i32;
+            }
+            unsafe {
+                munmap(self.ptr, self.len);
+            }
         }
     }
 }
@@ -394,14 +600,21 @@ pub struct RandomIndexing {
     pub sem: HashMap<String, Vec<f32>>,
 }
 impl RandomIndexing {
-    pub fn new(dim: usize) -> Self { RandomIndexing { dim, sem: HashMap::new() } }
+    pub fn new(dim: usize) -> Self {
+        RandomIndexing {
+            dim,
+            sem: HashMap::new(),
+        }
+    }
     pub fn index_vec(&self, word: &str) -> Vec<(usize, f32)> {
         let mut out = Vec::with_capacity(8);
         let mut h = hash64(word);
         for _ in 0..8 {
             h = splitmix(h);
-            out.push(((h as usize) % self.dim,
-                      if h >> 63 == 1 { 1.0 } else { -1.0 }));
+            out.push((
+                (h as usize) % self.dim,
+                if h >> 63 == 1 { 1.0 } else { -1.0 },
+            ));
         }
         out
     }
@@ -412,22 +625,35 @@ impl RandomIndexing {
             let hi = (i + window + 1).min(ws.len());
             let mut adds: Vec<(usize, f32)> = Vec::new();
             for (j, ctx) in ws.iter().enumerate().take(hi).skip(lo) {
-                if j != i { adds.extend(self.index_vec(ctx)); }
+                if j != i {
+                    adds.extend(self.index_vec(ctx));
+                }
             }
             let dim = self.dim;
-            let entry = self.sem.entry(w.clone())
-                .or_insert_with(|| vec![0.0; dim]);
-            for (d, v) in adds { entry[d] += v; }
+            let entry = self.sem.entry(w.clone()).or_insert_with(|| vec![0.0; dim]);
+            for (d, v) in adds {
+                entry[d] += v;
+            }
         }
     }
     pub fn similarity(&self, a: &str, b: &str) -> Option<f32> {
         let (x, y) = (self.sem.get(a)?, self.sem.get(b)?);
         let (mut dot, mut nx, mut ny) = (0f32, 0f32, 0f32);
-        for i in 0..self.dim { dot += x[i] * y[i]; nx += x[i] * x[i]; ny += y[i] * y[i]; }
-        if nx == 0.0 || ny == 0.0 { None } else { Some(dot / (nx.sqrt() * ny.sqrt())) }
+        for i in 0..self.dim {
+            dot += x[i] * y[i];
+            nx += x[i] * x[i];
+            ny += y[i] * y[i];
+        }
+        if nx == 0.0 || ny == 0.0 {
+            None
+        } else {
+            Some(dot / (nx.sqrt() * ny.sqrt()))
+        }
     }
     pub fn nearest(&self, word: &str, k: usize) -> Vec<(String, f32)> {
-        let mut scored: Vec<(String, f32)> = self.sem.keys()
+        let mut scored: Vec<(String, f32)> = self
+            .sem
+            .keys()
             .filter(|w| w.as_str() != word)
             .filter_map(|w| self.similarity(word, w).map(|s| (w.clone(), s)))
             .collect();
@@ -452,7 +678,13 @@ pub struct EGraph {
     memo: HashMap<String, usize>,
 }
 impl EGraph {
-    pub fn new() -> Self { EGraph { parent: vec![], nodes: vec![], memo: HashMap::new() } }
+    pub fn new() -> Self {
+        EGraph {
+            parent: vec![],
+            nodes: vec![],
+            memo: HashMap::new(),
+        }
+    }
     fn find(&mut self, mut x: usize) -> usize {
         while self.parent[x] != x {
             let p = self.parent[x];
@@ -462,7 +694,9 @@ impl EGraph {
         x
     }
     fn find_ro(&self, mut x: usize) -> usize {
-        while self.parent[x] != x { x = self.parent[x]; }
+        while self.parent[x] != x {
+            x = self.parent[x];
+        }
         x
     }
     pub fn add(&mut self, e: &Ir) -> usize {
@@ -479,12 +713,21 @@ impl EGraph {
                 let (ra, rb) = (self.extract(ia), self.extract(ib));
                 Ir::Bin(*op, Box::new(ra), Box::new(rb))
             }
-            Ir::Call(n, args) => Ir::Call(n.clone(),
-                args.iter().map(|a| { let i = self.add(a); self.extract(i) }).collect()),
+            Ir::Call(n, args) => Ir::Call(
+                n.clone(),
+                args.iter()
+                    .map(|a| {
+                        let i = self.add(a);
+                        self.extract(i)
+                    })
+                    .collect(),
+            ),
             other => other.clone(),
         };
         let key = canon.to_string();
-        if let Some(&id) = self.memo.get(&key) { return self.find(id); }
+        if let Some(&id) = self.memo.get(&key) {
+            return self.find(id);
+        }
         let id = self.nodes.len();
         self.nodes.push(canon);
         self.parent.push(id);
@@ -493,16 +736,21 @@ impl EGraph {
     }
     pub fn union(&mut self, a: usize, b: usize) -> bool {
         let (ra, rb) = (self.find(a), self.find(b));
-        if ra == rb { return false; }
+        if ra == rb {
+            return false;
+        }
         self.parent[rb] = ra;
         true
     }
     fn members(&self, root: usize) -> Vec<usize> {
-        (0..self.nodes.len()).filter(|&i| self.find_ro(i) == root).collect()
+        (0..self.nodes.len())
+            .filter(|&i| self.find_ro(i) == root)
+            .collect()
     }
     pub fn extract(&self, id: usize) -> Ir {
         let root = self.find_ro(id);
-        self.members(root).into_iter()
+        self.members(root)
+            .into_iter()
             .map(|i| self.nodes[i].clone())
             .min_by_key(|e| e.cost())
             .unwrap_or(Ir::Int(0))
@@ -514,31 +762,47 @@ impl EGraph {
             // Constant folding (exact only).
             if let (Ir::Int(x), Ir::Int(y)) = (&a, &b) {
                 if let Some(v) = e.eval(&HashMap::new()) {
-                    let _ = (x, y); out.push(Ir::Int(v));
+                    let _ = (x, y);
+                    out.push(Ir::Int(v));
                 }
             }
             match op {
                 '+' => {
-                    if b == Ir::Int(0) { out.push(a.clone()); }
-                    if a == Ir::Int(0) { out.push(b.clone()); }
-                    if a == b { out.push(Ir::Bin('*', Box::new(Ir::Int(2)), Box::new(a.clone()))); }
+                    if b == Ir::Int(0) {
+                        out.push(a.clone());
+                    }
+                    if a == Ir::Int(0) {
+                        out.push(b.clone());
+                    }
+                    if a == b {
+                        out.push(Ir::Bin('*', Box::new(Ir::Int(2)), Box::new(a.clone())));
+                    }
                     out.push(Ir::Bin('+', Box::new(b.clone()), Box::new(a.clone())));
                     // (x + c1) + c2 -> x + (c1+c2)
                     if let (Ir::Bin('+', x, c1), Ir::Int(c2)) = (&a, &b) {
                         if let Ir::Int(c1v) = **c1 {
-                            out.push(Ir::Bin('+', x.clone(),
-                                Box::new(Ir::Int(c1v + c2))));
+                            out.push(Ir::Bin('+', x.clone(), Box::new(Ir::Int(c1v + c2))));
                         }
                     }
                 }
                 '-' => {
-                    if b == Ir::Int(0) { out.push(a.clone()); }
-                    if a == b { out.push(Ir::Int(0)); }
+                    if b == Ir::Int(0) {
+                        out.push(a.clone());
+                    }
+                    if a == b {
+                        out.push(Ir::Int(0));
+                    }
                 }
                 '*' => {
-                    if b == Ir::Int(1) { out.push(a.clone()); }
-                    if a == Ir::Int(1) { out.push(b.clone()); }
-                    if b == Ir::Int(0) || a == Ir::Int(0) { out.push(Ir::Int(0)); }
+                    if b == Ir::Int(1) {
+                        out.push(a.clone());
+                    }
+                    if a == Ir::Int(1) {
+                        out.push(b.clone());
+                    }
+                    if b == Ir::Int(0) || a == Ir::Int(0) {
+                        out.push(Ir::Int(0));
+                    }
                     out.push(Ir::Bin('*', Box::new(b.clone()), Box::new(a.clone())));
                     // c1 * (c2 * x) -> (c1*c2) * x ; distribute c*(x+y)
                     if let (Ir::Int(c1), Ir::Bin('*', c2e, x)) = (&a, &b) {
@@ -547,19 +811,27 @@ impl EGraph {
                         }
                     }
                     if let (Ir::Int(c), Ir::Bin('+', x, y)) = (&a, &b) {
-                        out.push(Ir::Bin('+',
+                        out.push(Ir::Bin(
+                            '+',
                             Box::new(Ir::Bin('*', Box::new(Ir::Int(*c)), x.clone())),
-                            Box::new(Ir::Bin('*', Box::new(Ir::Int(*c)), y.clone()))));
+                            Box::new(Ir::Bin('*', Box::new(Ir::Int(*c)), y.clone())),
+                        ));
                     }
                     if let (Ir::Bin('+', x, y), Ir::Int(c)) = (&a, &b) {
-                        out.push(Ir::Bin('+',
+                        out.push(Ir::Bin(
+                            '+',
                             Box::new(Ir::Bin('*', x.clone(), Box::new(Ir::Int(*c)))),
-                            Box::new(Ir::Bin('*', y.clone(), Box::new(Ir::Int(*c))))));
+                            Box::new(Ir::Bin('*', y.clone(), Box::new(Ir::Int(*c)))),
+                        ));
                     }
                 }
                 '/' => {
-                    if b == Ir::Int(1) { out.push(a.clone()); }
-                    if a == Ir::Int(0) { out.push(Ir::Int(0)); }
+                    if b == Ir::Int(1) {
+                        out.push(a.clone());
+                    }
+                    if a == Ir::Int(0) {
+                        out.push(Ir::Int(0));
+                    }
                 }
                 _ => {}
             }
@@ -578,22 +850,30 @@ impl EGraph {
                 for variant in Self::rewrites(node) {
                     let a = self.add(node);
                     let b = self.add(&variant);
-                    if self.union(a, b) { changed = true; }
+                    if self.union(a, b) {
+                        changed = true;
+                    }
                 }
                 if let Ir::Bin(op, a, b) = node {
                     for va in Self::rewrites(a) {
                         let v = Ir::Bin(*op, Box::new(va), b.clone());
                         let (x, y) = (self.add(node), self.add(&v));
-                        if self.union(x, y) { changed = true; }
+                        if self.union(x, y) {
+                            changed = true;
+                        }
                     }
                     for vb in Self::rewrites(b) {
                         let v = Ir::Bin(*op, a.clone(), Box::new(vb));
                         let (x, y) = (self.add(node), self.add(&v));
-                        if self.union(x, y) { changed = true; }
+                        if self.union(x, y) {
+                            changed = true;
+                        }
                     }
                 }
             }
-            if !changed || self.nodes.len() > 4000 { break; }
+            if !changed || self.nodes.len() > 4000 {
+                break;
+            }
         }
         let root = self.find(root_id);
         (self.extract(root), self.members(root).len())
@@ -611,13 +891,21 @@ pub fn simplify_expr(s: &str) -> Option<(String, usize)> {
 /// hole assignments fitting examples; if an oracle is given,
 /// probe it and add counterexamples until the candidate
 /// agrees on the probe set (counterexample-guided loop).
-pub struct CegisResult { pub expr: Ir, pub iterations: usize,
-    pub counterexamples: usize }
-pub fn cegis(sketch: &Ir, examples: &[(HashMap<String, i64>, i64)],
-             oracle: Option<&dyn Fn(&HashMap<String, i64>) -> Option<i64>>,
-             vars: &[&str]) -> Option<CegisResult> {
+pub struct CegisResult {
+    pub expr: Ir,
+    pub iterations: usize,
+    pub counterexamples: usize,
+}
+pub fn cegis(
+    sketch: &Ir,
+    examples: &[(HashMap<String, i64>, i64)],
+    oracle: Option<&dyn Fn(&HashMap<String, i64>) -> Option<i64>>,
+    vars: &[&str],
+) -> Option<CegisResult> {
     let nholes = sketch.holes();
-    if nholes > 3 { return None; }
+    if nholes > 3 {
+        return None;
+    }
     let candidates: Vec<i64> = (-4..=12).collect();
     let mut examples: Vec<(HashMap<String, i64>, i64)> = examples.to_vec();
     let mut counterexamples = 0usize;
@@ -632,7 +920,10 @@ pub fn cegis(sketch: &Ir, examples: &[(HashMap<String, i64>, i64)],
                 code /= candidates.len();
             }
             let cand = sketch.subst_holes(&vals);
-            if examples.iter().all(|(env, want)| cand.eval(env) == Some(*want)) {
+            if examples
+                .iter()
+                .all(|(env, want)| cand.eval(env) == Some(*want))
+            {
                 found = Some(vals);
                 break 'outer;
             }
@@ -640,7 +931,11 @@ pub fn cegis(sketch: &Ir, examples: &[(HashMap<String, i64>, i64)],
         let vals = found?;
         let cand = sketch.subst_holes(&vals);
         let Some(oracle) = oracle else {
-            return Some(CegisResult { expr: cand, iterations: iter, counterexamples });
+            return Some(CegisResult {
+                expr: cand,
+                iterations: iter,
+                counterexamples,
+            });
         };
         // Probe oracle; first disagreement is a counterexample.
         let mut disagreed = None;
@@ -650,13 +945,24 @@ pub fn cegis(sketch: &Ir, examples: &[(HashMap<String, i64>, i64)],
                 env.insert(v.to_string(), probe + i as i64);
             }
             if let (Some(want), got) = (oracle(&env), cand.eval(&env)) {
-                if got != Some(want) { disagreed = Some((env, want)); break; }
+                if got != Some(want) {
+                    disagreed = Some((env, want));
+                    break;
+                }
             }
         }
         match disagreed {
-            None => return Some(CegisResult {
-                expr: cand, iterations: iter, counterexamples }),
-            Some(ce) => { examples.push(ce); counterexamples += 1; }
+            None => {
+                return Some(CegisResult {
+                    expr: cand,
+                    iterations: iter,
+                    counterexamples,
+                })
+            }
+            Some(ce) => {
+                examples.push(ce);
+                counterexamples += 1;
+            }
         }
     }
     None
@@ -668,26 +974,64 @@ pub fn cegis(sketch: &Ir, examples: &[(HashMap<String, i64>, i64)],
 /// command into Ir::Call(verb, register args). Grammar is data,
 /// so new command shapes are arcs, not code.
 #[derive(Clone, Debug)]
-pub enum ArcKind { Word(String), Class(String), Any, End }
+pub enum ArcKind {
+    Word(String),
+    Class(String),
+    Any,
+    End,
+}
 #[derive(Clone, Debug)]
-pub struct Arc { pub from: usize, pub to: usize, pub kind: ArcKind,
-    pub register: Option<String> }
+pub struct Arc {
+    pub from: usize,
+    pub to: usize,
+    pub kind: ArcKind,
+    pub register: Option<String>,
+}
 #[derive(Clone, Debug)]
-pub struct Atn { pub arcs: Vec<Arc>, pub start: usize, pub accept: HashSet<usize> }
+pub struct Atn {
+    pub arcs: Vec<Arc>,
+    pub start: usize,
+    pub accept: HashSet<usize>,
+}
 fn word_class(w: &str) -> Vec<&'static str> {
     let mut out = vec![];
-    if w.parse::<i64>().is_ok() { out.push("number"); }
-    if ["today", "tomorrow", "tonight", "monday", "tuesday", "wednesday",
-        "thursday", "friday", "saturday", "sunday"].contains(&w) { out.push("when"); }
-    if w.contains('@') { out.push("email"); }
-    if w.starts_with("http") { out.push("url"); }
+    if w.parse::<i64>().is_ok() {
+        out.push("number");
+    }
+    if [
+        "today",
+        "tomorrow",
+        "tonight",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+    ]
+    .contains(&w)
+    {
+        out.push("when");
+    }
+    if w.contains('@') {
+        out.push("email");
+    }
+    if w.starts_with("http") {
+        out.push("url");
+    }
     out
 }
 impl Atn {
     pub fn builtin() -> Atn {
         let mut arcs = Vec::new();
         let mut add = |from: usize, to: usize, kind: ArcKind, reg: Option<&str>| {
-            arcs.push(Arc { from, to, kind, register: reg.map(|s| s.to_string()) });
+            arcs.push(Arc {
+                from,
+                to,
+                kind,
+                register: reg.map(|s| s.to_string()),
+            });
         };
         // remind me to <task...> <when>
         add(0, 1, ArcKind::Word("remind".into()), Some("verb"));
@@ -709,21 +1053,36 @@ impl Atn {
         // open <url>
         add(0, 10, ArcKind::Word("open".into()), Some("verb"));
         add(10, 11, ArcKind::Class("url".into()), Some("url"));
-        Atn { arcs, start: 0, accept: [4, 6, 9, 11].into_iter().collect() }
+        Atn {
+            arcs,
+            start: 0,
+            accept: [4, 6, 9, 11].into_iter().collect(),
+        }
     }
     pub fn parse(&self, input: &str) -> Option<Ir> {
-        let words: Vec<String> = input.to_lowercase()
-            .split_whitespace().map(|w| w.trim_matches(|c: char|
-                ".,!?".contains(c)).to_string()).collect();
-        fn go(atn: &Atn, state: usize, pos: usize, words: &[String],
-              regs: &mut Vec<(String, String)>) -> bool {
-            if pos == words.len() { return atn.accept.contains(&state); }
+        let words: Vec<String> = input
+            .to_lowercase()
+            .split_whitespace()
+            .map(|w| w.trim_matches(|c: char| ".,!?".contains(c)).to_string())
+            .collect();
+        fn go(
+            atn: &Atn,
+            state: usize,
+            pos: usize,
+            words: &[String],
+            regs: &mut Vec<(String, String)>,
+        ) -> bool {
+            if pos == words.len() {
+                return atn.accept.contains(&state);
+            }
             // Prefer specific arcs over Any (longest-structure bias).
-            let mut arcs: Vec<&Arc> = atn.arcs.iter()
-                .filter(|a| a.from == state).collect();
+            let mut arcs: Vec<&Arc> = atn.arcs.iter().filter(|a| a.from == state).collect();
             arcs.sort_by_key(|a| match a.kind {
-                ArcKind::Word(_) => 0, ArcKind::Class(_) => 1,
-                ArcKind::Any => 2, ArcKind::End => 3 });
+                ArcKind::Word(_) => 0,
+                ArcKind::Class(_) => 1,
+                ArcKind::Any => 2,
+                ArcKind::End => 3,
+            });
             for arc in arcs {
                 let w = &words[pos];
                 let ok = match &arc.kind {
@@ -732,30 +1091,49 @@ impl Atn {
                     ArcKind::Any => true,
                     ArcKind::End => false,
                 };
-                if !ok { continue; }
+                if !ok {
+                    continue;
+                }
                 let pushed = arc.register.as_ref().map(|r| {
-                    regs.push((r.clone(), w.clone())); });
-                if go(atn, arc.to, pos + 1, words, regs) { return true; }
-                if pushed.is_some() { regs.pop(); }
+                    regs.push((r.clone(), w.clone()));
+                });
+                if go(atn, arc.to, pos + 1, words, regs) {
+                    return true;
+                }
+                if pushed.is_some() {
+                    regs.pop();
+                }
             }
             false
         }
         let mut regs = Vec::new();
-        if !go(self, self.start, 0, &words, &mut regs) { return None; }
-        let verb = regs.iter().find(|(k, _)| k == "verb")
-            .map(|(_, v)| v.clone()).unwrap_or_else(|| "command".into());
+        if !go(self, self.start, 0, &words, &mut regs) {
+            return None;
+        }
+        let verb = regs
+            .iter()
+            .find(|(k, _)| k == "verb")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| "command".into());
         // Merge repeated registers (task/query/thing) into phrases.
         let mut order: Vec<String> = Vec::new();
         let mut merged: HashMap<String, Vec<String>> = HashMap::new();
         for (k, v) in regs {
-            if k == "verb" { continue; }
-            if !merged.contains_key(&k) { order.push(k.clone()); }
+            if k == "verb" {
+                continue;
+            }
+            if !merged.contains_key(&k) {
+                order.push(k.clone());
+            }
             merged.entry(k).or_default().push(v);
         }
-        let args = order.iter().map(|k| {
-            let phrase = merged[k].join(" ");
-            Ir::Call(k.clone(), vec![Ir::Str(phrase)])
-        }).collect();
+        let args = order
+            .iter()
+            .map(|k| {
+                let phrase = merged[k].join(" ");
+                Ir::Call(k.clone(), vec![Ir::Str(phrase)])
+            })
+            .collect();
         Some(Ir::Call(verb, args))
     }
 }
@@ -763,35 +1141,53 @@ impl Atn {
 // ---------- 6. AIML / ChatScript pattern engine ----------
 #[derive(Clone, Debug)]
 pub struct AimlCategory {
-    pub pattern: String,          // tokens, * and _ wildcards
-    pub that: Option<String>,     // previous bot utterance contains
+    pub pattern: String,      // tokens, * and _ wildcards
+    pub that: Option<String>, // previous bot utterance contains
     pub topic: Option<String>,
-    pub template: String,         // <star/>, <srai>X</srai>
+    pub template: String, // <star/>, <srai>X</srai>
 }
 #[derive(Clone, Debug)]
-pub struct AimlEngine { pub categories: Vec<AimlCategory>, pub topic: Option<String> }
+pub struct AimlEngine {
+    pub categories: Vec<AimlCategory>,
+    pub topic: Option<String>,
+}
 impl AimlEngine {
     pub fn with_builtins() -> AimlEngine {
         let cat = |p: &str, t: &str| AimlCategory {
-            pattern: p.into(), that: None, topic: None, template: t.into() };
-        AimlEngine { topic: None, categories: vec![
-            cat("hello", "Hello. How can I help?"),
-            cat("hi", "Hi there."),
-            cat("my name is *", "Nice to meet you, <star/>."),
-            cat("what is my name", "You told me earlier in this session, if at all."),
-            cat("who are you", "I am Orion-Synthexis, a hybrid pseudo-AI / seeded-AI engine."),
-            cat("i like *", "What do you like about <star/>?"),
-            cat("do you like *", "I do not have preferences, but <star/> sounds interesting."),
-            cat("bye", "Goodbye."),
-            cat("goodbye", "<srai>bye</srai>"),
-            cat("thanks", "You are welcome."),
-            cat("thank you", "<srai>thanks</srai>"),
-        ] }
+            pattern: p.into(),
+            that: None,
+            topic: None,
+            template: t.into(),
+        };
+        AimlEngine {
+            topic: None,
+            categories: vec![
+                cat("hello", "Hello. How can I help?"),
+                cat("hi", "Hi there."),
+                cat("my name is *", "Nice to meet you, <star/>."),
+                cat(
+                    "what is my name",
+                    "You told me earlier in this session, if at all.",
+                ),
+                cat(
+                    "who are you",
+                    "I am Orion-Synthexis, a hybrid pseudo-AI / seeded-AI engine.",
+                ),
+                cat("i like *", "What do you like about <star/>?"),
+                cat(
+                    "do you like *",
+                    "I do not have preferences, but <star/> sounds interesting.",
+                ),
+                cat("bye", "Goodbye."),
+                cat("goodbye", "<srai>bye</srai>"),
+                cat("thanks", "You are welcome."),
+                cat("thank you", "<srai>thanks</srai>"),
+            ],
+        }
     }
     fn match_pattern(pat: &[String], input: &[String]) -> Option<(Vec<String>, i32)> {
         // Recursive wildcard match; score: exact 3, _ 2, * 1 per token.
-        fn rec(pat: &[String], inp: &[String], stars: &mut Vec<String>,
-               score: i32) -> Option<i32> {
+        fn rec(pat: &[String], inp: &[String], stars: &mut Vec<String>, score: i32) -> Option<i32> {
             if pat.is_empty() {
                 return if inp.is_empty() { Some(score) } else { None };
             }
@@ -810,7 +1206,9 @@ impl AimlEngine {
                 w => {
                     if !inp.is_empty() && inp[0] == w {
                         rec(&pat[1..], &inp[1..], stars, score + 3)
-                    } else { None }
+                    } else {
+                        None
+                    }
                 }
             }
         }
@@ -820,23 +1218,32 @@ impl AimlEngine {
     pub fn respond(&self, input: &str, that: Option<&str>) -> Option<String> {
         self.respond_depth(input, that, 0)
     }
-    fn respond_depth(&self, input: &str, that: Option<&str>, depth: usize)
-        -> Option<String> {
-        if depth > 8 { return None; }
+    fn respond_depth(&self, input: &str, that: Option<&str>, depth: usize) -> Option<String> {
+        if depth > 8 {
+            return None;
+        }
         let inp = toks(input);
         let mut best: Option<(i32, &AimlCategory, Vec<String>)> = None;
         for c in &self.categories {
             if let Some(t) = &c.topic {
-                if self.topic.as_deref() != Some(t.as_str()) { continue; }
+                if self.topic.as_deref() != Some(t.as_str()) {
+                    continue;
+                }
             }
             if let Some(th) = &c.that {
-                match that { Some(prev) if prev.to_lowercase().contains(th) => {}
-                    _ => continue }
+                match that {
+                    Some(prev) if prev.to_lowercase().contains(th) => {}
+                    _ => continue,
+                }
             }
-            let pat: Vec<String> = c.pattern.split_whitespace()
-                .map(|s| s.to_string()).collect();
+            let pat: Vec<String> = c
+                .pattern
+                .split_whitespace()
+                .map(|s| s.to_string())
+                .collect();
             if let Some((stars, score)) = Self::match_pattern(&pat, &inp) {
-                let score = score + if c.that.is_some() { 5 } else { 0 }
+                let score = score
+                    + if c.that.is_some() { 5 } else { 0 }
                     + if c.topic.is_some() { 5 } else { 0 };
                 if best.as_ref().map(|(s, _, _)| score > *s).unwrap_or(true) {
                     best = Some((score, c, stars));
@@ -848,8 +1255,8 @@ impl AimlEngine {
         if let Some(start) = out.find("<srai>") {
             if let Some(end) = out.find("</srai>") {
                 let inner = out[start + 6..end].to_string();
-                let inner = inner.replace("<star/>",
-                    stars.first().map(|s| s.as_str()).unwrap_or(""));
+                let inner =
+                    inner.replace("<star/>", stars.first().map(|s| s.as_str()).unwrap_or(""));
                 return self.respond_depth(&inner, that, depth + 1);
             }
         }
@@ -860,7 +1267,10 @@ impl AimlEngine {
         Some(out)
     }
     pub fn resident_bytes(&self) -> usize {
-        self.categories.iter().map(|c| c.pattern.len() + c.template.len() + 48).sum()
+        self.categories
+            .iter()
+            .map(|c| c.pattern.len() + c.template.len() + 48)
+            .sum()
     }
 }
 
@@ -872,35 +1282,46 @@ pub struct Case {
     pub outcome: f32,     // 0..1 success
 }
 #[derive(Clone, Debug)]
-pub struct CaseBase { pub cases: Vec<Case>, pub weights: HashMap<String, f32> }
+pub struct CaseBase {
+    pub cases: Vec<Case>,
+    pub weights: HashMap<String, f32>,
+}
 impl CaseBase {
-    pub fn new() -> Self { CaseBase { cases: vec![], weights: HashMap::new() } }
-    fn similarity(&self, a: &HashMap<String, String>,
-                  b: &HashMap<String, String>) -> f32 {
+    pub fn new() -> Self {
+        CaseBase {
+            cases: vec![],
+            weights: HashMap::new(),
+        }
+    }
+    fn similarity(&self, a: &HashMap<String, String>, b: &HashMap<String, String>) -> f32 {
         let keys: HashSet<&String> = a.keys().chain(b.keys()).collect();
-        if keys.is_empty() { return 0.0; }
+        if keys.is_empty() {
+            return 0.0;
+        }
         let (mut hit, mut total) = (0f32, 0f32);
         for k in keys {
             let w = self.weights.get(k).copied().unwrap_or(1.0);
             total += w;
-            if a.get(k).is_some() && a.get(k) == b.get(k) { hit += w; }
+            if a.get(k).is_some() && a.get(k) == b.get(k) {
+                hit += w;
+            }
         }
         hit / total
     }
     /// Retrieve most similar successful case, adapt {slots}
     /// from the new problem. Declines below similarity floor.
-    pub fn solve(&self, problem: &HashMap<String, String>)
-        -> Option<(String, f32)> {
+    pub fn solve(&self, problem: &HashMap<String, String>) -> Option<(String, f32)> {
         let mut best: Option<(f32, &Case)> = None;
         for c in &self.cases {
-            let s = self.similarity(problem, &c.problem)
-                * (0.5 + 0.5 * c.outcome.clamp(0.0, 1.0));
+            let s = self.similarity(problem, &c.problem) * (0.5 + 0.5 * c.outcome.clamp(0.0, 1.0));
             if best.as_ref().map(|(bs, _)| s > *bs).unwrap_or(true) {
                 best = Some((s, c));
             }
         }
         let (sim, case) = best?;
-        if sim < 0.4 { return None; }
+        if sim < 0.4 {
+            return None;
+        }
         let mut out = case.solution.clone();
         for (k, v) in problem {
             out = out.replace(&format!("{{{}}}", k), v);
@@ -909,18 +1330,29 @@ impl CaseBase {
     }
     pub fn retain(&mut self, case: Case) {
         // Dedupe identical problem frames, keep better outcome.
-        if let Some(existing) = self.cases.iter_mut()
-            .find(|c| c.problem == case.problem) {
-            if case.outcome > existing.outcome { *existing = case; }
+        if let Some(existing) = self.cases.iter_mut().find(|c| c.problem == case.problem) {
+            if case.outcome > existing.outcome {
+                *existing = case;
+            }
             return;
         }
         self.cases.push(case);
-        if self.cases.len() > 512 { self.cases.remove(0); }
+        if self.cases.len() > 512 {
+            self.cases.remove(0);
+        }
     }
     pub fn resident_bytes(&self) -> usize {
-        self.cases.iter().map(|c| c.solution.len()
-            + c.problem.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
-            + 32).sum()
+        self.cases
+            .iter()
+            .map(|c| {
+                c.solution.len()
+                    + c.problem
+                        .iter()
+                        .map(|(k, v)| k.len() + v.len())
+                        .sum::<usize>()
+                    + 32
+            })
+            .sum()
     }
 }
 
@@ -934,14 +1366,19 @@ pub fn prompt_hv(prompt: &str) -> [u64; HV_BITS / 64] {
         for chunk in 0..HV_BITS / 64 {
             h = splitmix(h ^ chunk as u64);
             for bit in 0..64 {
-                if (h >> bit) & 1 == 1 { counts[chunk * 64 + bit] += 1; }
-                else { counts[chunk * 64 + bit] -= 1; }
+                if (h >> bit) & 1 == 1 {
+                    counts[chunk * 64 + bit] += 1;
+                } else {
+                    counts[chunk * 64 + bit] -= 1;
+                }
             }
         }
     }
     let mut hv = [0u64; HV_BITS / 64];
     for (i, &c) in counts.iter().enumerate() {
-        if c > 0 { hv[i / 64] |= 1u64 << (i % 64); }
+        if c > 0 {
+            hv[i / 64] |= 1u64 << (i % 64);
+        }
     }
     hv
 }
@@ -950,32 +1387,45 @@ pub struct ExperienceCache {
     pub entries: Vec<([u64; HV_BITS / 64], String)>, // hv, verified IR text
 }
 impl ExperienceCache {
-    pub fn new() -> Self { ExperienceCache { entries: vec![] } }
+    pub fn new() -> Self {
+        ExperienceCache { entries: vec![] }
+    }
     /// Only verified IR is retained (verifier-gated learning).
     pub fn retain_verified(&mut self, prompt: &str, ir: &str, verified: bool) -> bool {
-        if !verified || parse_ir(ir).is_none() { return false; }
+        if !verified || parse_ir(ir).is_none() {
+            return false;
+        }
         let hv = prompt_hv(prompt);
         if let Some(e) = self.entries.iter_mut().find(|(h, _)| *h == hv) {
             e.1 = ir.to_string();
             return true;
         }
         self.entries.push((hv, ir.to_string()));
-        if self.entries.len() > 1024 { self.entries.remove(0); }
+        if self.entries.len() > 1024 {
+            self.entries.remove(0);
+        }
         true
     }
     pub fn lookup(&self, prompt: &str) -> Option<(String, f32)> {
         let hv = prompt_hv(prompt);
         let mut best: Option<(f32, &String)> = None;
         for (h, ir) in &self.entries {
-            let dist: u32 = h.iter().zip(hv.iter())
-                .map(|(a, b)| (a ^ b).count_ones()).sum();
+            let dist: u32 = h
+                .iter()
+                .zip(hv.iter())
+                .map(|(a, b)| (a ^ b).count_ones())
+                .sum();
             let sim = 1.0 - dist as f32 / HV_BITS as f32;
             if best.as_ref().map(|(bs, _)| sim > *bs).unwrap_or(true) {
                 best = Some((sim, ir));
             }
         }
         let (sim, ir) = best?;
-        if sim >= 0.80 { Some((ir.clone(), sim)) } else { None }
+        if sim >= 0.80 {
+            Some((ir.clone(), sim))
+        } else {
+            None
+        }
     }
     pub fn resident_bytes(&self) -> usize {
         self.entries.len() * (HV_BITS / 8 + 48)
@@ -987,63 +1437,128 @@ impl ExperienceCache {
 /// seeded expert receives/produces minimal tokens/bytes.
 pub fn encode_ir(e: &Ir, out: &mut Vec<u8>) {
     match e {
-        Ir::Int(v) => { out.push(0x01);
+        Ir::Int(v) => {
+            out.push(0x01);
             let mut z = ((*v << 1) ^ (*v >> 63)) as u64;
-            loop { let b = (z & 0x7f) as u8; z >>= 7;
-                if z == 0 { out.push(b); break; } out.push(b | 0x80); } }
-        Ir::Var(n) => { out.push(0x02); out.push(n.len() as u8);
-            out.extend_from_slice(n.as_bytes()); }
-        Ir::Hole(i) => { out.push(0x03); out.push(*i as u8); }
-        Ir::Str(s) => { out.push(0x04);
+            loop {
+                let b = (z & 0x7f) as u8;
+                z >>= 7;
+                if z == 0 {
+                    out.push(b);
+                    break;
+                }
+                out.push(b | 0x80);
+            }
+        }
+        Ir::Var(n) => {
+            out.push(0x02);
+            out.push(n.len() as u8);
+            out.extend_from_slice(n.as_bytes());
+        }
+        Ir::Hole(i) => {
+            out.push(0x03);
+            out.push(*i as u8);
+        }
+        Ir::Str(s) => {
+            out.push(0x04);
             out.extend_from_slice(&(s.len() as u16).to_le_bytes());
-            out.extend_from_slice(s.as_bytes()); }
-        Ir::Bin(op, a, b) => { out.push(0x10 + (*op as u8 % 16));
-            out.push(*op as u8); encode_ir(a, out); encode_ir(b, out); }
-        Ir::Call(n, args) => { out.push(0x20); out.push(n.len() as u8);
+            out.extend_from_slice(s.as_bytes());
+        }
+        Ir::Bin(op, a, b) => {
+            out.push(0x10 + (*op as u8 % 16));
+            out.push(*op as u8);
+            encode_ir(a, out);
+            encode_ir(b, out);
+        }
+        Ir::Call(n, args) => {
+            out.push(0x20);
+            out.push(n.len() as u8);
             out.extend_from_slice(n.as_bytes());
             out.push(args.len() as u8);
-            for a in args { encode_ir(a, out); } }
+            for a in args {
+                encode_ir(a, out);
+            }
+        }
     }
 }
 pub fn decode_ir(bytes: &[u8]) -> Option<Ir> {
     fn dec(b: &[u8], i: &mut usize) -> Option<Ir> {
-        let tag = *b.get(*i)?; *i += 1;
+        let tag = *b.get(*i)?;
+        *i += 1;
         match tag {
-            0x01 => { let mut z: u64 = 0; let mut shift = 0;
-                loop { let byte = *b.get(*i)?; *i += 1;
+            0x01 => {
+                let mut z: u64 = 0;
+                let mut shift = 0;
+                loop {
+                    let byte = *b.get(*i)?;
+                    *i += 1;
                     z |= ((byte & 0x7f) as u64) << shift;
-                    if byte & 0x80 == 0 { break; } shift += 7;
-                    if shift > 63 { return None; } }
-                Some(Ir::Int(((z >> 1) as i64) ^ -((z & 1) as i64))) }
-            0x02 => { let len = *b.get(*i)? as usize; *i += 1;
+                    if byte & 0x80 == 0 {
+                        break;
+                    }
+                    shift += 7;
+                    if shift > 63 {
+                        return None;
+                    }
+                }
+                Some(Ir::Int(((z >> 1) as i64) ^ -((z & 1) as i64)))
+            }
+            0x02 => {
+                let len = *b.get(*i)? as usize;
+                *i += 1;
                 let s = std::str::from_utf8(b.get(*i..*i + len)?).ok()?;
-                *i += len; Some(Ir::Var(s.to_string())) }
-            0x03 => { let v = *b.get(*i)?; *i += 1; Some(Ir::Hole(v as usize)) }
-            0x04 => { let len = u16::from_le_bytes(
-                    b.get(*i..*i + 2)?.try_into().ok()?) as usize; *i += 2;
+                *i += len;
+                Some(Ir::Var(s.to_string()))
+            }
+            0x03 => {
+                let v = *b.get(*i)?;
+                *i += 1;
+                Some(Ir::Hole(v as usize))
+            }
+            0x04 => {
+                let len = u16::from_le_bytes(b.get(*i..*i + 2)?.try_into().ok()?) as usize;
+                *i += 2;
                 let s = std::str::from_utf8(b.get(*i..*i + len)?).ok()?;
-                *i += len; Some(Ir::Str(s.to_string())) }
-            0x20 => { let len = *b.get(*i)? as usize; *i += 1;
+                *i += len;
+                Some(Ir::Str(s.to_string()))
+            }
+            0x20 => {
+                let len = *b.get(*i)? as usize;
+                *i += 1;
                 let n = std::str::from_utf8(b.get(*i..*i + len)?).ok()?.to_string();
                 *i += len;
-                let argc = *b.get(*i)? as usize; *i += 1;
+                let argc = *b.get(*i)? as usize;
+                *i += 1;
                 let mut args = Vec::new();
-                for _ in 0..argc { args.push(dec(b, i)?); }
-                Some(Ir::Call(n, args)) }
+                for _ in 0..argc {
+                    args.push(dec(b, i)?);
+                }
+                Some(Ir::Call(n, args))
+            }
             t if (0x10..0x20).contains(&t) => {
-                let op = *b.get(*i)? as char; *i += 1;
-                let a = dec(b, i)?; let bb = dec(b, i)?;
-                Some(Ir::Bin(op, Box::new(a), Box::new(bb))) }
+                let op = *b.get(*i)? as char;
+                *i += 1;
+                let a = dec(b, i)?;
+                let bb = dec(b, i)?;
+                Some(Ir::Bin(op, Box::new(a), Box::new(bb)))
+            }
             _ => None,
         }
     }
     let mut i = 0;
     let e = dec(bytes, &mut i)?;
-    if i == bytes.len() { Some(e) } else { None }
+    if i == bytes.len() {
+        Some(e)
+    } else {
+        None
+    }
 }
 fn checksum(bytes: &[u8]) -> u32 {
     let mut h = 0x811c9dc5u32;
-    for &b in bytes { h ^= b as u32; h = h.wrapping_mul(0x01000193); }
+    for &b in bytes {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x01000193);
+    }
     h
 }
 /// Seeded-fallback packet: KEIMIR1 | gate | len | compact IR
@@ -1062,51 +1577,85 @@ pub fn fallback_packet(ir: &Ir, gate_score: f32) -> Vec<u8> {
     out
 }
 pub fn parse_fallback_packet(bytes: &[u8]) -> Option<(Ir, f32)> {
-    if bytes.len() < 17 || &bytes[..8] != b"KEIMIR1\0" { return None; }
+    if bytes.len() < 17 || &bytes[..8] != b"KEIMIR1\0" {
+        return None;
+    }
     let gate = bytes[8] as f32 / 255.0;
     let len = u32::from_le_bytes(bytes[9..13].try_into().ok()?) as usize;
     let payload = bytes.get(13..13 + len)?;
     let sum = u32::from_le_bytes(bytes.get(13 + len..17 + len)?.try_into().ok()?);
-    if sum != checksum(payload) { return None; }
+    if sum != checksum(payload) {
+        return None;
+    }
     Some((decode_ir(payload)?, gate))
 }
 
 // ---------- 10. Gate1/2/3 confidence cascade ----------
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Gate { Exact, Pseudo, Seeded }
-#[derive(Clone, Copy, Debug)]
-pub struct GateSignals {
-    pub exact_conf: f32,   // cache/rules hit confidence
-    pub pseudo_conf: f32,  // best pseudo mechanism confidence
-    pub coverage: f32,     // fraction of request covered
-    pub novelty: f32,      // JEPA energy / unfamiliarity 0..1
-    pub verifier: f32,     // deterministic verifier score
+pub enum Gate {
+    Exact,
+    Pseudo,
+    Seeded,
 }
 #[derive(Clone, Copy, Debug)]
-pub struct GateDecision { pub gate: Gate, pub score: f32, pub serve: bool }
+pub struct GateSignals {
+    pub exact_conf: f32,  // cache/rules hit confidence
+    pub pseudo_conf: f32, // best pseudo mechanism confidence
+    pub coverage: f32,    // fraction of request covered
+    pub novelty: f32,     // JEPA energy / unfamiliarity 0..1
+    pub verifier: f32,    // deterministic verifier score
+}
+#[derive(Clone, Copy, Debug)]
+pub struct GateDecision {
+    pub gate: Gate,
+    pub score: f32,
+    pub serve: bool,
+}
 pub fn gate_decide(s: &GateSignals) -> GateDecision {
     if s.exact_conf >= 0.98 {
-        return GateDecision { gate: Gate::Exact, score: s.exact_conf, serve: true };
+        return GateDecision {
+            gate: Gate::Exact,
+            score: s.exact_conf,
+            serve: true,
+        };
     }
-    let score = 0.55 * s.pseudo_conf + 0.30 * s.coverage
-        + 0.15 * s.verifier - 0.20 * s.novelty;
+    let score = 0.55 * s.pseudo_conf + 0.30 * s.coverage + 0.15 * s.verifier - 0.20 * s.novelty;
     if s.pseudo_conf >= 0.80 && score >= 0.72 {
-        GateDecision { gate: Gate::Pseudo, score, serve: true }
+        GateDecision {
+            gate: Gate::Pseudo,
+            score,
+            serve: true,
+        }
     } else {
         // Gate3: seeded expert via compact-IR fallback packet.
-        GateDecision { gate: Gate::Seeded, score, serve: false }
+        GateDecision {
+            gate: Gate::Seeded,
+            score,
+            serve: false,
+        }
     }
 }
 #[derive(Default, Clone, Debug)]
-pub struct GateStats { pub exact: usize, pub pseudo: usize, pub seeded: usize }
+pub struct GateStats {
+    pub exact: usize,
+    pub pseudo: usize,
+    pub seeded: usize,
+}
 impl GateStats {
     pub fn record(&mut self, d: &GateDecision) {
-        match d.gate { Gate::Exact => self.exact += 1,
-            Gate::Pseudo => self.pseudo += 1, Gate::Seeded => self.seeded += 1 }
+        match d.gate {
+            Gate::Exact => self.exact += 1,
+            Gate::Pseudo => self.pseudo += 1,
+            Gate::Seeded => self.seeded += 1,
+        }
     }
     pub fn expert_wake_rate(&self) -> f32 {
         let total = self.exact + self.pseudo + self.seeded;
-        if total == 0 { 0.0 } else { self.seeded as f32 / total as f32 }
+        if total == 0 {
+            0.0
+        } else {
+            self.seeded as f32 / total as f32
+        }
     }
 }
 
@@ -1128,15 +1677,23 @@ pub struct IrEngine {
 }
 impl IrEngine {
     pub fn new() -> IrEngine {
-        IrEngine { fm: None, ri: RandomIndexing::new(512),
-            aiml: AimlEngine::with_builtins(), cases: CaseBase::new(),
-            experience: ExperienceCache::new(), atn: Atn::builtin(),
-            gates: GateStats::default(), last_that: None }
+        IrEngine {
+            fm: None,
+            ri: RandomIndexing::new(512),
+            aiml: AimlEngine::with_builtins(),
+            cases: CaseBase::new(),
+            experience: ExperienceCache::new(),
+            atn: Atn::builtin(),
+            gates: GateStats::default(),
+            last_that: None,
+        }
     }
     pub fn resident_bytes(&self) -> usize {
         self.fm.as_ref().map(|f| f.resident_bytes()).unwrap_or(0)
-            + self.ri.resident_bytes() + self.aiml.resident_bytes()
-            + self.cases.resident_bytes() + self.experience.resident_bytes()
+            + self.ri.resident_bytes()
+            + self.aiml.resident_bytes()
+            + self.cases.resident_bytes()
+            + self.experience.resident_bytes()
             + 1024
     }
     pub fn answer(&mut self, q: &str) -> Option<(String, f32)> {
@@ -1144,10 +1701,15 @@ impl IrEngine {
         let lower = ql.to_lowercase();
         // Experience cache: verified IR for near-identical prompt.
         if let Some(rest) = lower.strip_prefix("experience:") {
-            return self.experience.lookup(rest.trim())
+            return self
+                .experience
+                .lookup(rest.trim())
                 .map(|(ir, sim)| (format!("verified IR (sim {:.2}): {}", sim, ir), 0.95));
         }
-        if let Some(rest) = ql.strip_prefix("simplify:").or_else(|| ql.strip_prefix("simplify ")) {
+        if let Some(rest) = ql
+            .strip_prefix("simplify:")
+            .or_else(|| ql.strip_prefix("simplify "))
+        {
             let (best, class) = simplify_expr(rest.trim())?;
             return Some((format!("{} (e-graph class {})", best, class), 0.97));
         }
@@ -1171,8 +1733,10 @@ impl IrEngine {
             }
             let var_refs: Vec<&str> = vars.iter().map(|s| s.as_str()).collect();
             let r = cegis(&sketch, &examples, None, &var_refs)?;
-            return Some((format!("synthesized {} ({} iterations)",
-                r.expr, r.iterations), 0.96));
+            return Some((
+                format!("synthesized {} ({} iterations)", r.expr, r.iterations),
+                0.96,
+            ));
         }
         if let Some(rest) = lower.strip_prefix("atn:") {
             let ir = self.atn.parse(rest.trim())?;
@@ -1186,9 +1750,13 @@ impl IrEngine {
         if let Some(rest) = lower.strip_prefix("similar:") {
             let word = rest.trim();
             let near = self.ri.nearest(word, 5);
-            if near.is_empty() { return None; }
-            let list: Vec<String> = near.iter()
-                .map(|(w, s)| format!("{} ({:.2})", w, s)).collect();
+            if near.is_empty() {
+                return None;
+            }
+            let list: Vec<String> = near
+                .iter()
+                .map(|(w, s)| format!("{} ({:.2})", w, s))
+                .collect();
             return Some((format!("similar to {}: {}", word, list.join(", ")), 0.85));
         }
         if let Some(rest) = lower.strip_prefix("fm count:") {
@@ -1198,35 +1766,50 @@ impl IrEngine {
             let view = idx.view();
             let n = view.count(pat.trim().as_bytes());
             let locs = view.locate(pat.trim().as_bytes(), 16);
-            return Some((format!("{} occurrence(s) at {:?}",
-                n, locs), 0.99));
+            return Some((format!("{} occurrence(s) at {:?}", n, locs), 0.99));
         }
         if let Some(rest) = ql.strip_prefix("ir:") {
             let e = parse_ir(rest.trim())?;
             let mut bytes = Vec::new();
             encode_ir(&e, &mut bytes);
             let packet = fallback_packet(&e, 0.5);
-            return Some((format!(
-                "compact IR {} bytes (text {}), fallback packet {} bytes",
-                bytes.len(), rest.trim().len(), packet.len()), 0.97));
+            return Some((
+                format!(
+                    "compact IR {} bytes (text {}), fallback packet {} bytes",
+                    bytes.len(),
+                    rest.trim().len(),
+                    packet.len()
+                ),
+                0.97,
+            ));
         }
         if let Some(rest) = lower.strip_prefix("gate:") {
             // gate: exact=0 pseudo=0.9 coverage=1 novelty=0.1 verifier=1
-            let mut s = GateSignals { exact_conf: 0.0, pseudo_conf: 0.0,
-                coverage: 0.0, novelty: 0.0, verifier: 0.0 };
+            let mut s = GateSignals {
+                exact_conf: 0.0,
+                pseudo_conf: 0.0,
+                coverage: 0.0,
+                novelty: 0.0,
+                verifier: 0.0,
+            };
             for part in rest.split_whitespace() {
                 let (k, v) = part.split_once('=')?;
                 let v: f32 = v.parse().ok()?;
-                match k { "exact" => s.exact_conf = v,
+                match k {
+                    "exact" => s.exact_conf = v,
                     "pseudo" => s.pseudo_conf = v,
                     "coverage" => s.coverage = v,
                     "novelty" => s.novelty = v,
-                    "verifier" => s.verifier = v, _ => return None }
+                    "verifier" => s.verifier = v,
+                    _ => return None,
+                }
             }
             let d = gate_decide(&s);
             self.gates.record(&d);
-            return Some((format!("gate {:?} score {:.2} serve {}",
-                d.gate, d.score, d.serve), 0.99));
+            return Some((
+                format!("gate {:?} score {:.2} serve {}", d.gate, d.score, d.serve),
+                0.99,
+            ));
         }
         if let Some(rest) = lower.strip_prefix("case:") {
             // case: lang=rust,error=borrow  (retrieval over retained)
@@ -1241,8 +1824,14 @@ impl IrEngine {
         None
     }
 }
-impl Default for IrEngine { fn default() -> Self { Self::new() } }
-pub fn resident_bytes() -> usize { 1024 }
+impl Default for IrEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+pub fn resident_bytes() -> usize {
+    1024
+}
 
 #[cfg(test)]
 mod tests {
@@ -1257,7 +1846,9 @@ mod tests {
         assert_eq!(view.count(b"zebra"), 0);
         let locs = view.locate(b"fox", 10);
         assert_eq!(locs.len(), 2);
-        for &p in &locs { assert_eq!(&text[p..p + 3], b"fox"); }
+        for &p in &locs {
+            assert_eq!(&text[p..p + 3], b"fox");
+        }
         // Zero-copy view over the serialized blob (mmap shape).
         let view2 = FmView::parse(idx.bytes()).unwrap();
         assert_eq!(view2.count(b"the"), 3);
@@ -1296,21 +1887,24 @@ mod tests {
     #[test]
     fn cegis_with_counterexamples() {
         let sketch = parse_ir("x * ? + ?").unwrap();
-        let env = |x: i64| -> HashMap<String, i64> {
-            [("x".to_string(), x)].into_iter().collect() };
+        let env = |x: i64| -> HashMap<String, i64> { [("x".to_string(), x)].into_iter().collect() };
         // Weak examples admit wrong candidates; oracle refutes.
         let examples = vec![(env(0), 2)];
         let oracle = |e: &HashMap<String, i64>| Some(3 * e["x"] + 2);
         let r = cegis(&sketch, &examples, Some(&oracle), &["x"]).unwrap();
         assert!(r.counterexamples >= 1);
-        for x in -3..7 { assert_eq!(r.expr.eval(&env(x)), Some(3 * x + 2)); }
+        for x in -3..7 {
+            assert_eq!(r.expr.eval(&env(x)), Some(3 * x + 2));
+        }
     }
     #[test]
     fn atn_parses_commands() {
         let atn = Atn::builtin();
         let ir = atn.parse("remind me to call mom tomorrow").unwrap();
-        assert_eq!(ir.to_string(),
-            "remind(task(\"call mom\"), when(\"tomorrow\"))");
+        assert_eq!(
+            ir.to_string(),
+            "remind(task(\"call mom\"), when(\"tomorrow\"))"
+        );
         let ir = atn.parse("search for rust egraph").unwrap();
         assert!(ir.to_string().contains("query(\"rust egraph\")"));
         let ir = atn.parse("send report to a@b.com").unwrap();
@@ -1320,31 +1914,42 @@ mod tests {
     #[test]
     fn aiml_patterns_srai_star() {
         let e = AimlEngine::with_builtins();
-        assert_eq!(e.respond("hello", None).unwrap(),
-            "Hello. How can I help?");
-        assert_eq!(e.respond("my name is Stanley", None).unwrap(),
-            "Nice to meet you, stanley.");
+        assert_eq!(e.respond("hello", None).unwrap(), "Hello. How can I help?");
+        assert_eq!(
+            e.respond("my name is Stanley", None).unwrap(),
+            "Nice to meet you, stanley."
+        );
         assert_eq!(e.respond("goodbye", None).unwrap(), "Goodbye.");
-        assert_eq!(e.respond("i like rust", None).unwrap(),
-            "What do you like about rust?");
+        assert_eq!(
+            e.respond("i like rust", None).unwrap(),
+            "What do you like about rust?"
+        );
         assert!(e.respond("quantum chromodynamics please", None).is_none());
     }
     #[test]
     fn cbr_retrieve_adapt_retain() {
         let mut cb = CaseBase::new();
         cb.retain(Case {
-            problem: [("lang".into(), "rust".into()),
-                      ("error".into(), "borrow".into())].into_iter().collect(),
+            problem: [
+                ("lang".into(), "rust".into()),
+                ("error".into(), "borrow".into()),
+            ]
+            .into_iter()
+            .collect(),
             solution: "clone the {thing} or restructure borrows in {lang}".into(),
-            outcome: 0.9 });
-        let problem: HashMap<String, String> =
-            [("lang".into(), "rust".into()), ("error".into(), "borrow".into()),
-             ("thing".into(), "vector".into())].into_iter().collect();
+            outcome: 0.9,
+        });
+        let problem: HashMap<String, String> = [
+            ("lang".into(), "rust".into()),
+            ("error".into(), "borrow".into()),
+            ("thing".into(), "vector".into()),
+        ]
+        .into_iter()
+        .collect();
         let (sol, sim) = cb.solve(&problem).unwrap();
         assert!(sol.contains("clone the vector"));
         assert!(sim >= 0.4);
-        let far: HashMap<String, String> =
-            [("lang".into(), "cobol".into())].into_iter().collect();
+        let far: HashMap<String, String> = [("lang".into(), "cobol".into())].into_iter().collect();
         assert!(cb.solve(&far).is_none());
     }
     #[test]
@@ -1375,19 +1980,36 @@ mod tests {
     }
     #[test]
     fn gates_decide_and_stats() {
-        let exact = gate_decide(&GateSignals { exact_conf: 1.0,
-            pseudo_conf: 0.0, coverage: 0.0, novelty: 0.0, verifier: 0.0 });
+        let exact = gate_decide(&GateSignals {
+            exact_conf: 1.0,
+            pseudo_conf: 0.0,
+            coverage: 0.0,
+            novelty: 0.0,
+            verifier: 0.0,
+        });
         assert_eq!(exact.gate, Gate::Exact);
-        let pseudo = gate_decide(&GateSignals { exact_conf: 0.0,
-            pseudo_conf: 0.95, coverage: 1.0, novelty: 0.1, verifier: 1.0 });
+        let pseudo = gate_decide(&GateSignals {
+            exact_conf: 0.0,
+            pseudo_conf: 0.95,
+            coverage: 1.0,
+            novelty: 0.1,
+            verifier: 1.0,
+        });
         assert_eq!(pseudo.gate, Gate::Pseudo);
         assert!(pseudo.serve);
-        let seeded = gate_decide(&GateSignals { exact_conf: 0.0,
-            pseudo_conf: 0.4, coverage: 0.3, novelty: 0.9, verifier: 0.0 });
+        let seeded = gate_decide(&GateSignals {
+            exact_conf: 0.0,
+            pseudo_conf: 0.4,
+            coverage: 0.3,
+            novelty: 0.9,
+            verifier: 0.0,
+        });
         assert_eq!(seeded.gate, Gate::Seeded);
         assert!(!seeded.serve);
         let mut stats = GateStats::default();
-        stats.record(&exact); stats.record(&pseudo); stats.record(&seeded);
+        stats.record(&exact);
+        stats.record(&pseudo);
+        stats.record(&seeded);
         assert!((stats.expert_wake_rate() - 1.0 / 3.0).abs() < 0.01);
     }
     #[test]
@@ -1396,12 +2018,21 @@ mod tests {
         assert!(e.answer("simplify: x * 1 + 0").unwrap().0.starts_with('x'));
         assert!(e.answer("atn: remind me to ship it tomorrow").is_some());
         assert!(e.answer("aiml: hello").is_some());
-        assert!(e.answer("fm count: fox in the fox and the fox").unwrap()
-            .0.starts_with('2'));
-        assert!(e.answer("cegis: x * ? + ? ; x=1->5, x=2->8").unwrap()
-            .0.contains("synthesized"));
-        assert!(e.answer("gate: pseudo=0.95 coverage=1 novelty=0 verifier=1")
-            .unwrap().0.contains("Pseudo"));
+        assert!(e
+            .answer("fm count: fox in the fox and the fox")
+            .unwrap()
+            .0
+            .starts_with('2'));
+        assert!(e
+            .answer("cegis: x * ? + ? ; x=1->5, x=2->8")
+            .unwrap()
+            .0
+            .contains("synthesized"));
+        assert!(e
+            .answer("gate: pseudo=0.95 coverage=1 novelty=0 verifier=1")
+            .unwrap()
+            .0
+            .contains("Pseudo"));
         assert!(e.answer("unrelated open ended question here").is_none());
     }
 }

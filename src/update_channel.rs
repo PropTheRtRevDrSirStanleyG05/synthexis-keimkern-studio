@@ -16,17 +16,14 @@
 //!   when the installed artifact's SHA-256 equals it exactly, and
 //!   application re-verifies base and target hashes.
 //!
-//! Honesty boundary: the `file://` transport is implemented and
-//! tested. The `https://` transport is NOT wired (no HTTP client
-//! dependency added); `open_source` returns an explicit error for it
-//! rather than pretending. The resumable core is transport-agnostic
-//! (`ByteSource`), so an HTTPS range-request source drops in without
-//! changing verification logic.
+//! HTTPS uses TLS certificate verification and strict byte-range checks;
+//! redirects to non-HTTPS URLs are stopped. The `file://` transport remains
+//! available for deterministic local tests. Hashes alone are not a trust root;
+//! networked updates require a separately verified signed catalog.
 //!
-//! Standalone module (serde/serde_json/eframe only). Registration in
-//! lib.rs (`pub mod update_channel;`) is deferred while parallel
-//! rounds edit lib.rs; `examples/library_ops_demo.rs` includes this
-//! file directly, following the combined.rs precedent.
+//! The legacy manifest/download helpers remain usable by examples; the
+//! app's networked Library updates tab is implemented in `update_ui` and
+//! requires a signed catalog from `update_security` before showing assets.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -183,15 +180,24 @@ pub fn sha256_file(path: &Path) -> Result<(String, u64), String> {
 }
 
 pub fn is_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 /// Verify size (when known) and SHA-256 of a file on disk.
-pub fn verify_file(path: &Path, expected_sha256: &str, expected_size: Option<u64>) -> Result<(), String> {
+pub fn verify_file(
+    path: &Path,
+    expected_sha256: &str,
+    expected_size: Option<u64>,
+) -> Result<(), String> {
     let (sha, size) = sha256_file(path)?;
     if let Some(want) = expected_size {
         if size != want {
-            return Err(format!("size mismatch for {}: got {size}, want {want}", path.display()));
+            return Err(format!(
+                "size mismatch for {}: got {size}, want {want}",
+                path.display()
+            ));
         }
     }
     if sha != expected_sha256 {
@@ -241,7 +247,9 @@ fn url_allowed(url: &str) -> Result<(), String> {
     } else if url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost") {
         Ok(()) // loopback fixture only
     } else {
-        Err(format!("url scheme not allowed (https/file/loopback only): {url}"))
+        Err(format!(
+            "url scheme not allowed (https/file/loopback only): {url}"
+        ))
     }
 }
 
@@ -254,7 +262,10 @@ impl UpdateManifest {
     }
     pub fn validate(&self) -> Result<(), String> {
         if self.format != UPDATE_FORMAT {
-            return Err(format!("unknown format {:?}, want {UPDATE_FORMAT:?}", self.format));
+            return Err(format!(
+                "unknown format {:?}, want {UPDATE_FORMAT:?}",
+                self.format
+            ));
         }
         if self.model.trim().is_empty() || self.version.trim().is_empty() {
             return Err("model and version must be non-empty".into());
@@ -310,8 +321,17 @@ pub struct Installed {
 pub enum UpdatePlan {
     NotOptedIn,
     UpToDate,
-    Full { url: String, size_bytes: u64, sha256: String },
-    Delta { delta_url: String, delta_size_bytes: u64, delta_sha256: String, from_version: String },
+    Full {
+        url: String,
+        size_bytes: u64,
+        sha256: String,
+    },
+    Delta {
+        delta_url: String,
+        delta_size_bytes: u64,
+        delta_sha256: String,
+        from_version: String,
+    },
 }
 
 /// Decide what (if anything) to fetch. Pure; performs no IO.
@@ -395,7 +415,11 @@ pub fn make_delta(base: &[u8], target: &[u8]) -> Vec<u8> {
         }
         if end <= base.len() && chunk.len() == DELTA_BLOCK {
             // Same-offset xor: only worth it if mostly unchanged.
-            let same = chunk.iter().zip(&base[pos..end]).filter(|(a, b)| a == b).count();
+            let same = chunk
+                .iter()
+                .zip(&base[pos..end])
+                .filter(|(a, b)| a == b)
+                .count();
             if same * 2 > chunk.len() {
                 out.push(1);
                 out.extend_from_slice(&(pos as u64).to_le_bytes());
@@ -430,7 +454,10 @@ pub fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, String> {
     let base_len = read_u64(delta, &mut cur)? as usize;
     let target_len = read_u64(delta, &mut cur)? as usize;
     if base_len != base.len() {
-        return Err(format!("delta base length {base_len} != installed {}", base.len()));
+        return Err(format!(
+            "delta base length {base_len} != installed {}",
+            base.len()
+        ));
     }
     let mut out = Vec::with_capacity(target_len);
     while cur < delta.len() {
@@ -440,7 +467,9 @@ pub fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, String> {
             0 => {
                 let off = read_u64(delta, &mut cur)? as usize;
                 let len = read_u64(delta, &mut cur)? as usize;
-                let slice = base.get(off..off + len).ok_or("copy op out of base range")?;
+                let slice = base
+                    .get(off..off + len)
+                    .ok_or("copy op out of base range")?;
                 out.extend_from_slice(slice);
             }
             1 => {
@@ -468,7 +497,10 @@ pub fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, String> {
         }
     }
     if out.len() != target_len {
-        return Err(format!("delta produced {} bytes, want {target_len}", out.len()));
+        return Err(format!(
+            "delta produced {} bytes, want {target_len}",
+            out.len()
+        ));
     }
     Ok(out)
 }
@@ -482,7 +514,10 @@ pub fn apply_delta_file(
     manifest: &UpdateManifest,
 ) -> Result<(), String> {
     manifest.validate()?;
-    let d = manifest.delta_from.as_ref().ok_or("manifest has no delta_from")?;
+    let d = manifest
+        .delta_from
+        .as_ref()
+        .ok_or("manifest has no delta_from")?;
     verify_file(installed_path, &d.sha256, None)
         .map_err(|e| format!("installed artifact is not the delta base: {e}"))?;
     verify_file(delta_path, &d.delta_sha256, Some(d.delta_size_bytes))?;
@@ -512,7 +547,8 @@ pub struct FileSource {
 }
 impl FileSource {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let file =
+            std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
         let len = file.metadata().map_err(|e| e.to_string())?.len();
         Ok(FileSource { file, len })
     }
@@ -522,9 +558,136 @@ impl ByteSource for FileSource {
         Ok(self.len)
     }
     fn read_range(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, String> {
-        self.file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+        self.file
+            .seek(SeekFrom::Start(offset))
+            .map_err(|e| e.to_string())?;
         self.file.read(buf).map_err(|e| e.to_string())
     }
+}
+
+/// HTTPS range source used by signed update catalogs. Each read is an
+/// independent request, so a failed transfer can resume from the `.part` file.
+pub struct HttpsRangeSource {
+    client: reqwest::blocking::Client,
+    url: reqwest::Url,
+    len: u64,
+}
+
+impl HttpsRangeSource {
+    pub fn open(url: &str) -> Result<Self, String> {
+        let url =
+            reqwest::Url::parse(url).map_err(|error| format!("invalid HTTPS URL: {error}"))?;
+        if url.scheme() != "https"
+            || url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err("update download URL must be HTTPS without embedded credentials".into());
+        }
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(20))
+            .timeout(std::time::Duration::from_secs(90))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 || attempt.url().scheme() != "https" {
+                    attempt.stop()
+                } else {
+                    attempt.follow()
+                }
+            }))
+            .build()
+            .map_err(|error| format!("could not create HTTPS client: {error}"))?;
+        let response = client
+            .head(url.clone())
+            .send()
+            .map_err(|error| format!("HTTPS HEAD failed: {error}"))?;
+        if response.url().scheme() != "https" {
+            return Err("HTTPS request redirected to a non-HTTPS URL".into());
+        }
+        if !response.status().is_success() {
+            return Err(format!("HTTPS HEAD returned {}", response.status()));
+        }
+        let len = response
+            .content_length()
+            .ok_or("HTTPS server did not provide a content length")?;
+        if len == 0 {
+            return Err("HTTPS asset is empty".into());
+        }
+        Ok(Self { client, url, len })
+    }
+}
+
+impl ByteSource for HttpsRangeSource {
+    fn len(&self) -> Result<u64, String> {
+        Ok(self.len)
+    }
+
+    fn read_range(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, String> {
+        if offset >= self.len || buf.is_empty() {
+            return Ok(0);
+        }
+        let end = offset
+            .saturating_add(buf.len() as u64)
+            .saturating_sub(1)
+            .min(self.len - 1);
+        let response = self
+            .client
+            .get(self.url.clone())
+            .header(reqwest::header::RANGE, format!("bytes={offset}-{end}"))
+            .send()
+            .map_err(|error| format!("HTTPS range request failed: {error}"))?;
+        if response.url().scheme() != "https" {
+            return Err("HTTPS range request redirected to a non-HTTPS URL".into());
+        }
+        if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+            return Err(format!(
+                "HTTPS server did not honor byte ranges: {}",
+                response.status()
+            ));
+        }
+        let content_range = response
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            .ok_or("HTTPS range response is missing Content-Range")?;
+        let (actual_start, actual_end, total) = parse_content_range(content_range)?;
+        if actual_start != offset || actual_end > end || total != self.len {
+            return Err("HTTPS Content-Range does not match the requested artifact range".into());
+        }
+        let expected = usize::try_from(actual_end - actual_start + 1)
+            .map_err(|_| "HTTPS range length does not fit this platform")?;
+        let mut body = Vec::with_capacity(expected);
+        response
+            .take(expected as u64 + 1)
+            .read_to_end(&mut body)
+            .map_err(|error| format!("could not read HTTPS range body: {error}"))?;
+        if body.len() != expected {
+            return Err(format!(
+                "HTTPS range body length {} does not match Content-Range length {expected}",
+                body.len()
+            ));
+        }
+        buf[..expected].copy_from_slice(&body);
+        Ok(expected)
+    }
+}
+
+fn parse_content_range(value: &str) -> Result<(u64, u64, u64), String> {
+    let value = value
+        .strip_prefix("bytes ")
+        .ok_or("invalid HTTPS Content-Range unit")?;
+    let (range, total) = value.split_once('/').ok_or("invalid HTTPS Content-Range")?;
+    let (start, end) = range.split_once('-').ok_or("invalid HTTPS Content-Range")?;
+    let start = start
+        .parse()
+        .map_err(|_| "invalid HTTPS Content-Range start")?;
+    let end = end.parse().map_err(|_| "invalid HTTPS Content-Range end")?;
+    let total = total
+        .parse()
+        .map_err(|_| "invalid HTTPS Content-Range total")?;
+    if end < start || total == 0 || end >= total {
+        return Err("invalid HTTPS Content-Range bounds".into());
+    }
+    Ok((start, end, total))
 }
 
 fn percent_decode(s: &str) -> String {
@@ -545,18 +708,17 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Open a manifest URL. Only file:// is wired; https returns an
-/// explicit not-wired error (see module docs).
+/// Open a manifest URL using the HTTPS range transport or local-file fixture.
 pub fn open_source(url: &str) -> Result<Box<dyn ByteSource>, String> {
     url_allowed(url)?;
     if let Some(rest) = url.strip_prefix("file://") {
         let path = percent_decode(rest.strip_prefix("localhost").unwrap_or(rest));
         return Ok(Box::new(FileSource::open(Path::new(&path))?));
     }
-    Err(format!(
-        "transport not wired for {url}: https range-request source is future work; \
-         resumable core + verification are transport-agnostic"
-    ))
+    if url.starts_with("https://") {
+        return Ok(Box::new(HttpsRangeSource::open(url)?));
+    }
+    Err(format!("no supported transport for {url}"))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -585,7 +747,9 @@ pub fn download_resumable(
     }
     let src_len = source.len()?;
     if src_len != expected_size {
-        return Err(format!("source length {src_len} != manifest size {expected_size}"));
+        return Err(format!(
+            "source length {src_len} != manifest size {expected_size}"
+        ));
     }
     let part: PathBuf = dest.with_extension("part");
     let resumed_from = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
@@ -697,7 +861,10 @@ pub fn update_panel(ui: &mut eframe::egui::Ui, state: &mut UpdatePanelState) {
     }
     if let Ok(m) = UpdateManifest::parse(&state.manifest_json) {
         let mut on = state.opt_in.is_opted_in(&m.model);
-        if ui.checkbox(&mut on, format!("Opt {} in to updates", m.model)).changed() {
+        if ui
+            .checkbox(&mut on, format!("Opt {} in to updates", m.model))
+            .changed()
+        {
             state.opt_in.set(&m.model, on);
         }
     }
@@ -785,21 +952,37 @@ mod tests {
             delta_sha256: sha256_hex(&delta),
             delta_size_bytes: delta.len() as u64,
         });
-        let inst = Installed { version: "1".into(), sha256: sha256_hex(&base), size_bytes: 9000 };
+        let inst = Installed {
+            version: "1".into(),
+            sha256: sha256_hex(&base),
+            size_bytes: 9000,
+        };
         let mut reg = OptInRegistry::default();
-        assert_eq!(plan_update(&m, Some(&inst), &reg).unwrap(), UpdatePlan::NotOptedIn);
+        assert_eq!(
+            plan_update(&m, Some(&inst), &reg).unwrap(),
+            UpdatePlan::NotOptedIn
+        );
         reg.set("Fixture-1B", true);
         assert!(matches!(
             plan_update(&m, Some(&inst), &reg).unwrap(),
             UpdatePlan::Delta { .. }
         ));
-        let wrong = Installed { sha256: sha256_hex(b"other"), ..inst.clone() };
+        let wrong = Installed {
+            sha256: sha256_hex(b"other"),
+            ..inst.clone()
+        };
         assert!(matches!(
             plan_update(&m, Some(&wrong), &reg).unwrap(),
             UpdatePlan::Full { .. }
         ));
-        let current = Installed { sha256: m.sha256.clone(), ..inst };
-        assert_eq!(plan_update(&m, Some(&current), &reg).unwrap(), UpdatePlan::UpToDate);
+        let current = Installed {
+            sha256: m.sha256.clone(),
+            ..inst
+        };
+        assert_eq!(
+            plan_update(&m, Some(&current), &reg).unwrap(),
+            UpdatePlan::UpToDate
+        );
     }
 
     #[test]
@@ -811,12 +994,23 @@ mod tests {
         }
         target.extend_from_slice(b"tail");
         let delta = make_delta(&base, &target);
-        assert!(delta.len() < target.len() / 4, "delta {} vs target {}", delta.len(), target.len());
+        assert!(
+            delta.len() < target.len() / 4,
+            "delta {} vs target {}",
+            delta.len(),
+            target.len()
+        );
         assert_eq!(apply_delta(&base, &delta).unwrap(), target);
-        assert!(apply_delta(&base[..100], &delta).is_err(), "wrong base length rejected");
+        assert!(
+            apply_delta(&base[..100], &delta).is_err(),
+            "wrong base length rejected"
+        );
         let mut corrupt = delta.clone();
         corrupt[30] ^= 0xff;
-        assert!(apply_delta(&base, &corrupt).is_err() || apply_delta(&base, &corrupt).unwrap() != target);
+        assert!(
+            apply_delta(&base, &corrupt).is_err()
+                || apply_delta(&base, &corrupt).unwrap() != target
+        );
     }
 
     #[test]
@@ -842,7 +1036,11 @@ mod tests {
         assert_eq!(std::fs::read(&inst_path).unwrap(), target);
         // Second application: installed no longer matches delta base.
         assert!(apply_delta_file(&inst_path, &delta_path, &m).is_err());
-        assert_eq!(std::fs::read(&inst_path).unwrap(), target, "untouched on failure");
+        assert_eq!(
+            std::fs::read(&inst_path).unwrap(),
+            target,
+            "untouched on failure"
+        );
     }
 
     #[test]
@@ -855,13 +1053,23 @@ mod tests {
         let url = format!("file://{}", src_path.display());
         let mut src = open_source(&url).unwrap();
         let p1 = download_resumable(
-            &mut *src, &dest, data.len() as u64, &sha256_hex(&data), 8192, Some(3),
+            &mut *src,
+            &dest,
+            data.len() as u64,
+            &sha256_hex(&data),
+            8192,
+            Some(3),
         )
         .unwrap();
         assert!(!p1.complete && p1.downloaded_bytes == 3 * 8192 && p1.resumed_from == 0);
         assert!(!dest.exists(), "not installed before verification");
         let p2 = download_resumable(
-            &mut *src, &dest, data.len() as u64, &sha256_hex(&data), 8192, None,
+            &mut *src,
+            &dest,
+            data.len() as u64,
+            &sha256_hex(&data),
+            8192,
+            None,
         )
         .unwrap();
         assert!(p2.complete && p2.resumed_from == 3 * 8192);
@@ -877,7 +1085,12 @@ mod tests {
         let dest = dir.join("m.keimseed");
         let mut src = open_source(&format!("file://{}", src_path.display())).unwrap();
         let err = download_resumable(
-            &mut *src, &dest, data.len() as u64, &sha256_hex(b"different"), 4096, None,
+            &mut *src,
+            &dest,
+            data.len() as u64,
+            &sha256_hex(b"different"),
+            4096,
+            None,
         )
         .unwrap_err();
         assert!(err.contains("quarantined"), "{err}");
@@ -886,11 +1099,25 @@ mod tests {
     }
 
     #[test]
-    fn https_transport_is_explicitly_not_wired() {
-        let err = match open_source("https://example.invalid/m.keimseed") {
-            Ok(_) => panic!("https must not silently succeed"),
-            Err(e) => e,
-        };
-        assert!(err.contains("not wired"), "{err}");
+    fn content_range_validation_is_strict() {
+        assert_eq!(
+            parse_content_range("bytes 10-19/100").unwrap(),
+            (10, 19, 100)
+        );
+        for bad in [
+            "10-19/100",
+            "bytes 20-19/100",
+            "bytes 1-100/100",
+            "bytes 1-2/*",
+            "bytes 1-2/0",
+        ] {
+            assert!(parse_content_range(bad).is_err(), "accepted {bad}");
+        }
+    }
+
+    #[test]
+    fn https_url_rejects_embedded_credentials() {
+        assert!(HttpsRangeSource::open("https://user:pass@example.com/a").is_err());
+        assert!(HttpsRangeSource::open("http://example.com/a").is_err());
     }
 }

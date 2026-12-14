@@ -156,7 +156,11 @@ pub fn merge_tensors(
 ) -> Result<(Vec<Tensor>, MergeReport), String> {
     validate_same_architecture(parents)?;
     if weights.len() != parents.len() {
-        return Err(format!("{} weights for {} parents", weights.len(), parents.len()));
+        return Err(format!(
+            "{} weights for {} parents",
+            weights.len(),
+            parents.len()
+        ));
     }
     let wsum: f32 = weights.iter().sum();
     if wsum <= 0.0 {
@@ -228,7 +232,11 @@ pub fn merge_tensors(
                 }
             }
         }
-        merged.push(Tensor { name: base.name.clone(), shape: base.shape.clone(), data: out });
+        merged.push(Tensor {
+            name: base.name.clone(),
+            shape: base.shape.clone(),
+            data: out,
+        });
     }
     let mut vs_parents = Vec::new();
     let mut total_weights = 0usize;
@@ -245,11 +253,19 @@ pub fn merge_tensors(
             }
         }
         total_weights = cnt;
-        vs_parents.push((pi, se / cnt.max(1) as f64, dot / (na.sqrt() * nb.sqrt()).max(1e-12)));
+        vs_parents.push((
+            pi,
+            se / cnt.max(1) as f64,
+            dot / (na.sqrt() * nb.sqrt()).max(1e-12),
+        ));
     }
     Ok((
         merged,
-        MergeReport { tensors: parents[0].len(), weights: total_weights, vs_parents },
+        MergeReport {
+            tensors: parents[0].len(),
+            weights: total_weights,
+            vs_parents,
+        },
     ))
 }
 
@@ -262,7 +278,11 @@ pub fn merge_seed_checkpoints(
 ) -> Result<(Vec<Tensor>, MergeReport), String> {
     let tensor_sets: Vec<Vec<Tensor>> = parents
         .iter()
-        .map(|ck| (0..ck.tensors.len()).map(|i| reconstruct_tensor(ck, i)).collect())
+        .map(|ck| {
+            (0..ck.tensors.len())
+                .map(|i| reconstruct_tensor(ck, i))
+                .collect()
+        })
         .collect();
     merge_tensors(&tensor_sets, weights, method)
 }
@@ -294,16 +314,30 @@ mod tests {
         let mut lib = Library::default();
         lib.upsert(entry("general-big", &["general"], 900, 0.99, 7_000_000_000));
         lib.upsert(entry("coder", &["coding"], 500, 0.95, 3_000_000_000));
-        lib.upsert(entry("coder-huge", &["coding"], 5000, 0.999, 32_000_000_000));
+        lib.upsert(entry(
+            "coder-huge",
+            &["coding"],
+            5000,
+            0.999,
+            32_000_000_000,
+        ));
         let (picked, _) = route(
             &lib,
-            &RouteRequest { role: "coding".into(), max_checkpoint_bytes: 1000, min_context_tokens: 4096 },
+            &RouteRequest {
+                role: "coding".into(),
+                max_checkpoint_bytes: 1000,
+                min_context_tokens: 4096,
+            },
         )
         .unwrap();
         assert_eq!(picked.id, "coder");
         let (picked2, _) = route(
             &lib,
-            &RouteRequest { role: "reasoning".into(), max_checkpoint_bytes: 0, min_context_tokens: 0 },
+            &RouteRequest {
+                role: "reasoning".into(),
+                max_checkpoint_bytes: 0,
+                min_context_tokens: 0,
+            },
         )
         .unwrap();
         assert_eq!(picked2.id, "general-big");
@@ -311,7 +345,11 @@ mod tests {
 
     fn tensors(vals: &[(&str, Vec<f32>)]) -> Vec<Tensor> {
         vals.iter()
-            .map(|(n, d)| Tensor { name: n.to_string(), shape: vec![d.len()], data: d.clone() })
+            .map(|(n, d)| Tensor {
+                name: n.to_string(),
+                shape: vec![d.len()],
+                data: d.clone(),
+            })
             .collect()
     }
 
@@ -319,13 +357,23 @@ mod tests {
     fn merge_linear_ties_dare_and_mismatch_refusal() {
         let a = tensors(&[("w", vec![1.0, 2.0, 3.0, 4.0])]);
         let b = tensors(&[("w", vec![3.0, 2.0, 1.0, 4.0])]);
-        let (m, rep) = merge_tensors(&[a.clone(), b.clone()], &[1.0, 1.0], MergeMethod::Linear).unwrap();
+        let (m, rep) =
+            merge_tensors(&[a.clone(), b.clone()], &[1.0, 1.0], MergeMethod::Linear).unwrap();
         assert_eq!(m[0].data, vec![2.0, 2.0, 2.0, 4.0]);
         assert_eq!(rep.vs_parents.len(), 2);
-        let (m2, _) = merge_tensors(&[a.clone(), b.clone()], &[1.0, 1.0], MergeMethod::Ties { density: 0.5 }).unwrap();
+        let (m2, _) = merge_tensors(
+            &[a.clone(), b.clone()],
+            &[1.0, 1.0],
+            MergeMethod::Ties { density: 0.5 },
+        )
+        .unwrap();
         assert_eq!(m2[0].data.len(), 4);
-        let (m3, _) =
-            merge_tensors(&[a.clone(), b.clone()], &[1.0, 1.0], MergeMethod::Dare { drop: 0.5, seed: 7 }).unwrap();
+        let (m3, _) = merge_tensors(
+            &[a.clone(), b.clone()],
+            &[1.0, 1.0],
+            MergeMethod::Dare { drop: 0.5, seed: 7 },
+        )
+        .unwrap();
         assert_eq!(m3[0].data.len(), 4);
         let bad = tensors(&[("other", vec![1.0, 2.0])]);
         assert!(merge_tensors(&[a, bad], &[1.0, 1.0], MergeMethod::Linear).is_err());

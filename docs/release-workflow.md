@@ -1,28 +1,54 @@
 # Release workflow
 
-`.github/workflows/release.yml` builds and publishes the release
-artifacts: Linux binary, `.deb`, AppImage, Windows `.exe`, Android APK
-(debug-signed; no release keystore in CI), plus `SHA256SUMS.txt`.
-The `.exe` is unsigned.
+`.github/workflows/release.yml` builds Linux and Windows application packages, then creates or updates the tagged GitHub Release. It also creates a signed OTA catalog and attaches only the curated files explicitly listed in `ota-assets/assets.json`. The catalog is signed with Ed25519; the app rejects unsigned, expired, malformed, incompatible, or untrusted catalogs.
 
-Trigger it either way:
+The release workflow runs on a `v*` tag or from **Actions → Release → Run workflow**. Its existing `contents: write` permission is needed to attach release files.
 
-- Push a version tag, e.g. `v0.2.0`, or
-- GitHub → Actions → Release → Run workflow, with the tag input
-  (default `v0.2.0`).
+## Pre-release gates
 
-The release job creates/updates the GitHub release for that tag and
-attaches every artifact. Seeded AI files, model sources, and
-seeded-model licenses are held back from the release (project MIT
-only); users seedify on their own machines/GPUs per
-`docs/seedify-your-own.md`.
+Do not treat a passing package build as release readiness. Before creating or pushing a release tag, run the focused OTA/store, router, API, and GGUF-lazy-load regression tests plus the full project validation suite and default-feature build. Also run a successful GGUF inference smoke that satisfies the API's structural gate; a loader-attempt test using a missing model path is not enough. Verify a signed catalog end to end with an explicitly installed and then removed local knowledge pack, and confirm the release signing key configuration below. Catalog downloads are user-triggered, each asset is individually opted into, and pack installation is a second explicit action. Curated Chimera checkpoint downloads are staged for separate user handling; they do not silently replace the active checkpoint. No raw chat, private memory snapshot, local checkpoint, or review-queue data is part of the uploader.
 
-## Activation (one manual step)
+## Current preparation status (2026-12-14)
 
-The Muse GitHub App integration cannot write `.github/workflows/`
-(GitHub returns 403 "Resource not accessible by integration" without
-the workflows permission), so the workflow is staged in this repo at
-`docs/ci/release.yml`. To activate: copy it to
-`.github/workflows/release.yml` in the GitHub web UI (Add file →
-Create new file), or grant the GitHub App the workflows permission
-and re-push. Then trigger as above.
+- Offline validation passes: `cargo check --offline --examples`,
+  `cargo test --offline --no-fail-fast` (**1,099 passed, 0 failed, 1 ignored**),
+  and `cargo build --offline`.
+- The latest Qwen3.5-0.8B Q4_K_M API smoke used a 1,024-token cap and finished
+  naturally (`finish_reason=stop`): 700 completion tokens, one EOG token
+  stepped, and `inference_verified=true`. Startup health reported GGUF unloaded;
+  Pseudo-AI tried and declined; the router loaded GGUF on demand for inference.
+  Runtime was about 7 minutes 30 seconds. This meets the structural EOG gate
+  for this exact artifact only, not for a model family or semantic alignment.
+  The earlier 16-token and optimized 256-token runs did not reach EOG and remain
+  historical results. The missing-path regression still tests lazy-load
+  routing only; it does not establish successful model inference.
+- Four v0.2.0 package artifacts currently exist locally under `dist/`, but none
+  is attached to a GitHub Release or otherwise published; these are validation
+  builds, not production-ready packages. The Linux `.deb` and AppImage require
+  glibc 2.39; the Windows `.exe` is cross-built, unsigned, and not run on Windows;
+  the Android APK is debug-signed, not store-ready, and not tested on a device
+  or emulator. See the [artifact inventory](../RELEASE-NOTES.md).
+- `ota-assets/assets.json` is empty, and release signing keys are unconfigured.
+  End-to-end verification of a signed OTA catalog with an installed and removed
+  knowledge pack remains outstanding.
+- GPU work remains parked. No physical GPU or RTX 3070 validation was run. This
+  preparation has not published, pushed, or deployed a release.
+
+The bounded shared byte/event `CommonEventCache` is implemented (256 entries and an approximately 256 KiB accounted limit); it caches event mappings, not inference KV state. GPU parity evidence remains limited to the llvmpipe software adapter, not physical-GPU or RTX 3070 validation. Selected active-trainer backward components now have GPU dispatch, but TTT hidden-state BPTT and much of gradient production/assembly remain CPU-side; do not claim end-to-end GPU training or hardware validation. A local code change or package build does not publish a release or upload community data; publication requires the explicit release workflow and curated signed assets.
+
+## Required GitHub configuration
+
+Before the next release, configure these values in the repository’s **Settings → Secrets and variables → Actions**:
+
+- Repository variable `KEIMKERN_UPDATE_PUBLIC_KEY_HEX`: the 32-byte Ed25519 public key encoded as 64 lowercase hexadecimal characters. Linux and Windows release builds compile this key into the app; the build fails if it is missing or malformed.
+- Repository secret `KEIMKERN_UPDATE_SIGNING_SEED_HEX`: the matching 32-byte Ed25519 private seed encoded as 64 lowercase hexadecimal characters. The release job uses it only to sign the catalog. The catalog builder checks that it derives the configured public key and fails if they do not match.
+
+Keep the signing seed private and backed up securely. The app has a single compiled trust key; rotating it requires coordinating a build containing the new public key with the release catalog signed by its matching key.
+
+## Curating OTA assets
+
+The curation manifest is intentionally empty by default, and the current `ota-assets/assets.json` lists no assets; no community pack or checkpoint is included for publication from this checkout. To include an asset later, place the reviewed file under `ota-assets/assets/` and add an entry to `ota-assets/assets.json`; see [the curation guide](../ota-assets/README.md) for exact fields and examples. The release script checks checkpoint magic, validates Pseudo-AI knowledge-pack structure, computes hashes and sizes, and generates HTTPS download URLs. GitHub Release checkpoints are capped at 2 GiB per file and knowledge packs at 2 MiB.
+
+The app checks the signed catalog only when the user requests it. Every asset defaults to opted out; opt-ins are saved on that device. A selected download is staged, checksum-verified, checked against its declared format, then stored in the dedicated OTA downloads directory. A staged knowledge pack enters the separate local community-knowledge store only after **Install into local Pseudo-AI**; provenance is retained and users can remove installed packs. Staging or installing a pack does not modify private generation memory or replace a local checkpoint.
+
+No contribution data is uploaded by the updater or release workflow. User-reviewed local exports remain separate; only maintainer-curated files listed in `assets.json` become release assets.

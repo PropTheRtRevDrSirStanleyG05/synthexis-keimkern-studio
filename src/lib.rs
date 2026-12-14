@@ -1,150 +1,179 @@
 #![recursion_limit = "256"]
 
 mod agent;
-mod alternatives;
 pub mod agent_memory;
-pub mod api;
-pub mod cascade;
-pub mod conversational;
-pub mod pseudo_tools;
-pub mod pseudo_ir;
-pub mod pseudo_symbolic2;
-pub mod pseudo_ai;
-pub mod natural_intent;
-pub mod pseudo_more_ml;
-pub mod pseudo_more_symbolic;
-pub mod pseudo_more_media;
-pub mod mixing_policy;
-pub mod session_state;
-pub mod universal_tokenizer;
-pub mod jepa_bridge;
-pub mod conductor_host;
-pub mod eval_harness;
-pub mod paradigms_dynamics;
-pub mod paradigms_memory;
-pub mod paradigms_planning;
-pub mod paradigms_training;
-pub mod provenance;
-pub mod self_improve;
-pub mod speculative;
-pub mod tool_sandbox;
-pub mod ttt_bridge;
-pub mod update_channel;
-pub mod calibration;
-pub mod combined;
+mod alternatives;
 #[cfg(target_os = "android")]
 mod android_picker;
+pub mod api;
 mod architecture;
 mod auto_learn;
-mod corpus_index;
+pub mod calibration;
+pub mod cascade;
+#[cfg(not(target_os = "android"))]
+pub mod cloudflare_tunnel;
+pub mod combined;
+pub mod community_contributions;
+pub mod community_contributions_ui;
+pub mod community_knowledge;
+pub mod conductor_host;
+pub mod conversational;
 pub mod core_multimodal;
+mod corpus_index;
+mod corpus_semantics;
+pub mod entity_graph;
+pub mod eval_harness;
 pub mod gated_delta;
 pub mod gguf_dequant;
+#[cfg(not(target_os = "android"))]
+pub mod gguf_runtime;
 pub mod gpu;
+pub mod gpu_active_jepa;
+pub mod gpu_dense_backward;
+#[cfg(all(feature = "gpu", not(target_os = "android")))]
+#[path = "gpu_jepa.rs"]
+pub mod gpu_jepa;
+pub mod gpu_liv_backward;
+pub mod gpu_matrix_recurrence_backward;
+pub mod gpu_rosa_sulora_backward;
 pub mod gpu_seedify;
+pub mod gpu_ttt_hidden_backward;
 mod image_input;
 pub mod jepa;
+pub mod jepa_bridge;
 pub mod keimkern;
 pub mod library;
 pub mod library_tiering;
 pub mod lit_tech;
+mod low_rank;
 pub mod lowram_coding;
+mod mcp;
+mod media_input;
+mod micro_moe;
+pub mod mixing_policy;
+mod moslora;
+pub mod multimodal;
+pub mod native_lowbit;
+pub mod native_seed;
+pub mod natural_intent;
+pub mod paradigms_dynamics;
+pub mod paradigms_memory;
+pub mod paradigms_planning;
+pub mod paradigms_training;
+mod procedural;
+mod procedural_qa;
+pub mod provenance;
+pub mod pseudo_abstract;
+pub mod pseudo_ai;
+pub mod pseudo_ai_generation_learning;
+pub mod pseudo_bayes;
+pub mod pseudo_csp;
+pub mod pseudo_equality;
+pub mod pseudo_formal;
+pub mod pseudo_foundations;
+pub mod pseudo_hypernet;
+pub mod pseudo_ir;
+pub mod pseudo_more_media;
+pub mod pseudo_more_ml;
+pub mod pseudo_more_reasoning;
+pub mod pseudo_more_symbolic;
+pub mod pseudo_self_consistency;
+pub mod pseudo_symbolic2;
+pub mod pseudo_tools;
+pub mod public_ota;
+mod reservoir;
+mod rosa;
+mod sandbox;
 pub mod seedify;
 pub mod seedify_frontier;
 pub mod seedify_g128;
 pub mod seedify_predict;
 pub mod seedify_shared_vocab;
 pub mod seedify_v3;
+pub mod self_improve;
+pub mod session_state;
 pub mod shrink_policies;
-mod low_rank;
-mod mcp;
-mod media_input;
-mod micro_moe;
-mod moslora;
-pub mod multimodal;
-pub mod native_lowbit;
-pub mod native_seed;
-mod procedural;
-mod reservoir;
-mod rosa;
-mod sandbox;
 mod skill_library;
+pub mod speculative;
 pub mod state_matrix;
 mod streaming;
 pub mod sulora;
 pub mod teacher;
+pub mod tokenizer;
+pub mod tool_sandbox;
 mod training;
+pub mod ttt_bridge;
 mod ttt_e2e;
 mod ttt_hidden_state;
-pub mod tokenizer;
+pub mod universal_tokenizer;
+pub mod update_channel;
+pub mod update_security;
+mod update_ui;
 mod workspace;
 
 pub use training::{
-    benchmark_incremental_tanh_rnn_generation,
-    benchmark_seeded_tanh_rnn_projection_inference,
-    benchmark_tanh_rnn_projection_cache_budget,
-    benchmark_tanh_rnn_projection_cache_budget_sweep,
-    estimate_tanh_rnn_projection_cache_budget,
-    continue_supervised_token_jsonl_from_model_cancellable,
-    continue_tokenized_training_from_model_cancellable,
-    evaluate_supervised_token_generation_on_test_tail, generate_text,
-    generate_text_with_readout_row_block,
-    generate_text_with_projection_row_block,
-    generate_text_with_projection_memory_budget,
-    plan_projection_row_block_for_budget,
-    ProjectionBudgetedGeneration,
-    ProjectionRowBlockPlan,
-    benchmark_recurrent_projection_row_block_generation,
-    RecurrentProjectionRowBlockGenerationBenchmark,
-    generate_text_with_on_demand_tanh_rnn_projections,
-    generate_text_with_tanh_rnn_projection_cache_budget, load_checkpoint, predict_next_token,
-    predict_next_token_with_on_demand_tanh_rnn_projections,
-    predict_next_token_with_tanh_rnn_projection_cache_budget,
-    predict_next_symbols_with_readout_row_block,
-    predict_next_character_with_readout_row_block,
-    predict_next_token_with_readout_row_block,
-    predict_next_symbols_with_projection_row_block,
-    predict_next_character_with_projection_row_block,
-    predict_next_token_with_projection_row_block,
-    approximate_model_readout_basis_with_seed_search,
-    compare_model_readout_basis_approximation_schemes,
-    compare_model_projection_basis_approximation_schemes,
-    compare_model_manifest_entry_approximation_schemes,
-    projection_basis_features_with_row_block,
-    projection_basis_features_on_the_fly,
-    benchmark_projection_basis_row_block,
-    ProjectionRowBlockBenchmark,
+    approximate_model_readout_basis_with_seed_search, benchmark_incremental_tanh_rnn_generation,
+    benchmark_projection_basis_row_block, benchmark_readout_row_block_evaluation,
+    benchmark_readout_row_block_generation, benchmark_recurrent_projection_row_block_generation,
     benchmark_recurrent_projection_row_block_readout,
-    RecurrentProjectionRowBlockReadoutBenchmark,
-    recurrent_readout_logits_with_projection_row_block,
-    recurrent_probabilities_with_projection_row_block,
-    predict_next_tokens_with_tanh_rnn_projection_cache_budget, probabilities_with_readout_row_block, benchmark_readout_row_block_evaluation, benchmark_readout_row_block_generation, ReadoutRowBlockEvaluationReport, ReadoutRowBlockGenerationBenchmark, save_checkpoint,
+    benchmark_seeded_tanh_rnn_projection_inference, benchmark_tanh_rnn_projection_cache_budget,
+    benchmark_tanh_rnn_projection_cache_budget_sweep,
+    compare_model_manifest_entry_approximation_schemes,
+    compare_model_projection_basis_approximation_schemes,
+    compare_model_readout_basis_approximation_schemes,
+    continue_supervised_token_jsonl_from_model_cancellable,
+    continue_tokenized_training_from_model_cancellable, estimate_tanh_rnn_projection_cache_budget,
+    evaluate_supervised_token_generation_on_test_tail, generate_text,
+    generate_text_with_on_demand_tanh_rnn_projections, generate_text_with_projection_memory_budget,
+    generate_text_with_projection_row_block, generate_text_with_readout_row_block,
+    generate_text_with_tanh_rnn_projection_cache_budget, load_checkpoint,
+    plan_projection_row_block_for_budget, predict_next_character_with_projection_row_block,
+    predict_next_character_with_readout_row_block, predict_next_symbols_with_projection_row_block,
+    predict_next_symbols_with_readout_row_block, predict_next_token,
+    predict_next_token_with_on_demand_tanh_rnn_projections,
+    predict_next_token_with_projection_row_block, predict_next_token_with_readout_row_block,
+    predict_next_token_with_tanh_rnn_projection_cache_budget,
+    predict_next_tokens_with_tanh_rnn_projection_cache_budget,
+    probabilities_with_readout_row_block, projection_basis_features_on_the_fly,
+    projection_basis_features_with_row_block, recurrent_probabilities_with_projection_row_block,
+    recurrent_readout_logits_with_projection_row_block, save_checkpoint,
     train_supervised_token_jsonl_cancellable,
     train_supervised_token_jsonl_with_projection_mode_cancellable,
     train_tokenized_corpus_file_cancellable,
-    train_tokenized_corpus_file_with_projection_mode_cancellable, ProceduralStorageReport, SeedWeightStorageProfile,
-    SeededContextModel, SupervisedTokenGenerationEvaluationCase,
-    SupervisedTokenGenerationEvaluationReport, SupervisedTokenTrainingReport,
-    IncrementalTanhRnnGenerationBenchmark, TanhRnnProjectionCacheBudgetBenchmark,
+    train_tokenized_corpus_file_with_projection_mode_cancellable,
+    IncrementalTanhRnnGenerationBenchmark, ProceduralStorageReport, ProjectionBudgetedGeneration,
+    ProjectionRowBlockBenchmark, ProjectionRowBlockPlan, ReadoutRowBlockEvaluationReport,
+    ReadoutRowBlockGenerationBenchmark, RecurrentProjectionRowBlockGenerationBenchmark,
+    RecurrentProjectionRowBlockReadoutBenchmark, SeedWeightStorageProfile, SeededContextModel,
+    SupervisedTokenGenerationEvaluationCase, SupervisedTokenGenerationEvaluationReport,
+    SupervisedTokenTrainingReport, TanhRnnProjectionBudgetedGeneration,
+    TanhRnnProjectionBudgetedPrediction, TanhRnnProjectionCacheBudgetBenchmark,
     TanhRnnProjectionCacheBudgetEstimate, TanhRnnProjectionCacheBudgetSweep,
-    TanhRnnProjectionCacheBudgetSweepPoint, TanhRnnProjectionInferenceBenchmark,
-    TanhRnnProjectionBudgetedGeneration,
-    TanhRnnProjectionBudgetedPrediction, TanhRnnProjectionGenerationStrategy,
-    TanhRnnProjectionMode,
-    TanhRnnProjectionRegenerationBenchmark, TokenTrainingConfig,
-    TokenTrainingReport, TrainingProgress,
+    TanhRnnProjectionCacheBudgetSweepPoint, TanhRnnProjectionGenerationStrategy,
+    TanhRnnProjectionInferenceBenchmark, TanhRnnProjectionMode,
+    TanhRnnProjectionRegenerationBenchmark, TokenTrainingConfig, TokenTrainingReport,
+    TrainingProgress,
 };
 
 pub use procedural::{
-    approximate_target_with_hypernetwork_search, approximate_target_with_hypernetwork_search_with_features, approximate_target_with_seed_search, compare_approximation_schemes_for_target, pack_readout_ternary, pack_scheme_weights,
-    pack_seeded_ternary, plan_row_block_for_budget, run_approximation_scheme_comparison, run_readout_reconstruction_benchmark,
-    run_hypernetwork_approximation_demo, run_hypernetwork_reconstruction_benchmark, run_reconstruction_tradeoff_benchmark, run_scheme_comparison, run_seed_approximation_demo,
-    run_weight_benchmark, seeded_tanh_rnn_base_weight, train_xor_with_seed_search,
-    unpack_scheme_weight, ApproximationCandidateReport, BenchmarkReport, BlockScaledRecipe, HypernetworkApproximationReport, HypernetworkCoordinateFeatures, HypernetworkRecipe, HypernetworkReconstructionBenchmark, ManifestBudgetPlan, ManifestBudgetPlanEntry, ManifestSummary, ProceduralGenomeSnapshot, ProceduralManifestEntry,
+    approximate_target_with_hypernetwork_search,
+    approximate_target_with_hypernetwork_search_with_features, approximate_target_with_seed_search,
+    compare_approximation_schemes_for_target, pack_readout_ternary, pack_scheme_weights,
+    pack_seeded_ternary, plan_row_block_for_budget, run_approximation_scheme_comparison,
+    run_hypernetwork_approximation_demo, run_hypernetwork_reconstruction_benchmark,
+    run_readout_reconstruction_benchmark, run_reconstruction_tradeoff_benchmark,
+    run_scheme_comparison, run_seed_approximation_demo, run_weight_benchmark,
+    seeded_tanh_rnn_base_weight, train_xor_with_seed_search, unpack_scheme_weight,
+    ApproximationCandidateReport, BenchmarkReport, BlockScaledRecipe,
+    HypernetworkApproximationReport, HypernetworkCoordinateFeatures, HypernetworkRecipe,
+    HypernetworkReconstructionBenchmark, ManifestBudgetPlan, ManifestBudgetPlanEntry,
+    ManifestSummary, ProceduralGenomeSnapshot, ProceduralManifestEntry,
     ProceduralReconstructionManifest, ProceduralTensorKind, ProceduralTensorRecipe,
-    ReadoutReconstructionBenchmark, ReadoutTensorRecipe, ReconstructionPlan, ReconstructionTradeoffReport, SchemeBenchmark,
-    SchemeApproximationComparison, SchemeComparisonReport, SeedApproximationReport, SeedTrainingReport, SeededTernaryLinear, WeightScheme,
-    RNN_PROJECTION_SEED_SALT, TANH_RNN_INPUT_GENERATOR_SALT, TANH_RNN_RECURRENT_GENERATOR_SALT,
+    ReadoutReconstructionBenchmark, ReadoutTensorRecipe, ReconstructionPlan,
+    ReconstructionTradeoffReport, SchemeApproximationComparison, SchemeBenchmark,
+    SchemeComparisonReport, SeedApproximationReport, SeedTrainingReport, SeededTernaryLinear,
+    WeightScheme, RNN_PROJECTION_SEED_SALT, TANH_RNN_INPUT_GENERATOR_SALT,
+    TANH_RNN_RECURRENT_GENERATOR_SALT,
 };
 
 use eframe::egui;
@@ -175,23 +204,17 @@ pub fn desktop_main() -> Result<(), Box<dyn std::error::Error>> {
                 match rest[i].as_str() {
                     "--checkpoint" => {
                         i += 1;
-                        config.checkpoint = rest
-                            .get(i)
-                            .cloned()
-                            .ok_or("--checkpoint needs a path")?;
+                        config.checkpoint =
+                            rest.get(i).cloned().ok_or("--checkpoint needs a path")?;
                     }
                     "--library" => {
                         i += 1;
-                        config.library_dir = Some(
-                            rest.get(i).cloned()
-                                .ok_or("--library needs a directory")?,
-                        );
+                        config.library_dir =
+                            Some(rest.get(i).cloned().ok_or("--library needs a directory")?);
                     }
                     "--token" => {
                         i += 1;
-                        config.token = Some(
-                            rest.get(i).cloned().ok_or("--token needs a value")?,
-                        );
+                        config.token = Some(rest.get(i).cloned().ok_or("--token needs a value")?);
                     }
                     addr if !addr.starts_with("--") => config.addr = addr.to_string(),
                     other => return Err(format!("Unknown --serve argument {other:?}").into()),
@@ -208,7 +231,7 @@ pub fn desktop_main() -> Result<(), Box<dyn std::error::Error>> {
                 "--mcp starts bounded project-context tools over stdio (no network listener)."
             );
             println!(
-                "--serve starts the local OpenAI-compatible API (default 127.0.0.1:8765, checkpoint keimkern-scaled.ckpt; --library DIR of .keimseed/.keimnsd experts, else KEIMKERN_LIBRARY_DIR / ./seedify-library / ~/workspace/seedify-library)."
+                "--serve starts the unauthenticated LAN OpenAI-compatible API (default 0.0.0.0:8765; optional --token enables bearer-token auth; checkpoint keimkern-scaled.ckpt; --library DIR of .keimseed/.keimnsd experts, else KEIMKERN_LIBRARY_DIR / ./seedify-library / ~/workspace/seedify-library)."
             );
             Ok(())
         }
@@ -256,6 +279,8 @@ enum MainTab {
     TrainingStudio,
     Architecture,
     Assistant,
+    Community,
+    Updates,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,7 +302,15 @@ enum AppEvent {
         mode: AssistantMode,
         result: Result<String, String>,
         conditioned_media: Option<ConditioningMedia>,
+        source: String,
+        verification_status: Option<String>,
+        training_pending: bool,
     },
+    PostAnswerTraining(String),
+    #[cfg(not(target_os = "android"))]
+    GgufScan(Result<Vec<gguf_runtime::GgufFileInfo>, String>),
+    #[cfg(not(target_os = "android"))]
+    GgufLoaded(Result<Arc<gguf_runtime::GgufRuntime>, String>),
     PatchChecked {
         root: PathBuf,
         patch: String,
@@ -368,6 +401,9 @@ enum Confirmation {
 
 struct SeedCoreApp {
     main_tab: MainTab,
+    community_contributions: community_contributions::ContributionStore,
+    community_contributions_status: String,
+    update_ui: update_ui::UpdateUiState,
     architecture_draft: architecture::ArchitectureDraft,
     assistant_mode: AssistantMode,
     include_project_context: bool,
@@ -431,19 +467,49 @@ struct SeedCoreApp {
     chat_top_p: f32,
     chat_transcript: Arc<std::sync::Mutex<String>>,
     chat_session: Arc<std::sync::Mutex<Option<(keimkern::KeimModel, keimkern::KeimState)>>>,
+    #[cfg(not(target_os = "android"))]
+    assistant_backend: api::BackendMode,
+    #[cfg(not(target_os = "android"))]
+    gguf_device: gguf_runtime::GgufDevice,
+    #[cfg(not(target_os = "android"))]
+    gguf_output_token_limit: usize,
+    #[cfg(not(target_os = "android"))]
+    gguf_output_unlimited: bool,
+    #[cfg(not(target_os = "android"))]
+    gguf_context_limit: usize,
+    #[cfg(not(target_os = "android"))]
+    gguf_model_path: String,
+    #[cfg(not(target_os = "android"))]
+    gguf_local_models: Vec<gguf_runtime::GgufFileInfo>,
+    #[cfg(not(target_os = "android"))]
+    gguf_runtime: Option<Arc<gguf_runtime::GgufRuntime>>,
+    #[cfg(not(target_os = "android"))]
+    gguf_last_verified_path: Option<PathBuf>,
+    #[cfg(not(target_os = "android"))]
+    gguf_status: String,
     api_addr: String,
     api_token: String,
     api_server: Arc<std::sync::Mutex<Option<api::ApiServer>>>,
     api_status: Arc<std::sync::Mutex<String>>,
+    #[cfg(not(target_os = "android"))]
+    cloudflare_tunnel: Arc<std::sync::Mutex<Option<cloudflare_tunnel::CloudflareTunnel>>>,
+    #[cfg(not(target_os = "android"))]
+    cloudflare_tunnel_status: Arc<std::sync::Mutex<String>>,
+    #[cfg(not(target_os = "android"))]
+    cloudflare_tunnel_endpoint: Arc<std::sync::Mutex<String>>,
+    #[cfg(not(target_os = "android"))]
+    cloudflare_tunnel_mode: cloudflare_tunnel::TunnelMode,
     benchmark_report: Option<procedural::BenchmarkReport>,
     seed_search_running: bool,
     seed_report: Option<procedural::SeedTrainingReport>,
     approximation_comparison_report: Option<procedural::SchemeApproximationComparison>,
     hypernetwork_benchmark_report: Option<procedural::HypernetworkReconstructionBenchmark>,
-    readout_row_block_generation_benchmark_report: Option<training::ReadoutRowBlockGenerationBenchmark>,
+    readout_row_block_generation_benchmark_report:
+        Option<training::ReadoutRowBlockGenerationBenchmark>,
     model_readout_scheme_comparison_report: Option<procedural::SchemeApproximationComparison>,
     model_projection_scheme_comparison_report: Option<procedural::SchemeApproximationComparison>,
-    model_manifest_entry_scheme_comparison_reports: Vec<(String, procedural::SchemeApproximationComparison)>,
+    model_manifest_entry_scheme_comparison_reports:
+        Vec<(String, procedural::SchemeApproximationComparison)>,
     model_projection_row_block_benchmark_report: Option<training::ProjectionRowBlockBenchmark>,
     model_recurrent_projection_row_block_readout_benchmark_report:
         Option<training::RecurrentProjectionRowBlockReadoutBenchmark>,
@@ -502,8 +568,7 @@ struct SeedCoreApp {
     token_projection_cache_budget_benchmark_status: String,
     token_projection_cache_budget_benchmark_report:
         Option<training::TanhRnnProjectionCacheBudgetBenchmark>,
-    token_projection_cache_budget_sweep_report:
-        Option<training::TanhRnnProjectionCacheBudgetSweep>,
+    token_projection_cache_budget_sweep_report: Option<training::TanhRnnProjectionCacheBudgetSweep>,
     incremental_generation_benchmark_running: bool,
     incremental_generation_benchmark_status: String,
     incremental_generation_benchmark_report:
@@ -560,8 +625,13 @@ struct PendingAutoLearn {
 impl Default for SeedCoreApp {
     fn default() -> Self {
         let (event_sender, event_receiver) = mpsc::channel();
+        let (community_contributions, community_contributions_status) =
+            community_contributions::ContributionStore::load_default();
         Self {
             main_tab: MainTab::CoreLab,
+            community_contributions,
+            community_contributions_status,
+            update_ui: update_ui::UpdateUiState::default(),
             architecture_draft: architecture::ArchitectureDraft::chimera_starter(),
             assistant_mode: AssistantMode::CodingDiff,
             include_project_context: false,
@@ -631,13 +701,43 @@ impl Default for SeedCoreApp {
             chat_top_p: 0.95,
             chat_transcript: Arc::new(std::sync::Mutex::new(String::new())),
             chat_session: Arc::new(std::sync::Mutex::new(None)),
-            api_addr: "127.0.0.1:8765".to_string(),
+            #[cfg(not(target_os = "android"))]
+            assistant_backend: api::BackendMode::Seeded,
+            #[cfg(not(target_os = "android"))]
+            gguf_device: gguf_runtime::GgufDevice::Auto,
+            #[cfg(not(target_os = "android"))]
+            gguf_output_token_limit: 256,
+            #[cfg(not(target_os = "android"))]
+            gguf_output_unlimited: false,
+            #[cfg(not(target_os = "android"))]
+            gguf_context_limit: 2_048,
+            #[cfg(not(target_os = "android"))]
+            gguf_model_path: String::new(),
+            #[cfg(not(target_os = "android"))]
+            gguf_local_models: Vec::new(),
+            #[cfg(not(target_os = "android"))]
+            gguf_runtime: None,
+            #[cfg(not(target_os = "android"))]
+            gguf_last_verified_path: None,
+            #[cfg(not(target_os = "android"))]
+            gguf_status: "Select a local GGUF file or scan an existing model folder. Models are used in place.".to_string(),
+            api_addr: "0.0.0.0:8765".to_string(),
             api_token: String::new(),
             api_server: Arc::new(std::sync::Mutex::new(None)),
             api_status: Arc::new(std::sync::Mutex::new(
-                "API stopped. Localhost only by default; set a token before any LAN bind."
+                "API stopped. LAN bind by default; unauthenticated and reachable by devices on this network."
                     .to_string(),
             )),
+            #[cfg(not(target_os = "android"))]
+            cloudflare_tunnel: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(not(target_os = "android"))]
+            cloudflare_tunnel_status: Arc::new(std::sync::Mutex::new(
+                "Tunnel stopped. It does not start automatically.".to_string(),
+            )),
+            #[cfg(not(target_os = "android"))]
+            cloudflare_tunnel_endpoint: Arc::new(std::sync::Mutex::new(String::new())),
+            #[cfg(not(target_os = "android"))]
+            cloudflare_tunnel_mode: cloudflare_tunnel::TunnelMode::Quick,
             benchmark_report: None,
             seed_search_running: false,
             seed_report: None,
@@ -1111,6 +1211,48 @@ impl SeedCoreApp {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
+    fn spawn_gguf_scan(&mut self, root: PathBuf) {
+        self.gguf_status = format!("Scanning {} for GGUF files…", root.display());
+        let sender = self.event_sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("keimkern-gguf-scan".to_string())
+            .spawn(move || {
+                let result = gguf_runtime::scan_gguf_directory(root);
+                let _ = sender.send(AppEvent::GgufScan(result));
+            })
+        {
+            self.gguf_status = format!("Could not start GGUF scan: {error}");
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn spawn_gguf_load(&mut self) {
+        let path = self.gguf_model_path.trim();
+        if path.is_empty() {
+            self.gguf_status = "Select a local GGUF model first.".into();
+            return;
+        }
+        let path = PathBuf::from(path);
+        let device = self.gguf_device;
+        self.gguf_status = format!(
+            "Loading {} in place with {device:?} inference…",
+            path.display()
+        );
+        self.gguf_runtime = None;
+        let sender = self.event_sender.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("keimkern-gguf-load".to_string())
+            .spawn(move || {
+                let result =
+                    gguf_runtime::GgufRuntime::load_with_device(path, 4096, device).map(Arc::new);
+                let _ = sender.send(AppEvent::GgufLoaded(result));
+            })
+        {
+            self.gguf_status = format!("Could not start GGUF loader: {error}");
+        }
+    }
+
     fn spawn_generation(&mut self) {
         let corpus_index_path = if self.include_local_corpus_index {
             let parent = self.context_corpus_index_parent.trim();
@@ -1149,7 +1291,8 @@ impl SeedCoreApp {
             };
         if root.is_some() && self.project_notes_dirty {
             self.assistant_status =
-                "Save or discard unsaved project notes before generating with project context.".into();
+                "Save or discard unsaved project notes before generating with project context."
+                    .into();
             return;
         }
         let prompt = match self.assistant_mode {
@@ -1172,13 +1315,35 @@ impl SeedCoreApp {
                 return;
             }
         };
-        let procedural_model = match self.trained_model.clone() {
-            Some(model) => model,
-            None => {
-                self.assistant_status = "Train or load the procedural seed model in Training Studio before using it in the harness.".to_string();
-                return;
+        #[cfg(not(target_os = "android"))]
+        let backend = self.assistant_backend;
+        #[cfg(target_os = "android")]
+        let backend = api::BackendMode::Seeded;
+        #[cfg(not(target_os = "android"))]
+        let gguf_runtime = if backend == api::BackendMode::Gguf {
+            match self.gguf_runtime.clone() {
+                Some(runtime) => Some(runtime),
+                None => {
+                    self.assistant_status =
+                        "Load a GGUF model in the dedicated browser before generating.".into();
+                    return;
+                }
             }
+        } else {
+            None
         };
+        let procedural_model = if backend == api::BackendMode::Seeded {
+            match self.trained_model.clone() {
+                Some(model) => Some(model),
+                None => {
+                    self.assistant_status = "Train or load the procedural seed model in Training Studio before using the Seeded backend.".to_string();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let chimera_checkpoint_path = self.chat_ckpt_path.clone();
         let attachments = [
             (ConditioningMedia::Image, self.assistant_image_path.trim()),
             (ConditioningMedia::Audio, self.assistant_audio_path.trim()),
@@ -1195,89 +1360,257 @@ impl SeedCoreApp {
             .map(|(_, path)| PathBuf::from(path))
             .collect::<Vec<_>>();
         let output_character_limit = self.output_character_limit;
+        #[cfg(not(target_os = "android"))]
+        let gguf_output_token_cap = if self.gguf_output_unlimited {
+            None
+        } else {
+            Some(self.gguf_output_token_limit.clamp(1, 4_096))
+        };
+        #[cfg(not(target_os = "android"))]
+        let gguf_context_limit = self.gguf_context_limit.clamp(256, 32_768);
         let mode = self.assistant_mode;
         let image_text = self.task.clone();
         self.generation_running = true;
         self.checked_patch = None;
         self.assistant_output.clear();
-        self.assistant_status = if conditioned_media.is_some() {
-            "Decoding the selected local media, applying bounded seed-derived conditioning, and generating with the procedural recurrent model…".to_string()
-        } else {
-            match mode {
-                AssistantMode::CodingDiff => {
-                    "Generating an experimental coding draft with the procedural seed model…"
-                        .to_string()
-                }
-                AssistantMode::GeneralQuestion => {
-                    "Generating an experimental response with the procedural seed model…"
-                        .to_string()
-                }
-            }
+        self.assistant_status = match backend {
+            api::BackendMode::Seeded => "Trying Pseudo-AI first; unresolved tasks escalate to the selected Seeded AI model…".to_string(),
+            api::BackendMode::Gguf => "Trying Pseudo-AI first; unresolved text tasks use the loaded GGUF plus the Chimera logit bridge…".to_string(),
+            api::BackendMode::PseudoOnly => "Pseudo-AI only; unresolved tasks return without model generation…".to_string(),
+            api::BackendMode::ChimeraPseudoOnly => "Pseudo-AI only; Chimera recurrence is active and generation is disabled…".to_string(),
         };
         let sender = self.event_sender.clone();
         if let Err(error) = thread::Builder::new()
             .name("seedcore-local-generation".to_string())
             .spawn(move || {
-                let result = if mixed_media {
-                    training::generate_text_with_media_parts(
-                        &procedural_model,
-                        &prompt,
-                        &image_text,
-                        &media_paths,
-                        output_character_limit as usize,
-                        0.8,
-                        0,
-                    )
+                let pseudo_answer = if image_text.trim().is_empty() {
+                    None
                 } else {
-                    match (conditioned_media, media_path.as_deref()) {
-                        (Some(ConditioningMedia::Image), Some(path)) => {
-                            training::generate_text_with_image(
-                                &procedural_model,
-                                &prompt,
-                                &image_text,
-                                path,
-                                output_character_limit as usize,
-                                0.8,
-                                0,
-                            )
-                        }
-                        (Some(ConditioningMedia::Audio), Some(path)) => {
-                            training::generate_text_with_audio(
-                                &procedural_model,
-                                &prompt,
-                                &image_text,
-                                path,
-                                output_character_limit as usize,
-                                0.8,
-                                0,
-                            )
-                        }
-                        (Some(ConditioningMedia::Video), Some(path)) => {
-                            training::generate_text_with_video(
-                                &procedural_model,
-                                &prompt,
-                                &image_text,
-                                path,
-                                output_character_limit as usize,
-                                0.8,
-                                0,
-                            )
-                        }
-                        (None, None) => training::generate_text(
-                            &procedural_model,
-                            &prompt,
-                            output_character_limit as usize,
-                            0.8,
-                            0,
-                        ),
-                        _ => Err("Could not resolve the selected local media path.".to_string()),
+                    let mut pseudo = crate::pseudo_ai::PseudoEngine::with_builtins();
+                    if let Err(error) = pseudo.load_community_knowledge_default() {
+                        eprintln!("could not load installed community knowledge: {error}");
                     }
+                    pseudo
+                        .answer_with_generation_memory(&image_text)
+                        .filter(|answer| answer.confidence >= 0.8)
+                        .map(|answer| answer.text)
                 };
+                let mut verification_status = None;
+                let (result, source) = if let Some(answer) = pseudo_answer {
+                    (Ok(answer), "Pseudo-AI")
+                } else if backend == api::BackendMode::Gguf {
+                    #[cfg(not(target_os = "android"))]
+                    let result = if conditioned_media.is_some() {
+                        Err("The selected GGUF runtime is text-only; Pseudo-AI declined this request and local media requires the Seeded backend.".to_string())
+                    } else if let Some(runtime) = gguf_runtime.as_ref() {
+                        match crate::keimkern::load_checkpoint(&chimera_checkpoint_path) {
+                            Ok(mut chimera_model) if chimera_model.tokenizer.is_some() => {
+                                if let Err(error) = chimera_model.enable_common_input_v1(32, 0.03) {
+                                    Err(format!("Could not migrate Chimera common input: {error}"))
+                                } else {
+                                let messages = [gguf_runtime::ChatMessage {
+                                    role: "user".into(),
+                                    content: prompt.clone(),
+                                }];
+                                let mut chimera_state =
+                                    chimera_model.new_state(crate::keimkern::ROLE_CHAT);
+                                runtime
+                                .generate_with_chimera_controls(
+                                    &messages,
+                                    gguf_output_token_cap,
+                                    gguf_context_limit,
+                                    0.8,
+                                    0.9,
+                                    &chimera_model,
+                                    &mut chimera_state,
+                                    crate::keimkern::ROLE_CHAT,
+                                )
+                                .map(|output| {
+                                    let settings = &output.settings;
+                                    verification_status = Some(format!(
+                                        "GGUF {} ({}; quantization {}) escalated after Pseudo-AI declined; structural Chimera fusion covered {}/{} sampled tokens and stepped {} EOG token(s), with {} typed control/EOG IDs. Tuning-fit-only input/output cosine {:.3}/{:.3} over {} anchors; semantic alignment status: {}. Shared-BPE text {}, opaque text projected from exact source rows {}, exact BPE matches {}/{} vocabulary entries, explicitly Unused placeholders masked {}. Settings: K/V cache {}/{}, {}; context {}/{}, batch/ubatch {}/{}, decode/batch threads {}/{} on {}. This is exact-file/checkpoint structural evidence only; native GGUF layers remain active.",
+                                        runtime.model_name(),
+                                        runtime.source(),
+                                        runtime.quantization().unwrap_or("unknown"),
+                                        output.chimera_fused_steps,
+                                        output.chimera_generated_tokens,
+                                        output.chimera_eog_tokens_stepped,
+                                        output.chimera_typed_special_tokens,
+                                        output.chimera_tuning_input_cosine,
+                                        output.chimera_tuning_output_cosine,
+                                        output.chimera_alignment_tuning_samples,
+                                        output.chimera_semantic_alignment_status,
+                                        output.chimera_mapped_pieces,
+                                        output.chimera_projected_text_tokens,
+                                        output.chimera_vocab_matches,
+                                        output.chimera_vocab_size,
+                                        output.chimera_unused_tokens,
+                                        settings.kv_cache_k,
+                                        settings.kv_cache_v,
+                                        settings.kv_cache_status,
+                                        settings.context_tokens,
+                                        settings.requested_context_tokens,
+                                        settings.batch_tokens,
+                                        settings.microbatch_tokens,
+                                        settings.decode_threads,
+                                        settings.batch_threads,
+                                        settings.device
+                                    ));
+                                    output.text
+                                })
+                                }
+                            }
+                            Ok(_) => Err(format!(
+                                "Checkpoint {} has no BPE tokenizer; Chimera token alignment is unavailable.",
+                                chimera_checkpoint_path
+                            )),
+                            Err(error) => Err(format!(
+                                "Could not load Chimera checkpoint {}: {error}",
+                                chimera_checkpoint_path
+                            )),
+                        }
+                    } else {
+                        Err("GGUF backend selected without a loaded runtime.".into())
+                    };
+                    #[cfg(target_os = "android")]
+                    let result: Result<String, String> = Err("GGUF inference is unavailable in this Android build.".into());
+                    (result, "GGUF")
+                } else {
+                    let result = if let Some(procedural_model) = procedural_model.as_ref() {
+                        if mixed_media {
+                            training::generate_text_with_media_parts(
+                                procedural_model,
+                                &prompt,
+                                &image_text,
+                                &media_paths,
+                                output_character_limit as usize,
+                                0.8,
+                                0,
+                            )
+                        } else {
+                            match (conditioned_media, media_path.as_deref()) {
+                                (Some(ConditioningMedia::Image), Some(path)) => {
+                                    training::generate_text_with_image(
+                                        procedural_model,
+                                        &prompt,
+                                        &image_text,
+                                        path,
+                                        output_character_limit as usize,
+                                        0.8,
+                                        0,
+                                    )
+                                }
+                                (Some(ConditioningMedia::Audio), Some(path)) => {
+                                    training::generate_text_with_audio(
+                                        procedural_model,
+                                        &prompt,
+                                        &image_text,
+                                        path,
+                                        output_character_limit as usize,
+                                        0.8,
+                                        0,
+                                    )
+                                }
+                                (Some(ConditioningMedia::Video), Some(path)) => {
+                                    training::generate_text_with_video(
+                                        procedural_model,
+                                        &prompt,
+                                        &image_text,
+                                        path,
+                                        output_character_limit as usize,
+                                        0.8,
+                                        0,
+                                    )
+                                }
+                                (None, None) => training::generate_text(
+                                    procedural_model,
+                                    &prompt,
+                                    output_character_limit as usize,
+                                    0.8,
+                                    0,
+                                ),
+                                _ => Err("Could not resolve the selected local media path.".to_string()),
+                            }
+                        }
+                    } else {
+                        Err("Seeded backend selected without a loaded procedural model.".into())
+                    };
+                    (result, "Seeded AI")
+                };
+                let training_pending = result
+                    .as_ref()
+                    .is_ok_and(|answer| !answer.trim().is_empty())
+                    && !image_text.trim().is_empty();
+                let skipped_training = match result.as_ref() {
+                    Ok(answer) if answer.trim().is_empty() => Some(
+                        "Post-answer training skipped because generation returned an empty answer.".to_string(),
+                    ),
+                    Ok(_) if image_text.trim().is_empty() => Some(
+                        "Post-answer training skipped: no text query was available for the selected response.".to_string(),
+                    ),
+                    Err(_) => Some(
+                        "Post-answer training skipped because generation did not complete.".to_string(),
+                    ),
+                    _ => None,
+                };
+                if let Some(skipped) = skipped_training {
+                    verification_status = Some(match verification_status {
+                        Some(previous) => format!("{previous} {skipped}"),
+                        None => skipped,
+                    });
+                }
                 let _ = sender.send(AppEvent::Generated {
                     mode,
-                    result,
+                    result: result.clone(),
                     conditioned_media,
+                    source: source.to_string(),
+                    verification_status,
+                    training_pending,
                 });
+
+                if training_pending {
+                    let post_answer_training = match result.as_ref() {
+                        Ok(answer) => {
+                            match crate::keimkern::load_checkpoint(&chimera_checkpoint_path) {
+                                Ok(mut model) => {
+                                    let migration = model.enable_common_input_v1(32, 0.03);
+                                    if let Err(error) = migration {
+                                        format!("Post-answer training could not migrate common input: {error}")
+                                    } else { match crate::keimkern::train_online_turn_and_save(
+                                        &mut model,
+                                        &image_text,
+                                        answer,
+                                        crate::keimkern::ROLE_CHAT,
+                                        &chimera_checkpoint_path,
+                                    ) {
+                                    Ok((report, bytes)) => {
+                                        let (checkpoint_format, output_mode) = match
+                                            model.common_output_representation_version()
+                                        {
+                                            Some(crate::keimkern::COMMON_OUTPUT_BYTE_GENERATION_VERSION) => {
+                                                ("KEIMKRN7", "trained-byte-only generation enabled")
+                                            }
+                                            Some(crate::keimkern::COMMON_OUTPUT_UNRESTRICTED_BYTE_GENERATION_VERSION) => {
+                                                ("KEIMKRN8", "unrestricted byte generation enabled")
+                                            }
+                                            _ => ("KEIMKRN6", "native-BPE generation"),
+                                        };
+                                        format!(
+                                            "Post-answer full-model training saved: {} target tokens, loss {:.4}, {checkpoint_format} checkpoint {bytes} bytes; generation input uses common byte/event encoding, {output_mode}.",
+                                            report.tokens, report.final_loss
+                                        )
+                                    }
+                                    Err(error) => format!("Post-answer training did not run: {error}"),
+                                }}},
+                                Err(error) => format!(
+                                    "Post-answer training did not run because the Chimera checkpoint could not be loaded: {error}"
+                                ),
+                            }
+                        }
+                        Err(_) => unreachable!("training is pending only for a completed response"),
+                    };
+                    let _ = sender.send(AppEvent::PostAnswerTraining(post_answer_training));
+                }
             })
         {
             self.generation_running = false;
@@ -1544,7 +1877,7 @@ impl SeedCoreApp {
         self.context_corpus_search_running = true;
         self.context_corpus_search_report = None;
         self.context_corpus_index_status =
-            "Verifying the persisted index and looking up exact 2–4-token phrases…".into();
+            "Verifying the persisted index and searching exact phrases plus corpus-derived semantic alternatives…".into();
         if let Err(error) = thread::Builder::new()
             .name("keimkern-local-corpus-lookup".into())
             .spawn(move || {
@@ -1908,8 +2241,8 @@ impl SeedCoreApp {
                     projection_mode,
                     &cancellation,
                     |progress| {
-                        let _ = progress_sender
-                            .send(AppEvent::TokenCorpusTrainingProgress(progress));
+                        let _ =
+                            progress_sender.send(AppEvent::TokenCorpusTrainingProgress(progress));
                     },
                 );
                 let _ = sender.send(AppEvent::TokenCorpusTraining(Box::new(result)));
@@ -1969,8 +2302,8 @@ impl SeedCoreApp {
                     learning_rate,
                     &cancellation,
                     |progress| {
-                        let _ = progress_sender
-                            .send(AppEvent::TokenCorpusTrainingProgress(progress));
+                        let _ =
+                            progress_sender.send(AppEvent::TokenCorpusTrainingProgress(progress));
                     },
                 );
                 let _ = sender.send(AppEvent::TokenCorpusTraining(Box::new(result)));
@@ -2009,7 +2342,8 @@ impl SeedCoreApp {
                 == 0
         {
             self.token_projection_benchmark_status =
-                "The active model has no seed-regenerated BPE tanh-RNN projections to compare.".into();
+                "The active model has no seed-regenerated BPE tanh-RNN projections to compare."
+                    .into();
             return;
         }
         self.token_projection_benchmark_running = true;
@@ -2071,11 +2405,8 @@ impl SeedCoreApp {
         if let Err(error) = thread::Builder::new()
             .name("seedcore-projection-cache-budget-benchmark".to_string())
             .spawn(move || {
-                let result = training::benchmark_tanh_rnn_projection_cache_budget(
-                    &model,
-                    budget_bytes,
-                    8,
-                );
+                let result =
+                    training::benchmark_tanh_rnn_projection_cache_budget(&model, budget_bytes, 8);
                 let _ = sender.send(AppEvent::TokenProjectionCacheBudgetBenchmark(result));
             })
         {
@@ -2120,8 +2451,7 @@ impl SeedCoreApp {
         if let Err(error) = thread::Builder::new()
             .name("seedcore-projection-cache-budget-sweep".to_string())
             .spawn(move || {
-                let result =
-                    training::benchmark_tanh_rnn_projection_cache_budget_sweep(&model, 8);
+                let result = training::benchmark_tanh_rnn_projection_cache_budget_sweep(&model, 8);
                 let _ = sender.send(AppEvent::TokenProjectionCacheBudgetSweepBenchmark(result));
             })
         {
@@ -2215,7 +2545,8 @@ impl SeedCoreApp {
         self.supervised_training_report = None;
         self.supervised_generation_evaluation_report = None;
         self.supervised_generation_evaluation_status =
-            "Training changed the active model; rerun free-generation evaluation on its test tail.".into();
+            "Training changed the active model; rerun free-generation evaluation on its test tail."
+                .into();
         self.token_training_progress = None;
         self.token_training_report = None;
         self.corpus_training_progress = None;
@@ -2232,16 +2563,17 @@ impl SeedCoreApp {
         if let Err(error) = thread::Builder::new()
             .name("seedcore-supervised-bpe-trainer".to_string())
             .spawn(move || {
-                let result = training::train_supervised_token_jsonl_with_projection_mode_cancellable(
-                    &dataset_path,
-                    config,
-                    projection_mode,
-                    &cancellation,
-                    |update| {
-                        let _ = progress_sender
-                            .send(AppEvent::SupervisedTokenTrainingProgress(update));
-                    },
-                );
+                let result =
+                    training::train_supervised_token_jsonl_with_projection_mode_cancellable(
+                        &dataset_path,
+                        config,
+                        projection_mode,
+                        &cancellation,
+                        |update| {
+                            let _ = progress_sender
+                                .send(AppEvent::SupervisedTokenTrainingProgress(update));
+                        },
+                    );
                 let _ = sender.send(AppEvent::SupervisedTokenTraining(Box::new(result)));
             })
         {
@@ -2284,7 +2616,8 @@ impl SeedCoreApp {
         self.supervised_training_report = None;
         self.supervised_generation_evaluation_report = None;
         self.supervised_generation_evaluation_status =
-            "Training changed the active model; rerun free-generation evaluation on its test tail.".into();
+            "Training changed the active model; rerun free-generation evaluation on its test tail."
+                .into();
         self.token_training_progress = None;
         self.token_training_report = None;
         self.corpus_training_progress = None;
@@ -2293,9 +2626,11 @@ impl SeedCoreApp {
         self.supervised_training_status =
             "Continuing the loaded BPE checkpoint with assistant-response-only loss…".to_string();
         self.token_training_status =
-            "Supervised BPE continuation is active; see the prompt/response panel below.".to_string();
+            "Supervised BPE continuation is active; see the prompt/response panel below."
+                .to_string();
         self.corpus_training_status =
-            "Supervised BPE continuation is active; see its response-only metrics panel.".to_string();
+            "Supervised BPE continuation is active; see its response-only metrics panel."
+                .to_string();
         let sender = self.event_sender.clone();
         let progress_sender = sender.clone();
         if let Err(error) = thread::Builder::new()
@@ -2308,8 +2643,8 @@ impl SeedCoreApp {
                     learning_rate,
                     &cancellation,
                     |update| {
-                        let _ = progress_sender
-                            .send(AppEvent::SupervisedTokenTrainingProgress(update));
+                        let _ =
+                            progress_sender.send(AppEvent::SupervisedTokenTrainingProgress(update));
                     },
                 );
                 let _ = sender.send(AppEvent::SupervisedTokenTraining(Box::new(result)));
@@ -2549,6 +2884,9 @@ impl SeedCoreApp {
                 }
                 architecture::RunnableMixerKind::GatedDeltaNet => "Gated DeltaNet".to_string(),
                 architecture::RunnableMixerKind::Rosa => "ROSA recurrence".to_string(),
+                architecture::RunnableMixerKind::JepaPredictor => {
+                    "JEPA latent predictor".to_string()
+                }
             })
             .collect::<Vec<_>>();
         if let Some(position) = runnable_architecture.sulora_stack_position {
@@ -3384,7 +3722,11 @@ impl SeedCoreApp {
         }
         match training::load_checkpoint(&PathBuf::from(path)) {
             Ok(model) => {
-                let context_unit = if model.tokenizer.is_some() { "tokens" } else { "chars" };
+                let context_unit = if model.tokenizer.is_some() {
+                    "tokens"
+                } else {
+                    "chars"
+                };
                 self.checkpoint_status = format!(
                     "Loaded {} · seed {:016x} · vocab {} · context {} {context_unit} / {} buckets · rank {} · {} learned scalar parameters",
                     model.architecture_label(),
@@ -3444,7 +3786,11 @@ impl SeedCoreApp {
         }
         match training::load_latest_versioned_checkpoint(&PathBuf::from(base_path)) {
             Ok((path, model)) => {
-                let context_unit = if model.tokenizer.is_some() { "tokens" } else { "chars" };
+                let context_unit = if model.tokenizer.is_some() {
+                    "tokens"
+                } else {
+                    "chars"
+                };
                 self.trained_model = Some(model.clone());
                 self.corpus_training_report = None;
                 self.corpus_training_progress = None;
@@ -3508,7 +3854,11 @@ impl SeedCoreApp {
         };
         match skill_library::load_latest_model_snapshot(&library_dir, &self.skill_name) {
             Ok((path, model)) => {
-                let context_unit = if model.tokenizer.is_some() { "tokens" } else { "chars" };
+                let context_unit = if model.tokenizer.is_some() {
+                    "tokens"
+                } else {
+                    "chars"
+                };
                 self.trained_model = Some(model.clone());
                 self.corpus_training_report = None;
                 self.corpus_training_progress = None;
@@ -3558,7 +3908,11 @@ impl SeedCoreApp {
             self.model_pin_status = "Train or load a model before pinning it.".to_string();
             return;
         };
-        let context_unit = if model.tokenizer.is_some() { "tokens" } else { "chars" };
+        let context_unit = if model.tokenizer.is_some() {
+            "tokens"
+        } else {
+            "chars"
+        };
         self.pinned_model = Some(model.clone());
         self.model_pin_status = format!(
             "Pinned this session's model · seed {:016x} · {} symbols · context {} {context_unit} / {} buckets. Pinning again replaces this snapshot.",
@@ -3580,7 +3934,11 @@ impl SeedCoreApp {
                 "No pinned model is available in this Studio session.".to_string();
             return;
         };
-        let context_unit = if model.tokenizer.is_some() { "tokens" } else { "chars" };
+        let context_unit = if model.tokenizer.is_some() {
+            "tokens"
+        } else {
+            "chars"
+        };
         self.trained_model = Some(model.clone());
         self.corpus_training_report = None;
         self.corpus_training_progress = None;
@@ -3718,8 +4076,28 @@ impl SeedCoreApp {
                     mode,
                     result,
                     conditioned_media,
+                    source,
+                    verification_status,
+                    training_pending,
                 }) => {
-                    self.generation_running = false;
+                    self.generation_running = training_pending;
+                    let contribution_outcome = match result.as_ref() {
+                        Ok(output) if output.trim().is_empty() => {
+                            community_contributions::GenerationOutcome::Empty
+                        }
+                        Ok(_) => community_contributions::GenerationOutcome::Nonempty,
+                        Err(_) => community_contributions::GenerationOutcome::Error,
+                    };
+                    if self
+                        .community_contributions
+                        .record_outcome(&source, contribution_outcome)
+                    {
+                        if let Err(error) = self.community_contributions.save_default() {
+                            self.community_contributions_status = format!(
+                                "Aggregate counters are in memory but could not be saved: {error}"
+                            );
+                        }
+                    }
                     match result {
                         Ok(output) if output.trim().is_empty() => {
                             self.assistant_output.clear();
@@ -3728,9 +4106,13 @@ impl SeedCoreApp {
                         Ok(output) => {
                             self.assistant_output = output;
                             self.assistant_status = match mode {
-                                AssistantMode::CodingDiff => "Draft received. It has not been applied or tested.".to_string(),
-                                AssistantMode::GeneralQuestion => "Procedural-model response received. It has not been externally verified.".to_string(),
+                                AssistantMode::CodingDiff => format!("{source} draft received. It has not been applied or tested."),
+                                AssistantMode::GeneralQuestion => format!("{source} response received. It has not been externally verified."),
                             };
+                            if training_pending {
+                                self.assistant_status
+                                    .push_str(" Chimera is now learning from this answered turn.");
+                            }
                             if let Some(media) = conditioned_media {
                                 let description = match media {
                                     ConditioningMedia::Image => "Image patches",
@@ -3743,6 +4125,17 @@ impl SeedCoreApp {
                                     " {description} conditioned the same procedural model through its fixed seed-derived projector. Paired supervision is available in Training Studio, but this output does not demonstrate semantic media understanding."
                                 ));
                             }
+                            #[cfg(not(target_os = "android"))]
+                            if source == "GGUF" && verification_status.is_some() {
+                                self.gguf_last_verified_path = self
+                                    .gguf_runtime
+                                    .as_ref()
+                                    .map(|runtime| runtime.model_path().to_path_buf());
+                            }
+                            if let Some(verification_status) = verification_status {
+                                self.assistant_status.push_str(" ");
+                                self.assistant_status.push_str(&verification_status);
+                            }
                             self.checked_patch = None;
                             self.sandbox_report = None;
                             self.sandbox_status =
@@ -3752,6 +4145,39 @@ impl SeedCoreApp {
                         Err(error) => self.assistant_status = error,
                     }
                 }
+                Ok(AppEvent::PostAnswerTraining(status)) => {
+                    self.generation_running = false;
+                    self.assistant_status.push_str(" ");
+                    self.assistant_status.push_str(&status);
+                }
+                #[cfg(not(target_os = "android"))]
+                Ok(AppEvent::GgufScan(result)) => match result {
+                    Ok(files) => {
+                        self.gguf_status = format!(
+                            "Found {} valid GGUF file(s). Files stay at their current paths.",
+                            files.len()
+                        );
+                        self.gguf_local_models = files;
+                    }
+                    Err(error) => self.gguf_status = format!("GGUF scan failed: {error}"),
+                },
+                #[cfg(not(target_os = "android"))]
+                Ok(AppEvent::GgufLoaded(result)) => match result {
+                    Ok(runtime) => {
+                        self.gguf_model_path = runtime.model_path().to_string_lossy().into_owned();
+                        self.gguf_status = format!(
+                            "llama.cpp loaded exact file {} ({}; source: {}; quantization: {}) using {} · {}. Load verified; generation and exact Chimera mapping/fusion are reported after a successful request.",
+                            runtime.model_name(),
+                            runtime.architecture(),
+                            runtime.source(),
+                            runtime.quantization().unwrap_or("unknown"),
+                            runtime.backend_name(),
+                            runtime.device_status()
+                        );
+                        self.gguf_runtime = Some(runtime);
+                    }
+                    Err(error) => self.gguf_status = format!("GGUF load failed: {error}"),
+                },
                 Ok(AppEvent::PatchChecked {
                     root,
                     patch,
@@ -3904,11 +4330,13 @@ impl SeedCoreApp {
                     match result {
                         Ok(report) => {
                             self.context_corpus_index_status = format!(
-                                "Indexed {} source file(s), {} tokens, and {} exact n-gram records into {} bytes{}.",
+                                "Indexed {} source file(s), {} tokens, {} exact n-gram records, and {} corpus-derived semantic terms ({}-byte n-gram index, {}-byte semantic index){}.",
                                 report.source_count,
                                 report.token_count,
                                 report.record_count,
+                                report.semantic_vocabulary_size,
                                 report.index_bytes,
+                                report.semantic_bytes,
                                 if report.truncated { " · a safety bound truncated the selected corpus" } else { "" }
                             );
                             self.context_corpus_build_report = Some(report);
@@ -3925,9 +4353,11 @@ impl SeedCoreApp {
                     match result {
                         Ok(report) => {
                             self.context_corpus_index_status = format!(
-                                "Checked {} distinct 2–4-token phrase(s); found {} exact match(es) in a {}-byte index.",
+                                "Checked {} exact phrase(s) and {} semantic alternative(s); found {} exact and {} corpus-derived semantic match(es) in a {}-byte n-gram index.",
                                 report.distinct_ngrams_checked,
-                                report.hits.len(),
+                                report.semantic_expansions_checked,
+                                report.exact_hit_count,
+                                report.semantic_hit_count,
                                 report.index_bytes
                             );
                             self.context_corpus_search_report = Some(report);
@@ -4079,7 +4509,8 @@ impl SeedCoreApp {
                     self.corpus_training_is_tokenized = true;
                     self.corpus_training_is_supervised = false;
                     self.corpus_training_status =
-                        "BPE training status and metrics are shown in the token-training panel.".into();
+                        "BPE training status and metrics are shown in the token-training panel."
+                            .into();
                     match *result {
                         Ok(report) if report.cancelled && report.epochs_completed == 0 => {
                             let action = if report.continued_from_existing_model {
@@ -4246,9 +4677,11 @@ impl SeedCoreApp {
                     self.corpus_training_is_supervised = true;
                     self.corpus_training_cancel = None;
                     self.token_training_status =
-                        "Supervised response-only results are shown in the JSONL training panel.".into();
+                        "Supervised response-only results are shown in the JSONL training panel."
+                            .into();
                     self.corpus_training_status =
-                        "Supervised response-only metrics are shown in the JSONL training panel.".into();
+                        "Supervised response-only metrics are shown in the JSONL training panel."
+                            .into();
                     match *result {
                         Ok(report) if report.cancelled && report.epochs_completed == 0 => {
                             self.supervised_training_status =
@@ -4956,6 +5389,7 @@ impl SeedCoreApp {
                         architecture::RunnableMixerKind::TttE2eHiddenState => "TTT-E2E Hidden State",
                         architecture::RunnableMixerKind::GatedDeltaNet => "Gated DeltaNet",
                         architecture::RunnableMixerKind::Rosa => "ROSA recurrence",
+                        architecture::RunnableMixerKind::JepaPredictor => "JEPA latent predictor",
                     })
                     .collect::<Vec<_>>()
                     .join(" → ");
@@ -5016,8 +5450,8 @@ impl SeedCoreApp {
     fn render_training_studio(&mut self, ui: &mut egui::Ui) {
         ui.heading("Training Studio · seeds, data, and kernels");
         ui.label("This is the in-app control room for the procedural-weight research path. The corpus-trained model here is the same and only model used by the Assistant for both coding and general questions; the XOR seed search is a separate toy.");
-        ui.small("The staged trainer runs the selected architecture with manual CPU BPTT: 1–8 ordered tanh-RNN, project-defined State Matrix, LIV-convolution, TTT-E2E Hidden State, projected Gated DeltaNet, and/or ROSA recurrence blocks. SuLoRA may be inserted after a recurrence block so later blocks consume its residual; supported legacy seeded and MoSLoRA adapters remain post-stack. Fresh sessions select the editable Chimera starter: project-defined State Matrix → LIV → TTT-E2E Hidden State → SuLoRA → ROSA → Gated DeltaNet.");
-        ui.small("All continuous recurrence tensors and trainable adapter tensors, including in-stack SuLoRA's router/output bank and ROSA's two learned embeddings, participate in ordinary BPTT and the separate bounded support/query TTT inner/outer gradients. SuLoRA/ROSA hard route identities remain locally constant in meta-learning; ROSA's counterfactual input-gradient estimator remains in CPU BPTT. TTT-E2E Hidden State is a project-defined sequence-local fast-state recurrence, not canonical/full TTT-E2E or a standalone RWKV layer; RWKV-7 is inspiration only. Schema v27 stores the explicit SuLoRA stack boundary; v1–v26 remain loadable, with old boundary-less SuLoRA checkpoints keeping terminal behavior. Standalone RWKV payloads are rejected. GPU inference/training and end-to-end streamed generation are not included.");
+        ui.small("The staged trainer runs the selected architecture with manual CPU BPTT: 1–8 ordered tanh-RNN, project-defined State Matrix, LIV-convolution, TTT-E2E Hidden State, projected Gated DeltaNet, ROSA recurrence, and/or the causal JEPA-inspired latent predictor. SuLoRA may be inserted after a recurrence block so later blocks consume its residual; supported legacy seeded and MoSLoRA adapters remain post-stack. Fresh sessions select the editable Chimera starter: project-defined State Matrix → LIV → TTT-E2E Hidden State → SuLoRA → ROSA → Gated DeltaNet → JEPA-inspired predictor.");
+        ui.small("All continuous recurrence tensors and trainable adapter tensors, including in-stack SuLoRA's router/output bank and ROSA's two learned embeddings, participate in ordinary BPTT and the separate bounded support/query TTT inner/outer gradients. SuLoRA/ROSA hard route identities remain locally constant in meta-learning; ROSA's counterfactual input-gradient estimator remains in CPU BPTT. TTT-E2E Hidden State is a project-defined sequence-local fast-state recurrence, not canonical/full TTT-E2E or a standalone RWKV layer; RWKV-7 is inspiration only. Checkpoint schema v33 stores the JEPA predictor tensors; v1–v32 remain loadable, with old boundary-less SuLoRA checkpoints keeping terminal behavior. Standalone RWKV payloads are rejected. GPU inference uses selected kernels when available. Training has partial hardware-GPU paths for output-head d(logits) and prepared-gradient optimizer work; the remaining active component and recurrent BPTT gradients stay on CPU. This host's llvmpipe is software execution, not RTX 3070 validation. End-to-end streamed generation is not included.");
         ui.colored_label(
             egui::Color32::from_rgb(244, 190, 90),
             "This context-aware procedural model powers the harness, but it is still not capable coding or Q&A AI; it does not prove zero physical RAM or target-laptop performance.",
@@ -5378,7 +5812,7 @@ impl SeedCoreApp {
         ui.add_space(8.0);
         ui.group(|ui| {
             ui.heading("Train a BPE token model · standalone from scratch");
-            ui.label("This separate path learns a bounded Unicode-scalar BPE tokenizer from the chronological training prefix only, then trains a small recurrent next-token model. It uses 70/15/15 chronological train/validation/test splits, keeps case and punctuation, and writes the same v32 checkpoint format used by token-aware prediction and Assistant generation.");
+            ui.label("This separate path learns a bounded Unicode-scalar BPE tokenizer from the chronological training prefix only, then trains a small recurrent next-token model. It uses 70/15/15 chronological train/validation/test splits, keeps case and punctuation, and writes the same v33 checkpoint format used by token-aware prediction and Assistant generation.");
             ui.small("Bounds: 1 MiB source snapshot, tokenizer fitting on at most 128 Ki Unicode scalars from the training prefix, at most 128 vocabulary symbols and 128 context tokens, and 1–40 epochs. Token continuation reuses the loaded tokenizer and learned weights. No imported weights are used; validation/test metrics are measurements on this corpus, not evidence of coding or chat capability.");
             let can_train_new = !self.corpus_training_running
                 && !self.token_projection_benchmark_running
@@ -6001,9 +6435,10 @@ impl SeedCoreApp {
             self.choose_supervised_jsonl();
         }
         ui.add_space(8.0);
-        let has_recurrent_model = self.trained_model.as_ref().is_some_and(|model| {
-            model.recurrent.is_some() && model.tokenizer.is_none()
-        });
+        let has_recurrent_model = self
+            .trained_model
+            .as_ref()
+            .is_some_and(|model| model.recurrent.is_some() && model.tokenizer.is_none());
         let can_edit_dataset =
             !self.corpus_training_running && !self.paired_media_entry_validation_running;
         let can_train_editor_dataset = can_edit_dataset
@@ -6274,14 +6709,14 @@ impl SeedCoreApp {
             self.spawn_paired_media_training();
         }
         ui.add_space(8.0);
-        let has_tanh_rnn = self
-            .architecture_draft
-            .runnable_architecture()
-            .is_some_and(|architecture| {
-                architecture
-                    .mixer_kinds
-                    .contains(&architecture::RunnableMixerKind::TanhRnn)
-            });
+        let has_tanh_rnn =
+            self.architecture_draft
+                .runnable_architecture()
+                .is_some_and(|architecture| {
+                    architecture
+                        .mixer_kinds
+                        .contains(&architecture::RunnableMixerKind::TanhRnn)
+                });
         if !has_tanh_rnn {
             self.two_phase_seeded_rnn_projection_enabled = false;
         }
@@ -6659,7 +7094,12 @@ impl SeedCoreApp {
                 "text" => keimkern::ROLE_TEXT,
                 _ => keimkern::ROLE_CHAT,
             };
-            core_multimodal::core_multimodal_panel(ui, &mut self.core_mm_panel, &self.chat_session, role);
+            core_multimodal::core_multimodal_panel(
+                ui,
+                &mut self.core_mm_panel,
+                &self.chat_session,
+                role,
+            );
         });
         ui.add_space(8.0);
         ui.group(|ui| {
@@ -6673,7 +7113,7 @@ impl SeedCoreApp {
         });
         ui.add_space(8.0);
         ui.group(|ui| {
-            ui.heading("0 · KeimKern core — trainable procedural seed AI (BPE token-level, full Chimera)");
+            ui.heading("0 · KeimKern core — procedural seed AI (common byte/event input, native-BPE output)");
             ui.label("Every Chimera projection is W = sum of learned coefficients x seeded ternary basis tiles + learned low-rank residual. Basis tiles are generated inside the inference matvec and discarded; checkpoint = seeds + BPE tokenizer + learned coefficients. Training data here is procedurally generated tasks; see docs/keimkern-core.md for measured held-out results and limits.");
             ui.label("Role conditioning: gate-only by default; checkpoints with alpha_hyper_rank>0 use the alpha-hypernetwork — role latent generates per-projection/per-basis FiLM (gamma,beta) over alpha coefficients over the shared seed basis (chat/code/tool/text mixtures, zero-init identity). See docs/alpha-hypernetwork.md.");
             let status = self.keimkern_status.lock().map(|g| g.clone()).unwrap_or_default();
@@ -6698,8 +7138,12 @@ impl SeedCoreApp {
                     let held = keimkern::gen_tasks(120, true, 999_999);
                     let held_ex: Vec<keimkern::Example> = held.iter().map(|t| t.example(&tok)).collect();
                     let (loss, _) = keimkern::eval_loss_fast(&model, &held_ex);
+                    if let Err(error) = model.enable_common_input_v1(32, 0.03) {
+                        set(format!("Training complete (held-out loss {loss:.3}) but common-input migration failed: {error}"));
+                        return;
+                    }
                     match keimkern::save_checkpoint(&model, "keimkern.ckpt") {
-                        Ok(bytes) => set(format!("Done: {} steps in {:.0}s, held-out loss {:.3} nats/token, checkpoint {} bytes (learned {} B, logical generated weights {}).", rep.steps, rep.seconds, loss, bytes, model.learned_bytes(), model.logical_weights)),
+                        Ok(bytes) => set(format!("Done: {} steps in {:.0}s, held-out loss {:.3} nats/token, KEIMKRN6 common-input checkpoint {} bytes (learned {} B, logical generated weights {}).", rep.steps, rep.seconds, loss, bytes, model.learned_bytes(), model.logical_weights)),
                         Err(e) => set(format!("Training done (held-out loss {loss:.3}) but checkpoint save failed: {e}")),
                     }
                 });
@@ -6730,12 +7174,19 @@ impl SeedCoreApp {
                     std::thread::spawn(move || {
                         let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
                         match keimkern::load_checkpoint(&path) {
-                            Ok(model) => {
+                            Ok(mut model) => {
+                                let migrated = model.common_input_version().is_none();
+                                if let Err(error) = model.enable_common_input_v1(32, 0.03) {
+                                    set(format!("Checkpoint loaded but common-input migration failed: {error}"));
+                                    return;
+                                }
                                 let state = model.new_state(keimkern::ROLE_CHAT);
-                                let msg = format!("Loaded {path}: learned {} B, logical weights {}, state {} B/agent, vocab {}.",
+                                let persistence = if migrated { " Legacy checkpoint migrated in memory; use Save checkpoint to persist KEIMKRN6." } else { "" };
+                                let msg = format!("Loaded {path}: learned {} B, logical weights {}, state {} B/agent, vocab {}, common input v{}.{persistence}",
                                     model.learned_bytes(), model.logical_weights,
                                     model.state_bytes_per_agent(),
-                                    model.tokenizer.as_ref().map(|t| t.vocabulary().len()).unwrap_or(0));
+                                    model.tokenizer.as_ref().map(|t| t.vocabulary().len()).unwrap_or(0),
+                                    model.common_input_version().unwrap_or(0));
                                 if let Ok(mut g) = session.lock() { *g = Some((model, state)); }
                                 set(msg);
                             }
@@ -6761,6 +7212,28 @@ impl SeedCoreApp {
                         }
                     });
                 }
+                if ui.button("Upgrade checkpoint + train JEPA & TTT-E2E (300 steps)").clicked() {
+                    let slot = self.keimkern_status.clone();
+                    let session = self.chat_session.clone();
+                    let source_path = self.chat_ckpt_path.clone();
+                    let output_path = format!("{source_path}.jepa-ttt-e2e.ckpt");
+                    self.chat_ckpt_path = output_path.clone();
+                    std::thread::spawn(move || {
+                        let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
+                        set(format!("Loading {source_path}; upgrading and jointly training JEPA + TTT-E2E for 300 steps..."));
+                        match keimkern::upgrade_checkpoint_and_train_joint(&source_path, &output_path) {
+                            Ok((model, report, bytes)) => {
+                                let state = model.new_state(keimkern::ROLE_CHAT);
+                                if let Ok(mut g) = session.lock() { *g = Some((model, state)); }
+                                set(format!(
+                                    "Upgraded and jointly trained JEPA + TTT-E2E for {} steps in {:.0}s; both parameter groups updated. Saved KEIMKRN6 common-input checkpoint {output_path} ({bytes} bytes). Source checkpoint preserved.",
+                                    report.steps, report.seconds
+                                ));
+                            }
+                            Err(e) => set(format!("JEPA + TTT-E2E upgrade/train/save failed: {e}")),
+                        }
+                    });
+                }
                 if ui.button("Clear transcript").clicked() {
                     if let Ok(mut g) = self.chat_transcript.lock() { g.clear(); }
                 }
@@ -6773,6 +7246,7 @@ impl SeedCoreApp {
                 let user_prompt = self.chat_prompt.clone();
                 let role_name = self.chat_role.clone();
                 let project = self.chat_project_path.clone();
+                let checkpoint_path = self.chat_ckpt_path.clone();
                 let temperature = self.chat_temperature;
                 let top_p = self.chat_top_p;
                 std::thread::spawn(move || {
@@ -6802,6 +7276,8 @@ impl SeedCoreApp {
                         set("Load a checkpoint first.".to_string());
                         return;
                     };
+                    let training_session = session.clone();
+                    let training_slot = slot.clone();
                     let params = keimkern::SamplingParams {
                         temperature, top_p, max_tokens: 160,
                         stop: vec!["\n\n".into()],
@@ -6823,8 +7299,43 @@ impl SeedCoreApp {
                         }
                         g.push('\n');
                     }
+                    let answer = rep.text.clone();
                     set(format!("Generated {} tokens in {:.2}s ({:.1} tok/s), state {} B/agent, stopped: {}.",
                         rep.tokens, rep.seconds, rep.tok_per_sec, rep.state_bytes, rep.stopped_by));
+                    drop(guard);
+                    std::thread::spawn(move || {
+                        let set_training = |msg: String| {
+                            if let Ok(mut guard) = training_slot.lock() {
+                                *guard = msg;
+                            }
+                        };
+                        let mut guard = match training_session.lock() {
+                            Ok(guard) => guard,
+                            Err(_) => {
+                                set_training("Online Chimera update skipped: session lock poisoned.".to_string());
+                                return;
+                            }
+                        };
+                        let Some((model, _state)) = guard.as_mut() else {
+                            set_training("Online Chimera update skipped: no checkpoint is loaded.".to_string());
+                            return;
+                        };
+                        match keimkern::train_online_turn_and_save(
+                            model,
+                            &user_prompt,
+                            &answer,
+                            role,
+                            &checkpoint_path,
+                        ) {
+                            Ok((report, bytes)) => set_training(format!(
+                                "Post-answer Chimera update saved: {} steps, {} target tokens, loss {:.5}, checkpoint {checkpoint_path} ({bytes} bytes).",
+                                report.steps, report.tokens, report.final_loss
+                            )),
+                            Err(error) => set_training(format!(
+                                "Post-answer training failed: {error}"
+                            )),
+                        }
+                    });
                 });
             }
             if ui.button("Check last output as patch (agent checker, no apply)").clicked() {
@@ -6850,11 +7361,11 @@ impl SeedCoreApp {
 
             ui.separator();
             ui.heading("Local API · OpenAI-compatible (chat completions + completions + models)");
-            ui.label("Serves the checkpoint above over HTTP: GET /v1/models, POST /v1/chat/completions (stream=true for SSE), POST /v1/completions. Role via model id (keimkern-chat/code/tool/text) or a \"role\" field. Localhost by default with no auth; a LAN bind (0.0.0.0) exposes it to your network — set a bearer token first.");
+            ui.label("The local API binds to the LAN by default and is unauthenticated unless you set a bearer token. Devices that can reach this host can call its enabled routes. It runs Pseudo-AI first, then the selected Seeded AI or GGUF backend.");
             ui.horizontal(|ui| {
                 ui.label("Bind address:");
                 ui.text_edit_singleline(&mut self.api_addr);
-                ui.label("Bearer token (optional):");
+                ui.label("Bearer token (optional; recommended on shared networks):");
                 ui.text_edit_singleline(&mut self.api_token);
             });
             ui.horizontal(|ui| {
@@ -6864,6 +7375,10 @@ impl SeedCoreApp {
                     .map(|g| g.is_some())
                     .unwrap_or(false);
                 if !running && ui.button("Start API").clicked() {
+                    #[cfg(not(target_os = "android"))]
+                    let backend = self.assistant_backend;
+                    #[cfg(target_os = "android")]
+                    let backend = api::BackendMode::Seeded;
                     let config = api::ApiConfig {
                         addr: self.api_addr.clone(),
                         checkpoint: self.chat_ckpt_path.clone(),
@@ -6871,6 +7386,24 @@ impl SeedCoreApp {
                             None
                         } else {
                             Some(self.api_token.trim().to_string())
+                        },
+                        backend,
+                        gguf_model_path: {
+                            #[cfg(not(target_os = "android"))]
+                            {
+                                (backend == api::BackendMode::Gguf)
+                                    .then(|| self.gguf_model_path.clone())
+                            }
+                            #[cfg(target_os = "android")]
+                            {
+                                None
+                            }
+                        },
+                        #[cfg(not(target_os = "android"))]
+                        gguf_runtime: if backend == api::BackendMode::Gguf {
+                            self.gguf_runtime.clone()
+                        } else {
+                            None
                         },
                         ..Default::default()
                     };
@@ -6889,8 +7422,8 @@ impl SeedCoreApp {
                                     *g = Some(server);
                                 }
                                 set(format!(
-                                    "API running at http://{addr}/v1 (checkpoint {}). Point any OpenAI client at that base URL; model keimkern / keimkern-code / keimkern-tool / keimkern-text.",
-                                    config.checkpoint
+                                    "Combined API running at http://{addr}/v1 ({:?} escalation backend). Pseudo-AI always runs first; API model id: orion-synthexis.",
+                                    config.backend
                                 ));
                             }
                             Err(e) => set(format!("API start failed: {e}")),
@@ -6915,6 +7448,98 @@ impl SeedCoreApp {
                     .map(|g| g.clone())
                     .unwrap_or_default();
                 ui.monospace(status);
+            }
+
+            #[cfg(not(target_os = "android"))]
+            {
+                ui.separator();
+                ui.heading("Cloudflare Tunnel API · optional, off by default");
+                ui.label("This starts a separate no-auth API on 127.0.0.1:8766. It exposes only Pseudo-AI + Chimera recurrence; Seeded generation, GGUF, expert/library routes, and persistent public sessions are disabled. Anyone with a public tunnel URL can call it.");
+                ui.horizontal(|ui| {
+                    ui.radio_value(
+                        &mut self.cloudflare_tunnel_mode,
+                        cloudflare_tunnel::TunnelMode::Quick,
+                        "Quick temporary URL",
+                    );
+                    ui.radio_value(
+                        &mut self.cloudflare_tunnel_mode,
+                        cloudflare_tunnel::TunnelMode::AccountManaged,
+                        "Account-managed hostname",
+                    );
+                });
+                let mut tunnel_running = false;
+                if let Ok(mut tunnel_slot) = self.cloudflare_tunnel.lock() {
+                    if let Some(tunnel) = tunnel_slot.as_mut() {
+                        tunnel.refresh();
+                        tunnel_running = tunnel.is_running();
+                        if !tunnel_running {
+                            tunnel_slot.take();
+                        }
+                    }
+                }
+                let starting = self
+                    .cloudflare_tunnel_status
+                    .lock()
+                    .map(|status| status.starts_with("Starting") || status.starts_with("Preparing"))
+                    .unwrap_or(false);
+                ui.horizontal(|ui| {
+                    if !tunnel_running && !starting && ui.button("Start Cloudflare Tunnel").clicked() {
+                        if let Ok(mut status) = self.cloudflare_tunnel_status.lock() {
+                            *status = "Preparing isolated Chimera + Pseudo-AI API…".to_string();
+                        }
+                        if let Ok(mut endpoint) = self.cloudflare_tunnel_endpoint.lock() {
+                            endpoint.clear();
+                        }
+                        let mode = self.cloudflare_tunnel_mode;
+                        let checkpoint = self.chat_ckpt_path.clone();
+                        let slot = self.cloudflare_tunnel.clone();
+                        let status = self.cloudflare_tunnel_status.clone();
+                        let endpoint = self.cloudflare_tunnel_endpoint.clone();
+                        std::thread::spawn(move || {
+                            match cloudflare_tunnel::CloudflareTunnel::start(
+                                mode,
+                                &checkpoint,
+                                status.clone(),
+                                endpoint.clone(),
+                            ) {
+                                Ok(tunnel) => {
+                                    if let Ok(mut active) = slot.lock() {
+                                        *active = Some(tunnel);
+                                    }
+                                }
+                                Err(error) => {
+                                    if let Ok(mut message) = status.lock() {
+                                        *message = format!("Tunnel start failed: {error}");
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    if tunnel_running && ui.button("Stop Cloudflare Tunnel").clicked() {
+                        if let Ok(mut active) = self.cloudflare_tunnel.lock() {
+                            if let Some(mut tunnel) = active.take() {
+                                tunnel.stop();
+                            }
+                        }
+                    }
+                });
+                let endpoint = self
+                    .cloudflare_tunnel_endpoint
+                    .lock()
+                    .map(|endpoint| endpoint.clone())
+                    .unwrap_or_default();
+                if !endpoint.is_empty() {
+                    ui.monospace(format!("Endpoint: {endpoint}"));
+                }
+                let status = self
+                    .cloudflare_tunnel_status
+                    .lock()
+                    .map(|status| status.clone())
+                    .unwrap_or_default();
+                ui.monospace(status);
+                if self.cloudflare_tunnel_mode == cloudflare_tunnel::TunnelMode::AccountManaged {
+                    ui.small("Named mode reads CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, and CLOUDFLARE_TUNNEL_ID from the app environment. The existing tunnel's public-hostname ingress must route to http://127.0.0.1:8766. The API token is never entered into this UI or logged.");
+                }
             }
 
             ui.separator();
@@ -7710,10 +8335,10 @@ impl SeedCoreApp {
 ui.label("Chimera is the cooperating recurrence stack inside the Procedurally Generated Seed AI, not a separate model. The editable starter is State Matrix → LIV → project-defined TTT-E2E Hidden State → SuLoRA → ROSA recurrence → Gated DeltaNet; SuLoRA follows the third block, and later recurrence layers consume its residual. State Matrix is a project-defined matrix-valued recurrence inspired at a high level by Mamba 1/2/3; it is not a Mamba model and does not claim equation parity. The GUI Hidden State rate initializes a bounded trainable effective rate included in full-stack support/query updates and outer meta-learning. ROSA uses a bounded hard suffix-automaton route and trainable binary embeddings; CPU BPTT applies its counterfactual input-gradient estimator, while support/query meta-learning differentiates the embeddings and treats hard routes as locally constant. RWKV-7/8 are high-level inspiration only; neither is a selectable standalone layer. This is not canonical/full TTT-E2E or complete Chimera. Checkpoint schema v32 stores the current State Matrix architecture, optional BPE tokenization metadata, and opt-in seed-regenerated tanh-RNN projections. Dense tanh-RNN storage remains the default; this does not change the Chimera layer composition. GPU inference/training is not included.");
 ui.label("Seed adaptation: the Training Studio compares fixed-seed coefficient SGD with SPSA-style projected seed-bit perturbations and evolutionary seed mutations on the same bounded corpus objective. A chronological 70/15/15 split uses the middle validation slice for search and evaluates finalists on the final slice only after search. Reading those final scores to choose a method or tune later runs can still overfit the fixed holdout. This is an exploratory proxy, not full-parameter MeZO or a proven training recipe. The legacy seeded multi-branch adapter remains available separately from source-faithful MoSLoRA, whose learned rank-by-rank W mixes the A/B low-rank subspaces. The separate XOR seed search is still only a toy.");
 ui.label("Memory and tools: workspace refresh persists a bounded generated file map and Rust AST symbol index; a separate user-edited `.localloop/assistant_notes.md` stores bounded project decisions and facts, is available in the GUI/MCP, and is included with local context. Python and JavaScript/TypeScript remain clearly labeled line-based heuristics. Full Rust name resolution, macro expansion, Python/JS/TS ASTs, LSP/CLM indexing, broad language support, and constrained tool-call grammar remain roadmap items. Workspace reads reject symlinks everywhere and hidden/credential-like path names except for the two exact local context files; those files must still be regular files. Project retrieval remains lexical, and fixed MCP tools do not execute arbitrary commands.");
-ui.label("Feedback loop: the Assistant has one-shot Bubblewrap-isolated Cargo/Rust, TypeScript, and local static-page browser QA on a disposable copy, with optional draft-on-copy testing and captured diagnostics. Patch application to the selected project still requires confirmation. Screenshot/visual comparison, automatic compiler-feedback retries, and broader compiler/language coverage remain roadmap items.");
+	ui.label("Feedback loop: the Assistant has one-shot Bubblewrap-isolated Cargo/Rust, TypeScript, and local static-page browser QA on a disposable copy, with optional draft-on-copy testing and captured diagnostics. Patch application to the selected project still requires confirmation. Screenshot/visual comparison, automatic compiler-feedback retries, and broader compiler/language coverage remain roadmap items.");
             ui.label("The Assistant can combine selected local image, audio, and video files in image → audio → video order. Bounded FFmpeg/FFprobe decoding converts audio to 16 kHz mono chunks and samples up to eight 192×192 video frames, with embedded video audio when present. Fixed seed-derived frontends feed identity-start, checkpointed per-modality affine projectors; paired media/text training updates only supported modalities in Training Studio. Neither path demonstrates OCR, speech recognition, or semantic media understanding. DOM/accessibility fusion remains roadmap; Gemma 4 12B informed the shared-space pattern only, with no weights or external model backend.");
             ui.label("Agent swarm: architect/worker/research/browser-QA/critic roles, shared context, AST edit locks, and speculative parallel candidates are not implemented; any agent-count or speed estimates in the chat are unverified.");
-ui.label("Training Studio: bounded 1 MiB local file/folder intake, hashed-context training, and staged 70/15/15 CPU training with editable tanh-RNN, State Matrix, LIV, TTT-E2E Hidden State, Gated DeltaNet, and ROSA recurrence blocks. SuLoRA may be inserted into the ordered stack; supported adapters remain available. Fresh sessions select State Matrix → LIV → TTT-E2E Hidden State → SuLoRA → ROSA → Gated DeltaNet → seeded readout. State Matrix is a project-defined matrix-valued recurrence inspired by Mamba 1/2/3, not a Mamba model. The GUI Hidden State rate is an initialization value; its bounded effective rate is trainable in ordinary CPU BPTT and full-stack support/query meta-learning. The bounded support/query method is distinct from the Hidden State recurrence. Checkpoint schema v32 stores the current architecture and State Matrix payload, optional BPE metadata, and the opt-in compact tanh-RNN projection mode. Dense weights remain the default; other Chimera layers and adapters are unchanged. No GPU training/inference or coordinated streaming-generation path is included.");
+ui.label("Training Studio: bounded 1 MiB local file/folder intake, hashed-context training, and staged 70/15/15 training with manual CPU BPTT and selected hardware-GPU helper paths. The editable tanh-RNN, State Matrix, LIV, TTT-E2E Hidden State, Gated DeltaNet, and ROSA recurrence blocks remain available. SuLoRA may be inserted into the ordered stack; supported adapters remain available. Fresh sessions select State Matrix → LIV → TTT-E2E Hidden State → SuLoRA → ROSA → Gated DeltaNet → seeded readout. State Matrix is a project-defined matrix-valued recurrence inspired by Mamba 1/2/3, not a Mamba model. The GUI Hidden State rate is an initialization value; its bounded effective rate is trainable in ordinary CPU BPTT and full-stack support/query meta-learning. The bounded support/query method is distinct from the Hidden State recurrence. Checkpoint schema v32 stores the current architecture and State Matrix payload, optional BPE metadata, and the opt-in compact tanh-RNN projection mode. Dense weights remain the default; other Chimera layers and adapters are unchanged. GPU inference uses selected kernels when available. Training GPU work is limited to output-head d(logits) and prepared-gradient optimizer helpers; remaining backprop stays CPU. This host's llvmpipe is software execution, not RTX 3070 validation. Coordinated streaming generation is not included.");
         });
         ui.colored_label(egui::Color32::from_rgb(244, 190, 90), "The original chat's broad speed and memory estimates are not benchmarks for this project. Measure model quality, RAM/VRAM, latency, and storage traffic before making performance claims.");
     }
@@ -7870,9 +8495,152 @@ ui.label("Training Studio: bounded 1 MiB local file/folder intake, hashed-contex
         ui.small("Current inference samples from the trained procedural model and conditions on its bounded context: character models use at most 1–8 characters, while BPE checkpoints use token IDs. It is a wiring prototype, not yet reliable for coding or general answers.");
     }
 
+    #[cfg(not(target_os = "android"))]
+    fn render_gguf_browser(&mut self, ui: &mut egui::Ui) {
+        ui.group(|ui| {
+            ui.heading("GGUF model browser · Gemma 4 + small Qwen 3.5");
+            ui.label("Select a local GGUF or scan a folder; files stay in place. Exact-artifact status separates llama.cpp load, Pseudo-AI-first escalation, and structural Chimera fusion. Semantic alignment remains blocked: tuning-fit metrics are not semantic verification. Native GGUF layers stay active; this path is text-only.");
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Choose GGUF file…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("GGUF model", &["gguf"])
+                        .pick_file()
+                    {
+                        let folder = path.parent().map(PathBuf::from);
+                        self.gguf_model_path = path.to_string_lossy().into_owned();
+                        self.gguf_runtime = None;
+                        if let Some(folder) = folder {
+                            self.spawn_gguf_scan(folder);
+                        }
+                    }
+                }
+                if ui.button("Scan model folder…").clicked() {
+                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                        self.spawn_gguf_scan(folder);
+                    }
+                }
+                egui::ComboBox::from_id_salt("gguf-device")
+                    .selected_text(match self.gguf_device {
+                        gguf_runtime::GgufDevice::Auto => "Device: Auto",
+                        gguf_runtime::GgufDevice::Cpu => "Device: CPU",
+                        gguf_runtime::GgufDevice::Gpu => "Device: GPU",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.gguf_device, gguf_runtime::GgufDevice::Auto, "Auto");
+                        ui.selectable_value(&mut self.gguf_device, gguf_runtime::GgufDevice::Cpu, "CPU");
+                        ui.selectable_value(&mut self.gguf_device, gguf_runtime::GgufDevice::Gpu, "GPU");
+                    });
+            });
+            let context_cap = self
+                .gguf_runtime
+                .as_ref()
+                .map(|runtime| runtime.max_context_tokens())
+                .unwrap_or(4_096)
+                .clamp(256, 32_768);
+            self.gguf_context_limit = self.gguf_context_limit.clamp(256, context_cap);
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(!self.gguf_output_unlimited, |ui| {
+                    ui.add(
+                        egui::Slider::new(&mut self.gguf_output_token_limit, 1..=4_096)
+                            .text("Output token cap"),
+                    );
+                });
+                ui.checkbox(&mut self.gguf_output_unlimited, "Unlimited (stop at model EOG)");
+            });
+            ui.add(
+                egui::Slider::new(&mut self.gguf_context_limit, 256..=context_cap)
+                    .text("Requested context window"),
+            );
+            ui.small(format!(
+                "Extended rolling context keeps a practical 25% overlap (32–128 tokens) when the window fills. The loaded model/runtime caps the effective window at {context_cap} tokens."
+            ));
+            let files = self.gguf_local_models.clone();
+            if !files.is_empty() {
+                ui.label("Local GGUF files");
+                egui::ScrollArea::vertical().max_height(170.0).show(ui, |ui| {
+                    for file in files {
+                        let path = file.path.to_string_lossy().into_owned();
+                        let label = format!("{} · {} · {:.2} GiB", file.file_name, file.family, file.size_bytes as f64 / 1_073_741_824.0);
+                        if ui.selectable_label(self.gguf_model_path == path, label).clicked() {
+                            self.gguf_model_path = path;
+                            self.gguf_runtime = None;
+                        }
+                        ui.small(format!(
+                            "Source: {} · quantization: {} · {}",
+                            file.source,
+                            file.quantization.as_deref().unwrap_or("unknown from filename"),
+                            file.artifact_verification
+                        ));
+                        let native_status = if self
+                            .gguf_runtime
+                            .as_ref()
+                            .is_some_and(|runtime| runtime.model_path() == file.path)
+                        {
+                            format!("llama.cpp native load: verified · {}", self.gguf_runtime.as_ref().map(|runtime| runtime.device_status()).unwrap_or_default())
+                        } else {
+                            format!("llama.cpp native load: {}", file.runtime_status)
+                        };
+                        ui.small(native_status);
+                        ui.small("Routing: Pseudo-AI is tried first; GGUF is escalation-only in the combined route.");
+                        if self.gguf_last_verified_path.as_ref() == Some(&file.path) {
+                            ui.small("Chimera: exact-file structural token coverage/fusion verified; semantic alignment BLOCKED (tuning-fit only, no independent semantic evidence).");
+                        } else {
+                            ui.small(format!("Chimera: {}", file.chimera_status));
+                        }
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.gguf_model_path)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Full path to a local .gguf file"),
+                );
+                if ui.add_enabled(!self.gguf_model_path.trim().is_empty(), egui::Button::new("Load selected model"))
+                    .clicked()
+                {
+                    self.spawn_gguf_load();
+                }
+            });
+            ui.small(&self.gguf_status);
+            egui::CollapsingHeader::new("Curated Gemma 4 and Qwen 3.5 sources")
+                .default_open(false)
+                .show(ui, |ui| {
+                    for model in gguf_runtime::CURATED_MODELS {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.hyperlink_to(model.name, model.repository_url);
+                            ui.label(format!("{} · {} · {}", model.parameters, model.recommended_quant, model.support_note));
+                        });
+                        ui.small("Source: Unsloth GGUF repository · repository listing only; exact file and quantization still require load/inference checks.");
+                        ui.small(model.chimera_status);
+                    }
+                    ui.small("Qwen variants 20B and above are excluded. llama.cpp load/inference verification and exact-file Chimera mapping/fusion are tracked separately; native attention/recurrence remain active.");
+                });
+        });
+    }
+
     fn render_assistant(&mut self, ui: &mut egui::Ui) {
         ui.heading("Procedural assistant harness");
-        ui.label("The procedural seed model is the engine for both general questions and coding-focused tasks. Project context is retrieved locally; generated changes remain review-first.");
+        ui.label("Pseudo-AI is always tried first; unresolved tasks go only to the selected Seeded AI or GGUF backend. Project context is retrieved locally; generated changes remain review-first.");
+        #[cfg(not(target_os = "android"))]
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Combined backend");
+                ui.selectable_value(
+                    &mut self.assistant_backend,
+                    api::BackendMode::Seeded,
+                    "Pseudo-AI + Seeded AI",
+                );
+                ui.selectable_value(
+                    &mut self.assistant_backend,
+                    api::BackendMode::Gguf,
+                    "Pseudo-AI + GGUF",
+                );
+            });
+            if self.assistant_backend == api::BackendMode::Gguf {
+                self.render_gguf_browser(ui);
+            }
+        }
         self.render_model_panel(ui);
         let busy = self.assistant_busy();
         ui.horizontal(|ui| {
@@ -7998,16 +8766,23 @@ ui.label("Training Studio: bounded 1 MiB local file/folder intake, hashed-contex
             if let Some(report) = &self.context_corpus_search_report {
                 for hit in &report.hits {
                     ui.monospace(format!(
-                        "{} @ byte {} · `{}`",
-                        hit.source_path, hit.byte_offset, hit.matched_ngram
+                        "{} @ byte {} · {} `{}`",
+                        hit.source_path,
+                        hit.byte_offset,
+                        if hit.semantic_match {
+                            "Random Indexing expansion"
+                        } else {
+                            "exact phrase"
+                        },
+                        hit.matched_ngram
                     ));
                     ui.small(&hit.snippet);
                 }
                 if report.hits.is_empty() {
-                    ui.small("No exact 2–4-token phrase matched this query; lexical project retrieval remains separate.");
+                    ui.small("No exact phrase or corpus-derived Random Indexing alternative matched this query; lexical project retrieval remains separate.");
                 }
             }
-            ui.small("Safety bounds: 256 files, 8 MiB/file, 128 MiB total corpus, 500,000 index rows, and a 256 MiB index. Hidden files, common build/cache folders, symlinks, system roots, and secret/credential/token-like paths are excluded by default. Exact matches are bounded and include source byte offsets; this is a practical local index, not a full suffix-array or Infini-gram implementation.");
+            ui.small("Safety bounds: 256 files, 8 MiB/file, 128 MiB total corpus, 500,000 n-gram rows, an 8,192-term / 6 MiB Random Indexing lexicon, and a 256 MiB n-gram index. Hidden files, common build/cache folders, symlinks, system roots, and secret/credential/token-like paths are excluded by default. Exact hits are preferred; semantic expansions are corpus-local co-occurrence clues, not pretrained or general language understanding.");
         });
         ui.label(match self.assistant_mode {
             AssistantMode::GeneralQuestion => "Ask a question",
@@ -8396,6 +9171,8 @@ impl eframe::App for SeedCoreApp {
                         ui.selectable_value(&mut self.main_tab, MainTab::TrainingStudio, "Training Studio");
                         ui.selectable_value(&mut self.main_tab, MainTab::Architecture, "Architecture map");
                         ui.selectable_value(&mut self.main_tab, MainTab::Assistant, "Assistant + project context");
+                        ui.selectable_value(&mut self.main_tab, MainTab::Community, "Community contributions");
+                        ui.selectable_value(&mut self.main_tab, MainTab::Updates, "Library updates");
                     });
                     ui.separator();
                     match self.main_tab {
@@ -8403,6 +9180,17 @@ impl eframe::App for SeedCoreApp {
                         MainTab::TrainingStudio => self.render_training_studio(ui),
                         MainTab::Architecture => self.render_architecture_lab(ui),
                         MainTab::Assistant => self.render_assistant(ui),
+                        MainTab::Community => community_contributions_ui::render_panel(
+                            ui,
+                            &mut self.community_contributions,
+                            &mut self.community_contributions_status,
+                        ),
+                        MainTab::Updates => self.update_ui.render_panel(
+                            ui,
+                            context,
+                            &mut self.community_contributions,
+                            &mut self.community_contributions_status,
+                        ),
                     }
                     ui.add_space(12.0);
                     ui.collapsing("MCP, boundaries, and architecture", |ui| {
@@ -8519,7 +9307,9 @@ mod tests {
 
         assert!(app.project_notes_dirty);
         assert!(!other_root.join(workspace::PROJECT_NOTES_PATH).exists());
-        assert!(app.project_notes_status.contains("cannot be written to a different project"));
+        assert!(app
+            .project_notes_status
+            .contains("cannot be written to a different project"));
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -8612,6 +9402,7 @@ mod tests {
                 architecture::RunnableMixerKind::TttE2eHiddenState,
                 architecture::RunnableMixerKind::Rosa,
                 architecture::RunnableMixerKind::GatedDeltaNet,
+                architecture::RunnableMixerKind::JepaPredictor,
             ]
         );
         assert_eq!(

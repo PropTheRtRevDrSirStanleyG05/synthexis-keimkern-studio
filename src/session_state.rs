@@ -8,7 +8,7 @@
 //!
 //! One `UnifiedSession` per (model id, session id) carries everything
 //! both sides share:
-//!   - serialized Chimera recurrence (`KeimState::to_bytes`, KEIMST1):
+//!   - serialized Chimera recurrence (`KeimState::to_bytes`, KEIMST3):
 //!     pseudo turns absorb into it (`KeimModel::absorb_text`), the
 //!     generator inherits it instead of starting fresh per request;
 //!   - dialogue snapshot (slots, pending form, topic stack, name,
@@ -17,18 +17,20 @@
 //!     verifier-passed generated answers both land here, so the
 //!     retrieval tier can later answer from generated knowledge and
 //!     the generator prompt digest can cite pseudo-gathered facts;
-//!   - TTT/JEPA adapter state as opaque bounded blobs + counters
-//!     (bridge/predictor owners serialize their own state; the
-//!     session is the carrier, same lifetime as the conversation);
+//!   - the shared TTT-E2E fast-state matrix and JEPA latent history with
+//!     execution counters, advanced by both pseudo absorption and
+//!     generated inference for the same checkpoint;
 //!   - absorbed-prefix tracking so OpenAI clients resending the full
 //!     transcript do not double-step tokens already in the recurrence;
 //!   - per-tier counters + verifier log for attribution.
 //!
-//! Serialization KEIMSES1 with CRC-32, fail-closed caps on load.
+//! Serialization KEIMSES2 with CRC-32, fail-closed caps on load; KEIMSES1
+//! files remain readable and initialize an empty graph.
 //! `SessionStore` is LRU-bounded (default 64) with optional atomic
 //! per-session disk persistence. See docs/session-state.md.
 
 use crate::conversational::{ConversationalEngine, Intent, VerifiedQa};
+use crate::entity_graph::EntityEventGraph;
 use std::collections::{HashMap, VecDeque};
 
 pub const MAX_SESSIONS: usize = 64;
@@ -58,8 +60,11 @@ pub struct DialogueSnapshot {
 
 pub fn snapshot_engine(engine: &ConversationalEngine) -> DialogueSnapshot {
     let st = &engine.state;
-    let mut slots: Vec<(String, String)> =
-        st.slots.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let mut slots: Vec<(String, String)> = st
+        .slots
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     slots.sort();
     DialogueSnapshot {
         turns: st.turns,
@@ -76,8 +81,12 @@ pub fn snapshot_engine(engine: &ConversationalEngine) -> DialogueSnapshot {
         last_answer: st.last_answer.clone(),
         last_mechanism: st.last_mechanism.map(str::to_string),
         user_history: st.user_history.clone(),
-        verified_qa: engine.retrieval.entries.iter()
-            .map(|e| (e.question.clone(), e.answer.clone())).collect(),
+        verified_qa: engine
+            .retrieval
+            .entries
+            .iter()
+            .map(|e| (e.question.clone(), e.answer.clone()))
+            .collect(),
     }
 }
 
@@ -87,14 +96,18 @@ pub fn apply_snapshot(engine: &mut ConversationalEngine, snap: &DialogueSnapshot
     engine.state.slots = snap.slots.iter().cloned().collect();
     engine.state.topic_stack = snap.topic_stack.clone();
     engine.state.sentiment_ema = snap.sentiment_ema;
-    engine.state.last_intent =
-        snap.last_intent.as_deref().map(Intent::from_name);
+    engine.state.last_intent = snap.last_intent.as_deref().map(Intent::from_name);
     engine.state.last_answer = snap.last_answer.clone();
     // last_mechanism is &'static str on the engine; the snapshot keeps
     // the string for attribution, the engine re-derives it next turn.
     engine.state.user_history = snap.user_history.clone();
-    engine.retrieval.entries = snap.verified_qa.iter()
-        .map(|(q, a)| VerifiedQa { question: q.clone(), answer: a.clone() })
+    engine.retrieval.entries = snap
+        .verified_qa
+        .iter()
+        .map(|(q, a)| VerifiedQa {
+            question: q.clone(),
+            answer: a.clone(),
+        })
         .collect();
     match &snap.pending_form {
         Some((name, filled)) => {
@@ -119,6 +132,8 @@ pub struct UnifiedSession {
     /// full-transcript request steps only the suffix past this.
     pub absorbed_prefix: String,
     pub facts: Vec<(String, String)>,
+    /// Explicit local entity/event claims with source, time, and conflicts.
+    pub graph: EntityEventGraph,
     /// TTT bridge / JEPA predictor state, owner-serialized.
     pub ttt_blob: Option<Vec<u8>>,
     pub jepa_blob: Option<Vec<u8>>,
@@ -142,6 +157,7 @@ impl UnifiedSession {
             chimera_tokens_absorbed: 0,
             absorbed_prefix: String::new(),
             facts: Vec::new(),
+            graph: EntityEventGraph::default(),
             ttt_blob: None,
             jepa_blob: None,
             ttt_updates: 0,
@@ -167,8 +183,9 @@ impl UnifiedSession {
             n += 1;
         }
         // Back off to a char boundary in both strings.
-        while n > 0 && (!self.absorbed_prefix.is_char_boundary(n)
-            || !full_prompt.is_char_boundary(n)) {
+        while n > 0
+            && (!self.absorbed_prefix.is_char_boundary(n) || !full_prompt.is_char_boundary(n))
+        {
             n -= 1;
         }
         full_prompt[n..].to_string()
@@ -203,8 +220,7 @@ impl UnifiedSession {
     /// Pseudo tier answered: record turn, slots/facts already synced
     /// via dialogue snapshot by the caller; exact answers also enter
     /// verified Q&A so later turns (either side) can retrieve them.
-    pub fn record_pseudo(&mut self, query: &str, answer: &str,
-                         tier: &str, mechanism: &str) {
+    pub fn record_pseudo(&mut self, query: &str, answer: &str, tier: &str, mechanism: &str) {
         self.pseudo_turns += 1;
         self.last_tier = tier.to_string();
         self.last_mechanism = mechanism.to_string();
@@ -213,8 +229,7 @@ impl UnifiedSession {
 
     /// Generated tier answered: verifier score decides whether the
     /// answer feeds pseudo memory. Returns true when learned.
-    pub fn record_generated(&mut self, query: &str, answer: &str,
-                            verifier_score: f32) -> bool {
+    pub fn record_generated(&mut self, query: &str, answer: &str, verifier_score: f32) -> bool {
         self.generated_turns += 1;
         self.last_tier = "keimkern-core".to_string();
         self.last_mechanism = "generated".to_string();
@@ -232,14 +247,19 @@ impl UnifiedSession {
         if query.trim().is_empty() || answer.trim().is_empty() {
             return;
         }
-        if self.dialogue.verified_qa.iter()
-            .any(|(q, _)| q.eq_ignore_ascii_case(query.trim())) {
+        if self
+            .dialogue
+            .verified_qa
+            .iter()
+            .any(|(q, _)| q.eq_ignore_ascii_case(query.trim()))
+        {
             return;
         }
         if self.dialogue.verified_qa.len() >= MAX_VERIFIED_QA {
             self.dialogue.verified_qa.remove(0);
         }
-        self.dialogue.verified_qa
+        self.dialogue
+            .verified_qa
             .push((query.trim().to_string(), answer.trim().to_string()));
     }
 
@@ -272,33 +292,40 @@ impl UnifiedSession {
         let strs = |v: &[(String, String)]| -> usize {
             v.iter().map(|(a, b)| a.len() + b.len() + 48).sum()
         };
-        self.id.len() + self.model_id.len() + self.absorbed_prefix.len()
+        self.id.len()
+            + self.model_id.len()
+            + self.absorbed_prefix.len()
             + self.chimera.as_ref().map_or(0, |b| b.len())
             + self.ttt_blob.as_ref().map_or(0, |b| b.len())
             + self.jepa_blob.as_ref().map_or(0, |b| b.len())
-            + strs(&self.facts) + strs(&self.dialogue.slots)
+            + strs(&self.facts)
+            + self.graph.to_bytes().len()
+            + strs(&self.dialogue.slots)
             + strs(&self.dialogue.verified_qa)
-            + self.dialogue.user_history.iter().map(|h| h.len() + 32).sum::<usize>()
+            + self
+                .dialogue
+                .user_history
+                .iter()
+                .map(|h| h.len() + 32)
+                .sum::<usize>()
             + 512
     }
 
     // ---------- serialization KEIMSES1 ----------
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(b"KEIMSES1");
+        out.extend_from_slice(b"KEIMSES2");
         let put_str = |out: &mut Vec<u8>, s: &str| {
             out.extend_from_slice(&(s.len() as u32).to_le_bytes());
             out.extend_from_slice(s.as_bytes());
         };
-        let put_blob = |out: &mut Vec<u8>, b: &Option<Vec<u8>>| {
-            match b {
-                Some(bytes) => {
-                    out.push(1);
-                    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                    out.extend_from_slice(bytes);
-                }
-                None => out.push(0),
+        let put_blob = |out: &mut Vec<u8>, b: &Option<Vec<u8>>| match b {
+            Some(bytes) => {
+                out.push(1);
+                out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                out.extend_from_slice(bytes);
             }
+            None => out.push(0),
         };
         let put_pairs = |out: &mut Vec<u8>, v: &[(String, String)]| {
             out.extend_from_slice(&(v.len() as u32).to_le_bytes());
@@ -311,7 +338,10 @@ impl UnifiedSession {
         put_str(&mut out, &self.model_id);
         let d = &self.dialogue;
         out.extend_from_slice(&(d.turns as u64).to_le_bytes());
-        put_blob(&mut out, &d.user_name.as_ref().map(|s| s.as_bytes().to_vec()));
+        put_blob(
+            &mut out,
+            &d.user_name.as_ref().map(|s| s.as_bytes().to_vec()),
+        );
         put_pairs(&mut out, &d.slots);
         match &d.pending_form {
             Some((name, filled)) => {
@@ -326,9 +356,18 @@ impl UnifiedSession {
             put_str(&mut out, t);
         }
         out.extend_from_slice(&d.sentiment_ema.to_le_bytes());
-        put_blob(&mut out, &d.last_intent.as_ref().map(|s| s.as_bytes().to_vec()));
-        put_blob(&mut out, &d.last_answer.as_ref().map(|s| s.as_bytes().to_vec()));
-        put_blob(&mut out, &d.last_mechanism.as_ref().map(|s| s.as_bytes().to_vec()));
+        put_blob(
+            &mut out,
+            &d.last_intent.as_ref().map(|s| s.as_bytes().to_vec()),
+        );
+        put_blob(
+            &mut out,
+            &d.last_answer.as_ref().map(|s| s.as_bytes().to_vec()),
+        );
+        put_blob(
+            &mut out,
+            &d.last_mechanism.as_ref().map(|s| s.as_bytes().to_vec()),
+        );
         out.extend_from_slice(&(d.user_history.len() as u32).to_le_bytes());
         for h in &d.user_history {
             put_str(&mut out, h);
@@ -342,12 +381,20 @@ impl UnifiedSession {
         put_blob(&mut out, &self.jepa_blob);
         out.extend_from_slice(&self.ttt_updates.to_le_bytes());
         out.extend_from_slice(&self.jepa_energy_ema.to_le_bytes());
-        for v in [self.pseudo_turns, self.generated_turns,
-                  self.verifier_pass, self.verifier_fail] {
+        for v in [
+            self.pseudo_turns,
+            self.generated_turns,
+            self.verifier_pass,
+            self.verifier_fail,
+        ] {
             out.extend_from_slice(&v.to_le_bytes());
         }
         put_str(&mut out, &self.last_tier);
         put_str(&mut out, &self.last_mechanism);
+        let graph = self.graph.to_bytes();
+        out.extend_from_slice(b"GRPH");
+        out.extend_from_slice(&(graph.len() as u32).to_le_bytes());
+        out.extend_from_slice(&graph);
         let crc = crc32(&out);
         out.extend_from_slice(&crc.to_le_bytes());
         out
@@ -362,10 +409,15 @@ impl UnifiedSession {
         if crc32(body) != want {
             return Err("keimses crc mismatch".into());
         }
-        struct Rd<'a> { buf: &'a [u8], pos: usize }
+        struct Rd<'a> {
+            buf: &'a [u8],
+            pos: usize,
+        }
         impl Rd<'_> {
             fn take(&mut self, n: usize) -> Result<&[u8], String> {
-                let end = self.pos.checked_add(n)
+                let end = self
+                    .pos
+                    .checked_add(n)
                     .filter(|&e| e <= self.buf.len())
                     .ok_or("keimses truncated")?;
                 let s = &self.buf[self.pos..end];
@@ -383,7 +435,11 @@ impl UnifiedSession {
             }
             fn f32(&mut self) -> Result<f32, String> {
                 let x = f32::from_le_bytes(self.take(4)?.try_into().unwrap());
-                if x.is_finite() { Ok(x) } else { Err("keimses non-finite".into()) }
+                if x.is_finite() {
+                    Ok(x)
+                } else {
+                    Err("keimses non-finite".into())
+                }
             }
             fn string(&mut self, cap: usize) -> Result<String, String> {
                 let n = self.u32()? as usize;
@@ -408,8 +464,9 @@ impl UnifiedSession {
             }
             fn opt_string(&mut self) -> Result<Option<String>, String> {
                 match self.blob()? {
-                    Some(b) => Ok(Some(String::from_utf8(b)
-                        .map_err(|_| "keimses invalid utf8".to_string())?)),
+                    Some(b) => Ok(Some(
+                        String::from_utf8(b).map_err(|_| "keimses invalid utf8".to_string())?,
+                    )),
                     None => Ok(None),
                 }
             }
@@ -426,9 +483,14 @@ impl UnifiedSession {
             }
         }
         let mut rd = Rd { buf: body, pos: 0 };
-        if rd.take(8)? != b"KEIMSES1" {
+        let magic = rd.take(8)?;
+        let has_graph = if magic == b"KEIMSES1" {
+            false
+        } else if magic == b"KEIMSES2" {
+            true
+        } else {
             return Err("keimses bad magic".into());
-        }
+        };
         let id = rd.string(1024)?;
         let model_id = rd.string(1024)?;
         let turns = rd.u64()? as usize;
@@ -474,6 +536,18 @@ impl UnifiedSession {
         let verifier_fail = rd.u64()?;
         let last_tier = rd.string(256)?;
         let last_mechanism_s = rd.string(1024)?;
+        let graph = if has_graph {
+            if rd.take(4)? != b"GRPH" {
+                return Err("keimses missing graph section".into());
+            }
+            let graph_len = rd.u32()? as usize;
+            if graph_len > crate::entity_graph::MAX_GRAPH_BYTES {
+                return Err("keimses graph section over cap".into());
+            }
+            EntityEventGraph::from_bytes(rd.take(graph_len)?)?
+        } else {
+            EntityEventGraph::default()
+        };
         if rd.pos != body.len() {
             return Err("keimses trailing bytes".into());
         }
@@ -481,14 +555,23 @@ impl UnifiedSession {
             id,
             model_id,
             dialogue: DialogueSnapshot {
-                turns, user_name, slots, pending_form, topic_stack,
-                sentiment_ema, last_intent, last_answer, last_mechanism,
-                user_history, verified_qa,
+                turns,
+                user_name,
+                slots,
+                pending_form,
+                topic_stack,
+                sentiment_ema,
+                last_intent,
+                last_answer,
+                last_mechanism,
+                user_history,
+                verified_qa,
             },
             chimera,
             chimera_tokens_absorbed,
             absorbed_prefix,
             facts,
+            graph,
             ttt_blob,
             jepa_blob,
             ttt_updates,
@@ -545,34 +628,37 @@ impl SessionStore {
         }
     }
 
-    fn path_for(&self, model_id: &str, session_id: &str)
-        -> Option<std::path::PathBuf> {
+    fn path_for(&self, model_id: &str, session_id: &str) -> Option<std::path::PathBuf> {
         let dir = self.dir.as_ref()?;
         let sanitize = |s: &str| -> String {
-            s.chars().map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            }).collect()
+            s.chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect()
         };
-        Some(dir.join(format!("{}--{}.keimses",
-            sanitize(model_id), sanitize(session_id))))
+        Some(dir.join(format!(
+            "{}--{}.keimses",
+            sanitize(model_id),
+            sanitize(session_id)
+        )))
     }
 
     /// Get or create (loading from disk when configured and present;
     /// corrupt files restart fresh, never half-apply).
-    pub fn get_or_insert(&mut self, model_id: &str, session_id: &str)
-        -> &mut UnifiedSession {
+    pub fn get_or_insert(&mut self, model_id: &str, session_id: &str) -> &mut UnifiedSession {
         let key = (model_id.to_string(), session_id.to_string());
         if !self.map.contains_key(&key) {
-            let loaded = self.path_for(model_id, session_id)
+            let loaded = self
+                .path_for(model_id, session_id)
                 .and_then(|p| std::fs::read(p).ok())
                 .and_then(|b| UnifiedSession::from_bytes(&b).ok())
                 .filter(|s| s.id == session_id && s.model_id == model_id);
-            let session = loaded
-                .unwrap_or_else(|| UnifiedSession::new(session_id, model_id));
+            let session = loaded.unwrap_or_else(|| UnifiedSession::new(session_id, model_id));
             self.map.insert(key.clone(), session);
             self.order.push_back(key.clone());
             while self.map.len() > self.cap {
@@ -593,9 +679,9 @@ impl SessionStore {
         self.map.get_mut(&key).unwrap()
     }
 
-    pub fn get(&self, model_id: &str, session_id: &str)
-        -> Option<&UnifiedSession> {
-        self.map.get(&(model_id.to_string(), session_id.to_string()))
+    pub fn get(&self, model_id: &str, session_id: &str) -> Option<&UnifiedSession> {
+        self.map
+            .get(&(model_id.to_string(), session_id.to_string()))
     }
 
     pub fn persist(&self, session: &UnifiedSession) {
@@ -632,12 +718,33 @@ mod tests {
         let mut s = UnifiedSession::new("s1", "orion-synthexis");
         s.dialogue.user_name = Some("Stanley".into());
         s.dialogue.slots = vec![("when".into(), "tomorrow".into())];
-        s.dialogue.pending_form =
-            Some(("reminder".into(), vec![("what".into(), "call".into())]));
+        s.dialogue.pending_form = Some(("reminder".into(), vec![("what".into(), "call".into())]));
         s.dialogue.topic_stack = vec!["coding".into()];
         s.chimera = Some(vec![1, 2, 3, 4]);
         s.ttt_blob = Some(vec![9; 32]);
         s.remember_fact("editor", "vim");
+        s.graph
+            .insert(crate::entity_graph::Assertion {
+                subject: "KeimKern".into(),
+                relation: "status".into(),
+                object: "active".into(),
+                polarity: crate::entity_graph::Polarity::Supports,
+                valid_at: Some("2026-12-13".into()),
+                source: "user".into(),
+                recorded_at_unix: 1_800_000_000,
+            })
+            .unwrap();
+        s.graph
+            .insert(crate::entity_graph::Assertion {
+                subject: "KeimKern".into(),
+                relation: "status".into(),
+                object: "paused".into(),
+                polarity: crate::entity_graph::Polarity::Supports,
+                valid_at: Some("2026-12-13".into()),
+                source: "document:status.md".into(),
+                recorded_at_unix: 1_800_000_001,
+            })
+            .unwrap();
         s.record_pseudo("2+2", "4", "pseudo-ai", "symbolic-math");
         assert!(s.record_generated("capital?", "Paris", 0.9));
         assert!(!s.record_generated("guess?", "maybe", 0.5));
@@ -651,6 +758,8 @@ mod tests {
         assert_eq!(back.generated_turns, 2);
         assert_eq!(back.verifier_pass, 1);
         assert_eq!(back.verifier_fail, 1);
+        assert_eq!(back.graph, s.graph);
+        assert_eq!(back.graph.conflict_pair_count(), 1);
         // Verified memory: pseudo exact + verifier-passed generated,
         // not the failed guess.
         assert_eq!(back.dialogue.verified_qa.len(), 2);
@@ -658,6 +767,20 @@ mod tests {
         corrupt[20] ^= 0xFF;
         assert!(UnifiedSession::from_bytes(&corrupt).is_err());
         assert!(UnifiedSession::from_bytes(&bytes[..bytes.len() - 8]).is_err());
+    }
+
+    #[test]
+    fn old_session_format_loads_with_empty_graph() {
+        let session = UnifiedSession::new("legacy", "orion-synthexis");
+        let bytes = session.to_bytes();
+        let graph_bytes = session.graph.to_bytes();
+        let graph_trailer = 8 + graph_bytes.len();
+        let mut legacy = bytes[..bytes.len() - 4 - graph_trailer].to_vec();
+        legacy[..8].copy_from_slice(b"KEIMSES1");
+        legacy.extend_from_slice(&crc32(&legacy).to_le_bytes());
+        let loaded = UnifiedSession::from_bytes(&legacy).expect("legacy session read");
+        assert_eq!(loaded.id, "legacy");
+        assert!(loaded.graph.is_empty());
     }
 
     #[test]
@@ -710,13 +833,18 @@ mod tests {
 
     #[test]
     fn chimera_absorb_serialize_restore_equivalence() {
-        use crate::keimkern::{train_tokenizer, KeimConfig, KeimModel,
-                              KeimState, ROLE_CHAT};
+        use crate::keimkern::{train_tokenizer, KeimConfig, KeimModel, KeimState, ROLE_CHAT};
         let text = "User: hi Assistant: hello code chat tool text ".repeat(10);
         let tok = train_tokenizer(&text, 256).expect("tokenizer");
         let mut cfg = KeimConfig {
-            vocab: tok.vocabulary().len(), hidden: 32, layers: 2,
-            basis_k: 2, rank: 4, emb_dim: 8, loops: 1, heads: 4,
+            vocab: tok.vocabulary().len(),
+            hidden: 32,
+            layers: 2,
+            basis_k: 2,
+            rank: 4,
+            emb_dim: 8,
+            loops: 1,
+            heads: 4,
             ..Default::default()
         };
         cfg.alpha_hyper_rank = 0;
@@ -729,8 +857,7 @@ mod tests {
         let mut via = model.new_state(ROLE_CHAT);
         model.absorb_text(&mut via, "User: hi\n");
         let bytes = via.to_bytes(&model);
-        let mut restored = KeimState::from_bytes(&model, &bytes)
-            .expect("restore");
+        let mut restored = KeimState::from_bytes(&model, &bytes).expect("restore");
         model.absorb_text(&mut direct, "Assistant: hello\n");
         model.absorb_text(&mut restored, "Assistant: hello\n");
         assert_eq!(direct.to_bytes(&model), restored.to_bytes(&model));
@@ -739,8 +866,7 @@ mod tests {
         bad[40] ^= 0xFF;
         // (byte flip inside f32 payload may stay finite; truncation
         // and magic must always refuse)
-        assert!(KeimState::from_bytes(&model, &bytes[..bytes.len() - 4])
-            .is_err());
+        assert!(KeimState::from_bytes(&model, &bytes[..bytes.len() - 4]).is_err());
         bad[0] = b'X';
         assert!(KeimState::from_bytes(&model, &bad).is_err());
     }

@@ -29,24 +29,53 @@ pub const CHUNK_CODES: usize = 1 << 22; // 4M codes per arithmetic stream
 
 // ---------------------------------------------------------- arithmetic coder
 // Witten-Neal-Cleary arithmetic coder, 32-bit, E1/E2/E3 scaling.
-struct BitWriter { out: Vec<u8>, cur: u8, nbits: u32 }
+struct BitWriter {
+    out: Vec<u8>,
+    cur: u8,
+    nbits: u32,
+}
 impl BitWriter {
     fn bit(&mut self, b: u32) {
-        self.cur = (self.cur << 1) | b as u8; self.nbits += 1;
-        if self.nbits == 8 { self.out.push(self.cur); self.cur = 0; self.nbits = 0; }
+        self.cur = (self.cur << 1) | b as u8;
+        self.nbits += 1;
+        if self.nbits == 8 {
+            self.out.push(self.cur);
+            self.cur = 0;
+            self.nbits = 0;
+        }
     }
     fn finish(mut self) -> Vec<u8> {
-        if self.nbits > 0 { self.cur <<= 8 - self.nbits; self.out.push(self.cur); }
+        if self.nbits > 0 {
+            self.cur <<= 8 - self.nbits;
+            self.out.push(self.cur);
+        }
         self.out
     }
 }
-struct ArithEncoder { low: u32, high: u32, pending: u64, w: BitWriter }
+struct ArithEncoder {
+    low: u32,
+    high: u32,
+    pending: u64,
+    w: BitWriter,
+}
 impl ArithEncoder {
-    fn new() -> Self { Self { low: 0, high: 0xffff_ffff, pending: 0,
-        w: BitWriter { out: Vec::new(), cur: 0, nbits: 0 } } }
+    fn new() -> Self {
+        Self {
+            low: 0,
+            high: 0xffff_ffff,
+            pending: 0,
+            w: BitWriter {
+                out: Vec::new(),
+                cur: 0,
+                nbits: 0,
+            },
+        }
+    }
     fn out_bit(&mut self, b: u32) {
         self.w.bit(b);
-        for _ in 0..self.pending { self.w.bit(b ^ 1); }
+        for _ in 0..self.pending {
+            self.w.bit(b ^ 1);
+        }
         self.pending = 0;
     }
     fn encode(&mut self, cum: u32, freq: u32, total: u32) {
@@ -54,13 +83,21 @@ impl ArithEncoder {
         self.high = (self.low as u64 + range * (cum + freq) as u64 / total as u64 - 1) as u32;
         self.low = (self.low as u64 + range * cum as u64 / total as u64) as u32;
         loop {
-            if self.high < 0x8000_0000 { self.out_bit(0); }
-            else if self.low >= 0x8000_0000 {
-                self.out_bit(1); self.low -= 0x8000_0000; self.high -= 0x8000_0000;
+            if self.high < 0x8000_0000 {
+                self.out_bit(0);
+            } else if self.low >= 0x8000_0000 {
+                self.out_bit(1);
+                self.low -= 0x8000_0000;
+                self.high -= 0x8000_0000;
             } else if self.low >= 0x4000_0000 && self.high < 0xc000_0000 {
-                self.pending += 1; self.low -= 0x4000_0000; self.high -= 0x4000_0000;
-            } else { break; }
-            self.low <<= 1; self.high = (self.high << 1) | 1;
+                self.pending += 1;
+                self.low -= 0x4000_0000;
+                self.high -= 0x4000_0000;
+            } else {
+                break;
+            }
+            self.low <<= 1;
+            self.high = (self.high << 1) | 1;
         }
     }
     fn finish(mut self) -> Vec<u8> {
@@ -69,17 +106,32 @@ impl ArithEncoder {
         self.w.finish()
     }
 }
-struct ArithDecoder<'a> { data: &'a [u8], bitpos: usize, low: u32, high: u32, code: u32 }
+struct ArithDecoder<'a> {
+    data: &'a [u8],
+    bitpos: usize,
+    low: u32,
+    high: u32,
+    code: u32,
+}
 impl<'a> ArithDecoder<'a> {
     fn new(data: &'a [u8]) -> Self {
-        let mut d = Self { data, bitpos: 0, low: 0, high: 0xffff_ffff, code: 0 };
-        for _ in 0..32 { d.code = (d.code << 1) | d.next_bit(); }
+        let mut d = Self {
+            data,
+            bitpos: 0,
+            low: 0,
+            high: 0xffff_ffff,
+            code: 0,
+        };
+        for _ in 0..32 {
+            d.code = (d.code << 1) | d.next_bit();
+        }
         d
     }
     fn next_bit(&mut self) -> u32 {
         let byte = self.data.get(self.bitpos / 8).copied().unwrap_or(0);
         let b = (byte >> (7 - (self.bitpos % 8))) & 1;
-        self.bitpos += 1; b as u32
+        self.bitpos += 1;
+        b as u32
     }
     fn cum_freq(&self, total: u32) -> u32 {
         let range = self.high as u64 - self.low as u64 + 1;
@@ -90,38 +142,55 @@ impl<'a> ArithDecoder<'a> {
         self.high = (self.low as u64 + range * (cum + freq) as u64 / total as u64 - 1) as u32;
         self.low = (self.low as u64 + range * cum as u64 / total as u64) as u32;
         loop {
-            if self.high < 0x8000_0000 {}
-            else if self.low >= 0x8000_0000 {
-                self.low -= 0x8000_0000; self.high -= 0x8000_0000; self.code -= 0x8000_0000;
+            if self.high < 0x8000_0000 {
+            } else if self.low >= 0x8000_0000 {
+                self.low -= 0x8000_0000;
+                self.high -= 0x8000_0000;
+                self.code -= 0x8000_0000;
             } else if self.low >= 0x4000_0000 && self.high < 0xc000_0000 {
-                self.low -= 0x4000_0000; self.high -= 0x4000_0000; self.code -= 0x4000_0000;
-            } else { break; }
-            self.low <<= 1; self.high = (self.high << 1) | 1;
+                self.low -= 0x4000_0000;
+                self.high -= 0x4000_0000;
+                self.code -= 0x4000_0000;
+            } else {
+                break;
+            }
+            self.low <<= 1;
+            self.high = (self.high << 1) | 1;
             self.code = (self.code << 1) | self.next_bit();
         }
     }
 }
 struct Adaptive {
-    counts: Vec<u32>, total: u32,
+    counts: Vec<u32>,
+    total: u32,
 }
 impl Adaptive {
     fn new(alphabet: usize) -> Self {
-        Self { counts: vec![1; alphabet], total: alphabet as u32 }
+        Self {
+            counts: vec![1; alphabet],
+            total: alphabet as u32,
+        }
     }
     fn cum(&self, sym: usize) -> (u32, u32) {
         (self.counts[..sym].iter().sum(), self.counts[sym])
     }
     fn bump(&mut self, sym: usize) {
-        self.counts[sym] += 1; self.total += 1;
+        self.counts[sym] += 1;
+        self.total += 1;
         if self.total >= 1 << 14 {
             self.total = 0;
-            for c in &mut self.counts { *c = (*c + 1) >> 1; self.total += *c; }
+            for c in &mut self.counts {
+                *c = (*c + 1) >> 1;
+                self.total += *c;
+            }
         }
     }
     fn find(&self, cum: u32) -> (usize, u32, u32) {
         let mut acc = 0;
         for (i, &c) in self.counts.iter().enumerate() {
-            if cum < acc + c { return (i, acc, c); }
+            if cum < acc + c {
+                return (i, acc, c);
+            }
             acc += c;
         }
         let last = self.counts.len() - 1;
@@ -131,9 +200,23 @@ impl Adaptive {
 // Byte-oriented range coder (Subbotin) with static frequencies:
 // O(1) per symbol, ~entropy rate, orders of magnitude faster than
 // bit-at-a-time arithmetic coding on multi-GB native tensors.
-struct RangeEncoder { low: u64, range: u32, cache: u8, cache_size: u64, out: Vec<u8> }
+struct RangeEncoder {
+    low: u64,
+    range: u32,
+    cache: u8,
+    cache_size: u64,
+    out: Vec<u8>,
+}
 impl RangeEncoder {
-    fn new() -> Self { Self { low: 0, range: 0xffff_ffff, cache: 0, cache_size: 1, out: Vec::new() } }
+    fn new() -> Self {
+        Self {
+            low: 0,
+            range: 0xffff_ffff,
+            cache: 0,
+            cache_size: 1,
+            out: Vec::new(),
+        }
+    }
     fn shift_low(&mut self) {
         if self.low < 0xff00_0000 || (self.low >> 32) != 0 {
             let carry = (self.low >> 32) as u8;
@@ -142,7 +225,9 @@ impl RangeEncoder {
                 self.out.push(temp.wrapping_add(carry));
                 temp = 0xff;
                 self.cache_size -= 1;
-                if self.cache_size == 0 { break; }
+                if self.cache_size == 0 {
+                    break;
+                }
             }
             self.cache = (self.low >> 24) as u8;
         }
@@ -159,19 +244,37 @@ impl RangeEncoder {
         }
     }
     fn finish(mut self) -> Vec<u8> {
-        for _ in 0..5 { self.shift_low(); }
+        for _ in 0..5 {
+            self.shift_low();
+        }
         self.out
     }
 }
-struct RangeDecoder<'a> { code: u32, range: u32, data: &'a [u8], pos: usize }
+struct RangeDecoder<'a> {
+    code: u32,
+    range: u32,
+    data: &'a [u8],
+    pos: usize,
+}
 impl<'a> RangeDecoder<'a> {
     fn new(data: &'a [u8]) -> Self {
-        let mut d = Self { code: 0, range: 0xffff_ffff, data, pos: 0 };
-        for _ in 0..5 { d.code = (d.code << 8) | d.next(); }
+        let mut d = Self {
+            code: 0,
+            range: 0xffff_ffff,
+            data,
+            pos: 0,
+        };
+        for _ in 0..5 {
+            d.code = (d.code << 8) | d.next();
+        }
         d
     }
     fn next(&mut self) -> u32 {
-        let b = if self.pos < self.data.len() { self.data[self.pos] } else { 0 };
+        let b = if self.pos < self.data.len() {
+            self.data[self.pos]
+        } else {
+            0
+        };
         self.pos += 1;
         b as u32
     }
@@ -190,14 +293,22 @@ impl<'a> RangeDecoder<'a> {
 }
 pub fn arith_encode(symbols: &[u8], alphabet: usize) -> Vec<u8> {
     let mut counts = vec![1u32; alphabet];
-    for &s in symbols { counts[s as usize] += 1; }
+    for &s in symbols {
+        counts[s as usize] += 1;
+    }
     let total: u32 = counts.iter().sum();
     let mut cum = vec![0u32; alphabet];
-    for i in 1..alphabet { cum[i] = cum[i - 1] + counts[i - 1]; }
+    for i in 1..alphabet {
+        cum[i] = cum[i - 1] + counts[i - 1];
+    }
     let mut enc = RangeEncoder::new();
-    for &s in symbols { enc.encode(cum[s as usize], counts[s as usize], total); }
+    for &s in symbols {
+        enc.encode(cum[s as usize], counts[s as usize], total);
+    }
     let mut out = Vec::new();
-    for c in &counts { out.extend_from_slice(&c.to_le_bytes()); }
+    for c in &counts {
+        out.extend_from_slice(&c.to_le_bytes());
+    }
     out.extend_from_slice(&enc.finish());
     out
 }
@@ -208,14 +319,23 @@ pub fn arith_decode(data: &[u8], alphabet: usize, n: usize) -> Vec<u8> {
     }
     let total: u32 = counts.iter().sum();
     let mut cum = vec![0u32; alphabet];
-    for i in 1..alphabet { cum[i] = cum[i - 1] + counts[i - 1]; }
+    for i in 1..alphabet {
+        cum[i] = cum[i - 1] + counts[i - 1];
+    }
     let mut dec = RangeDecoder::new(&data[alphabet * 4..]);
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let c = dec.cum_freq(total);
-        let mut lo = 0usize; let mut hi = alphabet;
-        while lo + 1 < hi { let mid = (lo + hi) / 2;
-            if cum[mid] <= c { lo = mid; } else { hi = mid; } }
+        let mut lo = 0usize;
+        let mut hi = alphabet;
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2;
+            if cum[mid] <= c {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
         dec.update(cum[lo], counts[lo]);
         out.push(lo as u8);
     }
@@ -234,16 +354,27 @@ fn splitmix(mut z: u64) -> u64 {
 fn permute_groups(codes: &mut [i8], group: usize, seed: u64, inverse: bool) {
     permute_groups_at(codes, group, seed, inverse, 0)
 }
-pub fn permute_groups_at(codes: &mut [i8], group: usize, seed: u64, inverse: bool, group_offset: usize) {
-    if group <= 1 { return; }
+pub fn permute_groups_at(
+    codes: &mut [i8],
+    group: usize,
+    seed: u64,
+    inverse: bool,
+    group_offset: usize,
+) {
+    if group <= 1 {
+        return;
+    }
     // Stack buffers (group <= 256): no per-group allocation on
     // multi-billion-code tensors.
     let mut perm = [0usize; 256];
     let mut orig = [0i8; 256];
     for (gi, chunk) in codes.chunks_mut(group).enumerate() {
         let n = chunk.len();
-        for i in 0..n { perm[i] = i; }
-        let mut state = splitmix(seed ^ ((gi + group_offset) as u64).wrapping_mul(0xd1b5_4a32_d192_ed03));
+        for i in 0..n {
+            perm[i] = i;
+        }
+        let mut state =
+            splitmix(seed ^ ((gi + group_offset) as u64).wrapping_mul(0xd1b5_4a32_d192_ed03));
         for i in (1..n).rev() {
             state = splitmix(state);
             let j = (state % (i as u64 + 1)) as usize;
@@ -251,9 +382,13 @@ pub fn permute_groups_at(codes: &mut [i8], group: usize, seed: u64, inverse: boo
         }
         orig[..n].copy_from_slice(chunk);
         if inverse {
-            for dst in 0..n { chunk[perm[dst]] = orig[dst]; }
+            for dst in 0..n {
+                chunk[perm[dst]] = orig[dst];
+            }
         } else {
-            for dst in 0..n { chunk[dst] = orig[perm[dst]]; }
+            for dst in 0..n {
+                chunk[dst] = orig[perm[dst]];
+            }
         }
     }
 }
@@ -261,32 +396,57 @@ pub fn permute_groups_at(codes: &mut [i8], group: usize, seed: u64, inverse: boo
 // ---------------------------------------------------------- GGUF reading
 #[derive(Clone, Debug)]
 pub struct GgufTensorInfo {
-    pub name: String, pub shape: Vec<usize>, pub ty: u32, pub offset: u64,
+    pub name: String,
+    pub shape: Vec<usize>,
+    pub ty: u32,
+    pub offset: u64,
 }
-impl GgufTensorInfo { pub fn numel(&self) -> usize { self.shape.iter().product() } }
+impl GgufTensorInfo {
+    pub fn numel(&self) -> usize {
+        self.shape.iter().product()
+    }
+}
 pub struct GgufFile {
-    pub path: String, pub file_bytes: u64,
+    pub path: String,
+    pub file_bytes: u64,
     pub metadata_raw: Vec<u8>, // exact KV section bytes
-    pub arch: String, pub name: String,
+    pub arch: String,
+    pub name: String,
     pub hadamard_block: u32,
     pub hadamard_weights: std::collections::HashSet<String>,
     pub hadamard_inverse: std::collections::HashSet<String>,
-    pub sign_widths: Vec<u64>, pub sign_values: Vec<i32>,
-    pub tensors: Vec<GgufTensorInfo>, pub data_start: u64,
+    pub sign_widths: Vec<u64>,
+    pub sign_values: Vec<i32>,
+    pub tensors: Vec<GgufTensorInfo>,
+    pub data_start: u64,
 }
-struct Reader<'a> { f: &'a mut std::fs::File, pos: u64 }
+struct Reader<'a> {
+    f: &'a mut std::fs::File,
+    pos: u64,
+}
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<Vec<u8>, String> {
-        if n > 512 * 1024 * 1024 { return Err("gguf: field too large".into()); }
+        if n > 512 * 1024 * 1024 {
+            return Err("gguf: field too large".into());
+        }
         let mut b = vec![0u8; n];
-        self.f.read_exact(&mut b).map_err(|_| "gguf: unexpected EOF".to_string())?;
-        self.pos += n as u64; Ok(b)
+        self.f
+            .read_exact(&mut b)
+            .map_err(|_| "gguf: unexpected EOF".to_string())?;
+        self.pos += n as u64;
+        Ok(b)
     }
-    fn u32(&mut self) -> Result<u32, String> { Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap())) }
-    fn u64(&mut self) -> Result<u64, String> { Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap())) }
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
     fn string(&mut self) -> Result<String, String> {
         let n = self.u64()?;
-        if n > 64 * 1024 * 1024 { return Err("gguf: string too long".into()); }
+        if n > 64 * 1024 * 1024 {
+            return Err("gguf: string too long".into());
+        }
         Ok(String::from_utf8_lossy(&self.take(n as usize)?).into_owned())
     }
     fn value(&mut self, ty: u32) -> Result<MetaVal, String> {
@@ -297,32 +457,53 @@ impl<'a> Reader<'a> {
             3 => MetaVal::Num(i16::from_le_bytes(self.take(2)?.try_into().unwrap()) as i64),
             4 => MetaVal::Num(self.u32()? as i64),
             5 => MetaVal::Num(self.u32()? as i32 as i64),
-            6 => { self.take(4)?; MetaVal::Other }
+            6 => {
+                self.take(4)?;
+                MetaVal::Other
+            }
             8 => MetaVal::Str(self.string()?),
             9 => {
-                let et = self.u32()?; let n = self.u64()?;
-                if n > 8_000_000 { return Err("gguf: metadata array too large".into()); }
+                let et = self.u32()?;
+                let n = self.u64()?;
+                if n > 8_000_000 {
+                    return Err("gguf: metadata array too large".into());
+                }
                 let mut v = Vec::new();
-                for _ in 0..n { v.push(self.value(et)?); }
+                for _ in 0..n {
+                    v.push(self.value(et)?);
+                }
                 MetaVal::Arr(v)
             }
             10 => MetaVal::Num(self.u64()? as i64),
             11 => MetaVal::Num(self.u64()? as i64),
-            12 => { self.take(8)?; MetaVal::Other }
+            12 => {
+                self.take(8)?;
+                MetaVal::Other
+            }
             other => return Err(format!("gguf: unsupported metadata type {other}")),
         })
     }
 }
-enum MetaVal { Num(i64), Str(String), Arr(Vec<MetaVal>), Other }
+enum MetaVal {
+    Num(i64),
+    Str(String),
+    Arr(Vec<MetaVal>),
+    Other,
+}
 
 pub fn open_gguf(path: &str) -> Result<GgufFile, String> {
     let mut f = std::fs::File::open(path).map_err(|e| format!("open {path}: {e}"))?;
     let file_bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
     let mut r = Reader { f: &mut f, pos: 0 };
-    if r.take(4)? != b"GGUF" { return Err("gguf: bad magic".into()); }
+    if r.take(4)? != b"GGUF" {
+        return Err("gguf: bad magic".into());
+    }
     let version = r.u32()?;
-    if !(2..=3).contains(&version) { return Err(format!("gguf: version {version}")); }
-    let tensor_count = r.u64()?; let kv_count = r.u64()?;
+    if !(2..=3).contains(&version) {
+        return Err(format!("gguf: version {version}"));
+    }
+    let tensor_count = r.u64()?;
+    let kv_count = r.u64()?;
     if tensor_count > 1_000_000 || kv_count > 1_000_000 {
         return Err("gguf: implausible counts".into());
     }
@@ -334,29 +515,54 @@ pub fn open_gguf(path: &str) -> Result<GgufFile, String> {
     let mut hadamard_inverse = std::collections::HashSet::new();
     let (mut sign_widths, mut sign_values) = (Vec::new(), Vec::new());
     for _ in 0..kv_count {
-        let key = r.string()?; let ty = r.u32()?; let v = r.value(ty)?;
+        let key = r.string()?;
+        let ty = r.u32()?;
+        let v = r.value(ty)?;
         match (key.as_str(), v) {
             ("general.architecture", MetaVal::Str(s)) => arch = s,
             ("general.name", MetaVal::Str(s)) => name = s,
             ("general.alignment", MetaVal::Num(n)) => alignment = n as u64,
             ("prism.hadamard.block_size", MetaVal::Num(n)) => hadamard_block = n as u32,
-            ("prism.hadamard.weight_names", MetaVal::Arr(a)) =>
-                for x in a { if let MetaVal::Str(s) = x { hadamard_weights.insert(s); } },
-            ("prism.hadamard.inverse_weight_names", MetaVal::Arr(a)) =>
-                for x in a { if let MetaVal::Str(s) = x { hadamard_inverse.insert(s); } },
-            ("prism.hadamard.sign_widths", MetaVal::Arr(a)) =>
-                for x in a { if let MetaVal::Num(n) = x { sign_widths.push(n as u64); } },
-            ("prism.hadamard.sign_values", MetaVal::Arr(a)) =>
-                for x in a { if let MetaVal::Num(n) = x { sign_values.push(n as i32); } },
+            ("prism.hadamard.weight_names", MetaVal::Arr(a)) => {
+                for x in a {
+                    if let MetaVal::Str(s) = x {
+                        hadamard_weights.insert(s);
+                    }
+                }
+            }
+            ("prism.hadamard.inverse_weight_names", MetaVal::Arr(a)) => {
+                for x in a {
+                    if let MetaVal::Str(s) = x {
+                        hadamard_inverse.insert(s);
+                    }
+                }
+            }
+            ("prism.hadamard.sign_widths", MetaVal::Arr(a)) => {
+                for x in a {
+                    if let MetaVal::Num(n) = x {
+                        sign_widths.push(n as u64);
+                    }
+                }
+            }
+            ("prism.hadamard.sign_values", MetaVal::Arr(a)) => {
+                for x in a {
+                    if let MetaVal::Num(n) = x {
+                        sign_values.push(n as i32);
+                    }
+                }
+            }
             _ => {}
         }
     }
     let kv_end = r.pos;
     // Capture exact KV bytes for lossless metadata round-trip.
     let mut metadata_raw = vec![0u8; (kv_end - kv_start) as usize];
-    r.f.seek(SeekFrom::Start(kv_start)).map_err(|e| e.to_string())?;
-    r.f.read_exact(&mut metadata_raw).map_err(|e| e.to_string())?;
-    r.f.seek(SeekFrom::Start(kv_end)).map_err(|e| e.to_string())?;
+    r.f.seek(SeekFrom::Start(kv_start))
+        .map_err(|e| e.to_string())?;
+    r.f.read_exact(&mut metadata_raw)
+        .map_err(|e| e.to_string())?;
+    r.f.seek(SeekFrom::Start(kv_end))
+        .map_err(|e| e.to_string())?;
     r.pos = kv_end;
     if alignment == 0 || !alignment.is_power_of_two() || alignment > 4096 {
         return Err(format!("gguf: bad alignment {alignment}"));
@@ -365,83 +571,156 @@ pub fn open_gguf(path: &str) -> Result<GgufFile, String> {
     for _ in 0..tensor_count {
         let tname = r.string()?;
         let nd = r.u32()?;
-        if nd > 8 { return Err(format!("gguf: tensor {tname} ndim {nd}")); }
+        if nd > 8 {
+            return Err(format!("gguf: tensor {tname} ndim {nd}"));
+        }
         let mut dims = Vec::new();
-        for _ in 0..nd { dims.push(r.u64()? as usize); }
+        for _ in 0..nd {
+            dims.push(r.u64()? as usize);
+        }
         dims.reverse();
-        let ty = r.u32()?; let offset = r.u64()?;
-        tensors.push(GgufTensorInfo { name: tname, shape: dims, ty, offset });
+        let ty = r.u32()?;
+        let offset = r.u64()?;
+        tensors.push(GgufTensorInfo {
+            name: tname,
+            shape: dims,
+            ty,
+            offset,
+        });
     }
     let data_start = (r.pos + alignment - 1) / alignment * alignment;
-    Ok(GgufFile { path: path.to_string(), file_bytes, metadata_raw, arch, name,
-        hadamard_block, hadamard_weights, hadamard_inverse,
-        sign_widths, sign_values, tensors, data_start })
+    Ok(GgufFile {
+        path: path.to_string(),
+        file_bytes,
+        metadata_raw,
+        arch,
+        name,
+        hadamard_block,
+        hadamard_weights,
+        hadamard_inverse,
+        sign_widths,
+        sign_values,
+        tensors,
+        data_start,
+    })
 }
 
 pub fn gguf_tensor_byte_len(ty: u32, numel: usize) -> Result<u64, String> {
-    if let Some(nt) = GgufNativeType::from_id(ty) { return nt.byte_len(numel); }
+    if let Some(nt) = GgufNativeType::from_id(ty) {
+        return nt.byte_len(numel);
+    }
     Ok(match ty {
-        0 => numel as u64 * 4, 1 | 30 => numel as u64 * 2,
-        8 => { if numel % 32 != 0 { return Err("Q8_0 numel not multiple of 32".into()); }
-               (numel / 32 * 34) as u64 }
-        other => return Err(format!(
-            "gguf: unsupported tensor type {other} (native Q1_0=41 TQ1_0=34 TQ2_0=35 \
-             I2_S=36 PQ2_0=142 PTQ1_0=143; dense F32=0 F16=1 Q8_0=8 BF16=30)")),
+        0 => numel as u64 * 4,
+        1 | 30 => numel as u64 * 2,
+        8 => {
+            if numel % 32 != 0 {
+                return Err("Q8_0 numel not multiple of 32".into());
+            }
+            (numel / 32 * 34) as u64
+        }
+        other => {
+            return Err(format!(
+                "gguf: unsupported tensor type {other} (native Q1_0=41 TQ1_0=34 TQ2_0=35 \
+             I2_S=36 PQ2_0=142 PTQ1_0=143; dense F32=0 F16=1 Q8_0=8 BF16=30)"
+            ))
+        }
     })
 }
 fn read_tensor_bytes(g: &GgufFile, t: &GgufTensorInfo) -> Result<Vec<u8>, String> {
     let len = gguf_tensor_byte_len(t.ty, t.numel())?;
     let mut f = std::fs::File::open(&g.path).map_err(|e| e.to_string())?;
-    f.seek(SeekFrom::Start(g.data_start + t.offset)).map_err(|e| e.to_string())?;
+    f.seek(SeekFrom::Start(g.data_start + t.offset))
+        .map_err(|e| e.to_string())?;
     let mut b = vec![0u8; len as usize];
-    f.read_exact(&mut b).map_err(|e| format!("read {}: {e}", t.name))?;
+    f.read_exact(&mut b)
+        .map_err(|e| format!("read {}: {e}", t.name))?;
     Ok(b)
 }
 
 // ---------------------------------------------------------- seeded container
 #[derive(Clone, Debug)]
 pub struct NativeSeedTensor {
-    pub name: String, pub shape: Vec<usize>, pub gguf_ty: u32,
+    pub name: String,
+    pub shape: Vec<usize>,
+    pub gguf_ty: u32,
     /// 0 none, 1 hadamard-folded, 2 hadamard-inverse (embedding)
-    pub transform: u8, pub block_width: u32,
-    pub offset: u64, pub byte_len: u64,
+    pub transform: u8,
+    pub block_width: u32,
+    pub offset: u64,
+    pub byte_len: u64,
 }
-impl NativeSeedTensor { pub fn numel(&self) -> usize { self.shape.iter().product() } }
+impl NativeSeedTensor {
+    pub fn numel(&self) -> usize {
+        self.shape.iter().product()
+    }
+}
 pub struct NativeSeedReport {
-    pub source_bytes: u64, pub seeded_bytes: u64, pub weights: usize,
-    pub source_bpw: f64, pub seeded_bpw: f64,
-    pub native_weights: usize, pub native_seeded_bytes: u64,
-    pub native_bpw: f64, pub tensors: usize, pub seconds: f64,
-    pub arch: String, pub hadamard_tensors: usize,
+    pub source_bytes: u64,
+    pub seeded_bytes: u64,
+    pub weights: usize,
+    pub source_bpw: f64,
+    pub seeded_bpw: f64,
+    pub native_weights: usize,
+    pub native_seeded_bytes: u64,
+    pub native_bpw: f64,
+    pub tensors: usize,
+    pub seconds: f64,
+    pub arch: String,
+    pub hadamard_tensors: usize,
 }
 
 /// Order-preserving parallel map over chunk jobs (4 scoped threads).
 fn parallel_map<T, R, F>(jobs: Vec<T>, f: F) -> Vec<R>
-where T: Send, R: Send, F: Fn(T) -> R + Sync {
-    if jobs.len() <= 1 { return jobs.into_iter().map(f).collect(); }
+where
+    T: Send,
+    R: Send,
+    F: Fn(T) -> R + Sync,
+{
+    if jobs.len() <= 1 {
+        return jobs.into_iter().map(f).collect();
+    }
     let nthreads = 4usize.min(jobs.len());
     let mut buckets: Vec<Vec<(usize, T)>> = (0..nthreads).map(|_| Vec::new()).collect();
-    for (i, job) in jobs.into_iter().enumerate() { buckets[i % nthreads].push((i, job)); }
+    for (i, job) in jobs.into_iter().enumerate() {
+        buckets[i % nthreads].push((i, job));
+    }
     let f = &f;
     let mut results: Vec<(usize, R)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = buckets.into_iter().map(|bucket| {
-            scope.spawn(move || bucket.into_iter().map(|(i, job)| (i, f(job))).collect::<Vec<_>>())
-        }).collect();
-        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        let handles: Vec<_> = buckets
+            .into_iter()
+            .map(|bucket| {
+                scope.spawn(move || {
+                    bucket
+                        .into_iter()
+                        .map(|(i, job)| (i, f(job)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
     });
     results.sort_by_key(|(i, _)| *i);
     results.into_iter().map(|(_, r)| r).collect()
 }
 
-fn encode_tensor_payload(g: &GgufFile, t: &GgufTensorInfo, tensor_idx: usize)
-    -> Result<Vec<u8>, String> {
+fn encode_tensor_payload(
+    g: &GgufFile,
+    t: &GgufTensorInfo,
+    tensor_idx: usize,
+) -> Result<Vec<u8>, String> {
     let raw = read_tensor_bytes(g, t)?;
     let seed = MASTER_SEED ^ (tensor_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let mut out = Vec::new();
     if let Some(nt) = GgufNativeType::from_id(t.ty) {
         let group = if nt.group() == 0 { 128 } else { nt.group() };
         let alphabet = match nt.kind() {
-            NativeKind::Binary => 2, NativeKind::TernaryDense => 3, _ => 4 };
+            NativeKind::Binary => 2,
+            NativeKind::TernaryDense => 3,
+            _ => 4,
+        };
         // Chunked decode+permute+encode bounds RAM on 1B+ tensors.
         // I2_S scale trailer handled separately; codes region is raw[..numel/4].
         let mut scales: Vec<u16> = Vec::new();
@@ -470,15 +749,24 @@ fn encode_tensor_payload(g: &GgufFile, t: &GgufTensorInfo, tensor_idx: usize)
             permute_groups_at(&mut codes, group, seed, false, done / group);
             // Binary codes {-1,+1} map to symbols {0,1}; ternary
             // {-1,0,+1} (and PQ2_0 +2) map to {0,1,2} ({0..3}).
-            let syms: Vec<u8> = codes.iter().map(|&c| {
-                if alphabet == 2 { ((c + 1) / 2) as u8 } else { (c + 1) as u8 }
-            }).collect();
+            let syms: Vec<u8> = codes
+                .iter()
+                .map(|&c| {
+                    if alphabet == 2 {
+                        ((c + 1) / 2) as u8
+                    } else {
+                        (c + 1) as u8
+                    }
+                })
+                .collect();
             Ok::<_, String>((arith_encode(&syms, alphabet), cscales, ci2))
         });
         let mut chunks = Vec::new();
         for r in results {
             let (chunk, cscales, ci2) = r?;
-            if ci2.is_some() { i2_scale = ci2; }
+            if ci2.is_some() {
+                i2_scale = ci2;
+            }
             scales.extend_from_slice(&cscales);
             chunks.push(chunk);
         }
@@ -512,11 +800,17 @@ fn encode_tensor_payload(g: &GgufFile, t: &GgufTensorInfo, tensor_idx: usize)
         for (plen, e, o) in parallel_map(parts, |part| {
             let even: Vec<u8> = part.iter().step_by(2).copied().collect();
             let odd: Vec<u8> = part.iter().skip(1).step_by(2).copied().collect();
-            (part.len(), arith_encode(&even, 256), arith_encode(&odd, 256))
+            (
+                part.len(),
+                arith_encode(&even, 256),
+                arith_encode(&odd, 256),
+            )
         }) {
             out.extend_from_slice(&(plen as u32).to_le_bytes());
-            out.extend_from_slice(&(e.len() as u32).to_le_bytes()); out.extend_from_slice(&e);
-            out.extend_from_slice(&(o.len() as u32).to_le_bytes()); out.extend_from_slice(&o);
+            out.extend_from_slice(&(e.len() as u32).to_le_bytes());
+            out.extend_from_slice(&e);
+            out.extend_from_slice(&(o.len() as u32).to_le_bytes());
+            out.extend_from_slice(&o);
         }
     } else {
         // Dense exact: byte arithmetic, even/odd streams, raw fallback.
@@ -525,23 +819,33 @@ fn encode_tensor_payload(g: &GgufFile, t: &GgufTensorInfo, tensor_idx: usize)
         let (e, o) = (arith_encode(&even, 256), arith_encode(&odd, 256));
         if e.len() + o.len() + 9 < raw.len() {
             out.push(1u8);
-            out.extend_from_slice(&(e.len() as u32).to_le_bytes()); out.extend_from_slice(&e);
-            out.extend_from_slice(&(o.len() as u32).to_le_bytes()); out.extend_from_slice(&o);
+            out.extend_from_slice(&(e.len() as u32).to_le_bytes());
+            out.extend_from_slice(&e);
+            out.extend_from_slice(&(o.len() as u32).to_le_bytes());
+            out.extend_from_slice(&o);
         } else {
-            out.push(2u8); out.extend_from_slice(&raw);
+            out.push(2u8);
+            out.extend_from_slice(&raw);
         }
     }
     Ok(out)
 }
 
-fn decode_tensor_payload(t: &NativeSeedTensor, payload: &[u8], tensor_idx: usize)
-    -> Result<(Vec<i8>, Vec<u16>, Option<f32>, Vec<u8>), String> {
+fn decode_tensor_payload(
+    t: &NativeSeedTensor,
+    payload: &[u8],
+    tensor_idx: usize,
+) -> Result<(Vec<i8>, Vec<u16>, Option<f32>, Vec<u8>), String> {
     // Returns (codes, scales, i2_scale, dense_bytes); one side empty.
     let seed = MASTER_SEED ^ (tensor_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let mut pos = 0usize;
     let mut take = |n: usize| -> Result<&[u8], String> {
-        if pos + n > payload.len() { return Err("native_seed: truncated payload".into()); }
-        let s = &payload[pos..pos + n]; pos += n; Ok(s)
+        if pos + n > payload.len() {
+            return Err("native_seed: truncated payload".into());
+        }
+        let s = &payload[pos..pos + n];
+        pos += n;
+        Ok(s)
     };
     let mode = take(1)?[0];
     match mode {
@@ -549,7 +853,10 @@ fn decode_tensor_payload(t: &NativeSeedTensor, payload: &[u8], tensor_idx: usize
             let nt = GgufNativeType::from_id(t.gguf_ty)
                 .ok_or("native_seed: mode0 on non-native tensor")?;
             let alphabet = match nt.kind() {
-                NativeKind::Binary => 2, NativeKind::TernaryDense => 3, _ => 4 };
+                NativeKind::Binary => 2,
+                NativeKind::TernaryDense => 3,
+                _ => 4,
+            };
             let nchunks = u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
             let mut jobs = Vec::new();
             let mut scheduled = 0usize;
@@ -562,12 +869,26 @@ fn decode_tensor_payload(t: &NativeSeedTensor, payload: &[u8], tensor_idx: usize
             }
             let mut codes: Vec<i8> = Vec::with_capacity(t.numel());
             for part in parallel_map(jobs, |(stream, want)| {
-                arith_decode(&stream, alphabet, want).iter().map(|&s| {
-                    if alphabet == 2 { s as i8 * 2 - 1 } else { s as i8 - 1 }
-                }).collect::<Vec<i8>>()
-            }) { codes.extend_from_slice(&part); }
+                arith_decode(&stream, alphabet, want)
+                    .iter()
+                    .map(|&s| {
+                        if alphabet == 2 {
+                            s as i8 * 2 - 1
+                        } else {
+                            s as i8 - 1
+                        }
+                    })
+                    .collect::<Vec<i8>>()
+            }) {
+                codes.extend_from_slice(&part);
+            }
             if codes.len() != t.numel() {
-                return Err(format!("native_seed: {} codes {} != {}", t.name, codes.len(), t.numel()));
+                return Err(format!(
+                    "native_seed: {} codes {} != {}",
+                    t.name,
+                    codes.len(),
+                    t.numel()
+                ));
             }
             let group = if nt.group() == 0 { 128 } else { nt.group() };
             permute_groups(&mut codes, group, seed, true);
@@ -584,7 +905,8 @@ fn decode_tensor_payload(t: &NativeSeedTensor, payload: &[u8], tensor_idx: usize
                 let even = arith_decode(&even_s, 256, nscales);
                 let odd = arith_decode(&odd_s, 256, nscales);
                 let scales: Vec<u16> = (0..nscales)
-                    .map(|i| u16::from_le_bytes([even[i], odd[i]])).collect();
+                    .map(|i| u16::from_le_bytes([even[i], odd[i]]))
+                    .collect();
                 Ok((codes, scales, None, Vec::new()))
             }
         }
@@ -597,8 +919,12 @@ fn decode_tensor_payload(t: &NativeSeedTensor, payload: &[u8], tensor_idx: usize
             let even = arith_decode(&even_s, 256, (raw_len + 1) / 2);
             let odd = arith_decode(&odd_s, 256, raw_len / 2);
             let mut raw = vec![0u8; raw_len];
-            for i in 0..even.len() { raw[2 * i] = even[i]; }
-            for i in 0..odd.len() { raw[2 * i + 1] = odd[i]; }
+            for i in 0..even.len() {
+                raw[2 * i] = even[i];
+            }
+            for i in 0..odd.len() {
+                raw[2 * i + 1] = odd[i];
+            }
             Ok((Vec::new(), Vec::new(), None, raw))
         }
         2 => Ok((Vec::new(), Vec::new(), None, payload[1..].to_vec())),
@@ -618,10 +944,16 @@ fn decode_tensor_payload(t: &NativeSeedTensor, payload: &[u8], tensor_idx: usize
                 let even = arith_decode(&even_s, 256, (part_len + 1) / 2);
                 let odd = arith_decode(&odd_s, 256, part_len / 2);
                 let mut part = vec![0u8; part_len];
-                for i in 0..even.len() { part[2 * i] = even[i]; }
-                for i in 0..odd.len() { part[2 * i + 1] = odd[i]; }
+                for i in 0..even.len() {
+                    part[2 * i] = even[i];
+                }
+                for i in 0..odd.len() {
+                    part[2 * i + 1] = odd[i];
+                }
                 part
-            }) { raw.extend_from_slice(&part); }
+            }) {
+                raw.extend_from_slice(&part);
+            }
             Ok((Vec::new(), Vec::new(), None, raw))
         }
         other => Err(format!("native_seed: unknown payload mode {other}")),
@@ -640,9 +972,12 @@ pub fn seed_native_gguf(input: &str, output: &str) -> Result<NativeSeedReport, S
     for (i, t) in g.tensors.iter().enumerate() {
         let p = encode_tensor_payload(&g, t, i)?;
         if GgufNativeType::from_id(t.ty).is_some() {
-            native_weights += t.numel(); native_bytes += p.len() as u64;
+            native_weights += t.numel();
+            native_bytes += p.len() as u64;
         }
-        if g.hadamard_weights.contains(&t.name) { hadamard_tensors += 1; }
+        if g.hadamard_weights.contains(&t.name) {
+            hadamard_tensors += 1;
+        }
         tmp.write_all(&p).map_err(|e| e.to_string())?;
         payload_lens.push(p.len() as u64);
     }
@@ -665,10 +1000,17 @@ pub fn seed_native_gguf(input: &str, output: &str) -> Result<NativeSeedReport, S
         header.extend_from_slice(&(t.name.len() as u32).to_le_bytes());
         header.extend_from_slice(t.name.as_bytes());
         header.extend_from_slice(&(t.shape.len() as u32).to_le_bytes());
-        for d in &t.shape { header.extend_from_slice(&(*d as u64).to_le_bytes()); }
+        for d in &t.shape {
+            header.extend_from_slice(&(*d as u64).to_le_bytes());
+        }
         header.extend_from_slice(&t.ty.to_le_bytes());
-        let transform = if g.hadamard_weights.contains(&t.name) { 1 }
-            else if g.hadamard_inverse.contains(&t.name) { 2 } else { 0 };
+        let transform = if g.hadamard_weights.contains(&t.name) {
+            1
+        } else if g.hadamard_inverse.contains(&t.name) {
+            2
+        } else {
+            0
+        };
         header.push(transform);
         header.extend_from_slice(&g.hadamard_block.to_le_bytes());
         header.extend_from_slice(&offset.to_le_bytes());
@@ -677,26 +1019,38 @@ pub fn seed_native_gguf(input: &str, output: &str) -> Result<NativeSeedReport, S
     }
     let mut out = std::fs::File::create(output).map_err(|e| format!("create {output}: {e}"))?;
     out.write_all(&header).map_err(|e| e.to_string())?;
-    { let mut tmp = std::fs::File::open(&tmp_path).map_err(|e| e.to_string())?;
-      std::io::copy(&mut tmp, &mut out).map_err(|e| e.to_string())?; }
+    {
+        let mut tmp = std::fs::File::open(&tmp_path).map_err(|e| e.to_string())?;
+        std::io::copy(&mut tmp, &mut out).map_err(|e| e.to_string())?;
+    }
     let _ = std::fs::remove_file(&tmp_path);
     let seeded_bytes = offset;
     let weights: usize = g.tensors.iter().map(|t| t.numel()).sum();
     Ok(NativeSeedReport {
-        source_bytes: g.file_bytes, seeded_bytes, weights,
+        source_bytes: g.file_bytes,
+        seeded_bytes,
+        weights,
         source_bpw: g.file_bytes as f64 * 8.0 / weights as f64,
         seeded_bpw: seeded_bytes as f64 * 8.0 / weights as f64,
-        native_weights, native_seeded_bytes: native_bytes,
+        native_weights,
+        native_seeded_bytes: native_bytes,
         native_bpw: if native_weights > 0 {
-            native_bytes as f64 * 8.0 / native_weights as f64 } else { 0.0 },
-        tensors: g.tensors.len(), seconds: start.elapsed().as_secs_f64(),
-        arch: g.arch.clone(), hadamard_tensors,
+            native_bytes as f64 * 8.0 / native_weights as f64
+        } else {
+            0.0
+        },
+        tensors: g.tensors.len(),
+        seconds: start.elapsed().as_secs_f64(),
+        arch: g.arch.clone(),
+        hadamard_tensors,
     })
 }
 
 pub struct NativeSeedFile {
-    pub tensors: Vec<NativeSeedTensor>, pub metadata_raw: Vec<u8>,
-    pub path: String, pub file_bytes: u64,
+    pub tensors: Vec<NativeSeedTensor>,
+    pub metadata_raw: Vec<u8>,
+    pub path: String,
+    pub file_bytes: u64,
 }
 pub fn open_native_seed(path: &str) -> Result<NativeSeedFile, String> {
     let file_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -704,21 +1058,33 @@ pub fn open_native_seed(path: &str) -> Result<NativeSeedFile, String> {
     // bounded front slice, growing if table extends beyond it.
     let front = (64 * 1024 * 1024u64).min(file_bytes) as usize;
     let mut bytes = vec![0u8; front];
-    { let mut f = std::fs::File::open(path).map_err(|e| format!("open {path}: {e}"))?;
-      f.read_exact(&mut bytes).map_err(|e| e.to_string())?; }
+    {
+        let mut f = std::fs::File::open(path).map_err(|e| format!("open {path}: {e}"))?;
+        f.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+    }
     let mut pos = 0usize;
     let mut take = |n: usize, bytes: &[u8]| -> Result<Vec<u8>, String> {
-        if pos + n > bytes.len() { return Err("native_seed: truncated".into()); }
-        let s = bytes[pos..pos + n].to_vec(); pos += n; Ok(s)
+        if pos + n > bytes.len() {
+            return Err("native_seed: truncated".into());
+        }
+        let s = bytes[pos..pos + n].to_vec();
+        pos += n;
+        Ok(s)
     };
-    if take(8, &bytes)? != NATIVE_SEED_MAGIC { return Err("native_seed: bad magic".into()); }
+    if take(8, &bytes)? != NATIVE_SEED_MAGIC {
+        return Err("native_seed: bad magic".into());
+    }
     let version = u32::from_le_bytes(take(4, &bytes)?.try_into().unwrap());
-    if version != 1 { return Err(format!("native_seed: version {version}")); }
+    if version != 1 {
+        return Err(format!("native_seed: version {version}"));
+    }
     let _seed = u64::from_le_bytes(take(8, &bytes)?.try_into().unwrap());
     let meta_len = u64::from_le_bytes(take(8, &bytes)?.try_into().unwrap()) as usize;
     let metadata_raw = take(meta_len, &bytes)?;
     let n = u64::from_le_bytes(take(8, &bytes)?.try_into().unwrap()) as usize;
-    if n > 1_000_000 { return Err("native_seed: implausible tensor count".into()); }
+    if n > 1_000_000 {
+        return Err("native_seed: implausible tensor count".into());
+    }
     let mut tensors = Vec::new();
     for _ in 0..n {
         let name_len = u32::from_le_bytes(take(4, &bytes)?.try_into().unwrap()) as usize;
@@ -736,10 +1102,22 @@ pub fn open_native_seed(path: &str) -> Result<NativeSeedFile, String> {
         if offset + byte_len > file_bytes {
             return Err(format!("native_seed: tensor {name} out of range"));
         }
-        tensors.push(NativeSeedTensor { name, shape, gguf_ty, transform,
-            block_width, offset, byte_len });
+        tensors.push(NativeSeedTensor {
+            name,
+            shape,
+            gguf_ty,
+            transform,
+            block_width,
+            offset,
+            byte_len,
+        });
     }
-    Ok(NativeSeedFile { tensors, metadata_raw, path: path.to_string(), file_bytes })
+    Ok(NativeSeedFile {
+        tensors,
+        metadata_raw,
+        path: path.to_string(),
+        file_bytes,
+    })
 }
 
 /// Verify seeded file reconstructs source GGUF bit-exactly (codes,
@@ -761,17 +1139,28 @@ pub fn verify_native_seed(source: &str, seeded: &str) -> Result<NativeSeedReport
         if gt.name != st.name || gt.shape != st.shape || gt.ty != st.gguf_ty {
             return Err(format!("verify: tensor {i} table mismatch"));
         }
-        if st.transform == 1 { hadamard_tensors += 1; }
+        if st.transform == 1 {
+            hadamard_tensors += 1;
+        }
         let mut payload = vec![0u8; st.byte_len as usize];
-        seeded_file.seek(SeekFrom::Start(st.offset)).map_err(|e| e.to_string())?;
-        seeded_file.read_exact(&mut payload).map_err(|e| e.to_string())?;
+        seeded_file
+            .seek(SeekFrom::Start(st.offset))
+            .map_err(|e| e.to_string())?;
+        seeded_file
+            .read_exact(&mut payload)
+            .map_err(|e| e.to_string())?;
         let (codes, scales, i2, dense) = decode_tensor_payload(st, &payload, i)?;
         let raw = read_tensor_bytes(&g, gt)?;
         if let Some(nt) = GgufNativeType::from_id(gt.ty) {
-            native_weights += gt.numel(); native_bytes += st.byte_len;
+            native_weights += gt.numel();
+            native_bytes += st.byte_len;
             let (scodes, sscales, si2) = decode_gguf_native_ex(nt, &raw, gt.numel())?;
-            if codes != scodes { return Err(format!("verify: {} codes differ", gt.name)); }
-            if scales != sscales { return Err(format!("verify: {} scales differ", gt.name)); }
+            if codes != scodes {
+                return Err(format!("verify: {} codes differ", gt.name));
+            }
+            if scales != sscales {
+                return Err(format!("verify: {} scales differ", gt.name));
+            }
             if i2.map(|v| v.to_bits()) != si2.map(|v| v.to_bits()) {
                 return Err(format!("verify: {} I2_S scale differs", gt.name));
             }
@@ -781,14 +1170,22 @@ pub fn verify_native_seed(source: &str, seeded: &str) -> Result<NativeSeedReport
     }
     let weights: usize = g.tensors.iter().map(|t| t.numel()).sum();
     Ok(NativeSeedReport {
-        source_bytes: g.file_bytes, seeded_bytes: s.file_bytes, weights,
+        source_bytes: g.file_bytes,
+        seeded_bytes: s.file_bytes,
+        weights,
         source_bpw: g.file_bytes as f64 * 8.0 / weights as f64,
         seeded_bpw: s.file_bytes as f64 * 8.0 / weights as f64,
-        native_weights, native_seeded_bytes: native_bytes,
+        native_weights,
+        native_seeded_bytes: native_bytes,
         native_bpw: if native_weights > 0 {
-            native_bytes as f64 * 8.0 / native_weights as f64 } else { 0.0 },
-        tensors: g.tensors.len(), seconds: start.elapsed().as_secs_f64(),
-        arch: g.arch.clone(), hadamard_tensors,
+            native_bytes as f64 * 8.0 / native_weights as f64
+        } else {
+            0.0
+        },
+        tensors: g.tensors.len(),
+        seconds: start.elapsed().as_secs_f64(),
+        arch: g.arch.clone(),
+        hadamard_tensors,
     })
 }
 
@@ -797,16 +1194,32 @@ mod tests {
     use super::*;
     #[test]
     fn arith_roundtrip() {
-        for (alpha, n) in [(2usize, 100_000usize), (3, 100_000), (4, 50_000), (256, 50_000)] {
-            let syms: Vec<u8> = (0..n).map(|i| {
-                let v = splitmix(i as u64 * 2654435761);
-                // skewed distribution
-                if v % 10 < 6 { (1 % alpha) as u8 } else { (v % alpha as u64) as u8 }
-            }).collect();
+        for (alpha, n) in [
+            (2usize, 100_000usize),
+            (3, 100_000),
+            (4, 50_000),
+            (256, 50_000),
+        ] {
+            let syms: Vec<u8> = (0..n)
+                .map(|i| {
+                    let v = splitmix(i as u64 * 2654435761);
+                    // skewed distribution
+                    if v % 10 < 6 {
+                        (1 % alpha) as u8
+                    } else {
+                        (v % alpha as u64) as u8
+                    }
+                })
+                .collect();
             let enc = arith_encode(&syms, alpha);
             let dec = arith_decode(&enc, alpha, n);
-            let first_diff = dec.iter().zip(syms.iter()).position(|(a,b)| a!=b);
-            assert_eq!(first_diff, None, "alpha {alpha} first_diff {first_diff:?} enc {}", enc.len());
+            let first_diff = dec.iter().zip(syms.iter()).position(|(a, b)| a != b);
+            assert_eq!(
+                first_diff,
+                None,
+                "alpha {alpha} first_diff {first_diff:?} enc {}",
+                enc.len()
+            );
             if alpha == 3 {
                 // entropy of skewed ternary << 1.585bpw packed
                 assert!(enc.len() * 8 < n * 2, "coded {} bytes", enc.len());
@@ -840,13 +1253,16 @@ mod tests {
         let mut blk = vec![0u8; 66];
         blk[0] = 0b1110_0100;
         let (codes, _) = decode_gguf_native(GgufNativeType::Tq2_0, &blk, 256).unwrap();
-        assert_eq!(codes[0], -1); assert_eq!(codes[32], 0);
-        assert_eq!(codes[64], 1); assert_eq!(codes[96], 2);
+        assert_eq!(codes[0], -1);
+        assert_eq!(codes[32], 0);
+        assert_eq!(codes[64], 1);
+        assert_eq!(codes[96], 2);
         // PTQ1_0 / TQ1_0 trit packing: byte for codes [2,1,0,...] base3
         // ggml quantize packs q = sum xi*3^(4-n) scaled; dequant trick
         // must invert: build via known byte 242 = all 2s (3^5-1)
         let mut blk = vec![255u8; 28]; // scaled all-2 trits
-        blk[24] = 253; blk[25] = 253; // qh: 4 trits scaled differently
+        blk[24] = 253;
+        blk[25] = 253; // qh: 4 trits scaled differently
         blk[26..28].copy_from_slice(&f32_to_f16(0.25).to_le_bytes());
         let (codes, scales) = decode_gguf_native(GgufNativeType::Ptq1_0, &blk, 128).unwrap();
         assert!(codes.iter().all(|&c| c == 1), "all +1: {:?}", codes);
@@ -860,8 +1276,10 @@ mod tests {
         data[32..36].copy_from_slice(&0.125f32.to_le_bytes());
         let (codes, _, scale) = decode_gguf_native_ex(GgufNativeType::I2S, &data, 128).unwrap();
         assert_eq!(scale, Some(0.125));
-        assert_eq!(codes[0], 1); assert_eq!(codes[32], 0);
-        assert_eq!(codes[64], -1); assert_eq!(codes[96], 1);
+        assert_eq!(codes[0], 1);
+        assert_eq!(codes[32], 0);
+        assert_eq!(codes[64], -1);
+        assert_eq!(codes[96], 1);
         // fail closed
         assert!(decode_gguf_native(GgufNativeType::Q1_0, &[0u8; 17], 128).is_err());
         assert!(GgufNativeType::from_id(99).is_none());
@@ -870,18 +1288,39 @@ mod tests {
     #[test]
     fn hadamard_roundtrip_and_refusal() {
         let x: Vec<f32> = (0..1024).map(|i| (i as f32 * 0.01).sin()).collect();
-        let signs: Vec<f32> = (0..1024).map(|i| if i % 3 == 0 { -1.0 } else { 1.0 }).collect();
+        let signs: Vec<f32> = (0..1024)
+            .map(|i| if i % 3 == 0 { -1.0 } else { 1.0 })
+            .collect();
         let y = hadamard_activate(&x, &signs, 1024).unwrap();
         let back = hadamard_inverse_row(&y, &signs, 1024).unwrap();
-        for (a, b) in x.iter().zip(back.iter()) { assert!((a - b).abs() < 1e-4); }
+        for (a, b) in x.iter().zip(back.iter()) {
+            assert!((a - b).abs() < 1e-4);
+        }
         // folded matvec refuses without signs
         let codes = vec![1i8; 128];
         let scales = vec![f32_to_f16(0.5)];
-        assert!(native_matvec_folded(&codes, &scales, 128, 1, 128,
-            &vec![1f32; 128], WeightTransform::Hadamard { block_width: 128 }, &[]).is_err());
-        let y = native_matvec_folded(&codes, &scales, 128, 1, 128,
-            &vec![1f32; 128], WeightTransform::Hadamard { block_width: 128 },
-            &vec![1f32; 128]).unwrap();
+        assert!(native_matvec_folded(
+            &codes,
+            &scales,
+            128,
+            1,
+            128,
+            &vec![1f32; 128],
+            WeightTransform::Hadamard { block_width: 128 },
+            &[]
+        )
+        .is_err());
+        let y = native_matvec_folded(
+            &codes,
+            &scales,
+            128,
+            1,
+            128,
+            &vec![1f32; 128],
+            WeightTransform::Hadamard { block_width: 128 },
+            &vec![1f32; 128],
+        )
+        .unwrap();
         // H*(1..) first component = sqrt(128); W row all +0.5 => 0.5*sqrt(128)
         assert!((y[0] - 0.5 * (128f32).sqrt()).abs() < 1e-3, "{}", y[0]);
     }

@@ -88,8 +88,7 @@ pub fn relative_mse(pred: &[f32], target: &[f32]) -> f32 {
     if pred.is_empty() {
         return 0.0;
     }
-    let scale =
-        (target.iter().map(|x| x * x).sum::<f32>() / target.len() as f32).max(1e-9);
+    let scale = (target.iter().map(|x| x * x).sum::<f32>() / target.len() as f32).max(1e-9);
     pred.iter()
         .zip(target)
         .map(|(p, t)| (p - t) * (p - t))
@@ -668,7 +667,11 @@ mod tests {
             let fd = (alignment_loss_grad(&p, &plus, &future).0
                 - alignment_loss_grad(&p, &minus, &future).0)
                 / (2.0 * eps);
-            assert!((fd - g[idx]).abs() < 0.02, "idx {idx}: fd {fd} vs {}", g[idx]);
+            assert!(
+                (fd - g[idx]).abs() < 0.02,
+                "idx {idx}: fd {fd} vs {}",
+                g[idx]
+            );
         }
     }
 
@@ -694,7 +697,9 @@ mod tests {
         }
         let mut detected_at = None;
         for step in 0..10 {
-            let next: Vec<f32> = (0..d).map(|i| 0.85 * ctx[(i + 5) % d] + 0.05 * rng.gauss()).collect();
+            let next: Vec<f32> = (0..d)
+                .map(|i| 0.85 * ctx[(i + 5) % d] + 0.05 * rng.gauss())
+                .collect();
             let (energy, detected) = det.observe(&ctx, &next, 0.2);
             if detected && detected_at.is_none() {
                 detected_at = Some(step);

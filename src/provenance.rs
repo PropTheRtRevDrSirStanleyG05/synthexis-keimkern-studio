@@ -73,7 +73,10 @@ pub struct Dashboard {
 }
 
 fn s(v: &serde_json::Value, key: &str) -> String {
-    v.get(key).and_then(|x| x.as_str()).unwrap_or("").to_string()
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string()
 }
 fn f(v: &serde_json::Value, key: &str) -> Option<f64> {
     v.get(key).and_then(|x| x.as_f64())
@@ -232,7 +235,11 @@ pub fn load_dashboard(
             summary.flagged_models += 1;
         }
     }
-    summary.weighted_cosine = if cos_den > 0.0 { Some(cos_num / cos_den) } else { None };
+    summary.weighted_cosine = if cos_den > 0.0 {
+        Some(cos_num / cos_den)
+    } else {
+        None
+    };
     Ok(Dashboard { rows, summary })
 }
 
@@ -261,7 +268,10 @@ impl Dashboard {
             out.push_str(&format!("- Seed-byte-weighted cosine: {c:.4}\n"));
         }
         if let Some(n) = s.enumeration_total {
-            out.push_str(&format!("- Enumeration candidates: {n} {:?}\n", s.enumeration_by_verdict));
+            out.push_str(&format!(
+                "- Enumeration candidates: {n} {:?}\n",
+                s.enumeration_by_verdict
+            ));
         }
         if let (Some(k), Some(p)) = (s.prune_keep, s.prune_prune) {
             out.push_str(&format!("- Prune recommendation: keep {k}, prune {p}\n"));
@@ -275,10 +285,20 @@ impl Dashboard {
                 r.status,
                 r.source_repo,
                 r.license,
-                if r.heretic.is_empty() { "—" } else { &r.heretic },
-                r.bits_per_weight.map(|x| format!("{x:.3}")).unwrap_or_else(|| "—".into()),
-                r.seed_bytes.map(|x| format!("{:.1}", x as f64 / 1e6)).unwrap_or_else(|| "—".into()),
-                r.cosine.map(|x| format!("{x:.4}")).unwrap_or_else(|| "—".into()),
+                if r.heretic.is_empty() {
+                    "—"
+                } else {
+                    &r.heretic
+                },
+                r.bits_per_weight
+                    .map(|x| format!("{x:.3}"))
+                    .unwrap_or_else(|| "—".into()),
+                r.seed_bytes
+                    .map(|x| format!("{:.1}", x as f64 / 1e6))
+                    .unwrap_or_else(|| "—".into()),
+                r.cosine
+                    .map(|x| format!("{x:.4}"))
+                    .unwrap_or_else(|| "—".into()),
                 r.prune.as_deref().unwrap_or("—"),
                 r.flags.join("; "),
             ));
@@ -359,25 +379,48 @@ pub fn provenance_panel(ui: &mut eframe::egui::Ui, state: &mut ProvenancePanelSt
                 };
             }
         });
-        eframe::egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-            eframe::egui::Grid::new("provenance_grid").striped(true).show(ui, |ui| {
-                for h in ["Model", "Status", "License", "Heretic", "bpw", "Seed MB", "Cosine", "Flags"] {
-                    ui.strong(h);
-                }
-                ui.end_row();
-                for r in &d.rows {
-                    ui.label(&r.name);
-                    ui.label(&r.status);
-                    ui.label(&r.license);
-                    ui.label(if r.heretic.is_empty() { "—" } else { &r.heretic });
-                    ui.label(r.bits_per_weight.map(|x| format!("{x:.2}")).unwrap_or_else(|| "—".into()));
-                    ui.label(r.seed_bytes.map(|x| format!("{:.0}", x as f64 / 1e6)).unwrap_or_else(|| "—".into()));
-                    ui.label(r.cosine.map(|x| format!("{x:.4}")).unwrap_or_else(|| "—".into()));
-                    ui.small(r.flags.join("; "));
-                    ui.end_row();
-                }
+        eframe::egui::ScrollArea::vertical()
+            .max_height(420.0)
+            .show(ui, |ui| {
+                eframe::egui::Grid::new("provenance_grid")
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for h in [
+                            "Model", "Status", "License", "Heretic", "bpw", "Seed MB", "Cosine",
+                            "Flags",
+                        ] {
+                            ui.strong(h);
+                        }
+                        ui.end_row();
+                        for r in &d.rows {
+                            ui.label(&r.name);
+                            ui.label(&r.status);
+                            ui.label(&r.license);
+                            ui.label(if r.heretic.is_empty() {
+                                "—"
+                            } else {
+                                &r.heretic
+                            });
+                            ui.label(
+                                r.bits_per_weight
+                                    .map(|x| format!("{x:.2}"))
+                                    .unwrap_or_else(|| "—".into()),
+                            );
+                            ui.label(
+                                r.seed_bytes
+                                    .map(|x| format!("{:.0}", x as f64 / 1e6))
+                                    .unwrap_or_else(|| "—".into()),
+                            );
+                            ui.label(
+                                r.cosine
+                                    .map(|x| format!("{x:.4}"))
+                                    .unwrap_or_else(|| "—".into()),
+                            );
+                            ui.small(r.flags.join("; "));
+                            ui.end_row();
+                        }
+                    });
             });
-        });
     }
 }
 
@@ -435,11 +478,17 @@ mod tests {
         assert_eq!(lfm.enumeration_verdict.as_deref(), Some("PASS"));
         assert_eq!(lfm.prune.as_deref(), Some("keep"));
         assert!(lfm.flags.iter().any(|f| f.contains("revenue cap")));
-        assert!(lfm.flags.iter().any(|f| f.contains("heretic status unknown")));
+        assert!(lfm
+            .flags
+            .iter()
+            .any(|f| f.contains("heretic status unknown")));
         assert_eq!(dash.summary.heretic_yes, 1);
         assert_eq!(dash.summary.enumeration_total, Some(2));
         assert_eq!(dash.summary.prune_keep, Some(1));
-        assert_eq!(dash.summary.total_seed_bytes, 100_641_937 + 133_046_734 + 980_398_658);
+        assert_eq!(
+            dash.summary.total_seed_bytes,
+            100_641_937 + 133_046_734 + 980_398_658
+        );
         // Weighted cosine excludes BitNet (no cosine recorded).
         let c = dash.summary.weighted_cosine.unwrap();
         assert!(c > 0.95 && c < 1.0, "{c}");

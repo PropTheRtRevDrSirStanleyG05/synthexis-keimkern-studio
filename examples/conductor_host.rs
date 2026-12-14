@@ -1,35 +1,17 @@
-//! Standalone harness for src/conductor_host.rs (lib.rs contended).
+//! Harness for the crate's conductor-host implementation.
 //! Build: cargo build --release --example conductor_host
-//! (standalone rustc also works with a serde_json rlib via --extern,
-//! since seedify.rs uses serde_json for safetensors headers; the
-//! measured run in docs/conductor-host.md used that route with a
-//! minimal stub because the workspace quota was full.)
-#[path = "../src/tokenizer.rs"]
-mod tokenizer;
-#[path = "../src/keimkern.rs"]
-mod keimkern;
-#[path = "../src/native_lowbit.rs"]
-mod native_lowbit;
-#[path = "../src/gguf_dequant.rs"]
-mod gguf_dequant;
-#[path = "../src/seedify.rs"]
-mod seedify;
-#[path = "../src/ttt_bridge.rs"]
-mod ttt_bridge;
-#[path = "../src/jepa_bridge.rs"]
-mod jepa_bridge;
-#[path = "../src/conductor_host.rs"]
-mod conductor_host;
-
-use conductor_host::*;
+use seedcore_lab::conductor_host::*;
 use std::time::Instant;
 
 const LIB: &str = "/home/hatch/workspace/seedify-library";
-const HOST_SEED: &str = "/home/hatch/workspace/seedify-library/teachers/SmolLM2-135M/SmolLM2-135M-6bpw.keimseed";
+const HOST_SEED: &str =
+    "/home/hatch/workspace/seedify-library/teachers/SmolLM2-135M/SmolLM2-135M-6bpw.keimseed";
 const TOK: &str = "/home/hatch/workspace/seedify-library/teachers/SmolLM2-135M/tokenizer.json";
 
 fn arg(args: &[String], key: &str, default: &str) -> String {
-    args.windows(2).find(|w| w[0] == key).map(|w| w[1].clone())
+    args.windows(2)
+        .find(|w| w[0] == key)
+        .map(|w| w[1].clone())
         .unwrap_or_else(|| default.to_string())
 }
 
@@ -41,8 +23,13 @@ fn main() {
             let n = run_self_tests().expect("self tests");
             println!("selftest assertions passed: {n}");
             // streamer vs seedify decode, unaligned slice
-            let d = verify_streamer(&format!("{LIB}/SmolLM-135M.keimseed"),
-                "model.layers.3.mlp.gate_proj.weight", 1000, 5000).expect("verify");
+            let d = verify_streamer(
+                &format!("{LIB}/SmolLM-135M.keimseed"),
+                "model.layers.3.mlp.gate_proj.weight",
+                1000,
+                5000,
+            )
+            .expect("verify");
             println!("streamer vs reconstruct_seed_tensor max|diff| (SmolLM gate slice): {d:e}");
             assert!(d == 0.0, "streamer decode must be bit-exact");
             let tok = ConductorTokenizer::load(TOK).expect("tokenizer");
@@ -64,9 +51,14 @@ fn main() {
             let tok = ConductorTokenizer::load(TOK).expect("tokenizer");
             let t0 = Instant::now();
             let host = HostBackbone::load(HOST_SEED, HostConfig::smollm2_135m()).expect("host");
-            println!("host loaded in {:.1}s resident {:.0} MB", host.load_seconds,
-                     host.resident_bytes() as f64 / 1e6);
-            let expert = if expert_path == "none" { None } else {
+            println!(
+                "host loaded in {:.1}s resident {:.0} MB",
+                host.load_seconds,
+                host.resident_bytes() as f64 / 1e6
+            );
+            let expert = if expert_path == "none" {
+                None
+            } else {
                 let e = ExpertMlp::open(&expert_path, topk).expect("expert");
                 println!("expert {} layers={} hidden={} inter={} experts/layer={} streamer resident {:.1} MB",
                          expert_path, e.layers.len(), e.hidden, e.inter,
@@ -75,16 +67,27 @@ fn main() {
             };
             let cfg = ConductorConfig {
                 alpha,
-                max_mix_layers: if mix == "all" { None } else { Some(mix.parse().unwrap()) },
+                max_mix_layers: if mix == "all" {
+                    None
+                } else {
+                    Some(mix.parse().unwrap())
+                },
                 ..Default::default()
             };
             let mut cond = ConductorHost::new(host, expert, cfg);
-            println!("mixed host layers: {}/30 alpha={alpha}", cond.mixed_layers());
+            println!(
+                "mixed host layers: {}/30 alpha={alpha}",
+                cond.mixed_layers()
+            );
             let prompt_ids = tok.encode(&prompt);
             println!("prompt ids {prompt_ids:?}");
             let (out, secs) = cond.generate(&prompt_ids, max_new, 2).expect("generate");
-            println!("generated {} tokens in {:.1}s ({:.3} tok/s)", out.len(), secs,
-                     out.len() as f64 / secs.max(1e-9));
+            println!(
+                "generated {} tokens in {:.1}s ({:.3} tok/s)",
+                out.len(),
+                secs,
+                out.len() as f64 / secs.max(1e-9)
+            );
             println!("PROMPT: {prompt}");
             println!("CONTINUATION: {:?}", tok.decode(&out));
             let rep = cond.resident_report();
@@ -99,24 +102,39 @@ fn main() {
             // mechanism pair delta adaptation demo (SmolLM expert, all layers)
             let tok = ConductorTokenizer::load(TOK).expect("tokenizer");
             let host = HostBackbone::load(HOST_SEED, HostConfig::smollm2_135m()).expect("host");
-            let expert = ExpertMlp::open(&format!("{LIB}/SmolLM-135M.keimseed"), 1).expect("expert");
+            let expert =
+                ExpertMlp::open(&format!("{LIB}/SmolLM-135M.keimseed"), 1).expect("expert");
             let mut cond = ConductorHost::new(host, Some(expert), ConductorConfig::default());
             let corpus = std::fs::read_to_string(
-                "/home/hatch/workspace/research/synthexis-keimkern-studio/docs/keimkern-core.md").unwrap();
+                "/home/hatch/workspace/research/synthexis-keimkern-studio/docs/keimkern-core.md",
+            )
+            .unwrap();
             let ids = tok.encode(&corpus);
-            let chunks: Vec<Vec<usize>> = ids.chunks(32).take(24)
-                .filter(|c| c.len() == 32).map(|c| c.to_vec()).collect();
+            let chunks: Vec<Vec<usize>> = ids
+                .chunks(32)
+                .take(24)
+                .filter(|c| c.len() == 32)
+                .map(|c| c.to_vec())
+                .collect();
             let eval_text = "Learning a new language takes time and patience, but it can also be a lot of fun. The best way to begin is to listen to the language every day, even if you only understand a few words at first.";
             let eval_ids = tok.encode(eval_text);
-            let eval_chunks: Vec<Vec<usize>> = eval_ids.chunks(32)
-                .filter(|c| c.len() == 32).map(|c| c.to_vec()).collect();
-            println!("identity fused prose PPL {:.2}", cond.ppl(&eval_chunks).unwrap());
+            let eval_chunks: Vec<Vec<usize>> = eval_ids
+                .chunks(32)
+                .filter(|c| c.len() == 32)
+                .map(|c| c.to_vec())
+                .collect();
+            println!(
+                "identity fused prose PPL {:.2}",
+                cond.ppl(&eval_chunks).unwrap()
+            );
             for (i, ch) in chunks.iter().enumerate() {
                 let loss = cond.adapt_delta(ch).unwrap();
                 if (i + 1) % 6 == 0 {
                     let factors: Vec<f32> = cond.gates.iter().map(|g| g.factor()).collect();
-                    let (mn, mx) = (factors.iter().cloned().fold(f32::MAX, f32::min),
-                                    factors.iter().cloned().fold(f32::MIN, f32::max));
+                    let (mn, mx) = (
+                        factors.iter().cloned().fold(f32::MAX, f32::min),
+                        factors.iter().cloned().fold(f32::MIN, f32::max),
+                    );
                     println!("after {} tok: rel delta loss {:.3}, JEPA factor min {:.3} max {:.3}, prose PPL {:.2}",
                              (i + 1) * 32, loss, mn, mx, cond.ppl(&eval_chunks).unwrap());
                 }

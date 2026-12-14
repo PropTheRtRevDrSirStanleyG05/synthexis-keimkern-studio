@@ -30,6 +30,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   VERSION: "0.2.0"
+  KEIMKERN_UPDATE_PUBLIC_KEY_HEX: ${{ vars.KEIMKERN_UPDATE_PUBLIC_KEY_HEX }}
 
 jobs:
   linux:
@@ -38,6 +39,13 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Require the OTA public trust key
+        shell: bash
+        run: |
+          if [[ ! "$KEIMKERN_UPDATE_PUBLIC_KEY_HEX" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Set repository variable KEIMKERN_UPDATE_PUBLIC_KEY_HEX to the 64-character Ed25519 public key before releasing."
+            exit 1
+          fi
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -130,6 +138,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Require the OTA public trust key
+        shell: pwsh
+        run: |
+          if ($env:KEIMKERN_UPDATE_PUBLIC_KEY_HEX -notmatch '^[0-9a-f]{64}$') {
+            throw "Set repository variable KEIMKERN_UPDATE_PUBLIC_KEY_HEX to the 64-character Ed25519 public key before releasing."
+          }
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
       - name: Cache Rust
@@ -184,6 +198,8 @@ jobs:
     needs: [linux, windows, android]
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
@@ -197,6 +213,24 @@ jobs:
           else
             echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           fi
+      - name: Set up Python for catalog signing
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pinned Ed25519 signer dependency
+        run: python -m pip install --disable-pip-version-check cryptography==50.0.2
+      - name: Build signed OTA catalog and curated assets
+        env:
+          KEIMKERN_UPDATE_PUBLIC_KEY_HEX: ${{ vars.KEIMKERN_UPDATE_PUBLIC_KEY_HEX }}
+          KEIMKERN_UPDATE_SIGNING_SEED_HEX: ${{ secrets.KEIMKERN_UPDATE_SIGNING_SEED_HEX }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/build_update_catalog.py \
+            --assets-dir ota-assets \
+            --output-dir release-assets/ota \
+            --repository "$GITHUB_REPOSITORY" \
+            --tag "${{ steps.tag.outputs.tag }}"
       - name: Create/update release
         uses: softprops/action-gh-release@v2
         with:
@@ -214,5 +248,6 @@ jobs:
             - Linux: .tar.gz + .deb + AppImage (amd64/x86_64)
             - Windows: .zip (x86_64)
             - Android: APK if an Android project is present (best-effort)
+            - OTA: signed catalog plus only the curated checkpoint/knowledge-pack assets listed in ota-assets/assets.json
 
             Maintainer: Prop. the Rt. Rev. Dr. Sir Stanley Garland, O.S.B., F.R.S.A.

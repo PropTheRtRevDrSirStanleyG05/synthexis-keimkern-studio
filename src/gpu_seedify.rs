@@ -40,6 +40,24 @@ use crate::seedify::{seedify_file, seedify_file_ex, SeedifyConfig2, SeedifyRepor
 
 pub const CHUNK_BLOCKS: usize = 65_536;
 
+fn gpu_operation<T>(label: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(result) => result,
+        Err(payload) => {
+            let detail = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| {
+                    payload
+                        .downcast_ref::<&'static str>()
+                        .map(|message| (*message).to_string())
+                })
+                .unwrap_or_else(|| "unknown GPU panic".into());
+            Err(format!("{label} panicked: {detail}"))
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GpuSeedifyInfo {
     pub used: &'static str, // "gpu" | "cpu"
@@ -56,7 +74,11 @@ impl GpuSeedifyInfo {
             self.device.summary(),
             self.vram_bytes as f64 / 1048576.0,
             self.chunk_blocks,
-            if self.note.is_empty() { String::new() } else { format!(" note: {}", self.note) },
+            if self.note.is_empty() {
+                String::new()
+            } else {
+                format!(" note: {}", self.note)
+            },
         )
     }
 }
@@ -81,7 +103,12 @@ impl ChunkOut {
 }
 
 fn validate(cfg: &SeedifyConfig2) -> Result<(), String> {
-    if cfg.block == 0 || cfg.block > 64 || cfg.basis_k == 0 || cfg.basis_k > cfg.block || cfg.basis_k > 16 {
+    if cfg.block == 0
+        || cfg.block > 64
+        || cfg.basis_k == 0
+        || cfg.basis_k > cfg.block
+        || cfg.basis_k > 16
+    {
         return Err("gpu_seedify: bad block/basis_k".into());
     }
     if cfg.candidates < 2 || !cfg.candidates.is_power_of_two() || cfg.candidates > 65536 {
@@ -100,17 +127,118 @@ fn packed_words(cfg: &SeedifyConfig2) -> usize {
     (cfg.bytes_per_block() + 3) / 4
 }
 
+#[derive(Clone, Copy)]
+struct ChunkBufferElements {
+    weights: usize,
+    basis: usize,
+    gram: usize,
+    packed: usize,
+    rec_stats: usize,
+}
+
+fn checked_mul(a: usize, b: usize, label: &str) -> Result<usize, String> {
+    a.checked_mul(b)
+        .ok_or_else(|| format!("gpu_seedify: {label} size overflow"))
+}
+
+fn checked_add(a: usize, b: usize, label: &str) -> Result<usize, String> {
+    a.checked_add(b)
+        .ok_or_else(|| format!("gpu_seedify: {label} size overflow"))
+}
+
+fn chunk_buffer_elements(
+    cfg: &SeedifyConfig2,
+    chunk_blocks: usize,
+) -> Result<ChunkBufferElements, String> {
+    validate(cfg)?;
+    if chunk_blocks == 0 {
+        return Err("gpu_seedify: chunk_blocks must be greater than zero".into());
+    }
+    let weights = checked_mul(chunk_blocks, cfg.block, "weights")?;
+    let basis = checked_mul(
+        checked_mul(cfg.candidates, cfg.basis_k, "basis")?,
+        words_per_k(cfg),
+        "basis",
+    )?;
+    let gram_square = checked_mul(
+        checked_mul(cfg.candidates, cfg.basis_k, "Gram matrix")?,
+        cfg.basis_k,
+        "Gram matrix",
+    )?;
+    let gram_diag = checked_mul(cfg.candidates, cfg.basis_k, "Gram diagonal")?;
+    let gram = checked_add(gram_square, gram_diag, "Gram buffer")?;
+    let packed = checked_mul(chunk_blocks, packed_words(cfg), "packed output")?;
+    let rec_stats = checked_add(
+        weights,
+        checked_mul(chunk_blocks, 4, "reconstruction stats")?,
+        "reconstruction stats",
+    )?;
+    if [chunk_blocks, weights, packed, rec_stats]
+        .into_iter()
+        .any(|size| size > u32::MAX as usize)
+    {
+        return Err("gpu_seedify: chunk buffers exceed WGSL index width".into());
+    }
+    Ok(ChunkBufferElements {
+        weights,
+        basis,
+        gram,
+        packed,
+        rec_stats,
+    })
+}
+
+fn validate_chunk_device_limits(
+    cfg: &SeedifyConfig2,
+    chunk_blocks: usize,
+    max_buffer_size: u64,
+    max_storage_binding_size: u64,
+    max_workgroups_per_dimension: u32,
+) -> Result<(), String> {
+    let sizes = chunk_buffer_elements(cfg, chunk_blocks)?;
+    for (label, elements) in [
+        ("weights", sizes.weights),
+        ("basis", sizes.basis),
+        ("Gram", sizes.gram),
+        ("packed output", sizes.packed),
+        ("reconstruction stats", sizes.rec_stats),
+    ] {
+        let bytes = elements
+            .checked_mul(std::mem::size_of::<u32>())
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or_else(|| format!("gpu_seedify: {label} byte size overflow"))?;
+        if bytes > max_buffer_size || bytes > max_storage_binding_size {
+            return Err(format!(
+                "gpu_seedify: {label} buffer ({bytes} bytes) exceeds device buffer or storage-binding limits"
+            ));
+        }
+    }
+    let max_groups = u64::from(max_workgroups_per_dimension);
+    for (label, elements) in [("basis generation", sizes.basis), ("chunk", chunk_blocks)] {
+        let groups = elements.div_ceil(64) as u64;
+        if groups > max_groups {
+            return Err(format!("gpu_seedify: {label} dispatch exceeds device workgroup limit"));
+        }
+    }
+    Ok(())
+}
+
 /// VRAM accounting for the fixed chunk buffers + basis + gram + staging.
 /// Independent of model size (streaming chunks).
 pub fn vram_bytes(cfg: &SeedifyConfig2, chunk_blocks: usize) -> usize {
-    let basis = cfg.candidates * cfg.basis_k * words_per_k(cfg) * 4;
-    let gram = (cfg.candidates * cfg.basis_k * cfg.basis_k + cfg.candidates * cfg.basis_k) * 4;
-    let weights = chunk_blocks * cfg.block * 4;
-    let packed = chunk_blocks * packed_words(cfg) * 4;
-    let rec_stats = (chunk_blocks * cfg.block + chunk_blocks * 4) * 4;
-    let staging = packed + rec_stats; // readback copies
-    let params = 64;
-    basis + gram + weights + packed + rec_stats + staging + params
+    let Ok(sizes) = chunk_buffer_elements(cfg, chunk_blocks) else {
+        return usize::MAX;
+    };
+    sizes
+        .basis
+        .saturating_add(sizes.gram)
+        .saturating_add(sizes.weights)
+        .saturating_add(sizes.packed)
+        .saturating_add(sizes.rec_stats)
+        .saturating_add(sizes.packed)
+        .saturating_add(sizes.rec_stats)
+        .saturating_mul(std::mem::size_of::<u32>())
+        .saturating_add(64)
 }
 
 /// Candidate basis values, layout [(c*k+kk)*block + i] — identical
@@ -159,7 +287,10 @@ fn gram_upload(cfg: &SeedifyConfig2, basis: &[f32]) -> Result<Vec<f32>, String> 
         for col in 0..k {
             let piv = (col..k)
                 .max_by(|&a, &b| {
-                    m[a][col].abs().partial_cmp(&m[b][col].abs()).unwrap_or(std::cmp::Ordering::Equal)
+                    m[a][col]
+                        .abs()
+                        .partial_cmp(&m[b][col].abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
                 })
                 .unwrap();
             m.swap(col, piv);
@@ -283,7 +414,9 @@ pub fn reference_seedify_blocks(cfg: &SeedifyConfig2, vals: &[f32]) -> Result<Ch
             }
             let mut q = [0i32; 16];
             for kk in 0..k {
-                q[kk] = (alpha[kk] / scale).round().clamp(-(qmax as f32), qmax as f32) as i32;
+                q[kk] = (alpha[kk] / scale)
+                    .round()
+                    .clamp(-(qmax as f32), qmax as f32) as i32;
             }
             if cfg.coord_descent {
                 let mut rec = [0.0f32; 64];
@@ -306,8 +439,10 @@ pub fn reference_seedify_blocks(cfg: &SeedifyConfig2, vals: &[f32]) -> Result<Ch
                         if den < 1e-9 {
                             continue;
                         }
-                        let qnew = (num / den / scale).round()
-                            .clamp(-(qmax as f32), qmax as f32) as i32;
+                        let qnew = (num / den / scale)
+                            .round()
+                            .clamp(-(qmax as f32), qmax as f32)
+                            as i32;
                         if qnew != q[kk] {
                             let delta = (qnew - q[kk]) as f32 * scale;
                             for i in 0..block {
@@ -348,7 +483,12 @@ pub fn reference_seedify_blocks(cfg: &SeedifyConfig2, vals: &[f32]) -> Result<Ch
         put(packed, best_code as u64, 8, &mut bitpos);
         let offset = 1i32 << (cfg.coeff_bits - 1);
         for kk in 0..k {
-            put(packed, (best_q[kk] + offset) as u64, cfg.coeff_bits, &mut bitpos);
+            put(
+                packed,
+                (best_q[kk] + offset) as u64,
+                cfg.coeff_bits,
+                &mut bitpos,
+            );
         }
         let scale = code_to_scale_f32(best_code);
         for i in 0..block {
@@ -386,17 +526,23 @@ struct Params {
 @group(0) @binding(4) var<storage, read_write> packed_out: array<u32>;
 @group(0) @binding(5) var<storage, read_write> rec_stats: array<f32>;
 
+fn mul32(a: u32, b: u32) -> vec2<u32> {
+  let a0 = a & 0xffffu; let a1 = a >> 16u;
+  let b0 = b & 0xffffu; let b1 = b >> 16u;
+  let p0 = a0 * b0;
+  let p1 = a0 * b1;
+  let p2 = a1 * b0;
+  let p3 = a1 * b1;
+  let mid = (p0 >> 16u) + (p1 & 0xffffu) + (p2 & 0xffffu);
+  let lo = (p0 & 0xffffu) | (mid << 16u);
+  let hi = p3 + (p1 >> 16u) + (p2 >> 16u) + (mid >> 16u);
+  return vec2<u32>(lo, hi);
+}
 fn mul64(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
-  let a0 = a.x & 0xffffu; let a1 = a.x >> 16u;
-  let a2 = a.y & 0xffffu; let a3 = a.y >> 16u;
-  let b0 = b.x & 0xffffu; let b1 = b.x >> 16u;
-  let b2 = b.y & 0xffffu; let b3 = b.y >> 16u;
-  var p0 = a0 * b0;
-  var p1 = a0 * b1 + a1 * b0 + (p0 >> 16u);
-  var p2 = a0 * b2 + a1 * b1 + a2 * b0 + (p1 >> 16u);
-  var p3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + (p2 >> 16u);
-  p0 = p0 & 0xffffu; p1 = p1 & 0xffffu; p2 = p2 & 0xffffu; p3 = p3 & 0xffffu;
-  return vec2<u32>(p0 | (p1 << 16u), p2 | (p3 << 16u));
+  let lo = mul32(a.x, b.x);
+  let cross0 = mul32(a.x, b.y).x;
+  let cross1 = mul32(a.y, b.x).x;
+  return vec2<u32>(lo.x, lo.y + cross0 + cross1);
 }
 fn shr64(v: vec2<u32>, n: u32) -> vec2<u32> {
   if (n >= 32u) { return vec2<u32>(v.y >> (n - 32u), 0u); }
@@ -655,6 +801,15 @@ mod engine {
             Self::with_chunk(cfg, CHUNK_BLOCKS)
         }
         pub fn with_chunk(cfg: &SeedifyConfig2, chunk_blocks: usize) -> Result<Self, String> {
+            if chunk_blocks == 0 {
+                return Err("gpu_seedify: chunk_blocks must be greater than zero".into());
+            }
+            gpu_operation("GPU seedifier initialization", || {
+                Self::with_chunk_inner(cfg, chunk_blocks)
+            })
+        }
+
+        fn with_chunk_inner(cfg: &SeedifyConfig2, chunk_blocks: usize) -> Result<Self, String> {
             validate(cfg)?;
             let inst = wgpu::Instance::new(&wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::METAL,
@@ -684,6 +839,14 @@ mod engine {
                 None,
             ))
             .map_err(|e| format!("request_device failed: {e}"))?;
+            let limits = device.limits();
+            validate_chunk_device_limits(
+                cfg,
+                chunk_blocks,
+                limits.max_buffer_size,
+                limits.max_storage_buffer_binding_size as u64,
+                limits.max_compute_workgroups_per_dimension,
+            )?;
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("keimkern-seedify"),
                 source: wgpu::ShaderSource::Wgsl(WGSL.into()),
@@ -691,7 +854,11 @@ mod engine {
             let entry = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None },
+                ty: wgpu::BindingType::Buffer {
+                    ty,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
                 count: None,
             };
             let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -738,34 +905,74 @@ mod engine {
                 contents: &params_bytes(cfg, 0, 0),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
-            let b_weights = mk("seedify-weights", chunk_blocks * cfg.block * 4,
-                storage | wgpu::BufferUsages::COPY_DST);
-            let b_basis = mk("seedify-basis",
-                cfg.candidates * cfg.basis_k * words_per_k(cfg) * 4, storage);
+            let b_weights = mk(
+                "seedify-weights",
+                chunk_blocks * cfg.block * 4,
+                storage | wgpu::BufferUsages::COPY_DST,
+            );
+            let b_basis = mk(
+                "seedify-basis",
+                cfg.candidates * cfg.basis_k * words_per_k(cfg) * 4,
+                storage,
+            );
             let gram = gram_upload(cfg, &basis_values(cfg))?;
             let b_gram = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("seedify-gram"),
                 contents: bytemuck::cast_slice(&gram),
                 usage: storage,
             });
-            let b_packed = mk("seedify-packed", chunk_blocks * packed_words(cfg) * 4, storage);
-            let b_rec_stats = mk("seedify-rec-stats",
-                (chunk_blocks * cfg.block + chunk_blocks * 4) * 4, storage);
+            let b_packed = mk(
+                "seedify-packed",
+                chunk_blocks * packed_words(cfg) * 4,
+                storage,
+            );
+            let b_rec_stats = mk(
+                "seedify-rec-stats",
+                (chunk_blocks * cfg.block + chunk_blocks * 4) * 4,
+                storage,
+            );
             let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("keimkern-seedify-bind"),
                 layout: &layout,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: b_params.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: b_weights.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: b_basis.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: b_gram.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: b_packed.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: b_rec_stats.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: b_params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: b_weights.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: b_basis.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: b_gram.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: b_packed.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: b_rec_stats.as_entire_binding(),
+                    },
                 ],
             });
             let engine = GpuSeedifier {
-                device, queue, info, cfg: cfg.clone(), chunk_blocks,
-                pipelines, bind, b_params, b_weights, b_packed, b_rec_stats,
+                device,
+                queue,
+                info,
+                cfg: cfg.clone(),
+                chunk_blocks,
+                pipelines,
+                bind,
+                b_params,
+                b_weights,
+                b_packed,
+                b_rec_stats,
             };
             // Generate the candidate basis in-kernel, once per config.
             let total = cfg.candidates * cfg.basis_k * words_per_k(cfg);
@@ -786,6 +993,10 @@ mod engine {
 
         /// Seedify one chunk (any length; split internally at chunk_blocks).
         pub fn seedify_chunk(&self, vals: &[f32]) -> Result<ChunkOut, String> {
+            gpu_operation("GPU seedify chunk", || self.seedify_chunk_inner(vals))
+        }
+
+        fn seedify_chunk_inner(&self, vals: &[f32]) -> Result<ChunkOut, String> {
             let cfg = &self.cfg;
             let (block, bpb) = (cfg.block, cfg.bytes_per_block());
             let n_blocks = (vals.len() + block - 1) / block;
@@ -799,9 +1010,12 @@ mod engine {
                 let nb = self.chunk_blocks.min(n_blocks - done_blocks);
                 let valid = (vals.len() - done_blocks * block).min(nb * block);
                 let mut padded = vec![0.0f32; nb * block];
-                padded[..valid].copy_from_slice(&vals[done_blocks * block..done_blocks * block + valid]);
-                self.queue.write_buffer(&self.b_params, 0, &params_bytes(cfg, nb, valid));
-                self.queue.write_buffer(&self.b_weights, 0, bytemuck::cast_slice(&padded));
+                padded[..valid]
+                    .copy_from_slice(&vals[done_blocks * block..done_blocks * block + valid]);
+                self.queue
+                    .write_buffer(&self.b_params, 0, &params_bytes(cfg, nb, valid));
+                self.queue
+                    .write_buffer(&self.b_weights, 0, bytemuck::cast_slice(&padded));
                 let packed_len = nb * packed_words(cfg);
                 let rec_stats_len = nb * block + nb * 4;
                 let stage_packed = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -823,15 +1037,30 @@ mod engine {
                     pass.set_bind_group(0, &self.bind, &[]);
                     pass.dispatch_workgroups(((nb + 63) / 64) as u32, 1, 1);
                 }
-                enc.copy_buffer_to_buffer(&self.b_packed, 0, &stage_packed, 0, (packed_len * 4) as u64);
-                enc.copy_buffer_to_buffer(&self.b_rec_stats, 0, &stage_rec, 0, (rec_stats_len * 4) as u64);
+                enc.copy_buffer_to_buffer(
+                    &self.b_packed,
+                    0,
+                    &stage_packed,
+                    0,
+                    (packed_len * 4) as u64,
+                );
+                enc.copy_buffer_to_buffer(
+                    &self.b_rec_stats,
+                    0,
+                    &stage_rec,
+                    0,
+                    (rec_stats_len * 4) as u64,
+                );
                 self.queue.submit([enc.finish()]);
                 let read_u32 = |buf: &wgpu::Buffer, n: usize| -> Result<Vec<u32>, String> {
                     let slice = buf.slice(..);
                     let (tx, rx) = std::sync::mpsc::channel();
-                    slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+                    slice.map_async(wgpu::MapMode::Read, move |r| {
+                        let _ = tx.send(r);
+                    });
                     let _ = self.device.poll(wgpu::Maintain::Wait);
-                    rx.recv().map_err(|e| e.to_string())?
+                    rx.recv()
+                        .map_err(|e| e.to_string())?
                         .map_err(|e| format!("gpu readback map: {e:?}"))?;
                     let data = slice.get_mapped_range();
                     let v: Vec<u32> = bytemuck::cast_slice(&data)[..n].to_vec();
@@ -909,28 +1138,35 @@ pub fn seedify_blocks_auto(
                 note: "CPU chosen".into(),
             },
         )),
-        DeviceChoice::Auto | DeviceChoice::Gpu => match GpuSeedifier::new(cfg) {
-            Ok(engine) => {
-                let info = GpuSeedifyInfo {
-                    used: "gpu",
-                    device: engine.info.clone(),
-                    vram_bytes: engine.vram_bytes(),
-                    chunk_blocks: CHUNK_BLOCKS,
-                    note: String::new(),
-                };
-                Ok((engine.seedify_chunk(vals)?, info))
+        DeviceChoice::Auto | DeviceChoice::Gpu => {
+            let attempt = gpu_operation("GPU seedify", || {
+                let engine = GpuSeedifier::new(cfg)?;
+                let out = engine.seedify_chunk(vals)?;
+                Ok((out, engine.info.clone(), engine.vram_bytes()))
+            });
+            match attempt {
+                Ok((out, device, vram_bytes)) => Ok((
+                    out,
+                    GpuSeedifyInfo {
+                        used: "gpu",
+                        device,
+                        vram_bytes,
+                        chunk_blocks: CHUNK_BLOCKS,
+                        note: String::new(),
+                    },
+                )),
+                Err(e) => Ok((
+                    reference_seedify_blocks(cfg, vals)?,
+                    GpuSeedifyInfo {
+                        used: "cpu",
+                        device: probe(),
+                        vram_bytes: vram_bytes(cfg, CHUNK_BLOCKS),
+                        chunk_blocks: CHUNK_BLOCKS,
+                        note: format!("GPU failed, CPU fallback: {e}"),
+                    },
+                )),
             }
-            Err(e) => Ok((
-                reference_seedify_blocks(cfg, vals)?,
-                GpuSeedifyInfo {
-                    used: "cpu",
-                    device: probe(),
-                    vram_bytes: vram_bytes(cfg, CHUNK_BLOCKS),
-                    chunk_blocks: CHUNK_BLOCKS,
-                    note: format!("GPU unavailable, CPU fallback: {e}"),
-                },
-            )),
-        },
+        }
     }
 }
 
@@ -946,41 +1182,82 @@ pub fn seedify_file_device(
     validate(cfg)?;
     if choice == DeviceChoice::Cpu {
         let rep = seedify_file(input, output, cfg)?;
-        return Ok((rep, GpuSeedifyInfo {
-            used: "cpu",
-            device: probe(),
-            vram_bytes: vram_bytes(cfg, CHUNK_BLOCKS),
-            chunk_blocks: CHUNK_BLOCKS,
-            note: "CPU chosen".into(),
-        }));
-    }
-    match GpuSeedifier::new(cfg) {
-        Ok(engine) => {
-            let info = GpuSeedifyInfo {
-                used: "gpu",
-                device: engine.info.clone(),
-                vram_bytes: engine.vram_bytes(),
-                chunk_blocks: CHUNK_BLOCKS,
-                note: String::new(),
-            };
-            let hook = |vals: &[f32], packed: &mut [u8], rec: &mut [f32]| -> Result<(), String> {
-                let out = engine.seedify_chunk(vals)?;
-                packed.copy_from_slice(&out.packed);
-                rec.copy_from_slice(&out.rec);
-                Ok(())
-            };
-            let rep = seedify_file_ex(input, output, cfg, Some(&hook))?;
-            Ok((rep, info))
-        }
-        Err(e) => {
-            let rep = seedify_file(input, output, cfg)?;
-            Ok((rep, GpuSeedifyInfo {
+        return Ok((
+            rep,
+            GpuSeedifyInfo {
                 used: "cpu",
                 device: probe(),
                 vram_bytes: vram_bytes(cfg, CHUNK_BLOCKS),
                 chunk_blocks: CHUNK_BLOCKS,
-                note: format!("GPU unavailable, CPU fallback: {e}"),
-            }))
+                note: "CPU chosen".into(),
+            },
+        ));
+    }
+    let engine = match gpu_operation("GPU seedify initialization", || GpuSeedifier::new(cfg)) {
+        Ok(engine) => engine,
+        Err(e) => {
+            let rep = seedify_file(input, output, cfg)?;
+            return Ok((
+                rep,
+                GpuSeedifyInfo {
+                    used: "cpu",
+                    device: probe(),
+                    vram_bytes: vram_bytes(cfg, CHUNK_BLOCKS),
+                    chunk_blocks: CHUNK_BLOCKS,
+                    note: format!("GPU failed, CPU fallback: {e}"),
+                },
+            ));
+        }
+    };
+    let info = GpuSeedifyInfo {
+        used: "gpu",
+        device: engine.info.clone(),
+        vram_bytes: engine.vram_bytes(),
+        chunk_blocks: CHUNK_BLOCKS,
+        note: String::new(),
+    };
+    let gpu_error = std::cell::Cell::new(None);
+    let hook = |vals: &[f32], packed: &mut [u8], rec: &mut [f32]| -> Result<(), String> {
+        let out = match gpu_operation("GPU seedify chunk", || engine.seedify_chunk(vals)) {
+            Ok(out) => out,
+            Err(e) => {
+                gpu_error.set(Some(e.clone()));
+                return Err(e);
+            }
+        };
+        packed.copy_from_slice(&out.packed);
+        rec.copy_from_slice(&out.rec);
+        Ok(())
+    };
+    let gpu_result = seedify_file_ex(input, output, cfg, Some(&hook));
+    match (gpu_result, gpu_error.into_inner()) {
+        (Ok(rep), None) => Ok((rep, info)),
+        (Err(_), Some(e)) => {
+            let rep = seedify_file(input, output, cfg)?;
+            Ok((
+                rep,
+                GpuSeedifyInfo {
+                    used: "cpu",
+                    device: probe(),
+                    vram_bytes: vram_bytes(cfg, CHUNK_BLOCKS),
+                    chunk_blocks: CHUNK_BLOCKS,
+                    note: format!("GPU execution failed, CPU fallback: {e}"),
+                },
+            ))
+        }
+        (Err(e), None) => Err(e),
+        (Ok(rep), Some(e)) => {
+            let rep = seedify_file(input, output, cfg)?;
+            Ok((
+                rep,
+                GpuSeedifyInfo {
+                    used: "cpu",
+                    device: probe(),
+                    vram_bytes: vram_bytes(cfg, CHUNK_BLOCKS),
+                    chunk_blocks: CHUNK_BLOCKS,
+                    note: format!("GPU execution failed, CPU fallback: {e}"),
+                },
+            ))
         }
     }
 }
@@ -1022,7 +1299,11 @@ pub fn rtx3070_seedify_estimate(cfg: &SeedifyConfig2, weights: u64) -> SeedifyEs
         blocks,
         macs_per_block: macs,
         total_tflop: tflop,
-        compute_seconds: [tflop / (peak * 0.10), tflop / (peak * 0.25), tflop / (peak * 0.50)],
+        compute_seconds: [
+            tflop / (peak * 0.10),
+            tflop / (peak * 0.25),
+            tflop / (peak * 0.50),
+        ],
         basis_l2_seconds: blocks as f64 * basis_bytes_per_block / 3.0e12,
         transfer_seconds: transfer_bytes / 12.0e9,
         vram_bytes: vram_bytes(cfg, CHUNK_BLOCKS),
@@ -1064,8 +1345,12 @@ pub fn panel_self_test() -> String {
     match seedify_blocks_auto(DeviceChoice::Auto, &cfg, &vals) {
         Ok((out, info)) => {
             let secs = t1.elapsed().as_secs_f64();
-            let agree = out.packed.iter().zip(&reference.packed)
-                .filter(|(a, b)| a == b).count() as f64
+            let agree = out
+                .packed
+                .iter()
+                .zip(&reference.packed)
+                .filter(|(a, b)| a == b)
+                .count() as f64
                 / reference.packed.len().max(1) as f64;
             format!(
                 "GPU seedify self-test: {} | packed agreement vs f32 reference {:.2}% | cosine {:.4} | \
@@ -1091,14 +1376,19 @@ mod tests {
 
     fn fixture_vals(n: usize, seed: u64) -> Vec<f32> {
         let mut rng = Rng::new(seed);
-        (0..n).map(|i| rng.gauss() * (0.02 + (i % 7) as f32 * 0.01)).collect()
+        (0..n)
+            .map(|i| rng.gauss() * (0.02 + (i % 7) as f32 * 0.01))
+            .collect()
     }
     fn tmp(name: &str) -> String {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static CTR: AtomicUsize = AtomicUsize::new(0);
         let n = CTR.fetch_add(1, Ordering::SeqCst);
         std::env::temp_dir()
-            .join(format!("gpu-seedify-test-{}-{n}-{name}", std::process::id()))
+            .join(format!(
+                "gpu-seedify-test-{}-{n}-{name}",
+                std::process::id()
+            ))
             .to_string_lossy()
             .into_owned()
     }
@@ -1115,13 +1405,27 @@ mod tests {
         // flips allowed, quality must match.
         // 3bpw-v2 geometry (deeper search + coord descent) constructed
         // manually so this module does not depend on preset additions.
-        let v2 = SeedifyConfig2 { block: 16, basis_k: 10, candidates: 1024, coeff_bits: 3,
-            master_seed: 0x5eed_1f1e, threads: 4, exact_top: 4, raw_threshold: 4096,
-            coord_descent: true };
-        for cfg in [SeedifyConfig2::quality_3bpw(), v2, SeedifyConfig2::compact_1bpw()] {
+        let v2 = SeedifyConfig2 {
+            block: 16,
+            basis_k: 10,
+            candidates: 1024,
+            coeff_bits: 3,
+            master_seed: 0x5eed_1f1e,
+            threads: 4,
+            exact_top: 4,
+            raw_threshold: 4096,
+            coord_descent: true,
+        };
+        for cfg in [
+            SeedifyConfig2::quality_3bpw(),
+            v2,
+            SeedifyConfig2::compact_1bpw(),
+        ] {
             let vals = fixture_vals(256 * 256, 11);
             let tensors = vec![Tensor {
-                name: "a.weight".into(), shape: vec![256, 256], data: vals.clone(),
+                name: "a.weight".into(),
+                shape: vec![256, 256],
+                data: vals.clone(),
             }];
             let src = tmp("src.safetensors");
             std::fs::write(&src, write_safetensors(&tensors)).unwrap();
@@ -1130,14 +1434,23 @@ mod tests {
             let cpu_packed = cpu_packed_payload(&out);
             let reference = reference_seedify_blocks(&cfg, &vals).unwrap();
             assert_eq!(reference.packed.len(), cpu_packed.len());
-            let agree = reference.packed.iter().zip(&cpu_packed)
-                .filter(|(a, b)| a == b).count() as f64 / cpu_packed.len() as f64;
+            let agree = reference
+                .packed
+                .iter()
+                .zip(&cpu_packed)
+                .filter(|(a, b)| a == b)
+                .count() as f64
+                / cpu_packed.len() as f64;
             // Coord-descent refinement shifts some coefficients by +-1
             // vs a CPU path without it; quality (cosine) is the gate.
             let agree_min = if cfg.coord_descent { 0.70 } else { 0.90 };
             assert!(agree > agree_min, "packed agreement {agree} cfg {cfg:?}");
-            assert!((reference.cosine() - rep.cosine).abs() < 0.01,
-                "cosine ref {} cpu {}", reference.cosine(), rep.cosine);
+            assert!(
+                (reference.cosine() - rep.cosine).abs() < 0.01,
+                "cosine ref {} cpu {}",
+                reference.cosine(),
+                rep.cosine
+            );
         }
     }
 
@@ -1150,9 +1463,27 @@ mod tests {
         let b = reference_seedify_blocks(&cfg, &vals).unwrap();
         assert_eq!(a.packed, b.packed);
         assert_eq!(a.rec, b.rec);
-        assert!(a.packed[..4 * cfg.bytes_per_block()].iter().all(|v| *v == 0));
+        assert!(a.packed[..4 * cfg.bytes_per_block()]
+            .iter()
+            .all(|v| *v == 0));
         assert!(a.rec[..64].iter().all(|v| *v == 0.0));
         assert_eq!(a.rec.len(), 63 * cfg.block);
+    }
+
+    #[test]
+    fn rejects_zero_gpu_chunk_size() {
+        let cfg = SeedifyConfig2::quality_3bpw();
+        assert!(GpuSeedifier::with_chunk(&cfg, 0).is_err());
+    }
+
+    #[test]
+    fn checked_chunk_sizing_rejects_binding_dispatch_and_overflow_limits() {
+        let cfg = SeedifyConfig2::quality_3bpw();
+        assert!(validate_chunk_device_limits(&cfg, 1, 100_000, 65_536, 64).is_err());
+        assert!(validate_chunk_device_limits(&cfg, 1, 100_000, 100_000, 31).is_err());
+        assert!(validate_chunk_device_limits(&cfg, 1, 100_000, 100_000, 64).is_ok());
+        assert!(chunk_buffer_elements(&cfg, usize::MAX).is_err());
+        assert_eq!(vram_bytes(&cfg, usize::MAX), usize::MAX);
     }
 
     #[test]
@@ -1160,7 +1491,9 @@ mod tests {
         let cfg = SeedifyConfig2::quality_3bpw();
         let vals = fixture_vals(256 * 256, 5);
         let tensors = vec![Tensor {
-            name: "a.weight".into(), shape: vec![256, 256], data: vals,
+            name: "a.weight".into(),
+            shape: vec![256, 256],
+            data: vals,
         }];
         let src = tmp("src.safetensors");
         std::fs::write(&src, write_safetensors(&tensors)).unwrap();
@@ -1210,8 +1543,13 @@ mod tests {
         match GpuSeedifier::new(&cfg) {
             Ok(engine) => {
                 let out = engine.seedify_chunk(&vals).unwrap();
-                let agree = out.packed.iter().zip(&reference.packed)
-                    .filter(|(a, b)| a == b).count() as f64 / reference.packed.len() as f64;
+                let agree = out
+                    .packed
+                    .iter()
+                    .zip(&reference.packed)
+                    .filter(|(a, b)| a == b)
+                    .count() as f64
+                    / reference.packed.len() as f64;
                 assert!(agree > 0.98, "gpu/reference packed agreement {agree}");
                 assert!((out.cosine() - reference.cosine()).abs() < 0.005);
                 // Deterministic across dispatches.

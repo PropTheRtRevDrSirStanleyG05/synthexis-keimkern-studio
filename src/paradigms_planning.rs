@@ -27,7 +27,10 @@ pub struct Rng {
 
 impl Rng {
     pub fn new(seed: u64) -> Self {
-        Rng { state: seed.max(1), spare: None }
+        Rng {
+            state: seed.max(1),
+            spare: None,
+        }
     }
     pub fn next_u64(&mut self) -> u64 {
         let mut x = self.state;
@@ -78,7 +81,11 @@ impl Rng {
     pub fn beta(&mut self, a: f32, b: f32) -> f32 {
         let x = self.gamma(a);
         let y = self.gamma(b);
-        if x + y <= 0.0 { 0.5 } else { x / (x + y) }
+        if x + y <= 0.0 {
+            0.5
+        } else {
+            x / (x + y)
+        }
     }
 }
 
@@ -142,7 +149,9 @@ impl ChainScorer {
         self.vocab * self.vocab * 4
     }
     pub fn violations(&self, seq: &[usize]) -> usize {
-        seq.windows(2).filter(|w| self.pair[w[0]][w[1]] < 0.0).count()
+        seq.windows(2)
+            .filter(|w| self.pair[w[0]][w[1]] < 0.0)
+            .count()
     }
     pub fn score(&self, unary: &[Vec<f32>], seq: &[usize]) -> f32 {
         let mut s: f32 = seq.iter().enumerate().map(|(i, &t)| unary[i][t]).sum();
@@ -167,7 +176,11 @@ fn anchored(anchors: &[(usize, usize)], i: usize) -> Option<usize> {
 }
 
 /// Autoregressive single-pass greedy: the baseline KeimKern ships today.
-pub fn ar_greedy(scorer: &ChainScorer, unary: &[Vec<f32>], anchors: &[(usize, usize)]) -> DecodeResult {
+pub fn ar_greedy(
+    scorer: &ChainScorer,
+    unary: &[Vec<f32>],
+    anchors: &[(usize, usize)],
+) -> DecodeResult {
     let l = unary.len();
     let mut seq = vec![0usize; l];
     for i in 0..l {
@@ -183,13 +196,22 @@ pub fn ar_greedy(scorer: &ChainScorer, unary: &[Vec<f32>], anchors: &[(usize, us
         }
         seq[i] = argmax(&logits);
     }
-    DecodeResult { seq, evals: l, serial_depth: l }
+    DecodeResult {
+        seq,
+        evals: l,
+        serial_depth: l,
+    }
 }
 
 /// AR beam search: the matched-compute AR control. Same tables, B
 /// hypotheses, still strictly left-to-right (right anchors only bite
 /// when the beam reaches them).
-pub fn ar_beam(scorer: &ChainScorer, unary: &[Vec<f32>], anchors: &[(usize, usize)], width: usize) -> DecodeResult {
+pub fn ar_beam(
+    scorer: &ChainScorer,
+    unary: &[Vec<f32>],
+    anchors: &[(usize, usize)],
+    width: usize,
+) -> DecodeResult {
     let l = unary.len();
     let mut beams: Vec<(f32, Vec<usize>)> = vec![(0.0, Vec::new())];
     for i in 0..l {
@@ -213,7 +235,11 @@ pub fn ar_beam(scorer: &ChainScorer, unary: &[Vec<f32>], anchors: &[(usize, usiz
         cand.truncate(width.max(1));
         beams = cand;
     }
-    DecodeResult { seq: beams[0].1.clone(), evals: l * width.max(1), serial_depth: l }
+    DecodeResult {
+        seq: beams[0].1.clone(),
+        evals: l * width.max(1),
+        serial_depth: l,
+    }
 }
 
 /// Optional global constraint diffusion can be guided by and AR cannot
@@ -249,7 +275,15 @@ pub fn diffusion_denoise(
         let lambda = 2.2 * frac; // neighbour coupling ramps in as noise falls
         let temp = 1.2 - 0.9 * frac;
         // Expected token sum, for global-constraint guidance gradient.
-        let exp_sum: f32 = p.iter().map(|pi| pi.iter().enumerate().map(|(t, &q)| t as f32 * q).sum::<f32>()).sum();
+        let exp_sum: f32 = p
+            .iter()
+            .map(|pi| {
+                pi.iter()
+                    .enumerate()
+                    .map(|(t, &q)| t as f32 * q)
+                    .sum::<f32>()
+            })
+            .sum();
         let mut next = p.clone();
         for i in 0..l {
             if anchored(anchors, i).is_some() {
@@ -274,7 +308,8 @@ pub fn diffusion_denoise(
                 // -cos(2pi (S-target)/m); gradient wrt choosing token t
                 // at this position, relative to its current expectation.
                 let cur: f32 = p[i].iter().enumerate().map(|(t, &q)| t as f32 * q).sum();
-                let phase = 2.0 * std::f32::consts::PI * (exp_sum - g.target as f32) / g.modulus as f32;
+                let phase =
+                    2.0 * std::f32::consts::PI * (exp_sum - g.target as f32) / g.modulus as f32;
                 let grad = phase.sin() * 2.0 * std::f32::consts::PI / g.modulus as f32;
                 for t in 0..v {
                     // 0.1 factor: one global equation should nudge the
@@ -311,7 +346,12 @@ pub fn diffusion_denoise(
                 }
             }
             if let Some(g) = global {
-                let others: usize = seq.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, &t)| t).sum();
+                let others: usize = seq
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| j != i)
+                    .map(|(_, &t)| t)
+                    .sum();
                 for t in 0..v {
                     if (others + t) % g.modulus == g.target {
                         logits[t] += g.weight;
@@ -360,10 +400,20 @@ impl GridWorld {
                 walls.push((6, y));
             }
         }
-        GridWorld { w: 13, h: 11, walls, goal: (11, 5) }
+        GridWorld {
+            w: 13,
+            h: 11,
+            walls,
+            goal: (11, 5),
+        }
     }
     pub fn open() -> Self {
-        GridWorld { w: 13, h: 11, walls: Vec::new(), goal: (11, 5) }
+        GridWorld {
+            w: 13,
+            h: 11,
+            walls: Vec::new(),
+            goal: (11, 5),
+        }
     }
     fn blocked(&self, x: i32, y: i32) -> bool {
         x < 0 || y < 0 || x >= self.w || y >= self.h || self.walls.contains(&(x, y))
@@ -372,7 +422,11 @@ impl GridWorld {
     pub fn step(&self, s: (i32, i32), a: usize) -> (i32, i32) {
         let (dx, dy) = ACTIONS[a];
         let n = (s.0 + dx, s.1 + dy);
-        if self.blocked(n.0, n.1) { s } else { n }
+        if self.blocked(n.0, n.1) {
+            s
+        } else {
+            n
+        }
     }
     /// JEPA energy: latent distance to goal. Lower is better.
     pub fn energy(&self, s: (i32, i32)) -> f32 {
@@ -387,7 +441,11 @@ impl GridWorld {
 /// model is wrong; the real env still executes the chosen action).
 fn predict(world: &GridWorld, s: (i32, i32), a: usize, noise: f32, rng: &mut Rng) -> (i32, i32) {
     if noise > 0.0 && rng.uniform() < noise {
-        let slip = if a < 2 { 2 + rng.range(2) } else { rng.range(2) };
+        let slip = if a < 2 {
+            2 + rng.range(2)
+        } else {
+            rng.range(2)
+        };
         world.step(s, slip)
     } else {
         world.step(s, a)
@@ -443,11 +501,19 @@ pub fn mcts_action(
             if nodes[idx].state == world.goal || depth >= horizon {
                 break;
             }
-            let unexpanded: Vec<usize> = (0..4).filter(|&a| nodes[idx].children[a].is_none()).collect();
+            let unexpanded: Vec<usize> = (0..4)
+                .filter(|&a| nodes[idx].children[a].is_none())
+                .collect();
             if !unexpanded.is_empty() {
                 let a = unexpanded[rng.range(unexpanded.len())];
                 let ns = predict(world, nodes[idx].state, a, model_noise, rng);
-                nodes.push(Node { state: ns, visits: 0, value: 0.0, children: [None; 4], parent: Some(idx) });
+                nodes.push(Node {
+                    state: ns,
+                    visits: 0,
+                    value: 0.0,
+                    children: [None; 4],
+                    parent: Some(idx),
+                });
                 let child = nodes.len() - 1;
                 nodes[idx].children[a] = Some(child);
                 idx = child;
@@ -545,14 +611,26 @@ pub fn run_episode(
         for (i, &a) in plan.iter().enumerate() {
             s = world.step(s, a);
             if s == world.goal {
-                return EpisodeResult { reached: true, steps: i + 1, planner_evals: evals };
+                return EpisodeResult {
+                    reached: true,
+                    steps: i + 1,
+                    planner_evals: evals,
+                };
             }
         }
-        return EpisodeResult { reached: s == world.goal, steps: plan.len(), planner_evals: evals };
+        return EpisodeResult {
+            reached: s == world.goal,
+            steps: plan.len(),
+            planner_evals: evals,
+        };
     }
     for step in 0..max_steps {
         if s == world.goal {
-            return EpisodeResult { reached: true, steps: step, planner_evals: evals };
+            return EpisodeResult {
+                reached: true,
+                steps: step,
+                planner_evals: evals,
+            };
         }
         let a = if policy == 0 {
             evals += 4;
@@ -564,7 +642,11 @@ pub fn run_episode(
         };
         s = world.step(s, a);
     }
-    EpisodeResult { reached: s == world.goal, steps: max_steps, planner_evals: evals }
+    EpisodeResult {
+        reached: s == world.goal,
+        steps: max_steps,
+        planner_evals: evals,
+    }
 }
 
 // ------------------------------------------- 3. Verifier-guided TTC
@@ -622,7 +704,10 @@ pub fn sample_candidates(
         } else {
             vp.mu_wrong
         };
-        out.push(Candidate { answer, verifier_score: mu + vp.sigma * rng.gauss() });
+        out.push(Candidate {
+            answer,
+            verifier_score: mu + vp.sigma * rng.gauss(),
+        });
     }
     out
 }
@@ -647,7 +732,11 @@ pub fn select_majority(cands: &[Candidate]) -> usize {
 
 /// Best-of-k: highest verifier score wins.
 pub fn select_best_of_k(cands: &[Candidate]) -> usize {
-    cands.iter().max_by(|a, b| a.verifier_score.partial_cmp(&b.verifier_score).unwrap()).unwrap().answer
+    cands
+        .iter()
+        .max_by(|a, b| a.verifier_score.partial_cmp(&b.verifier_score).unwrap())
+        .unwrap()
+        .answer
 }
 
 /// Hybrid: sum verifier scores per distinct answer, pick the best total
@@ -661,7 +750,11 @@ pub fn select_verifier_majority(cands: &[Candidate]) -> usize {
             totals.push((c.answer, c.verifier_score));
         }
     }
-    totals.iter().max_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).unwrap().0
+    totals
+        .iter()
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+        .unwrap()
+        .0
 }
 
 // --------------------------------- 4. Self-distillation / consistency
@@ -686,7 +779,12 @@ pub struct SoftmaxClassifier {
 
 impl SoftmaxClassifier {
     pub fn new(dim: usize, classes: usize) -> Self {
-        SoftmaxClassifier { dim, classes, w: vec![vec![0.0; classes]; dim], b: vec![0.0; classes] }
+        SoftmaxClassifier {
+            dim,
+            classes,
+            w: vec![vec![0.0; classes]; dim],
+            b: vec![0.0; classes],
+        }
     }
     pub fn learned_bytes(&self) -> usize {
         (self.dim * self.classes + self.classes) * 4
@@ -704,12 +802,23 @@ impl SoftmaxClassifier {
         argmax(&self.probs(x))
     }
     pub fn accuracy(&self, xs: &[Vec<f32>], ys: &[usize]) -> f32 {
-        let ok = xs.iter().zip(ys).filter(|(x, &y)| self.predict(x) == y).count();
+        let ok = xs
+            .iter()
+            .zip(ys)
+            .filter(|(x, &y)| self.predict(x) == y)
+            .count();
         ok as f32 / xs.len().max(1) as f32
     }
     /// Full-batch gradient descent on soft targets `targets` (rows sum
     /// to 1). Deterministic given the data.
-    pub fn train(&mut self, xs: &[Vec<f32>], targets: &[Vec<f32>], epochs: usize, lr: f32, l2: f32) {
+    pub fn train(
+        &mut self,
+        xs: &[Vec<f32>],
+        targets: &[Vec<f32>],
+        epochs: usize,
+        lr: f32,
+        l2: f32,
+    ) {
         let n = xs.len() as f32;
         for _ in 0..epochs {
             let mut gw = vec![vec![0.0f32; self.classes]; self.dim];
@@ -829,7 +938,10 @@ pub struct BetaPosterior {
 
 impl BetaPosterior {
     pub fn new(prior_alpha: f32, prior_beta: f32) -> Self {
-        BetaPosterior { alpha: prior_alpha, beta: prior_beta }
+        BetaPosterior {
+            alpha: prior_alpha,
+            beta: prior_beta,
+        }
     }
     pub fn observe(&mut self, success: bool) {
         if success {
@@ -870,7 +982,10 @@ pub enum RouteStrategy {
     /// generalist's posterior mean. Uncertainty alone never overrides
     /// a high expected value; this only pays under asymmetric failure
     /// cost (specialist failure catastrophic, generalist failure cheap).
-    Fallback { k: f32, fallback: usize },
+    Fallback {
+        k: f32,
+        fallback: usize,
+    },
 }
 
 /// `stats[e] = (wins, trials)` calibration record per expert;
@@ -976,7 +1091,11 @@ mod tests {
         let unary: Vec<Vec<f32>> = (0..24)
             .map(|_| (0..16).map(|_| 0.5 * rng.gauss()).collect())
             .collect();
-        let g = GlobalConstraint { modulus: 16, target: 5, weight: 3.0 };
+        let g = GlobalConstraint {
+            modulus: 16,
+            target: 5,
+            weight: 3.0,
+        };
         let diff = diffusion_denoise(&scorer, &unary, &[], 8, 3, Some(g));
         assert_eq!(diff.seq.iter().sum::<usize>() % 16, 5);
     }
@@ -995,10 +1114,22 @@ mod tests {
     #[test]
     fn verifier_selectors() {
         let cands = vec![
-            Candidate { answer: 1, verifier_score: 0.1 },
-            Candidate { answer: 0, verifier_score: 0.9 },
-            Candidate { answer: 1, verifier_score: 0.2 },
-            Candidate { answer: 2, verifier_score: 0.3 },
+            Candidate {
+                answer: 1,
+                verifier_score: 0.1,
+            },
+            Candidate {
+                answer: 0,
+                verifier_score: 0.9,
+            },
+            Candidate {
+                answer: 1,
+                verifier_score: 0.2,
+            },
+            Candidate {
+                answer: 2,
+                verifier_score: 0.3,
+            },
         ];
         assert_eq!(select_single(&cands), 1);
         assert_eq!(select_majority(&cands), 1);
@@ -1018,7 +1149,10 @@ mod tests {
             let mut ys = Vec::new();
             for i in 0..n {
                 let y = i % 2;
-                xs.push(vec![if y == 0 { -2.0 } else { 2.0 } + 0.3 * rng.gauss(), 0.3 * rng.gauss()]);
+                xs.push(vec![
+                    if y == 0 { -2.0 } else { 2.0 } + 0.3 * rng.gauss(),
+                    0.3 * rng.gauss(),
+                ]);
                 ys.push(y);
             }
             (xs, ys)
@@ -1035,7 +1169,10 @@ mod tests {
             &lx,
             &ly,
             &px,
-            SelfTrainMode::Consistency { tau: 0.7, aug_sigma: 0.3 },
+            SelfTrainMode::Consistency {
+                tau: 0.7,
+                aug_sigma: 0.3,
+            },
             300,
             &mut rng,
         );
@@ -1052,8 +1189,14 @@ mod tests {
         let stats = vec![(2, 2), (80, 100), (30, 100)];
         let mut rng = Rng::new(1);
         assert_eq!(route(&stats, (2.0, 2.0), RouteStrategy::Point, &mut rng), 0);
-        assert_eq!(route(&stats, (2.0, 2.0), RouteStrategy::PosteriorMean, &mut rng), 1);
-        assert_eq!(route(&stats, (2.0, 2.0), RouteStrategy::Lcb(1.0), &mut rng), 1);
+        assert_eq!(
+            route(&stats, (2.0, 2.0), RouteStrategy::PosteriorMean, &mut rng),
+            1
+        );
+        assert_eq!(
+            route(&stats, (2.0, 2.0), RouteStrategy::Lcb(1.0), &mut rng),
+            1
+        );
         // Posterior bookkeeping.
         let mut p = BetaPosterior::new(2.0, 2.0);
         p.observe(true);
@@ -1066,7 +1209,10 @@ mod tests {
         let pick = route(
             &unknown,
             (2.0, 2.0),
-            RouteStrategy::Fallback { k: 1.0, fallback: 2 },
+            RouteStrategy::Fallback {
+                k: 1.0,
+                fallback: 2,
+            },
             &mut rng,
         );
         assert_eq!(pick, 2);

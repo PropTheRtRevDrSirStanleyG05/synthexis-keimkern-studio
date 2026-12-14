@@ -19,11 +19,14 @@ eframe = { version = "0.31.1", default-features = false, features = ["default_fo
 image = { version = "0.25.10", default-features = false, features = ["bmp", "jpeg", "png"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+ed25519-dalek = "2.1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 syn = { version = "2.0.119", features = ["full", "visit"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 rfd = { version = "0.15.4", default-features = false, features = ["async-std", "xdg-portal"] }
+llama-cpp-2 = { version = "=0.1.161", default-features = false, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.31.1", default-features = false, features = ["wayland", "x11"] }
@@ -57,7 +60,7 @@ codegen-units = 1
 strip = true
 
 [features]
-default = ["gpu", "tree-sitter-symbols"]
+default = ["gpu", "tree-sitter-symbols", "gguf-llama-cpu"]
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
 # Real symbol parsing for non-Rust languages (Rust uses syn, already a dep).
 # Grammars are C: desktop-only, heuristic fallback on Android/feature-off.
@@ -65,12 +68,23 @@ tree-sitter-symbols = ["dep:tree-sitter", "dep:tree-sitter-python",
     "dep:tree-sitter-javascript", "dep:tree-sitter-typescript",
     "dep:tree-sitter-go", "dep:tree-sitter-c", "dep:tree-sitter-cpp",
     "dep:tree-sitter-java"]
+# llama.cpp CPU inference is enabled by default; GPU backends remain opt-in.
+# The CUDA path is inference-only and never enables GPU training.
+gguf-llama-cpu = ["dep:llama-cpp-2", "llama-cpp-2/sampler", "llama-cpp-2/jinja"]
+gguf-llama-cuda = ["gguf-llama-cpu", "llama-cpp-2/cuda"]
+gguf-llama-vulkan = ["gguf-llama-cpu", "llama-cpp-2/vulkan"]
+gguf-llama-metal = ["gguf-llama-cpu", "llama-cpp-2/metal"]
+gguf-llama-opencl = ["gguf-llama-cpu", "llama-cpp-2/opencl"]
+gguf-llama-rocm = ["gguf-llama-cpu", "llama-cpp-2/rocm"]
+
+[patch.crates-io]
+llama-cpp-2 = { path = "vendor/llama-cpp-2" }
 
 [target.'cfg(not(target_os = "android"))'.dependencies.wgpu]
 version = "24"
 optional = true
 default-features = false
-features = ["wgsl", "dx12", "metal"]
+features = ["wgsl", "dx12", "metal", "vulkan-portability"]
 
 [target.'cfg(not(target_os = "android"))'.dependencies.pollster]
 version = "0.4"

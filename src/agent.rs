@@ -271,7 +271,8 @@ mod tests {
         let question =
             make_question_prompt_with_corpus("keimkern comet phrase", None, false, Some(&index))
                 .unwrap();
-        assert!(question.contains("Exact local corpus matches"));
+        assert!(question.contains("Ranked local corpus passages"));
+        assert!(question.contains("exact phrase"));
         assert!(question.contains("notes.md @ byte 0"));
         assert!(question.contains("keimkern comet phrase proves"));
 
@@ -281,7 +282,7 @@ mod tests {
             Some(&index),
         )
         .unwrap();
-        assert!(coding.contains("Exact local corpus matches"));
+        assert!(coding.contains("Ranked local corpus passages"));
         assert!(coding.contains("notes.md @ byte 0"));
         let _ = fs::remove_dir_all(base);
     }

@@ -1,4 +1,4 @@
-//! JEPA-style latent predictive auxiliary for KeimKern (spike, standalone).
+//! JEPA-style latent prediction components for KeimKern.
 //!
 //! Inspiration: I-JEPA (Assran et al. 2023) predicts target-block
 //! representations from a context block in latent space with an EMA target
@@ -7,22 +7,17 @@
 //! replaces EMA/stop-gradient heuristics with SIGReg, driving embeddings
 //! toward an isotropic Gaussian via random 1-D projections.
 //!
-//! KeimKern mapping: the procedural core is generative (next BPE token),
-//! so JEPA here is an *auxiliary* objective, not a replacement: context
-//! token embedding codes predict the embedding code of a future/masked
-//! span (stop-gradient EMA target codes), plus SIGReg anti-collapse on the
-//! code distribution. Predictor is training-only and discarded, so learned
-//! payload bytes are unchanged. Prediction energy (latent MSE) doubles as
-//! an uncertainty signal for routing/halting/planning: high energy =
-//! context does not determine what comes next.
-//!
-//! Standalone module (no crate deps) so it can be wired into lib.rs when
-//! parallel rounds settle; example includes it via #[path].
+//! The active Chimera stack reuses `StatePredictor` as a causal recurrent
+//! mixer. Its training objective is the ordinary next-token loss; it does
+//! not invoke the standalone EMA-target/SIGReg pretraining routines here.
+//! Those auxiliary APIs remain available for separate experiments.
 
 /// Deterministic RNG (splitmix64), same family as core.
 pub struct Rng(pub u64);
 impl Rng {
-    pub fn new(seed: u64) -> Self { Rng(seed) }
+    pub fn new(seed: u64) -> Self {
+        Rng(seed)
+    }
     pub fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
@@ -30,7 +25,9 @@ impl Rng {
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
     }
-    pub fn below(&mut self, n: usize) -> usize { (self.next_u64() % n as u64) as usize }
+    pub fn below(&mut self, n: usize) -> usize {
+        (self.next_u64() % n as u64) as usize
+    }
     pub fn gauss(&mut self) -> f32 {
         let u1 = ((self.next_u64() >> 11) as f64 / (1u64 << 53) as f64).max(1e-12);
         let u2 = (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
@@ -43,9 +40,17 @@ impl Rng {
 /// the replicated layout — fail closed rather than write wrong params.
 #[allow(clippy::too_many_arguments)]
 pub fn embedding_offset(
-    params_len: usize, vocab: usize, hidden: usize, layers: usize,
-    basis_k: usize, rank: usize, emb_dim: usize, conv_width: usize,
-    roles: usize, role_dim: usize, alpha_hyper_params: usize,
+    params_len: usize,
+    vocab: usize,
+    hidden: usize,
+    layers: usize,
+    basis_k: usize,
+    rank: usize,
+    emb_dim: usize,
+    conv_width: usize,
+    roles: usize,
+    role_dim: usize,
+    alpha_hyper_params: usize,
 ) -> Option<usize> {
     let spec = |rows: usize, cols: usize| rows * basis_k + rows * rank + cols * rank + rows;
     let h = hidden;
@@ -59,9 +64,19 @@ pub fn embedding_offset(
     off += vocab * emb_dim + h; // codes + emb scales
     off += roles * role_dim;
     off += role_dim * 2 * layers + 2 * layers; // hypernetwork
-    off += 8 * 2 * layers; // iter conditioning (MAX_LOOPS=8)
+    off += 8 * 2 * layers; // MAX_LOOPS iter conditioning
     off += alpha_hyper_params;
-    if off == params_len { Some(emb_off) } else { None }
+    let predictor_hid = hidden.saturating_mul(2);
+    let predictor_params = predictor_hid
+        .saturating_mul(hidden.saturating_mul(2))
+        .saturating_add(predictor_hid)
+        .saturating_add(hidden.saturating_mul(predictor_hid))
+        .saturating_add(hidden);
+    if off == params_len || off.saturating_add(predictor_params) == params_len {
+        Some(emb_off)
+    } else {
+        None
+    }
 }
 
 /// Latent predictor: code_dim -> hidden (tanh) -> code_dim.
@@ -69,8 +84,10 @@ pub fn embedding_offset(
 pub struct Predictor {
     pub dim: usize,
     pub hid: usize,
-    pub w1: Vec<f32>, pub b1: Vec<f32>,
-    pub w2: Vec<f32>, pub b2: Vec<f32>,
+    pub w1: Vec<f32>,
+    pub b1: Vec<f32>,
+    pub w2: Vec<f32>,
+    pub b2: Vec<f32>,
 }
 impl Predictor {
     pub fn new(dim: usize, hid: usize, seed: u64) -> Self {
@@ -78,25 +95,32 @@ impl Predictor {
         let s1 = 1.0 / (dim as f32).sqrt();
         let s2 = 1.0 / (hid as f32).sqrt();
         Predictor {
-            dim, hid,
+            dim,
+            hid,
             w1: (0..hid * dim).map(|_| rng.gauss() * s1).collect(),
             b1: vec![0.0; hid],
             w2: (0..dim * hid).map(|_| rng.gauss() * s2 * 0.1).collect(),
             b2: vec![0.0; dim],
         }
     }
-    pub fn params(&self) -> usize { self.w1.len() + self.b1.len() + self.w2.len() + self.b2.len() }
+    pub fn params(&self) -> usize {
+        self.w1.len() + self.b1.len() + self.w2.len() + self.b2.len()
+    }
     pub fn predict(&self, ctx: &[f32]) -> Vec<f32> {
         let mut h = vec![0.0; self.hid];
         for i in 0..self.hid {
             let mut a = self.b1[i];
-            for j in 0..self.dim { a += self.w1[i * self.dim + j] * ctx[j]; }
+            for j in 0..self.dim {
+                a += self.w1[i * self.dim + j] * ctx[j];
+            }
             h[i] = a.tanh();
         }
         let mut out = vec![0.0; self.dim];
         for i in 0..self.dim {
             let mut a = self.b2[i];
-            for j in 0..self.hid { a += self.w2[i * self.hid + j] * h[j]; }
+            for j in 0..self.hid {
+                a += self.w2[i * self.hid + j] * h[j];
+            }
             out[i] = a;
         }
         out
@@ -105,7 +129,11 @@ impl Predictor {
     /// Low = predictable continuation; high = uncertainty / novelty.
     pub fn energy(&self, ctx: &[f32], target: &[f32]) -> f32 {
         let p = self.predict(ctx);
-        p.iter().zip(target).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() / self.dim as f32
+        p.iter()
+            .zip(target)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f32>()
+            / self.dim as f32
     }
 }
 
@@ -120,7 +148,13 @@ pub struct JepaReport {
 /// SIGReg-style anti-collapse penalty: random 1-D projections of a batch
 /// of codes should match N(0,1) moments (mean 0, variance 1).
 /// Returns (penalty, mean code std across dims).
-pub fn sigreg_penalty(codes: &[f32], vocab: usize, dim: usize, projections: usize, seed: u64) -> (f64, f64) {
+pub fn sigreg_penalty(
+    codes: &[f32],
+    vocab: usize,
+    dim: usize,
+    projections: usize,
+    seed: u64,
+) -> (f64, f64) {
     let mut rng = Rng::new(seed);
     let mut pen = 0.0f64;
     for _ in 0..projections {
@@ -141,7 +175,13 @@ pub fn sigreg_penalty(codes: &[f32], vocab: usize, dim: usize, projections: usiz
     let mut std_sum = 0.0;
     for j in 0..dim {
         let mean: f64 = (0..vocab).map(|t| codes[t * dim + j] as f64).sum::<f64>() / vocab as f64;
-        let var: f64 = (0..vocab).map(|t| { let d = codes[t * dim + j] as f64 - mean; d * d }).sum::<f64>() / vocab as f64;
+        let var: f64 = (0..vocab)
+            .map(|t| {
+                let d = codes[t * dim + j] as f64 - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / vocab as f64;
         std_sum += var.sqrt();
     }
     (pen, std_sum / dim as f64)
@@ -154,9 +194,16 @@ pub fn sigreg_penalty(codes: &[f32], vocab: usize, dim: usize, projections: usiz
 /// Online codes and predictor get analytic gradients; EMA codes follow.
 #[allow(clippy::too_many_arguments)]
 pub fn jepa_pretrain_codes(
-    codes: &mut [f32], vocab: usize, dim: usize,
-    sequences: &[Vec<u32>], updates: usize, batch: usize,
-    lr: f32, ema: f32, sigreg_weight: f32, seed: u64,
+    codes: &mut [f32],
+    vocab: usize,
+    dim: usize,
+    sequences: &[Vec<u32>],
+    updates: usize,
+    batch: usize,
+    lr: f32,
+    ema: f32,
+    sigreg_weight: f32,
+    seed: u64,
 ) -> JepaReport {
     assert_eq!(codes.len(), vocab * dim);
     let mut target_codes = codes.to_vec();
@@ -176,32 +223,46 @@ pub fn jepa_pretrain_codes(
         let mut g_b2 = vec![0.0f32; pred.b2.len()];
         let mut energy = 0.0f64;
         for _ in 0..batch {
-            if usable.is_empty() { break; }
+            if usable.is_empty() {
+                break;
+            }
             let seq = usable[rng.below(usable.len())];
             let split = 3 + rng.below(seq.len() - 5);
             let ctx_tokens = &seq[split.saturating_sub(8)..split];
             let tgt_tokens = &seq[split..(split + 4).min(seq.len())];
             let mut ctx = vec![0.0f32; dim];
             for &t in ctx_tokens {
-                for j in 0..dim { ctx[j] += codes[t as usize * dim + j]; }
+                for j in 0..dim {
+                    ctx[j] += codes[t as usize * dim + j];
+                }
             }
-            for v in ctx.iter_mut() { *v /= ctx_tokens.len() as f32; }
+            for v in ctx.iter_mut() {
+                *v /= ctx_tokens.len() as f32;
+            }
             let mut tgt = vec![0.0f32; dim];
             for &t in tgt_tokens {
-                for j in 0..dim { tgt[j] += target_codes[t as usize * dim + j]; }
+                for j in 0..dim {
+                    tgt[j] += target_codes[t as usize * dim + j];
+                }
             }
-            for v in tgt.iter_mut() { *v /= tgt_tokens.len() as f32; }
+            for v in tgt.iter_mut() {
+                *v /= tgt_tokens.len() as f32;
+            }
             // forward
             let mut h = vec![0.0f32; pred.hid];
             for i in 0..pred.hid {
                 let mut a = pred.b1[i];
-                for j in 0..dim { a += pred.w1[i * dim + j] * ctx[j]; }
+                for j in 0..dim {
+                    a += pred.w1[i * dim + j] * ctx[j];
+                }
                 h[i] = a.tanh();
             }
             let mut out = vec![0.0f32; dim];
             for i in 0..dim {
                 let mut a = pred.b2[i];
-                for j in 0..pred.hid { a += pred.w2[i * pred.hid + j] * h[j]; }
+                for j in 0..pred.hid {
+                    a += pred.w2[i * pred.hid + j] * h[j];
+                }
                 out[i] = a;
             }
             let scale = 2.0 / (dim as f32 * batch as f32);
@@ -211,19 +272,27 @@ pub fn jepa_pretrain_codes(
                 energy += (d * d) as f64 / dim as f64 / batch as f64;
                 dout[i] = scale * d;
                 g_b2[i] += dout[i];
-                for j in 0..pred.hid { g_w2[i * pred.hid + j] += dout[i] * h[j]; }
+                for j in 0..pred.hid {
+                    g_w2[i * pred.hid + j] += dout[i] * h[j];
+                }
             }
             let mut dh = vec![0.0f32; pred.hid];
             for j in 0..pred.hid {
                 let mut a = 0.0;
-                for i in 0..dim { a += pred.w2[i * pred.hid + j] * dout[i]; }
+                for i in 0..dim {
+                    a += pred.w2[i * pred.hid + j] * dout[i];
+                }
                 dh[j] = a * (1.0 - h[j] * h[j]);
                 g_b1[j] += dh[j];
-                for k in 0..dim { g_w1[j * dim + k] += dh[j] * ctx[k]; }
+                for k in 0..dim {
+                    g_w1[j * dim + k] += dh[j] * ctx[k];
+                }
             }
             let mut dctx = vec![0.0f32; dim];
             for k in 0..dim {
-                for j in 0..pred.hid { dctx[k] += pred.w1[j * dim + k] * dh[j]; }
+                for j in 0..pred.hid {
+                    dctx[k] += pred.w1[j * dim + k] * dh[j];
+                }
             }
             for &t in ctx_tokens {
                 for j in 0..dim {
@@ -231,14 +300,22 @@ pub fn jepa_pretrain_codes(
                 }
             }
         }
-        if step == 0 { first_energy = energy; }
+        if step == 0 {
+            first_energy = energy;
+        }
         last_energy = energy;
         // SIGReg gradient approximation: pull per-dim mean to 0 and std to 1
         // via moment matching on codes (sketched version measured in report).
         if sigreg_weight > 0.0 {
             for j in 0..dim {
                 let mean: f32 = (0..vocab).map(|t| codes[t * dim + j]).sum::<f32>() / vocab as f32;
-                let var: f32 = (0..vocab).map(|t| { let d = codes[t * dim + j] - mean; d * d }).sum::<f32>() / vocab as f32;
+                let var: f32 = (0..vocab)
+                    .map(|t| {
+                        let d = codes[t * dim + j] - mean;
+                        d * d
+                    })
+                    .sum::<f32>()
+                    / vocab as f32;
                 let std = var.sqrt().max(1e-6);
                 for t in 0..vocab {
                     let c = codes[t * dim + j] - mean;
@@ -249,11 +326,21 @@ pub fn jepa_pretrain_codes(
                 }
             }
         }
-        for i in 0..codes.len() { codes[i] -= lr * g_codes[i]; }
-        for i in 0..pred.w1.len() { pred.w1[i] -= lr * g_w1[i]; }
-        for i in 0..pred.b1.len() { pred.b1[i] -= lr * g_b1[i]; }
-        for i in 0..pred.w2.len() { pred.w2[i] -= lr * g_w2[i]; }
-        for i in 0..pred.b2.len() { pred.b2[i] -= lr * g_b2[i]; }
+        for i in 0..codes.len() {
+            codes[i] -= lr * g_codes[i];
+        }
+        for i in 0..pred.w1.len() {
+            pred.w1[i] -= lr * g_w1[i];
+        }
+        for i in 0..pred.b1.len() {
+            pred.b1[i] -= lr * g_b1[i];
+        }
+        for i in 0..pred.w2.len() {
+            pred.w2[i] -= lr * g_w2[i];
+        }
+        for i in 0..pred.b2.len() {
+            pred.b2[i] -= lr * g_b2[i];
+        }
         for i in 0..codes.len() {
             target_codes[i] = ema * target_codes[i] + (1.0 - ema) * codes[i];
         }
@@ -273,8 +360,12 @@ pub fn jepa_pretrain_codes(
 /// masked-patch prediction, tool-use world model (state+action -> next
 /// state), conductor expert-output prediction.
 pub fn train_predictor_pairs(
-    ctxs: &[Vec<f32>], tgts: &[Vec<f32>], updates: usize, batch: usize,
-    lr: f32, seed: u64,
+    ctxs: &[Vec<f32>],
+    tgts: &[Vec<f32>],
+    updates: usize,
+    batch: usize,
+    lr: f32,
+    seed: u64,
 ) -> (Predictor, f64, f64) {
     let dim = ctxs[0].len();
     let mut pred = Predictor::new(dim, dim * 2, seed ^ 0x5041_4952);
@@ -293,34 +384,54 @@ pub fn train_predictor_pairs(
             let mut h = vec![0.0f32; pred.hid];
             for a in 0..pred.hid {
                 let mut s = pred.b1[a];
-                for j in 0..dim { s += pred.w1[a * dim + j] * ctx[j]; }
+                for j in 0..dim {
+                    s += pred.w1[a * dim + j] * ctx[j];
+                }
                 h[a] = s.tanh();
             }
             let scale = 2.0 / (dim as f32 * batch as f32);
             let mut dout = vec![0.0f32; dim];
             for a in 0..dim {
                 let mut s = pred.b2[a];
-                for j in 0..pred.hid { s += pred.w2[a * pred.hid + j] * h[j]; }
+                for j in 0..pred.hid {
+                    s += pred.w2[a * pred.hid + j] * h[j];
+                }
                 let d = s - tgt[a];
                 energy += (d * d) as f64 / dim as f64 / batch as f64;
                 dout[a] = scale * d;
                 g_b2[a] += dout[a];
-                for j in 0..pred.hid { g_w2[a * pred.hid + j] += dout[a] * h[j]; }
+                for j in 0..pred.hid {
+                    g_w2[a * pred.hid + j] += dout[a] * h[j];
+                }
             }
             for j in 0..pred.hid {
                 let mut a = 0.0;
-                for k in 0..dim { a += pred.w2[k * pred.hid + j] * dout[k]; }
+                for k in 0..dim {
+                    a += pred.w2[k * pred.hid + j] * dout[k];
+                }
                 let dh = a * (1.0 - h[j] * h[j]);
                 g_b1[j] += dh;
-                for k in 0..dim { g_w1[j * dim + k] += dh * ctx[k]; }
+                for k in 0..dim {
+                    g_w1[j * dim + k] += dh * ctx[k];
+                }
             }
         }
-        if step == 0 { first = energy; }
+        if step == 0 {
+            first = energy;
+        }
         last = energy;
-        for i in 0..pred.w1.len() { pred.w1[i] -= lr * g_w1[i]; }
-        for i in 0..pred.b1.len() { pred.b1[i] -= lr * g_b1[i]; }
-        for i in 0..pred.w2.len() { pred.w2[i] -= lr * g_w2[i]; }
-        for i in 0..pred.b2.len() { pred.b2[i] -= lr * g_b2[i]; }
+        for i in 0..pred.w1.len() {
+            pred.w1[i] -= lr * g_w1[i];
+        }
+        for i in 0..pred.b1.len() {
+            pred.b1[i] -= lr * g_b1[i];
+        }
+        for i in 0..pred.w2.len() {
+            pred.w2[i] -= lr * g_w2[i];
+        }
+        for i in 0..pred.b2.len() {
+            pred.b2[i] -= lr * g_b2[i];
+        }
     }
     (pred, first, last)
 }
@@ -329,30 +440,50 @@ pub fn train_predictor_pairs(
 /// parameterization for slow-moving recurrent state, where identity
 /// (persistence) is a strong baseline a direct predictor underfits.
 pub fn train_residual_predictor(
-    ctxs: &[Vec<f32>], prevs: &[Vec<f32>], tgts: &[Vec<f32>],
-    updates: usize, batch: usize, lr: f32, seed: u64,
+    ctxs: &[Vec<f32>],
+    prevs: &[Vec<f32>],
+    tgts: &[Vec<f32>],
+    updates: usize,
+    batch: usize,
+    lr: f32,
+    seed: u64,
 ) -> (Predictor, f64, f64) {
-    let deltas: Vec<Vec<f32>> = prevs.iter().zip(tgts)
-        .map(|(p, t)| p.iter().zip(t).map(|(a, b)| b - a).collect()).collect();
+    let deltas: Vec<Vec<f32>> = prevs
+        .iter()
+        .zip(tgts)
+        .map(|(p, t)| p.iter().zip(t).map(|(a, b)| b - a).collect())
+        .collect();
     train_predictor_pairs(ctxs, &deltas, updates, batch, lr, seed)
 }
 
 pub fn residual_energy(pred: &Predictor, ctx: &[f32], prev: &[f32], target: &[f32]) -> f32 {
     let d = pred.predict(ctx);
-    prev.iter().zip(&d).zip(target)
-        .map(|((p, dd), t)| { let e = p + dd - t; e * e }).sum::<f32>() / target.len() as f32
+    prev.iter()
+        .zip(&d)
+        .zip(target)
+        .map(|((p, dd), t)| {
+            let e = p + dd - t;
+            e * e
+        })
+        .sum::<f32>()
+        / target.len() as f32
 }
 
 /// Energy-based expert/library selection: choose the expert whose
 /// predicted output embedding has lowest energy to the goal/context
 /// target embedding. Returns (expert index, energies).
 pub fn select_expert_by_energy(
-    predictors: &[Predictor], ctx: &[f32], goal: &[f32],
+    predictors: &[Predictor],
+    ctx: &[f32],
+    goal: &[f32],
 ) -> (usize, Vec<f32>) {
     let energies: Vec<f32> = predictors.iter().map(|p| p.energy(ctx, goal)).collect();
-    let best = energies.iter().enumerate()
+    let best = energies
+        .iter()
+        .enumerate()
         .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|(i, _)| i).unwrap_or(0);
+        .map(|(i, _)| i)
+        .unwrap_or(0);
     (best, energies)
 }
 
@@ -372,38 +503,57 @@ pub fn fit_ridge_adapter(xs: &[Vec<f32>], ys: &[Vec<f32>], lambda: f32) -> Vec<f
             }
         }
     }
-    for i in 0..dim { ata[i][i] += lambda as f64; }
+    for i in 0..dim {
+        ata[i][i] += lambda as f64;
+    }
     // Gaussian elimination with multiple RHS.
-    let mut m: Vec<Vec<f64>> = (0..dim).map(|i| {
-        let mut r = ata[i].clone();
-        r.extend_from_slice(&aty[i]);
-        r
-    }).collect();
+    let mut m: Vec<Vec<f64>> = (0..dim)
+        .map(|i| {
+            let mut r = ata[i].clone();
+            r.extend_from_slice(&aty[i]);
+            r
+        })
+        .collect();
     for col in 0..dim {
-        let piv = (col..dim).max_by(|&a, &b| {
-            m[a][col].abs().partial_cmp(&m[b][col].abs()).unwrap_or(std::cmp::Ordering::Equal)
-        }).unwrap();
+        let piv = (col..dim)
+            .max_by(|&a, &b| {
+                m[a][col]
+                    .abs()
+                    .partial_cmp(&m[b][col].abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap();
         m.swap(col, piv);
         let d = m[col][col];
-        if d.abs() < 1e-12 { continue; }
-        for j in col..2 * dim { m[col][j] /= d; }
+        if d.abs() < 1e-12 {
+            continue;
+        }
+        for j in col..2 * dim {
+            m[col][j] /= d;
+        }
         for r in 0..dim {
             if r != col {
                 let f = m[r][col];
-                for j in col..2 * dim { m[r][j] -= f * m[col][j]; }
+                for j in col..2 * dim {
+                    m[r][j] -= f * m[col][j];
+                }
             }
         }
     }
     let mut w = vec![0.0f32; dim * dim];
     for i in 0..dim {
-        for j in 0..dim { w[i * dim + j] = m[i][dim + j] as f32; }
+        for j in 0..dim {
+            w[i * dim + j] = m[i][dim + j] as f32;
+        }
     }
     w
 }
 
 pub fn apply_adapter(w: &[f32], x: &[f32]) -> Vec<f32> {
     let dim = x.len();
-    (0..dim).map(|j| (0..dim).map(|i| x[i] * w[i * dim + j]).sum()).collect()
+    (0..dim)
+        .map(|j| (0..dim).map(|i| x[i] * w[i * dim + j]).sum())
+        .collect()
 }
 
 pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
@@ -417,7 +567,9 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
 /// change energy exceeds threshold; returns loops to run.
 pub fn halting_loops(energies: &[f32], threshold: f32) -> usize {
     for (i, e) in energies.iter().enumerate() {
-        if *e < threshold { return i + 1; }
+        if *e < threshold {
+            return i + 1;
+        }
     }
     energies.len().max(1)
 }
@@ -461,21 +613,81 @@ pub struct FutureStateConfig {
 impl Default for FutureStateConfig {
     fn default() -> Self {
         FutureStateConfig {
-            state_dim: 16, input_dim: 16, hidden: 32, horizon: 4,
-            ema_decay: 0.99, sigreg_weight: 0.0, residual: true, lr: 0.03,
+            state_dim: 16,
+            input_dim: 16,
+            hidden: 32,
+            horizon: 4,
+            ema_decay: 0.99,
+            sigreg_weight: 0.0,
+            residual: true,
+            lr: 0.03,
         }
+    }
+}
+
+/// Initialization salt shared by the active stack and the legacy combined-API
+/// adapter. The seed source remains model/config specific.
+pub const STATE_PREDICTOR_SEED_SALT: u64 = 0x4a45_5041_4d49_5845;
+
+/// Shared forward equation for a causal JEPA state predictor. Keeping this
+/// parameter-slice form lets the legacy procedural checkpoint store predictor
+/// tensors in its existing flat trainable-parameter vector without copying or
+/// maintaining a second implementation of the recurrence.
+#[allow(clippy::too_many_arguments)]
+pub fn state_predictor_forward_into(
+    state_dim: usize,
+    input_dim: usize,
+    hid: usize,
+    residual: bool,
+    w1: &[f32],
+    b1: &[f32],
+    w2: &[f32],
+    b2: &[f32],
+    state: &[f32],
+    input: &[f32],
+    hidden: &mut [f32],
+    output: &mut [f32],
+) {
+    assert_eq!(state.len(), state_dim);
+    assert_eq!(input.len(), input_dim);
+    assert_eq!(hidden.len(), hid);
+    assert_eq!(output.len(), state_dim);
+    let in_dim = state_dim + input_dim;
+    assert_eq!(w1.len(), hid * in_dim);
+    assert_eq!(b1.len(), hid);
+    assert_eq!(w2.len(), state_dim * hid);
+    assert_eq!(b2.len(), state_dim);
+    for i in 0..hid {
+        let mut a = b1[i];
+        for j in 0..state_dim {
+            a += w1[i * in_dim + j] * state[j];
+        }
+        for j in 0..input_dim {
+            a += w1[i * in_dim + state_dim + j] * input[j];
+        }
+        hidden[i] = a.tanh();
+    }
+    for i in 0..state_dim {
+        let mut a = b2[i] + if residual { state[i] } else { 0.0 };
+        for j in 0..hid {
+            a += w2[i * hid + j] * hidden[j];
+        }
+        output[i] = a;
     }
 }
 
 /// One component's residual latent predictor:
 /// concat(state, input) -> hidden (tanh) -> state_dim delta.
+#[derive(Debug, Clone, PartialEq)]
 pub struct StatePredictor {
     pub state_dim: usize,
     pub input_dim: usize,
     pub hid: usize,
     pub residual: bool,
-    pub w1: Vec<f32>, pub b1: Vec<f32>,
-    pub w2: Vec<f32>, pub b2: Vec<f32>,
+    pub w1: Vec<f32>,
+    pub b1: Vec<f32>,
+    pub w2: Vec<f32>,
+    pub b2: Vec<f32>,
 }
 impl StatePredictor {
     pub fn new(state_dim: usize, input_dim: usize, hid: usize, residual: bool, seed: u64) -> Self {
@@ -486,7 +698,10 @@ impl StatePredictor {
         // the strong baseline for slow-moving recurrent state.
         let s2 = 0.1 / (hid as f32).sqrt();
         StatePredictor {
-            state_dim, input_dim, hid, residual,
+            state_dim,
+            input_dim,
+            hid,
+            residual,
             w1: (0..hid * in_dim).map(|_| rng.gauss() * s1).collect(),
             b1: vec![0.0; hid],
             w2: (0..state_dim * hid).map(|_| rng.gauss() * s2).collect(),
@@ -502,20 +717,20 @@ impl StatePredictor {
         (out, h)
     }
     fn forward_into(&self, state: &[f32], input: &[f32], h: &mut [f32], out: &mut [f32]) {
-        assert_eq!(state.len(), self.state_dim);
-        assert_eq!(input.len(), self.input_dim);
-        let in_dim = self.state_dim + self.input_dim;
-        for i in 0..self.hid {
-            let mut a = self.b1[i];
-            for j in 0..self.state_dim { a += self.w1[i * in_dim + j] * state[j]; }
-            for j in 0..self.input_dim { a += self.w1[i * in_dim + self.state_dim + j] * input[j]; }
-            h[i] = a.tanh();
-        }
-        for i in 0..self.state_dim {
-            let mut a = self.b2[i] + if self.residual { state[i] } else { 0.0 };
-            for j in 0..self.hid { a += self.w2[i * self.hid + j] * h[j]; }
-            out[i] = a;
-        }
+        state_predictor_forward_into(
+            self.state_dim,
+            self.input_dim,
+            self.hid,
+            self.residual,
+            &self.w1,
+            &self.b1,
+            &self.w2,
+            &self.b2,
+            state,
+            input,
+            h,
+            out,
+        );
     }
     pub fn predict(&self, state: &[f32], input: &[f32]) -> Vec<f32> {
         self.forward(state, input).0
@@ -524,7 +739,10 @@ impl StatePredictor {
     pub fn energy(&self, state: &[f32], input: &[f32], target: &[f32]) -> f32 {
         assert_eq!(target.len(), self.state_dim);
         let p = self.predict(state, input);
-        p.iter().zip(target).map(|(a, b)| (a - b) * (a - b)).sum::<f32>()
+        p.iter()
+            .zip(target)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f32>()
             / self.state_dim as f32
     }
 }
@@ -534,7 +752,10 @@ impl StatePredictor {
 /// copy are stop-gradient by construction (no grad path is returned).
 pub fn ema_update(ema: &mut [f32], online: &[f32], decay: f32) {
     assert_eq!(ema.len(), online.len());
-    assert!((0.0..1.0).contains(&decay), "ema decay {decay} not in [0,1)");
+    assert!(
+        (0.0..1.0).contains(&decay),
+        "ema decay {decay} not in [0,1)"
+    );
     for (e, o) in ema.iter_mut().zip(online) {
         *e = decay * *e + (1.0 - decay) * o;
     }
@@ -545,14 +766,20 @@ pub fn ema_update(ema: &mut [f32], online: &[f32], decay: f32) {
 /// For the training auxiliary prefer the current input instead (see
 /// FutureStateConfig docs on the future-input shortcut).
 pub fn mean_future_input(inputs: &[Vec<f32>], t: usize, horizon: usize) -> Option<Vec<f32>> {
-    if horizon == 0 || t + horizon >= inputs.len() { return None; }
+    if horizon == 0 || t + horizon >= inputs.len() {
+        return None;
+    }
     let dim = inputs[t].len();
     let mut out = vec![0.0f32; dim];
     for inp in &inputs[t + 1..=t + horizon] {
         assert_eq!(inp.len(), dim);
-        for j in 0..dim { out[j] += inp[j]; }
+        for j in 0..dim {
+            out[j] += inp[j];
+        }
     }
-    for v in out.iter_mut() { *v /= horizon as f32; }
+    for v in out.iter_mut() {
+        *v /= horizon as f32;
+    }
     Some(out)
 }
 
@@ -581,13 +808,22 @@ impl FutureStateJepa {
     pub fn new(n_components: usize, config: FutureStateConfig, seed: u64) -> Self {
         assert!(n_components > 0 && config.state_dim > 0 && config.horizon > 0);
         assert!((0.0..1.0).contains(&config.ema_decay));
-        let heads = (0..n_components).map(|c| StatePredictor::new(
-            config.state_dim, config.input_dim, config.hidden, config.residual,
-            seed ^ 0x4653_4a50u64.wrapping_add(c as u64 * 0x9e37_79b9),
-        )).collect();
+        let heads = (0..n_components)
+            .map(|c| {
+                StatePredictor::new(
+                    config.state_dim,
+                    config.input_dim,
+                    config.hidden,
+                    config.residual,
+                    seed ^ 0x4653_4a50u64.wrapping_add(c as u64 * 0x9e37_79b9),
+                )
+            })
+            .collect();
         FutureStateJepa { config, heads }
     }
-    pub fn params(&self) -> usize { self.heads.iter().map(|h| h.params()).sum() }
+    pub fn params(&self) -> usize {
+        self.heads.iter().map(|h| h.params()).sum()
+    }
 
     fn check(&self, states: &[Vec<Vec<f32>>], inputs: &[Vec<f32>], targets: &[Vec<Vec<f32>>]) {
         assert!(!states.is_empty(), "empty batch");
@@ -608,13 +844,21 @@ impl FutureStateJepa {
     /// mean^2 + (std-1)^2 across batch, averaged over components/dims.
     pub fn sigreg_penalty_states(&self, states: &[Vec<Vec<f32>>]) -> f64 {
         let (batch, dim) = (states.len(), self.config.state_dim);
-        if batch < 2 { return 0.0; }
+        if batch < 2 {
+            return 0.0;
+        }
         let mut pen = 0.0f64;
         for c in 0..self.heads.len() {
             for j in 0..dim {
                 let mean: f64 = states.iter().map(|s| s[c][j] as f64).sum::<f64>() / batch as f64;
-                let var: f64 = states.iter()
-                    .map(|s| { let d = s[c][j] as f64 - mean; d * d }).sum::<f64>() / batch as f64;
+                let var: f64 = states
+                    .iter()
+                    .map(|s| {
+                        let d = s[c][j] as f64 - mean;
+                        d * d
+                    })
+                    .sum::<f64>()
+                    / batch as f64;
                 pen += mean * mean + (var.sqrt() - 1.0) * (var.sqrt() - 1.0);
             }
         }
@@ -623,7 +867,10 @@ impl FutureStateJepa {
 
     /// Energy readout without updating: (total, per-component).
     pub fn energy_readout(
-        &self, states: &[Vec<Vec<f32>>], inputs: &[Vec<f32>], targets: &[Vec<Vec<f32>>],
+        &self,
+        states: &[Vec<Vec<f32>>],
+        inputs: &[Vec<f32>],
+        targets: &[Vec<Vec<f32>>],
     ) -> (f64, Vec<f64>) {
         self.check(states, inputs, targets);
         let mut per = vec![0.0f64; self.heads.len()];
@@ -640,7 +887,10 @@ impl FutureStateJepa {
     /// config.lr), returns energy + gradients wrt state_t/input for the
     /// online encoder. Targets must be stop-gradient EMA state_{t+k}.
     pub fn train_step(
-        &mut self, states: &[Vec<Vec<f32>>], inputs: &[Vec<f32>], targets: &[Vec<Vec<f32>>],
+        &mut self,
+        states: &[Vec<Vec<f32>>],
+        inputs: &[Vec<f32>],
+        targets: &[Vec<Vec<f32>>],
     ) -> FutureStateStep {
         self.check(states, inputs, targets);
         let (batch, dim, ncomp) = (states.len(), self.config.state_dim, self.heads.len());
@@ -666,12 +916,18 @@ impl FutureStateJepa {
                     per_energy[c] += (d * d) as f64 / dim as f64 / batch as f64;
                     dout[i] = scale * d;
                     g_b2[i] += dout[i];
-                    for j in 0..head.hid { g_w2[i * head.hid + j] += dout[i] * h[j]; }
-                    if head.residual { grad_states[b][c][i] += dout[i]; }
+                    for j in 0..head.hid {
+                        g_w2[i * head.hid + j] += dout[i] * h[j];
+                    }
+                    if head.residual {
+                        grad_states[b][c][i] += dout[i];
+                    }
                 }
                 for j in 0..head.hid {
                     let mut a = 0.0f32;
-                    for i in 0..dim { a += head.w2[i * head.hid + j] * dout[i]; }
+                    for i in 0..dim {
+                        a += head.w2[i * head.hid + j] * dout[i];
+                    }
                     let dh = a * (1.0 - h[j] * h[j]);
                     g_b1[j] += dh;
                     for k in 0..dim {
@@ -685,10 +941,18 @@ impl FutureStateJepa {
                 }
             }
             let lr = self.config.lr;
-            for i in 0..head.w1.len() { head.w1[i] -= lr * g_w1[i]; }
-            for i in 0..head.b1.len() { head.b1[i] -= lr * g_b1[i]; }
-            for i in 0..head.w2.len() { head.w2[i] -= lr * g_w2[i]; }
-            for i in 0..head.b2.len() { head.b2[i] -= lr * g_b2[i]; }
+            for i in 0..head.w1.len() {
+                head.w1[i] -= lr * g_w1[i];
+            }
+            for i in 0..head.b1.len() {
+                head.b1[i] -= lr * g_b1[i];
+            }
+            for i in 0..head.w2.len() {
+                head.w2[i] -= lr * g_w2[i];
+            }
+            for i in 0..head.b2.len() {
+                head.b2[i] -= lr * g_b2[i];
+            }
         }
         let sigreg = self.sigreg_penalty_states(states);
         if self.config.sigreg_weight > 0.0 && batch >= 2 {
@@ -696,13 +960,20 @@ impl FutureStateJepa {
             for c in 0..ncomp {
                 for j in 0..dim {
                     let mean: f32 = states.iter().map(|s| s[c][j]).sum::<f32>() / batch as f32;
-                    let var: f32 = states.iter()
-                        .map(|s| { let d = s[c][j] - mean; d * d }).sum::<f32>() / batch as f32;
+                    let var: f32 = states
+                        .iter()
+                        .map(|s| {
+                            let d = s[c][j] - mean;
+                            d * d
+                        })
+                        .sum::<f32>()
+                        / batch as f32;
                     let std = var.sqrt().max(1e-6);
                     for b in 0..batch {
-                        grad_states[b][c][j] += w * (2.0 * mean / batch as f32
-                            + 2.0 * (std - 1.0) * (states[b][c][j] - mean)
-                                / (batch as f32 * std));
+                        grad_states[b][c][j] += w
+                            * (2.0 * mean / batch as f32
+                                + 2.0 * (std - 1.0) * (states[b][c][j] - mean)
+                                    / (batch as f32 * std));
                     }
                 }
             }
@@ -726,39 +997,79 @@ mod tests {
         let mut rng = Rng::new(7);
         let mut codes: Vec<f32> = (0..vocab * dim).map(|_| rng.gauss() * 0.5).collect();
         // structured sequences: token groups repeat
-        let seqs: Vec<Vec<u32>> = (0..200).map(|i| {
-            let base = (i % 8) * 8;
-            (0..12).map(|k| (base + (k % 8)) as u32).collect()
-        }).collect();
+        let seqs: Vec<Vec<u32>> = (0..200)
+            .map(|i| {
+                let base = (i % 8) * 8;
+                (0..12).map(|k| (base + (k % 8)) as u32).collect()
+            })
+            .collect();
         let rep = jepa_pretrain_codes(&mut codes, vocab, dim, &seqs, 200, 32, 0.05, 0.99, 0.1, 42);
-        assert!(rep.final_energy < rep.initial_energy, "{} !< {}", rep.final_energy, rep.initial_energy);
+        assert!(
+            rep.final_energy < rep.initial_energy,
+            "{} !< {}",
+            rep.final_energy,
+            rep.initial_energy
+        );
         assert!(rep.code_std > 0.2, "collapsed std {}", rep.code_std);
     }
     #[test]
     fn offset_layout_guard() {
         // vocab192 hidden32 layers2 k3 rank2 emb4 conv4 roles4 role_dim8
         let spec = |r: usize, c: usize| r * 3 + r * 2 + c * 2 + r;
-        let total = 3 * (3 * spec(32, 32) + spec(2, 32)) + spec(8, 32) + spec(192, 32)
-            + 32 * 4 + 32 + 16 * 16 * 8 + 8 * 32 + 5 + 192 * 4 + 32 + 4 * 8
-            + 8 * 4 + 4 + 8 * 2 * 2;
+        let total = 3 * (3 * spec(32, 32) + spec(2, 32))
+            + spec(8, 32)
+            + spec(192, 32)
+            + 32 * 4
+            + 32
+            + 16 * 16 * 8
+            + 8 * 32
+            + 5
+            + 192 * 4
+            + 32
+            + 4 * 8
+            + 8 * 4
+            + 4
+            + 8 * 2 * 2;
         assert!(embedding_offset(total, 192, 32, 2, 3, 2, 4, 4, 4, 8, 0).is_some());
         assert!(embedding_offset(total + 1, 192, 32, 2, 3, 2, 4, 4, 4, 8, 0).is_none());
+        let jepa_params = 6 * 32 * 32 + 3 * 32;
+        assert!(embedding_offset(total + jepa_params, 192, 32, 2, 3, 2, 4, 4, 4, 8, 0).is_some());
+        assert!(
+            embedding_offset(total + jepa_params + 1, 192, 32, 2, 3, 2, 4, 4, 4, 8, 0).is_none()
+        );
     }
 
     #[test]
     fn future_state_grad_check_and_helpers() {
         let cfg = FutureStateConfig {
-            state_dim: 3, input_dim: 2, hidden: 5, horizon: 2,
-            ema_decay: 0.99, sigreg_weight: 0.7, residual: true, lr: 0.0,
+            state_dim: 3,
+            input_dim: 2,
+            hidden: 5,
+            horizon: 2,
+            ema_decay: 0.99,
+            sigreg_weight: 0.7,
+            residual: true,
+            lr: 0.0,
         };
         let mut jepa = FutureStateJepa::new(2, cfg, 11);
         let mut rng = Rng::new(5);
-        let states: Vec<Vec<Vec<f32>>> = (0..4).map(|_| (0..2)
-            .map(|_| (0..3).map(|_| rng.gauss() * 0.5).collect()).collect()).collect();
+        let states: Vec<Vec<Vec<f32>>> = (0..4)
+            .map(|_| {
+                (0..2)
+                    .map(|_| (0..3).map(|_| rng.gauss() * 0.5).collect())
+                    .collect()
+            })
+            .collect();
         let inputs: Vec<Vec<f32>> = (0..4)
-            .map(|_| (0..2).map(|_| rng.gauss()).collect()).collect();
-        let targets: Vec<Vec<Vec<f32>>> = (0..4).map(|_| (0..2)
-            .map(|_| (0..3).map(|_| rng.gauss() * 0.5).collect()).collect()).collect();
+            .map(|_| (0..2).map(|_| rng.gauss()).collect())
+            .collect();
+        let targets: Vec<Vec<Vec<f32>>> = (0..4)
+            .map(|_| {
+                (0..2)
+                    .map(|_| (0..3).map(|_| rng.gauss() * 0.5).collect())
+                    .collect()
+            })
+            .collect();
         let loss = |j: &FutureStateJepa, s: &[Vec<Vec<f32>>], i: &[Vec<f32>]| {
             j.energy_readout(s, i, &targets).0 + 0.7 * j.sigreg_penalty_states(s)
         };
@@ -768,21 +1079,37 @@ mod tests {
         let mut s2 = states.clone();
         s2[1][0][2] += eps;
         let fd = (loss(&jepa, &s2, &inputs) - loss(&jepa, &states, &inputs)) / eps as f64;
-        assert!((fd - step.grad_states[1][0][2] as f64).abs() < 2e-3,
-            "state grad fd {fd} vs {}", step.grad_states[1][0][2]);
+        assert!(
+            (fd - step.grad_states[1][0][2] as f64).abs() < 2e-3,
+            "state grad fd {fd} vs {}",
+            step.grad_states[1][0][2]
+        );
         let mut i2 = inputs.clone();
         i2[2][1] += eps;
         let fd = (loss(&jepa, &states, &i2) - loss(&jepa, &states, &inputs)) / eps as f64;
-        assert!((fd - step.grad_inputs[2][1] as f64).abs() < 2e-3,
-            "input grad fd {fd} vs {}", step.grad_inputs[2][1]);
+        assert!(
+            (fd - step.grad_inputs[2][1] as f64).abs() < 2e-3,
+            "input grad fd {fd} vs {}",
+            step.grad_inputs[2][1]
+        );
         // Residual head starts near persistence; direct head has same params.
-        let direct = FutureStateJepa::new(2, FutureStateConfig { residual: false, ..cfg }, 11);
+        let direct = FutureStateJepa::new(
+            2,
+            FutureStateConfig {
+                residual: false,
+                ..cfg
+            },
+            11,
+        );
         assert_eq!(jepa.params(), direct.params());
         let head = &jepa.heads[0];
         let (st, inp) = (vec![0.3, -0.2, 0.1], vec![0.5, -0.5]);
         let pred = head.predict(&st, &inp);
         let delta: f32 = pred.iter().zip(&st).map(|(a, b)| (a - b) * (a - b)).sum();
-        assert!(delta < 0.01, "residual init delta {delta} not near persistence");
+        assert!(
+            delta < 0.01,
+            "residual init delta {delta} not near persistence"
+        );
         // EMA + future-input window helpers.
         let mut ema = vec![1.0f32, 3.0];
         ema_update(&mut ema, &[3.0, 1.0], 0.5);
@@ -806,9 +1133,14 @@ mod tests {
     // representation scale differs).
     #[test]
     fn future_state_vs_code_aux_ablation() {
-        const ZD: usize = 6; const XD: usize = 12; const HD: usize = 36;
-        const CD: usize = 2; const NC: usize = 6; const SD: usize = 12;
-        const K: usize = 4; const VOCAB: usize = 64;
+        const ZD: usize = 6;
+        const XD: usize = 12;
+        const HD: usize = 36;
+        const CD: usize = 2;
+        const NC: usize = 6;
+        const SD: usize = 12;
+        const K: usize = 4;
+        const VOCAB: usize = 64;
         let mut r0 = Rng::new(0);
         let mat = |rng: &mut Rng, rows: usize, cols: usize, s: f32| -> Vec<f32> {
             (0..rows * cols).map(|_| rng.gauss() * s).collect()
@@ -827,35 +1159,56 @@ mod tests {
             let mut pairs = Vec::new();
             for _ in 0..nseq {
                 let (mut z, mut h) = (vec![0.0f32; ZD], vec![0.0f32; HD]);
-                for v in z.iter_mut() { *v = rng.gauss() * 0.5; }
+                for v in z.iter_mut() {
+                    *v = rng.gauss() * 0.5;
+                }
                 let (mut hs, mut zs, mut xs, mut toks) = (vec![], vec![], vec![], vec![]);
                 for _ in 0..40 {
                     let u: Vec<f32> = (0..XD).map(|_| rng.gauss() * 0.3).collect();
-                    for i in 0..ZD { z[i] = 0.92 * z[i] + 0.25 * rng.gauss() + 0.1 * u[i]; }
-                    let x: Vec<f32> = (0..XD).map(|i| {
-                        (0..ZD).map(|j| a_mat[i * ZD + j] * z[j]).sum::<f32>()
-                            + rng.gauss() * 0.7 + u[i]
-                    }).collect();
+                    for i in 0..ZD {
+                        z[i] = 0.92 * z[i] + 0.25 * rng.gauss() + 0.1 * u[i];
+                    }
+                    let x: Vec<f32> = (0..XD)
+                        .map(|i| {
+                            (0..ZD).map(|j| a_mat[i * ZD + j] * z[j]).sum::<f32>()
+                                + rng.gauss() * 0.7
+                                + u[i]
+                        })
+                        .collect();
                     for i in 0..HD {
                         let inp: f32 = (0..XD).map(|j| b_mat[i * XD + j] * x[j]).sum();
-                        h[i] = decays[i / (HD / NC)] * h[i]
-                            + gates[i / (HD / NC)] * inp.tanh();
+                        h[i] = decays[i / (HD / NC)] * h[i] + gates[i / (HD / NC)] * inp.tanh();
                     }
-                    for i in HD / 2..HD { h[i] = 0.2 * h[i] + rng.gauss() * 0.8; }
-                    let tok = (0..VOCAB).max_by(|&p, &q| {
-                        let score = |t: usize| (0..XD)
-                            .map(|j| tok_proj[t * XD + j] * x[j]).sum::<f32>();
-                        score(p).partial_cmp(&score(q)).unwrap()
-                    }).unwrap();
-                    hs.push(h.clone()); zs.push(z.clone()); xs.push(x); toks.push(tok);
+                    for i in HD / 2..HD {
+                        h[i] = 0.2 * h[i] + rng.gauss() * 0.8;
+                    }
+                    let tok = (0..VOCAB)
+                        .max_by(|&p, &q| {
+                            let score = |t: usize| {
+                                (0..XD).map(|j| tok_proj[t * XD + j] * x[j]).sum::<f32>()
+                            };
+                            score(p).partial_cmp(&score(q)).unwrap()
+                        })
+                        .unwrap();
+                    hs.push(h.clone());
+                    zs.push(z.clone());
+                    xs.push(x);
+                    toks.push(tok);
                 }
                 for t in 0..40 - K {
                     let mut code = vec![0.0f32; SD];
                     for &tok in &toks[t + 1..=t + K] {
-                        for j in 0..SD { code[j] += codes[tok * SD + j] / K as f32; }
+                        for j in 0..SD {
+                            code[j] += codes[tok * SD + j] / K as f32;
+                        }
                     }
-                    pairs.push((hs[t].clone(), hs[t + K].clone(), xs[t].clone(),
-                                zs[t + K].clone(), code));
+                    pairs.push((
+                        hs[t].clone(),
+                        hs[t + K].clone(),
+                        xs[t].clone(),
+                        zs[t + K].clone(),
+                        code,
+                    ));
                 }
             }
             pairs
@@ -863,38 +1216,57 @@ mod tests {
         let train = gen(200, 1);
         let test = gen(60, 2);
         let encode = |w: &[f32], b: &[f32], h: &[f32]| -> Vec<f32> {
-            (0..SD).map(|i| b[i] + (0..HD).map(|j| w[i * HD + j] * h[j]).sum::<f32>()).collect()
+            (0..SD)
+                .map(|i| b[i] + (0..HD).map(|j| w[i * HD + j] * h[j]).sum::<f32>())
+                .collect()
         };
         let probe = |s: &[Vec<f32>], y: &[Vec<f32>], st: &[Vec<f32>], yt: &[Vec<f32>]| -> f64 {
             let (n, lam) = (s.len(), 1.0f64);
-            let xm: Vec<f64> = (0..SD).map(|j| s.iter().map(|r| r[j] as f64).sum::<f64>() / n as f64).collect();
-            let ym: Vec<f64> = (0..ZD).map(|j| y.iter().map(|r| r[j] as f64).sum::<f64>() / n as f64).collect();
+            let xm: Vec<f64> = (0..SD)
+                .map(|j| s.iter().map(|r| r[j] as f64).sum::<f64>() / n as f64)
+                .collect();
+            let ym: Vec<f64> = (0..ZD)
+                .map(|j| y.iter().map(|r| r[j] as f64).sum::<f64>() / n as f64)
+                .collect();
             let mut m = vec![vec![0.0f64; SD + ZD]; SD];
             for r in 0..n {
                 for i in 0..SD {
-                    for j in 0..SD { m[i][j] += (s[r][i] as f64 - xm[i]) * (s[r][j] as f64 - xm[j]); }
-                    for j in 0..ZD { m[i][SD + j] += (s[r][i] as f64 - xm[i]) * (y[r][j] as f64 - ym[j]); }
+                    for j in 0..SD {
+                        m[i][j] += (s[r][i] as f64 - xm[i]) * (s[r][j] as f64 - xm[j]);
+                    }
+                    for j in 0..ZD {
+                        m[i][SD + j] += (s[r][i] as f64 - xm[i]) * (y[r][j] as f64 - ym[j]);
+                    }
                 }
             }
-            for i in 0..SD { m[i][i] += lam; }
+            for i in 0..SD {
+                m[i][i] += lam;
+            }
             for col in 0..SD {
-                let piv = (col..SD).max_by(|&p, &q| m[p][col].abs()
-                    .partial_cmp(&m[q][col].abs()).unwrap()).unwrap();
+                let piv = (col..SD)
+                    .max_by(|&p, &q| m[p][col].abs().partial_cmp(&m[q][col].abs()).unwrap())
+                    .unwrap();
                 m.swap(col, piv);
                 let d = m[col][col];
-                for j in col..SD + ZD { m[col][j] /= d; }
+                for j in col..SD + ZD {
+                    m[col][j] /= d;
+                }
                 for r in 0..SD {
                     if r != col {
                         let f = m[r][col];
-                        for j in col..SD + ZD { m[r][j] -= f * m[col][j]; }
+                        for j in col..SD + ZD {
+                            m[r][j] -= f * m[col][j];
+                        }
                     }
                 }
             }
             let mut mse = 0.0f64;
             for r in 0..st.len() {
                 for j in 0..ZD {
-                    let p = ym[j] + (0..SD)
-                        .map(|i| (st[r][i] as f64 - xm[i]) * m[i][SD + j]).sum::<f64>();
+                    let p = ym[j]
+                        + (0..SD)
+                            .map(|i| (st[r][i] as f64 - xm[i]) * m[i][SD + j])
+                            .sum::<f64>();
                     mse += (p - yt[r][j] as f64) * (p - yt[r][j] as f64);
                 }
             }
@@ -905,28 +1277,55 @@ mod tests {
         let eval = |w: &[f32], b: &[f32]| -> (f64, f64, f64) {
             let s: Vec<Vec<f32>> = train.iter().map(|p| encode(w, b, &p.0)).collect();
             let st: Vec<Vec<f32>> = test.iter().map(|p| encode(w, b, &p.0)).collect();
-            let std = (0..SD).map(|j| {
-                let mean = st.iter().map(|r| r[j] as f64).sum::<f64>() / st.len() as f64;
-                (st.iter().map(|r| { let d = r[j] as f64 - mean; d * d })
-                    .sum::<f64>() / st.len() as f64).sqrt()
-            }).sum::<f64>() / SD as f64;
-            (probe(&s, &y_train, &st, &y_test),
-             probe(&s[..500], &y_train[..500], &st, &y_test), std)
+            let std = (0..SD)
+                .map(|j| {
+                    let mean = st.iter().map(|r| r[j] as f64).sum::<f64>() / st.len() as f64;
+                    (st.iter()
+                        .map(|r| {
+                            let d = r[j] as f64 - mean;
+                            d * d
+                        })
+                        .sum::<f64>()
+                        / st.len() as f64)
+                        .sqrt()
+                })
+                .sum::<f64>()
+                / SD as f64;
+            (
+                probe(&s, &y_train, &st, &y_test),
+                probe(&s[..500], &y_train[..500], &st, &y_test),
+                std,
+            )
         };
         let (base_probe, base_probe500, base_std) = eval(&w0, &[0.0; SD]);
-        let base_id: f64 = test.iter().map(|p| {
-            let (s, sf) = (encode(&w0, &[0.0; SD], &p.0), encode(&w0, &[0.0; SD], &p.1));
-            s.iter().zip(&sf).map(|(a, b)| ((a - b) * (a - b)) as f64).sum::<f64>() / SD as f64
-        }).sum::<f64>() / test.len() as f64;
-        eprintln!("identity/untrained: probe {base_probe:.4} probe500 {base_probe500:.4} \
-                   persistence_energy {base_id:.4} state_std {base_std:.3}");
+        let base_id: f64 = test
+            .iter()
+            .map(|p| {
+                let (s, sf) = (encode(&w0, &[0.0; SD], &p.0), encode(&w0, &[0.0; SD], &p.1));
+                s.iter()
+                    .zip(&sf)
+                    .map(|(a, b)| ((a - b) * (a - b)) as f64)
+                    .sum::<f64>()
+                    / SD as f64
+            })
+            .sum::<f64>()
+            / test.len() as f64;
+        eprintln!(
+            "identity/untrained: probe {base_probe:.4} probe500 {base_probe500:.4} \
+                   persistence_energy {base_id:.4} state_std {base_std:.3}"
+        );
 
         // kind: 0 future+SIGReg, 1 future no SIGReg, 2 embedding-code aux
         let run = |kind: usize, seed: u64| -> (f64, f64, f64, f64, usize, f64) {
             let cfg = FutureStateConfig {
-                state_dim: CD, input_dim: XD, hidden: 16, horizon: K,
-                ema_decay: 0.99, sigreg_weight: if kind == 1 { 0.0 } else { 0.1 },
-                residual: kind != 2, lr: 0.05,
+                state_dim: CD,
+                input_dim: XD,
+                hidden: 16,
+                horizon: K,
+                ema_decay: 0.99,
+                sigreg_weight: if kind == 1 { 0.0 } else { 0.1 },
+                residual: kind != 2,
+                lr: 0.05,
             };
             let mut jepa = FutureStateJepa::new(NC, cfg, seed);
             let (mut w, mut b) = (w0.clone(), vec![0.0f32; SD]);
@@ -937,20 +1336,30 @@ mod tests {
             };
             for _ in 0..300 {
                 let idx: Vec<usize> = (0..64).map(|_| rng.below(train.len())).collect();
-                let states: Vec<Vec<Vec<f32>>> = idx.iter()
-                    .map(|&i| split(&encode(&w, &b, &train[i].0))).collect();
+                let states: Vec<Vec<Vec<f32>>> = idx
+                    .iter()
+                    .map(|&i| split(&encode(&w, &b, &train[i].0)))
+                    .collect();
                 let inputs: Vec<Vec<f32>> = idx.iter().map(|&i| train[i].2.clone()).collect();
-                let targets: Vec<Vec<Vec<f32>>> = idx.iter().map(|&i| {
-                    if kind == 2 { split(&train[i].4) }
-                    else { split(&encode(&we, &be, &train[i].1)) }
-                }).collect();
+                let targets: Vec<Vec<Vec<f32>>> = idx
+                    .iter()
+                    .map(|&i| {
+                        if kind == 2 {
+                            split(&train[i].4)
+                        } else {
+                            split(&encode(&we, &be, &train[i].1))
+                        }
+                    })
+                    .collect();
                 let step = jepa.train_step(&states, &inputs, &targets);
                 for (bi, &i) in idx.iter().enumerate() {
                     for c in 0..NC {
                         for j in 0..CD {
                             let g = 0.02 * step.grad_states[bi][c][j];
                             b[c * CD + j] -= g;
-                            for k in 0..HD { w[(c * CD + j) * HD + k] -= g * train[i].0[k]; }
+                            for k in 0..HD {
+                                w[(c * CD + j) * HD + k] -= g * train[i].0[k];
+                            }
                         }
                     }
                 }
@@ -958,39 +1367,81 @@ mod tests {
                 ema_update(&mut be, &b, cfg.ema_decay);
             }
             let (p, p500, std) = eval(&w, &b);
-            let states: Vec<Vec<Vec<f32>>> = test.iter()
-                .map(|q| split(&encode(&w, &b, &q.0))).collect();
+            let states: Vec<Vec<Vec<f32>>> =
+                test.iter().map(|q| split(&encode(&w, &b, &q.0))).collect();
             let inputs: Vec<Vec<f32>> = test.iter().map(|q| q.2.clone()).collect();
-            let targets: Vec<Vec<Vec<f32>>> = test.iter().map(|q| {
-                if kind == 2 { split(&q.4) } else { split(&encode(&we, &be, &q.1)) }
-            }).collect();
+            let targets: Vec<Vec<Vec<f32>>> = test
+                .iter()
+                .map(|q| {
+                    if kind == 2 {
+                        split(&q.4)
+                    } else {
+                        split(&encode(&we, &be, &q.1))
+                    }
+                })
+                .collect();
             let head_e = jepa.energy_readout(&states, &inputs, &targets).0 / NC as f64;
-            let id_e: f64 = test.iter().map(|q| {
-                let (s, sf) = (encode(&w, &b, &q.0), encode(&we, &be, &q.1));
-                s.iter().zip(&sf).map(|(a, bb)| ((a - bb) * (a - bb)) as f64)
-                    .sum::<f64>() / SD as f64
-            }).sum::<f64>() / test.len() as f64;
+            let id_e: f64 = test
+                .iter()
+                .map(|q| {
+                    let (s, sf) = (encode(&w, &b, &q.0), encode(&we, &be, &q.1));
+                    s.iter()
+                        .zip(&sf)
+                        .map(|(a, bb)| ((a - bb) * (a - bb)) as f64)
+                        .sum::<f64>()
+                        / SD as f64
+                })
+                .sum::<f64>()
+                / test.len() as f64;
             (p, p500, id_e, head_e, jepa.params(), std)
         };
         let mut results = Vec::new();
-        for (kind, name) in [(0, "future+SIGReg"), (1, "future noSIGReg"), (2, "embedding-code")] {
+        for (kind, name) in [
+            (0, "future+SIGReg"),
+            (1, "future noSIGReg"),
+            (2, "embedding-code"),
+        ] {
             let rs: Vec<_> = [3u64, 4].iter().map(|&s| run(kind, s)).collect();
-            let mean = |f: &dyn Fn(&(f64, f64, f64, f64, usize, f64)) -> f64|
-                rs.iter().map(f).sum::<f64>() / rs.len() as f64;
-            let r = (mean(&|r| r.0), mean(&|r| r.1), mean(&|r| r.2),
-                     mean(&|r| r.3), rs[0].4, mean(&|r| r.5));
-            eprintln!("{name}: probe {:.4} probe500 {:.4} persistence_energy {:.4} \
+            let mean = |f: &dyn Fn(&(f64, f64, f64, f64, usize, f64)) -> f64| {
+                rs.iter().map(f).sum::<f64>() / rs.len() as f64
+            };
+            let r = (
+                mean(&|r| r.0),
+                mean(&|r| r.1),
+                mean(&|r| r.2),
+                mean(&|r| r.3),
+                rs[0].4,
+                mean(&|r| r.5),
+            );
+            eprintln!(
+                "{name}: probe {:.4} probe500 {:.4} persistence_energy {:.4} \
                        head_energy {:.4} predictor_params {} state_std {:.3}",
-                      r.0, r.1, r.2, r.3, r.4, r.5);
+                r.0, r.1, r.2, r.3, r.4, r.5
+            );
             results.push(r);
         }
         assert_eq!(results[0].4, results[2].4, "predictor params must match");
-        assert!(results[0].0 < 0.93 * results[2].0,
-            "future probe {} !< code probe {}", results[0].0, results[2].0);
-        assert!(results[0].0 < 0.93 * base_probe,
-            "future probe {} !< untrained {base_probe}", results[0].0);
-        assert!(results[0].3 < results[0].2,
-            "head energy {} !< persistence {}", results[0].3, results[0].2);
-        assert!(results[0].5 > 0.2, "future+SIGReg collapsed std {}", results[0].5);
+        assert!(
+            results[0].0 < 0.93 * results[2].0,
+            "future probe {} !< code probe {}",
+            results[0].0,
+            results[2].0
+        );
+        assert!(
+            results[0].0 < 0.93 * base_probe,
+            "future probe {} !< untrained {base_probe}",
+            results[0].0
+        );
+        assert!(
+            results[0].3 < results[0].2,
+            "head energy {} !< persistence {}",
+            results[0].3,
+            results[0].2
+        );
+        assert!(
+            results[0].5 > 0.2,
+            "future+SIGReg collapsed std {}",
+            results[0].5
+        );
     }
 }

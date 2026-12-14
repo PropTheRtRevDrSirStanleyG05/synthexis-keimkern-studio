@@ -20,12 +20,14 @@ Usage:
   python3 eval/gen_tasks.py --split train   --count 400 --out /tmp/train.jsonl
 """
 import argparse
+from datetime import date, timedelta
 import json
 import random
 import sys
 
 SEED_BASE = {"train": 1_000, "heldout": 1_000_000}
-FAMILIES = ["recall", "arithmetic", "code_patch", "tool_call"]
+FAMILIES = ["recall", "multi_hop", "contradiction", "temporal", "abstain",
+            "arithmetic", "code_patch", "tool_call"]
 
 # ---------------------------------------------------------------- pools
 POOLS = {
@@ -101,6 +103,90 @@ def gen_recall(rng, split, idx, seed, ordinal=0):
     rec = base_record(split, "recall", idx, seed)
     rec.update({"prompt": prompt, "answer": values[ask],
                 "attribute": attr, "asked_name": names[ask]})
+    return rec
+
+
+# ------------------------------------------------------- grounded reasoning
+def gen_multi_hop(rng, split, idx, seed, ordinal=0):
+    pool = POOLS[split]
+    names = rng.sample(pool["names"], 4)
+    items = rng.sample(pool["items"], 2)
+    cities = rng.sample(pool["cities"], 2)
+    prompt = (
+        f"{names[0]} leads the {items[0]} project.\n"
+        f"The {items[0]} project reports to {names[1]}.\n"
+        f"{names[1]}'s office is in {cities[0]}.\n"
+        f"{names[2]} leads the {items[1]} project.\n"
+        f"The {items[1]} project reports to {names[3]}.\n"
+        f"{names[3]}'s office is in {cities[1]}.\n"
+        f"Question: Which city is the project led by {names[0]} ultimately associated with?\n"
+        "Answer:"
+    )
+    rec = base_record(split, "multi_hop", idx, seed)
+    rec.update({"prompt": prompt, "answer": cities[0], "hops": 3})
+    return rec
+
+
+def gen_contradiction(rng, split, idx, seed, ordinal=0):
+    pool = POOLS[split]
+    name = rng.choice(pool["names"])
+    item = rng.choice(pool["items"])
+    left, right = rng.sample(pool["colors"], 2)
+    year = 2025 if split == "train" else 2027
+    day = date(year, 2, 1) + timedelta(days=rng.randrange(1, 25))
+    conflict = ordinal % 2 == 0
+    second = right if conflict else left
+    prompt = (
+        f"Record A, dated {day.isoformat()}: {name}'s {item} status is {left}.\n"
+        f"Record B, dated {day.isoformat()}: {name}'s {item} status is {second}.\n"
+        f"Question: Do the records agree about {name}'s {item} status on {day.isoformat()}?\n"
+        "Answer exactly `conflict` or `consistent`:"
+    )
+    rec = base_record(split, "contradiction", idx, seed)
+    rec.update({"prompt": prompt, "answer": "conflict" if conflict else "consistent",
+                "valid_at": day.isoformat()})
+    return rec
+
+
+def gen_temporal(rng, split, idx, seed, ordinal=0):
+    pool = POOLS[split]
+    name = rng.choice(pool["names"])
+    states = rng.sample(pool["colors"], 3)
+    year = 2024 if split == "train" else 2026
+    start = date(year, 1, 1) + timedelta(days=rng.randrange(0, 300))
+    event_days = [start + timedelta(days=offset) for offset in (0, 5, 10)]
+    event_index = ordinal % 3
+    query_day = event_days[event_index] + timedelta(days=2)
+    prompt = (
+        f"On {event_days[0].isoformat()}, {name}'s project status changed to {states[0]}.\n"
+        f"On {event_days[1].isoformat()}, {name}'s project status changed to {states[1]}.\n"
+        f"On {event_days[2].isoformat()}, {name}'s project status changed to {states[2]}.\n"
+        f"Question: What was {name}'s project status as of {query_day.isoformat()}?\n"
+        "Answer:"
+    )
+    rec = base_record(split, "temporal", idx, seed)
+    rec.update({"prompt": prompt, "answer": states[event_index],
+                "query_date": query_day.isoformat(),
+                "event_dates": [day.isoformat() for day in event_days]})
+    return rec
+
+
+def gen_abstain(rng, split, idx, seed, ordinal=0):
+    pool = POOLS[split]
+    names = rng.sample(pool["names"], 2)
+    item = rng.choice(pool["items"])
+    color = rng.choice(pool["colors"])
+    city = rng.choice(pool["cities"])
+    prompt = (
+        f"{names[0]}'s {item} is {color}.\n"
+        f"{names[1]}'s home city is {city}.\n"
+        f"Question: What is {names[0]}'s home city?\n"
+        "If the evidence does not provide the answer, reply exactly `INSUFFICIENT_EVIDENCE`.\n"
+        "Answer:"
+    )
+    rec = base_record(split, "abstain", idx, seed)
+    rec.update({"prompt": prompt, "answer": "INSUFFICIENT_EVIDENCE",
+                "expected_abstention": True})
     return rec
 
 
@@ -361,6 +447,10 @@ def gen_tool_call(rng, split, idx, seed, ordinal=0):
 
 GENERATORS = {
     "recall": gen_recall,
+    "multi_hop": gen_multi_hop,
+    "contradiction": gen_contradiction,
+    "temporal": gen_temporal,
+    "abstain": gen_abstain,
     "arithmetic": gen_arithmetic,
     "code_patch": gen_code_patch,
     "tool_call": gen_tool_call,

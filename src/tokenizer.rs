@@ -59,12 +59,8 @@ impl BpeTokenizer {
             *character_counts.entry(character).or_default() += 1;
         }
         let mut frequent_characters = character_counts.into_iter().collect::<Vec<_>>();
-        frequent_characters.sort_by(|left, right| {
-            right
-                .1
-                .cmp(&left.1)
-                .then_with(|| left.0.cmp(&right.0))
-        });
+        frequent_characters
+            .sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
         frequent_characters.truncate(vocabulary_size - 1);
 
         let mut vocabulary = vec!["<unk>".to_string()];
@@ -99,12 +95,8 @@ impl BpeTokenizer {
                             <= MAX_BPE_TOKEN_CHARS
                 })
                 .collect::<Vec<_>>();
-            candidates.sort_by(|left, right| {
-                right
-                    .1
-                    .cmp(&left.1)
-                    .then_with(|| left.0.cmp(&right.0))
-            });
+            candidates
+                .sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
             let Some(((left, right), _)) = candidates.into_iter().next() else {
                 break;
             };
@@ -171,7 +163,11 @@ impl BpeTokenizer {
             }
         }
 
-        let ranks = merges.iter().enumerate().map(|(i, &pair)| (pair, i)).collect();
+        let ranks = merges
+            .iter()
+            .enumerate()
+            .map(|(i, &pair)| (pair, i))
+            .collect();
         Ok(Self {
             vocabulary,
             base_vocabulary_size,
@@ -200,7 +196,12 @@ impl BpeTokenizer {
         // of O(merges * len), which matters at vocab ~1024.
         let mut encoded = text
             .chars()
-            .map(|character| self.base_character_ids.get(&character).copied().unwrap_or(0))
+            .map(|character| {
+                self.base_character_ids
+                    .get(&character)
+                    .copied()
+                    .unwrap_or(0)
+            })
             .collect::<Vec<_>>();
         if self.merges.is_empty() {
             return encoded;
@@ -221,6 +222,59 @@ impl BpeTokenizer {
             encoded = merge_pair(&encoded, left, right, merged_id);
         }
         encoded
+    }
+
+    /// Encode text losslessly while preserving ordinary BPE IDs. Scalars absent
+    /// from the checkpoint vocabulary use virtual UTF-8 byte IDs appended after
+    /// the saved vocabulary; this does not change the serialized BPE vocabulary
+    /// or the behavior of the legacy `encode` method.
+    pub fn encode_lossless(&self, text: &str) -> Vec<usize> {
+        let mut encoded = Vec::new();
+        let mut known = String::new();
+        let flush_known = |known: &mut String, encoded: &mut Vec<usize>| {
+            if !known.is_empty() {
+                encoded.extend(self.encode(known));
+                known.clear();
+            }
+        };
+        for character in text.chars() {
+            if self.base_character_ids.contains_key(&character) {
+                known.push(character);
+            } else {
+                flush_known(&mut known, &mut encoded);
+                encoded.extend(
+                    character
+                        .to_string()
+                        .bytes()
+                        .map(|byte| self.vocabulary.len() + byte as usize),
+                );
+            }
+        }
+        flush_known(&mut known, &mut encoded);
+        encoded
+    }
+
+    /// Decode BPE and virtual byte-fallback IDs to their exact concatenated
+    /// bytes. Callers that need valid text should decode the full sequence, not
+    /// individual byte IDs, because a Unicode scalar may span several IDs.
+    pub fn decode_lossless_bytes(&self, ids: &[usize]) -> Vec<u8> {
+        let mut decoded = Vec::new();
+        for &id in ids {
+            if id == 0 || id >= self.vocabulary.len().saturating_add(256) {
+                decoded.extend_from_slice("\u{fffd}".as_bytes());
+            } else if id < self.vocabulary.len() {
+                decoded.extend_from_slice(self.vocabulary[id].as_bytes());
+            } else {
+                decoded.push((id - self.vocabulary.len()) as u8);
+            }
+        }
+        decoded
+    }
+
+    /// Decode a complete lossless token sequence as text. All sequences emitted
+    /// by `encode_lossless` are valid UTF-8 and round-trip exactly.
+    pub fn decode_lossless(&self, ids: &[usize]) -> String {
+        String::from_utf8_lossy(&self.decode_lossless_bytes(ids)).into_owned()
     }
 
     /// Encode only the trailing token window needed for causal inference. One extra maximum-size
@@ -282,7 +336,8 @@ mod tests {
 
     #[test]
     fn learns_deterministic_merges_and_round_trips_code_and_text() {
-        let training = "fn parseValue(input: &str) -> Result<(), Error> {\n    Ok(())\n}\n".repeat(8);
+        let training =
+            "fn parseValue(input: &str) -> Result<(), Error> {\n    Ok(())\n}\n".repeat(8);
         let first = BpeTokenizer::train(&training, 192, 2).unwrap();
         let second = BpeTokenizer::train(&training, 192, 2).unwrap();
 
@@ -301,6 +356,21 @@ mod tests {
         assert!(encoded.contains(&0));
         assert_eq!(tokenizer.decode(&encoded), "Value \u{fffd}");
         assert_ne!(tokenizer.encode("Value"), tokenizer.encode("value"));
+    }
+
+    #[test]
+    fn lossless_fallback_round_trips_unseen_unicode_without_changing_legacy_ids() {
+        let tokenizer = BpeTokenizer::train("Value value value", 32, 2).unwrap();
+        let text = "Value Ω 🙂 \u{e000}";
+        let legacy = tokenizer.encode("Value Ω");
+        let lossless = tokenizer.encode_lossless(text);
+        assert!(lossless.iter().all(|&id| id != 0));
+        assert!(lossless
+            .iter()
+            .any(|&id| id >= tokenizer.vocabulary().len()));
+        assert_eq!(tokenizer.decode_lossless(&lossless), text);
+        assert_eq!(tokenizer.encode("Value Ω"), legacy);
+        assert_eq!(tokenizer.decode(&legacy), "Value \u{fffd}");
     }
 
     #[test]
@@ -351,12 +421,7 @@ mod tests {
     fn rejects_empty_input_and_unbounded_vocabulary_requests() {
         assert!(BpeTokenizer::train("", 32, 2).is_err());
         assert!(BpeTokenizer::train("abc", MAX_BPE_VOCABULARY_SIZE + 1, 2).is_err());
-        assert!(BpeTokenizer::train(
-            &"x".repeat(MAX_BPE_TRAINING_CHARS + 1),
-            32,
-            2,
-        )
-        .is_err());
+        assert!(BpeTokenizer::train(&"x".repeat(MAX_BPE_TRAINING_CHARS + 1), 32, 2,).is_err());
         assert!(BpeTokenizer::train("abc", 32, 0).is_err());
     }
 }

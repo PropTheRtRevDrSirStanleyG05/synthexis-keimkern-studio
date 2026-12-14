@@ -29,14 +29,30 @@ pub struct RangeEncoder {
     nbits: u32,
 }
 impl RangeEncoder {
-    pub fn new() -> Self { RangeEncoder { low: 0, high: 0xffff_ffff, pending: 0, out: Vec::new(), cur: 0, nbits: 0 } }
+    pub fn new() -> Self {
+        RangeEncoder {
+            low: 0,
+            high: 0xffff_ffff,
+            pending: 0,
+            out: Vec::new(),
+            cur: 0,
+            nbits: 0,
+        }
+    }
     fn bit(&mut self, b: u8) {
-        self.cur = (self.cur << 1) | b; self.nbits += 1;
-        if self.nbits == 8 { self.out.push(self.cur); self.cur = 0; self.nbits = 0; }
+        self.cur = (self.cur << 1) | b;
+        self.nbits += 1;
+        if self.nbits == 8 {
+            self.out.push(self.cur);
+            self.cur = 0;
+            self.nbits = 0;
+        }
     }
     fn bit_plus_pending(&mut self, b: u8) {
         self.bit(b);
-        for _ in 0..self.pending { self.bit(b ^ 1); }
+        for _ in 0..self.pending {
+            self.bit(b ^ 1);
+        }
         self.pending = 0;
     }
     pub fn encode(&mut self, cum: u32, freq: u32, total: u32) {
@@ -44,21 +60,34 @@ impl RangeEncoder {
         self.high = self.low + ((range * (cum + freq) as u64 / total as u64) - 1) as u32;
         self.low = self.low + (range * cum as u64 / total as u64) as u32;
         loop {
-            if self.high < 0x8000_0000 { self.bit_plus_pending(0); }
-            else if self.low >= 0x8000_0000 {
+            if self.high < 0x8000_0000 {
+                self.bit_plus_pending(0);
+            } else if self.low >= 0x8000_0000 {
                 self.bit_plus_pending(1);
-                self.low -= 0x8000_0000; self.high -= 0x8000_0000;
+                self.low -= 0x8000_0000;
+                self.high -= 0x8000_0000;
             } else if self.low >= 0x4000_0000 && self.high < 0xc000_0000 {
                 self.pending += 1;
-                self.low -= 0x4000_0000; self.high -= 0x4000_0000;
-            } else { break; }
-            self.low <<= 1; self.high = (self.high << 1) | 1;
+                self.low -= 0x4000_0000;
+                self.high -= 0x4000_0000;
+            } else {
+                break;
+            }
+            self.low <<= 1;
+            self.high = (self.high << 1) | 1;
         }
     }
     pub fn finish(mut self) -> Vec<u8> {
         self.pending += 1;
-        if self.low < 0x4000_0000 { self.bit_plus_pending(0); } else { self.bit_plus_pending(1); }
-        if self.nbits > 0 { self.cur <<= 8 - self.nbits; self.out.push(self.cur); }
+        if self.low < 0x4000_0000 {
+            self.bit_plus_pending(0);
+        } else {
+            self.bit_plus_pending(1);
+        }
+        if self.nbits > 0 {
+            self.cur <<= 8 - self.nbits;
+            self.out.push(self.cur);
+        }
         self.out
     }
 }
@@ -71,8 +100,16 @@ pub struct RangeDecoder<'a> {
 }
 impl<'a> RangeDecoder<'a> {
     pub fn new(data: &'a [u8]) -> Self {
-        let mut d = RangeDecoder { low: 0, high: 0xffff_ffff, code: 0, data, bitpos: 0 };
-        for _ in 0..32 { d.code = (d.code << 1) | d.next_bit() as u32; }
+        let mut d = RangeDecoder {
+            low: 0,
+            high: 0xffff_ffff,
+            code: 0,
+            data,
+            bitpos: 0,
+        };
+        for _ in 0..32 {
+            d.code = (d.code << 1) | d.next_bit() as u32;
+        }
         d
     }
     fn next_bit(&mut self) -> u8 {
@@ -90,13 +127,20 @@ impl<'a> RangeDecoder<'a> {
         self.high = self.low + ((range * (cum + freq) as u64 / total as u64) - 1) as u32;
         self.low = self.low + (range * cum as u64 / total as u64) as u32;
         loop {
-            if self.high < 0x8000_0000 {}
-            else if self.low >= 0x8000_0000 {
-                self.low -= 0x8000_0000; self.high -= 0x8000_0000; self.code -= 0x8000_0000;
+            if self.high < 0x8000_0000 {
+            } else if self.low >= 0x8000_0000 {
+                self.low -= 0x8000_0000;
+                self.high -= 0x8000_0000;
+                self.code -= 0x8000_0000;
             } else if self.low >= 0x4000_0000 && self.high < 0xc000_0000 {
-                self.low -= 0x4000_0000; self.high -= 0x4000_0000; self.code -= 0x4000_0000;
-            } else { break; }
-            self.low <<= 1; self.high = (self.high << 1) | 1;
+                self.low -= 0x4000_0000;
+                self.high -= 0x4000_0000;
+                self.code -= 0x4000_0000;
+            } else {
+                break;
+            }
+            self.low <<= 1;
+            self.high = (self.high << 1) | 1;
             self.code = (self.code << 1) | self.next_bit() as u32;
         }
     }
@@ -109,15 +153,23 @@ pub struct AdaptiveModel {
 }
 impl AdaptiveModel {
     pub fn new(alphabet: usize) -> Self {
-        AdaptiveModel { freq: vec![1; alphabet], total: alphabet as u32 }
+        AdaptiveModel {
+            freq: vec![1; alphabet],
+            total: alphabet as u32,
+        }
     }
-    fn cum(&self, sym: usize) -> u32 { self.freq[..sym].iter().sum() }
+    fn cum(&self, sym: usize) -> u32 {
+        self.freq[..sym].iter().sum()
+    }
     fn bump(&mut self, sym: usize) {
         self.freq[sym] += 16;
         self.total += 16;
         if self.total > 1 << 14 {
             self.total = 0;
-            for f in &mut self.freq { *f = (*f + 1) >> 1; self.total += *f; }
+            for f in &mut self.freq {
+                *f = (*f + 1) >> 1;
+                self.total += *f;
+            }
         }
     }
     pub fn encode_sym(&mut self, enc: &mut RangeEncoder, sym: usize) {
@@ -128,7 +180,10 @@ impl AdaptiveModel {
         let cum = dec.decode_cum(self.total);
         let mut acc = 0u32;
         let mut sym = 0usize;
-        while acc + self.freq[sym] <= cum { acc += self.freq[sym]; sym += 1; }
+        while acc + self.freq[sym] <= cum {
+            acc += self.freq[sym];
+            sym += 1;
+        }
         dec.update(acc, self.freq[sym], self.total);
         self.bump(sym);
         sym
@@ -138,13 +193,17 @@ impl AdaptiveModel {
 pub fn entropy_encode(symbols: &[u8], alphabet: usize) -> Vec<u8> {
     let mut model = AdaptiveModel::new(alphabet);
     let mut enc = RangeEncoder::new();
-    for &s in symbols { model.encode_sym(&mut enc, s as usize); }
+    for &s in symbols {
+        model.encode_sym(&mut enc, s as usize);
+    }
     enc.finish()
 }
 pub fn entropy_decode(data: &[u8], alphabet: usize, count: usize) -> Vec<u8> {
     let mut model = AdaptiveModel::new(alphabet);
     let mut dec = RangeDecoder::new(data);
-    (0..count).map(|_| model.decode_sym(&mut dec) as u8).collect()
+    (0..count)
+        .map(|_| model.decode_sym(&mut dec) as u8)
+        .collect()
 }
 
 // ------------------------------------------------- v2 payload transpose
@@ -194,11 +253,19 @@ pub fn decompress_payload(blob: &[u8], blocks: usize) -> Result<Vec<u8>, String>
     let mut pos = 0usize;
     let mut streams = Vec::new();
     for i in 0..10 {
-        if pos + 4 > blob.len() { return Err("v3: truncated stream header".into()); }
+        if pos + 4 > blob.len() {
+            return Err("v3: truncated stream header".into());
+        }
         let len = u32::from_le_bytes(blob[pos..pos + 4].try_into().unwrap()) as usize;
         pos += 4;
-        if pos + len > blob.len() { return Err("v3: truncated stream".into()); }
-        streams.push(entropy_decode(&blob[pos..pos + len], STREAM_ALPHABETS[i], blocks));
+        if pos + len > blob.len() {
+            return Err("v3: truncated stream".into());
+        }
+        streams.push(entropy_decode(
+            &blob[pos..pos + len],
+            STREAM_ALPHABETS[i],
+            blocks,
+        ));
         pos += len;
     }
     Ok(untranspose_payload(&streams))
@@ -214,11 +281,20 @@ pub struct DedupIndex {
 }
 fn fnv1a(data: &[u8]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in data { h ^= b as u64; h = h.wrapping_mul(0x0000_0100_0000_01b3); }
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
     h
 }
 impl DedupIndex {
-    pub fn new() -> Self { DedupIndex { blobs: Vec::new(), map: HashMap::new(), bytes_saved: 0 } }
+    pub fn new() -> Self {
+        DedupIndex {
+            blobs: Vec::new(),
+            map: HashMap::new(),
+            bytes_saved: 0,
+        }
+    }
     /// Intern a blob; returns its id. Duplicate content reuses the id.
     pub fn intern(&mut self, blob: &[u8]) -> usize {
         let h = fnv1a(blob);
@@ -235,18 +311,25 @@ impl DedupIndex {
         self.map.entry(h).or_default().push(id);
         id
     }
-    pub fn stored_bytes(&self) -> u64 { self.blobs.iter().map(|b| b.len() as u64).sum() }
+    pub fn stored_bytes(&self) -> u64 {
+        self.blobs.iter().map(|b| b.len() as u64).sum()
+    }
 }
 
 /// Chunk-level dedup: split payload into fixed chunks, intern each.
 /// Returns chunk ids; reconstruction concatenates blobs (last chunk may be
 /// short — caller records original length).
 pub fn chunk_intern(index: &mut DedupIndex, payload: &[u8], chunk: usize) -> Vec<usize> {
-    payload.chunks(chunk.max(1)).map(|c| index.intern(c)).collect()
+    payload
+        .chunks(chunk.max(1))
+        .map(|c| index.intern(c))
+        .collect()
 }
 pub fn chunk_reconstruct(index: &DedupIndex, ids: &[usize], orig_len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(orig_len);
-    for &id in ids { out.extend_from_slice(&index.blobs[id]); }
+    for &id in ids {
+        out.extend_from_slice(&index.blobs[id]);
+    }
     out.truncate(orig_len);
     out
 }
@@ -272,7 +355,12 @@ mod tests {
         // Mimic measured distributions: candidate ~uniform, scale concentrated,
         // coefficients center-heavy.
         let mut s = 0x1234_5678_9abc_def0u64;
-        let mut rnd = move || { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s };
+        let mut rnd = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
         let mut out = Vec::with_capacity(blocks * 6);
         for _ in 0..blocks {
             out.push((rnd() % 256) as u8);
@@ -289,7 +377,12 @@ mod tests {
     fn payload_roundtrip_and_shrinks() {
         let payload = pseudo_payload(50_000);
         let blob = compress_payload(&payload);
-        assert!(blob.len() < payload.len(), "{} !< {}", blob.len(), payload.len());
+        assert!(
+            blob.len() < payload.len(),
+            "{} !< {}",
+            blob.len(),
+            payload.len()
+        );
         let back = decompress_payload(&blob, 50_000).unwrap();
         assert_eq!(back, payload);
     }
@@ -308,7 +401,9 @@ mod tests {
     fn delta_roundtrip() {
         let base = pseudo_payload(5_000);
         let mut fork = base.clone();
-        for i in (0..fork.len()).step_by(97) { fork[i] ^= 0x55; }
+        for i in (0..fork.len()).step_by(97) {
+            fork[i] ^= 0x55;
+        }
         let blob = delta_encode(&base, &fork);
         assert!(blob.len() < fork.len());
         assert_eq!(delta_decode(&base, &blob), fork);

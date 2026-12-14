@@ -38,8 +38,8 @@ use crate::combined::{
 };
 use crate::conversational::ConversationalEngine;
 use crate::keimkern::{
-    eval_loss, eval_loss_fast, generate, load_checkpoint, KeimModel, Task as CoreTask,
-    ROLE_CHAT, ROLE_CODE, ROLE_TOOL,
+    eval_loss, eval_loss_fast, generate, load_checkpoint, KeimModel, Task as CoreTask, ROLE_CHAT,
+    ROLE_CODE, ROLE_TOOL,
 };
 use crate::pseudo_ai::PseudoEngine;
 use serde::{Deserialize, Serialize};
@@ -59,7 +59,8 @@ pub struct EvalTask {
 }
 
 pub fn load_tasks(path: &Path) -> Result<Vec<EvalTask>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let mut tasks = Vec::new();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         tasks.push(serde_json::from_str(line).map_err(|e| format!("task line: {e}"))?);
@@ -81,7 +82,10 @@ pub struct Prediction {
 }
 impl Prediction {
     pub fn text(text: String) -> Self {
-        Prediction { text, ..Default::default() }
+        Prediction {
+            text,
+            ..Default::default()
+        }
     }
     pub fn tiered(text: String, tier: &str, mechanism: &str) -> Self {
         Prediction {
@@ -245,21 +249,30 @@ pub fn run_eval(
             for tier in &TIERS {
                 let mut per_method = BTreeMap::new();
                 for (name, method) in METHODS {
-                    let hit = if method == StreamMethod::SeededResident { 1.0 } else { 0.0 };
+                    let hit = if method == StreamMethod::SeededResident {
+                        1.0
+                    } else {
+                        0.0
+                    };
                     let est = estimate_speed(tier, method, sel.active_params, hit);
                     per_method.insert(name.to_string(), est.tok_per_s);
                 }
                 row.est_tok_per_s.insert(tier.name.to_string(), per_method);
             }
         } else {
-            row.violations.push("no backbone fits this budget/cap".into());
+            row.violations
+                .push("no backbone fits this budget/cap".into());
         }
         budget_rows.push(row);
     }
 
     // Selector wall time (measured).
     let selector_us_per_call = if config.selector_iterations > 0 {
-        let (budget, cap) = config.budget_points.last().copied().unwrap_or((8_000_000_000, 2_000_000_000));
+        let (budget, cap) = config
+            .budget_points
+            .last()
+            .copied()
+            .unwrap_or((8_000_000_000, 2_000_000_000));
         let t0 = Instant::now();
         let mut sink = 0usize;
         for _ in 0..config.selector_iterations {
@@ -304,7 +317,11 @@ pub fn run_eval(
     let (scored, correct) = per_family
         .values()
         .fold((0usize, 0usize), |(s, c), f| (s + f.scored, c + f.correct));
-    let mean_nll = if nll_n > 0 { Some(nll_sum / nll_n as f64) } else { None };
+    let mean_nll = if nll_n > 0 {
+        Some(nll_sum / nll_n as f64)
+    } else {
+        None
+    };
 
     EvalReport {
         generated_unix: std::time::SystemTime::now()
@@ -369,10 +386,19 @@ impl EvalReport {
                 r.layers_total,
                 r.working_set_seed_bytes as f64 / 1e6,
                 r.active_params as f64 / 1e9,
-                if r.violations.is_empty() { "none".into() } else { r.violations.join("; ") },
+                if r.violations.is_empty() {
+                    "none".into()
+                } else {
+                    r.violations.join("; ")
+                },
             ));
         }
-        if let Some(r) = self.budget_rows.iter().rev().find(|r| !r.est_tok_per_s.is_empty()) {
+        if let Some(r) = self
+            .budget_rows
+            .iter()
+            .rev()
+            .find(|r| !r.est_tok_per_s.is_empty())
+        {
             out.push_str(&format!(
                 "\nEstimated tok/s at {:.2} GB budget / {:.3}B active (tier model, NOT measured):\n\n",
                 r.budget_bytes as f64 / 1e9,
@@ -390,18 +416,24 @@ impl EvalReport {
             }
         }
         out.push_str("\n## Held-out exact-match per family\n\n");
-        out.push_str("| Family | Scored | Correct | Exact-match | Unscored |\n|---|---|---|---|---|\n");
+        out.push_str(
+            "| Family | Scored | Correct | Exact-match | Unscored |\n|---|---|---|---|---|\n",
+        );
         for (fam, s) in &self.per_family {
             out.push_str(&format!(
                 "| {fam} | {} | {} | {} | {} |\n",
                 s.scored,
                 s.correct,
-                s.exact_match().map(|x| format!("{:.3}", x)).unwrap_or_else(|| "—".into()),
+                s.exact_match()
+                    .map(|x| format!("{:.3}", x))
+                    .unwrap_or_else(|| "—".into()),
                 s.unscored
             ));
         }
         if let Some(x) = self.overall_exact_match {
-            out.push_str(&format!("\nOverall exact-match (scored families): {x:.3}\n"));
+            out.push_str(&format!(
+                "\nOverall exact-match (scored families): {x:.3}\n"
+            ));
         }
         if !self.predictor_tiers.is_empty() {
             let tiers: Vec<String> = self
@@ -434,20 +466,28 @@ pub fn write_report(report: &EvalReport, dir: &Path) -> Result<(PathBuf, PathBuf
     let slug: String = report
         .predictor_label
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
         .collect::<String>()
         .split('-')
         .filter(|w| !w.is_empty())
         .take(4)
         .collect::<Vec<_>>()
         .join("-");
-    let json = dir.join(format!("eval-report-{}-{}.json", report.generated_unix, slug));
+    let json = dir.join(format!(
+        "eval-report-{}-{}.json",
+        report.generated_unix, slug
+    ));
     let md = dir.join(format!("eval-report-{}-{}.md", report.generated_unix, slug));
     std::fs::write(&json, report.to_json()).map_err(|e| e.to_string())?;
     std::fs::write(&md, report.to_markdown()).map_err(|e| e.to_string())?;
     Ok((json, md))
 }
-
 
 // ------------------------------------------------------- real predictor
 /// Production predictor: API cascade order (src/api.rs cascade_try)
@@ -527,7 +567,11 @@ impl RealPredictor {
         }
         .example(tok);
         let (loss, tokens) = eval_loss(&self.model, &[ex]);
-        if tokens > 0 && loss.is_finite() { Some(loss) } else { None }
+        if tokens > 0 && loss.is_finite() {
+            Some(loss)
+        } else {
+            None
+        }
     }
     /// Token-weighted mean gold-answer NLL (nats/token) over tasks,
     /// batched via eval_loss_fast. Scoring-only.
@@ -550,7 +594,11 @@ impl RealPredictor {
             return None;
         }
         let (loss, tokens) = eval_loss_fast(&self.model, &examples);
-        if tokens > 0 && loss.is_finite() { Some(loss) } else { None }
+        if tokens > 0 && loss.is_finite() {
+            Some(loss)
+        } else {
+            None
+        }
     }
     pub fn predict(&mut self, task: &EvalTask) -> Prediction {
         let query = strip_answer_cue(&task.prompt);
@@ -564,6 +612,11 @@ impl RealPredictor {
             .answer(query)
             .filter(|a| a.confidence >= 0.8)
             .map(|a| (a.text, a.mechanism))
+            .or_else(|| {
+                crate::pseudo_csp::answer(query)
+                    .filter(|a| a.confidence >= 0.8)
+                    .map(|a| (a.text, a.mechanism))
+            })
             .or_else(|| {
                 crate::pseudo_more_ml::answer(query)
                     .filter(|a| a.confidence >= 0.8)
@@ -624,7 +677,13 @@ pub fn eval_panel(
         }
         ui.text_edit_singleline(&mut state.out_dir);
         if ui.button("Run evaluation").clicked() {
-            let report = run_eval(&EvalConfig::default(), registry, tasks, predictor_label, predictor);
+            let report = run_eval(
+                &EvalConfig::default(),
+                registry,
+                tasks,
+                predictor_label,
+                predictor,
+            );
             state.status = match write_report(&report, Path::new(&state.out_dir)) {
                 Ok((j, m)) => format!("wrote {} + {}", j.display(), m.display()),
                 Err(e) => format!("report write failed: {e}"),
@@ -676,7 +735,11 @@ mod tests {
 
     fn fixture_registry() -> LayerRegistry {
         let mut tensors = vec![
-            ("token_embd.weight".to_string(), vec![49152, 576], 10_600_000u64),
+            (
+                "token_embd.weight".to_string(),
+                vec![49152, 576],
+                10_600_000u64,
+            ),
             ("output.weight".to_string(), vec![49152, 576], 10_600_000),
         ];
         for l in 0..30 {
@@ -685,21 +748,45 @@ mod tests {
         }
         LayerRegistry {
             models: vec![model_entry_from_tensors(
-                "Fixture-135M", "SmolLM", vec!["edge".into(), "general".into()],
-                "fixture.keimseed", 0.915, &tensors,
+                "Fixture-135M",
+                "SmolLM",
+                vec!["edge".into(), "general".into()],
+                "fixture.keimseed",
+                0.915,
+                &tensors,
             )],
         }
     }
     fn fixture_tasks() -> Vec<EvalTask> {
         vec![
-            EvalTask { id: "r1".into(), family: "recall".into(), prompt: "p".into(), answer: "847".into(), answer_json: None },
-            EvalTask { id: "a1".into(), family: "arithmetic".into(), prompt: "p".into(), answer: "42".into(), answer_json: None },
             EvalTask {
-                id: "t1".into(), family: "tool_call".into(), prompt: "p".into(),
+                id: "r1".into(),
+                family: "recall".into(),
+                prompt: "p".into(),
+                answer: "847".into(),
+                answer_json: None,
+            },
+            EvalTask {
+                id: "a1".into(),
+                family: "arithmetic".into(),
+                prompt: "p".into(),
+                answer: "42".into(),
+                answer_json: None,
+            },
+            EvalTask {
+                id: "t1".into(),
+                family: "tool_call".into(),
+                prompt: "p".into(),
                 answer: "{\"tool\":\"read\",\"args\":{\"path\":\"x\"}}".into(),
                 answer_json: Some(serde_json::json!({"tool":"read","args":{"path":"x"}})),
             },
-            EvalTask { id: "c1".into(), family: "code_patch".into(), prompt: "p".into(), answer: String::new(), answer_json: None },
+            EvalTask {
+                id: "c1".into(),
+                family: "code_patch".into(),
+                prompt: "p".into(),
+                answer: String::new(),
+                answer_json: None,
+            },
         ]
     }
 
@@ -709,8 +796,14 @@ mod tests {
         assert_eq!(score_one(&tasks[0], " 847\n"), Some(true));
         assert_eq!(score_one(&tasks[1], "41"), Some(false));
         // Key order in JSON does not matter; wrong args do.
-        assert_eq!(score_one(&tasks[2], "{\"args\":{\"path\":\"x\"},\"tool\":\"read\"}"), Some(true));
-        assert_eq!(score_one(&tasks[2], "{\"tool\":\"read\",\"args\":{\"path\":\"y\"}}"), Some(false));
+        assert_eq!(
+            score_one(&tasks[2], "{\"args\":{\"path\":\"x\"},\"tool\":\"read\"}"),
+            Some(true)
+        );
+        assert_eq!(
+            score_one(&tasks[2], "{\"tool\":\"read\",\"args\":{\"path\":\"y\"}}"),
+            Some(false)
+        );
         assert_eq!(score_one(&tasks[2], "not json"), Some(false));
         assert_eq!(score_one(&tasks[3], "anything"), None);
     }
@@ -719,8 +812,18 @@ mod tests {
     fn run_eval_budget_accounting_and_loss() {
         let reg = fixture_registry();
         let tasks = fixture_tasks();
-        let mut oracle = |t: &EvalTask| Prediction { text: t.answer.clone(), mean_nll: Some(0.5), ..Default::default() };
-        let report = run_eval(&EvalConfig::default(), &reg, &tasks, "oracle (test)", &mut oracle);
+        let mut oracle = |t: &EvalTask| Prediction {
+            text: t.answer.clone(),
+            mean_nll: Some(0.5),
+            ..Default::default()
+        };
+        let report = run_eval(
+            &EvalConfig::default(),
+            &reg,
+            &tasks,
+            "oracle (test)",
+            &mut oracle,
+        );
         assert_eq!(report.overall_exact_match, Some(1.0));
         assert_eq!(report.per_family["code_patch"].unscored, 1);
         assert!((report.mean_nll.unwrap() - 0.5).abs() < 1e-12);
@@ -743,7 +846,9 @@ mod tests {
         let tasks = fixture_tasks();
         let mut cfg = EvalConfig::default();
         cfg.budget_points = vec![(1_000_000, 250_000_000)]; // embed/head alone exceeds
-        let report = run_eval(&cfg, &reg, &tasks, "empty baseline", &mut |_| Prediction::default());
+        let report = run_eval(&cfg, &reg, &tasks, "empty baseline", &mut |_| {
+            Prediction::default()
+        });
         assert_eq!(report.overall_exact_match, Some(0.0));
         assert!(report.mean_nll.is_none());
         assert!(report.budget_rows[0].backbone.is_none());
@@ -753,17 +858,26 @@ mod tests {
     #[test]
     fn write_report_creates_json_and_markdown() {
         let reg = fixture_registry();
-        let report = run_eval(&EvalConfig::default(), &reg, &fixture_tasks(), "oracle", &mut |t| {
-            Prediction::text(t.answer.clone())
-        });
+        let report = run_eval(
+            &EvalConfig::default(),
+            &reg,
+            &fixture_tasks(),
+            "oracle",
+            &mut |t| Prediction::text(t.answer.clone()),
+        );
         let dir = std::env::temp_dir().join(format!("keim-eval-{}", std::process::id()));
         let (json, md) = write_report(&report, &dir).unwrap();
         assert!(json.exists() && md.exists());
-        assert!(std::fs::read_to_string(&md).unwrap().contains("Held-out exact-match"));
+        assert!(std::fs::read_to_string(&md)
+            .unwrap()
+            .contains("Held-out exact-match"));
     }
     #[test]
     fn strip_answer_cue_only_trailing() {
-        assert_eq!(strip_answer_cue("Compute: 1 + 2\nAnswer:"), "Compute: 1 + 2");
+        assert_eq!(
+            strip_answer_cue("Compute: 1 + 2\nAnswer:"),
+            "Compute: 1 + 2"
+        );
         assert_eq!(strip_answer_cue("Reply.\nTool call:"), "Reply.");
         assert_eq!(strip_answer_cue("Answer: 42"), "Answer: 42");
         assert_eq!(role_for_family("code_patch"), ROLE_CODE);

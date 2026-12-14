@@ -27,16 +27,39 @@
 use std::collections::HashMap;
 
 // ------------------------------------------------- range coder (as v3)
-pub struct RangeEncoder { low: u32, high: u32, pending: u64, out: Vec<u8>, cur: u8, nbits: u32 }
+pub struct RangeEncoder {
+    low: u32,
+    high: u32,
+    pending: u64,
+    out: Vec<u8>,
+    cur: u8,
+    nbits: u32,
+}
 impl RangeEncoder {
-    pub fn new() -> Self { RangeEncoder { low: 0, high: 0xffff_ffff, pending: 0, out: Vec::new(), cur: 0, nbits: 0 } }
+    pub fn new() -> Self {
+        RangeEncoder {
+            low: 0,
+            high: 0xffff_ffff,
+            pending: 0,
+            out: Vec::new(),
+            cur: 0,
+            nbits: 0,
+        }
+    }
     fn bit(&mut self, b: u8) {
-        self.cur = (self.cur << 1) | b; self.nbits += 1;
-        if self.nbits == 8 { self.out.push(self.cur); self.cur = 0; self.nbits = 0; }
+        self.cur = (self.cur << 1) | b;
+        self.nbits += 1;
+        if self.nbits == 8 {
+            self.out.push(self.cur);
+            self.cur = 0;
+            self.nbits = 0;
+        }
     }
     fn bit_plus_pending(&mut self, b: u8) {
         self.bit(b);
-        for _ in 0..self.pending { self.bit(b ^ 1); }
+        for _ in 0..self.pending {
+            self.bit(b ^ 1);
+        }
         self.pending = 0;
     }
     pub fn encode(&mut self, cum: u32, freq: u32, total: u32) {
@@ -44,33 +67,63 @@ impl RangeEncoder {
         self.high = self.low + ((range * (cum + freq) as u64 / total as u64) - 1) as u32;
         self.low = self.low + (range * cum as u64 / total as u64) as u32;
         loop {
-            if self.high < 0x8000_0000 { self.bit_plus_pending(0); }
-            else if self.low >= 0x8000_0000 {
-                self.bit_plus_pending(1); self.low -= 0x8000_0000; self.high -= 0x8000_0000;
+            if self.high < 0x8000_0000 {
+                self.bit_plus_pending(0);
+            } else if self.low >= 0x8000_0000 {
+                self.bit_plus_pending(1);
+                self.low -= 0x8000_0000;
+                self.high -= 0x8000_0000;
             } else if self.low >= 0x4000_0000 && self.high < 0xc000_0000 {
-                self.pending += 1; self.low -= 0x4000_0000; self.high -= 0x4000_0000;
-            } else { break; }
-            self.low <<= 1; self.high = (self.high << 1) | 1;
+                self.pending += 1;
+                self.low -= 0x4000_0000;
+                self.high -= 0x4000_0000;
+            } else {
+                break;
+            }
+            self.low <<= 1;
+            self.high = (self.high << 1) | 1;
         }
     }
     pub fn finish(mut self) -> Vec<u8> {
         self.pending += 1;
-        if self.low < 0x4000_0000 { self.bit_plus_pending(0); } else { self.bit_plus_pending(1); }
-        if self.nbits > 0 { self.cur <<= 8 - self.nbits; self.out.push(self.cur); }
+        if self.low < 0x4000_0000 {
+            self.bit_plus_pending(0);
+        } else {
+            self.bit_plus_pending(1);
+        }
+        if self.nbits > 0 {
+            self.cur <<= 8 - self.nbits;
+            self.out.push(self.cur);
+        }
         self.out
     }
 }
-pub struct RangeDecoder<'a> { low: u32, high: u32, code: u32, data: &'a [u8], bitpos: usize }
+pub struct RangeDecoder<'a> {
+    low: u32,
+    high: u32,
+    code: u32,
+    data: &'a [u8],
+    bitpos: usize,
+}
 impl<'a> RangeDecoder<'a> {
     pub fn new(data: &'a [u8]) -> Self {
-        let mut d = RangeDecoder { low: 0, high: 0xffff_ffff, code: 0, data, bitpos: 0 };
-        for _ in 0..32 { d.code = (d.code << 1) | d.next_bit() as u32; }
+        let mut d = RangeDecoder {
+            low: 0,
+            high: 0xffff_ffff,
+            code: 0,
+            data,
+            bitpos: 0,
+        };
+        for _ in 0..32 {
+            d.code = (d.code << 1) | d.next_bit() as u32;
+        }
         d
     }
     fn next_bit(&mut self) -> u8 {
         let byte = self.data.get(self.bitpos / 8).copied().unwrap_or(0);
         let b = (byte >> (7 - (self.bitpos % 8))) & 1;
-        self.bitpos += 1; b
+        self.bitpos += 1;
+        b
     }
     pub fn decode_cum(&mut self, total: u32) -> u32 {
         let range = self.high as u64 - self.low as u64 + 1;
@@ -81,31 +134,48 @@ impl<'a> RangeDecoder<'a> {
         self.high = self.low + ((range * (cum + freq) as u64 / total as u64) - 1) as u32;
         self.low = self.low + (range * cum as u64 / total as u64) as u32;
         loop {
-            if self.high < 0x8000_0000 {}
-            else if self.low >= 0x8000_0000 {
-                self.low -= 0x8000_0000; self.high -= 0x8000_0000; self.code -= 0x8000_0000;
+            if self.high < 0x8000_0000 {
+            } else if self.low >= 0x8000_0000 {
+                self.low -= 0x8000_0000;
+                self.high -= 0x8000_0000;
+                self.code -= 0x8000_0000;
             } else if self.low >= 0x4000_0000 && self.high < 0xc000_0000 {
-                self.low -= 0x4000_0000; self.high -= 0x4000_0000; self.code -= 0x4000_0000;
-            } else { break; }
-            self.low <<= 1; self.high = (self.high << 1) | 1;
+                self.low -= 0x4000_0000;
+                self.high -= 0x4000_0000;
+                self.code -= 0x4000_0000;
+            } else {
+                break;
+            }
+            self.low <<= 1;
+            self.high = (self.high << 1) | 1;
             self.code = (self.code << 1) | self.next_bit() as u32;
         }
     }
 }
 
 /// Adaptive model with `contexts` independent frequency tables.
-pub struct ContextModel { pub alphabet: usize, freq: Vec<Vec<u32>>, total: Vec<u32> }
+pub struct ContextModel {
+    pub alphabet: usize,
+    freq: Vec<Vec<u32>>,
+    total: Vec<u32>,
+}
 impl ContextModel {
     pub fn new(alphabet: usize, contexts: usize) -> Self {
-        ContextModel { alphabet, freq: vec![vec![1; alphabet]; contexts],
-                       total: vec![alphabet as u32; contexts] }
+        ContextModel {
+            alphabet,
+            freq: vec![vec![1; alphabet]; contexts],
+            total: vec![alphabet as u32; contexts],
+        }
     }
     fn bump(&mut self, ctx: usize, sym: usize) {
         self.freq[ctx][sym] += 16;
         self.total[ctx] += 16;
         if self.total[ctx] > 1 << 14 {
             self.total[ctx] = 0;
-            for f in &mut self.freq[ctx] { *f = (*f + 1) >> 1; self.total[ctx] += *f; }
+            for f in &mut self.freq[ctx] {
+                *f = (*f + 1) >> 1;
+                self.total[ctx] += *f;
+            }
         }
     }
     pub fn encode_sym(&mut self, enc: &mut RangeEncoder, ctx: usize, sym: usize) {
@@ -116,7 +186,10 @@ impl ContextModel {
     pub fn decode_sym(&mut self, dec: &mut RangeDecoder, ctx: usize) -> usize {
         let cum = dec.decode_cum(self.total[ctx]);
         let (mut acc, mut sym) = (0u32, 0usize);
-        while acc + self.freq[ctx][sym] <= cum { acc += self.freq[ctx][sym]; sym += 1; }
+        while acc + self.freq[ctx][sym] <= cum {
+            acc += self.freq[ctx][sym];
+            sym += 1;
+        }
         dec.update(acc, self.freq[ctx][sym], self.total[ctx]);
         self.bump(ctx, sym);
         sym
@@ -149,7 +222,11 @@ pub fn context_compress_payload(payload: &[u8]) -> Vec<u8> {
         scale_m.encode_sym(&mut enc, cand, scale);
         let mut prev = 0usize;
         for j in 0..8 {
-            let q = if j % 2 == 0 { (p[2 + j / 2] & 15) as usize } else { (p[2 + j / 2] >> 4) as usize };
+            let q = if j % 2 == 0 {
+                (p[2 + j / 2] & 15) as usize
+            } else {
+                (p[2 + j / 2] >> 4) as usize
+            };
             coeff_m.encode_sym(&mut enc, (scale >> 5) * 16 + prev, q);
             prev = q;
         }
@@ -161,9 +238,13 @@ pub fn context_compress_payload(payload: &[u8]) -> Vec<u8> {
     out
 }
 pub fn context_decompress_payload(blob: &[u8], blocks: usize) -> Result<Vec<u8>, String> {
-    if blob.len() < 4 { return Err("shared_vocab: truncated blob".into()); }
+    if blob.len() < 4 {
+        return Err("shared_vocab: truncated blob".into());
+    }
     let len = u32::from_le_bytes(blob[0..4].try_into().unwrap()) as usize;
-    if 4 + len > blob.len() { return Err("shared_vocab: truncated stream".into()); }
+    if 4 + len > blob.len() {
+        return Err("shared_vocab: truncated stream".into());
+    }
     let mut dec = RangeDecoder::new(&blob[4..4 + len]);
     let mut cand_m = ContextModel::new(256, 1);
     let mut scale_m = ContextModel::new(256, 256);
@@ -177,8 +258,11 @@ pub fn context_decompress_payload(blob: &[u8], blocks: usize) -> Result<Vec<u8>,
         let mut prev = 0usize;
         for j in 0..8 {
             let q = coeff_m.decode_sym(&mut dec, (scale >> 5) * 16 + prev);
-            if j % 2 == 0 { out[b * 6 + 2 + j / 2] |= q as u8; }
-            else { out[b * 6 + 2 + j / 2] |= (q as u8) << 4; }
+            if j % 2 == 0 {
+                out[b * 6 + 2 + j / 2] |= q as u8;
+            } else {
+                out[b * 6 + 2 + j / 2] |= (q as u8) << 4;
+            }
             prev = q;
         }
     }
@@ -188,7 +272,10 @@ pub fn context_decompress_payload(blob: &[u8], blocks: usize) -> Result<Vec<u8>,
 // -------------------------------------- content-addressed embedding store
 fn fnv1a(data: &[u8]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in data { h ^= b as u64; h = h.wrapping_mul(0x0000_0100_0000_01b3); }
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
     h
 }
 
@@ -207,8 +294,14 @@ pub struct EmbeddingStore {
 }
 impl EmbeddingStore {
     pub fn new() -> Self {
-        EmbeddingStore { blobs: Vec::new(), shapes: Vec::new(), refs: Vec::new(),
-                         map: HashMap::new(), bytes_saved: 0, bytes_interned: 0 }
+        EmbeddingStore {
+            blobs: Vec::new(),
+            shapes: Vec::new(),
+            refs: Vec::new(),
+            map: HashMap::new(),
+            bytes_saved: 0,
+            bytes_interned: 0,
+        }
     }
     /// Intern an embedding payload; returns blob id. Byte-identical
     /// payloads with the same shape reuse the existing blob.
@@ -231,19 +324,27 @@ impl EmbeddingStore {
         self.map.entry(key).or_default().push(id);
         id
     }
-    pub fn stored_bytes(&self) -> u64 { self.blobs.iter().map(|b| b.len() as u64).sum() }
+    pub fn stored_bytes(&self) -> u64 {
+        self.blobs.iter().map(|b| b.len() as u64).sum()
+    }
     /// Same-shape groups with >1 distinct blob: the canonical-sharing
     /// *upper bound* if quality allowed one embedding per shape
     /// (measured: it does not — see doc). Returns bytes that would be
     /// saved by keeping only the largest-ref blob per shape.
     pub fn canonical_upper_bound_saved(&self) -> u64 {
         let mut by_shape: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
-        for (id, s) in self.shapes.iter().enumerate() { by_shape.entry(*s).or_default().push(id); }
+        for (id, s) in self.shapes.iter().enumerate() {
+            by_shape.entry(*s).or_default().push(id);
+        }
         let mut saved = 0u64;
         for ids in by_shape.values() {
             if ids.len() > 1 {
                 let keep = ids.iter().max_by_key(|&&id| self.refs[id]).unwrap();
-                for &id in ids { if id != *keep { saved += self.blobs[id].len() as u64; } }
+                for &id in ids {
+                    if id != *keep {
+                        saved += self.blobs[id].len() as u64;
+                    }
+                }
             }
         }
         saved
@@ -255,7 +356,13 @@ impl EmbeddingStore {
 /// (tied head counted once; pass `untied=true` for separate head).
 /// Returns (bytes_before, bytes_after). Quality cost is coverage, not
 /// bytes: measured keep-16k/49k covers 90.9% of English target tokens.
-pub fn prune_accounting(vocab: usize, hidden: usize, keep: usize, bpw: f64, untied: bool) -> (u64, u64) {
+pub fn prune_accounting(
+    vocab: usize,
+    hidden: usize,
+    keep: usize,
+    bpw: f64,
+    untied: bool,
+) -> (u64, u64) {
     let mats = if untied { 2.0 } else { 1.0 };
     let before = (vocab as f64 * hidden as f64 * bpw / 8.0 * mats) as u64;
     let after = (keep.min(vocab) as f64 * hidden as f64 * bpw / 8.0 * mats) as u64;
@@ -274,17 +381,31 @@ pub fn prune_model_saving(emb_fraction: f64, vocab: usize, keep: usize) -> f64 {
 /// (shared across tensors/models — train once, amortize). Rate is
 /// log2(k)/d bpw before index entropy coding. At 3 bpw: d=4,k=4096 or
 /// d=2,k=64; residual VQ (below) uses d=8, 3 stages of k=256.
-pub struct ProductQuantizer { pub d: usize, pub centroids: Vec<f32> } // [k*d]
+pub struct ProductQuantizer {
+    pub d: usize,
+    pub centroids: Vec<f32>,
+} // [k*d]
 impl ProductQuantizer {
-    pub fn k(&self) -> usize { self.centroids.len() / self.d }
-    pub fn bpw(&self) -> f64 { (self.k() as f64).log2() / self.d as f64 }
-    pub fn codebook_bytes_f16(&self) -> usize { self.centroids.len() * 2 }
+    pub fn k(&self) -> usize {
+        self.centroids.len() / self.d
+    }
+    pub fn bpw(&self) -> f64 {
+        (self.k() as f64).log2() / self.d as f64
+    }
+    pub fn codebook_bytes_f16(&self) -> usize {
+        self.centroids.len() * 2
+    }
     /// Lloyd's algorithm on sample subvectors (rows of `sample`, len % d == 0).
     pub fn train(sample: &[f32], d: usize, k: usize, iters: usize, seed: u64) -> Self {
         let n = sample.len() / d;
         assert!(n >= k && d > 0);
         let mut s = seed | 1;
-        let mut rnd = move || { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s };
+        let mut rnd = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
         let mut centroids = vec![0.0f32; k * d];
         for c in 0..k {
             let src = (rnd() % n as u64) as usize;
@@ -296,9 +417,15 @@ impl ProductQuantizer {
                 let x = &sample[i * d..(i + 1) * d];
                 let (mut best, mut best_d) = (0usize, f32::INFINITY);
                 for c in 0..k {
-                    let dist: f32 = x.iter().zip(&centroids[c * d..(c + 1) * d])
-                        .map(|(a, b)| (a - b) * (a - b)).sum();
-                    if dist < best_d { best_d = dist; best = c; }
+                    let dist: f32 = x
+                        .iter()
+                        .zip(&centroids[c * d..(c + 1) * d])
+                        .map(|(a, b)| (a - b) * (a - b))
+                        .sum();
+                    if dist < best_d {
+                        best_d = dist;
+                        best = c;
+                    }
                 }
                 labels[i] = best;
             }
@@ -306,11 +433,15 @@ impl ProductQuantizer {
             let mut counts = vec![0u64; k];
             for i in 0..n {
                 counts[labels[i]] += 1;
-                for j in 0..d { sums[labels[i] * d + j] += sample[i * d + j] as f64; }
+                for j in 0..d {
+                    sums[labels[i] * d + j] += sample[i * d + j] as f64;
+                }
             }
             for c in 0..k {
                 if counts[c] > 0 {
-                    for j in 0..d { centroids[c * d + j] = (sums[c * d + j] / counts[c] as f64) as f32; }
+                    for j in 0..d {
+                        centroids[c * d + j] = (sums[c * d + j] / counts[c] as f64) as f32;
+                    }
                 } else {
                     let src = (rnd() % n as u64) as usize;
                     centroids[c * d..(c + 1) * d].copy_from_slice(&sample[src * d..(src + 1) * d]);
@@ -326,9 +457,15 @@ impl ProductQuantizer {
             let x = &w[i * self.d..(i + 1) * self.d];
             let (mut best, mut best_d) = (0u32, f32::INFINITY);
             for c in 0..self.k() {
-                let dist: f32 = x.iter().zip(&self.centroids[c * self.d..(c + 1) * self.d])
-                    .map(|(a, b)| (a - b) * (a - b)).sum();
-                if dist < best_d { best_d = dist; best = c as u32; }
+                let dist: f32 = x
+                    .iter()
+                    .zip(&self.centroids[c * self.d..(c + 1) * self.d])
+                    .map(|(a, b)| (a - b) * (a - b))
+                    .sum();
+                if dist < best_d {
+                    best_d = dist;
+                    best = c as u32;
+                }
             }
             out.push(best);
         }
@@ -345,15 +482,25 @@ impl ProductQuantizer {
     /// entropy-coding indices is this divided by d.
     pub fn index_entropy_bits(codes: &[u32], k: usize) -> f64 {
         let mut counts = vec![0u64; k];
-        for &c in codes { counts[c as usize] += 1; }
+        for &c in codes {
+            counts[c as usize] += 1;
+        }
         let n = codes.len() as f64;
-        counts.iter().filter(|&&c| c > 0)
-            .map(|&c| { let p = c as f64 / n; -p * p.log2() }).sum()
+        counts
+            .iter()
+            .filter(|&&c| c > 0)
+            .map(|&c| {
+                let p = c as f64 / n;
+                -p * p.log2()
+            })
+            .sum()
     }
 }
 
 /// Residual VQ: sum of per-stage codebooks. d=8, 3x k=256 = 3 bpw.
-pub struct ResidualQuantizer { pub stages: Vec<ProductQuantizer> }
+pub struct ResidualQuantizer {
+    pub stages: Vec<ProductQuantizer>,
+}
 impl ResidualQuantizer {
     pub fn train(sample: &[f32], d: usize, stage_ks: &[usize], iters: usize, seed: u64) -> Self {
         let mut resid = sample.to_vec();
@@ -361,19 +508,25 @@ impl ResidualQuantizer {
         for (i, &k) in stage_ks.iter().enumerate() {
             let pq = ProductQuantizer::train(&resid, d, k, iters, seed + i as u64 * 7919);
             let rec = pq.decode(&pq.encode(&resid));
-            for (r, x) in resid.iter_mut().zip(&rec) { *r -= x; }
+            for (r, x) in resid.iter_mut().zip(&rec) {
+                *r -= x;
+            }
             stages.push(pq);
         }
         ResidualQuantizer { stages }
     }
-    pub fn bpw(&self) -> f64 { self.stages.iter().map(|s| s.bpw()).sum() }
+    pub fn bpw(&self) -> f64 {
+        self.stages.iter().map(|s| s.bpw()).sum()
+    }
     pub fn encode(&self, w: &[f32]) -> Vec<Vec<u32>> {
         let mut resid = w.to_vec();
         let mut out = Vec::new();
         for pq in &self.stages {
             let codes = pq.encode(&resid);
             let rec = pq.decode(&codes);
-            for (r, x) in resid.iter_mut().zip(&rec) { *r -= x; }
+            for (r, x) in resid.iter_mut().zip(&rec) {
+                *r -= x;
+            }
             out.push(codes);
         }
         out
@@ -381,7 +534,9 @@ impl ResidualQuantizer {
     pub fn decode(&self, codes: &[Vec<u32>]) -> Vec<f32> {
         let mut out = vec![0.0f32; codes[0].len() * self.stages[0].d];
         for (pq, c) in self.stages.iter().zip(codes) {
-            for (o, x) in out.iter_mut().zip(pq.decode(c)) { *o += x; }
+            for (o, x) in out.iter_mut().zip(pq.decode(c)) {
+                *o += x;
+            }
         }
         out
     }
@@ -392,7 +547,12 @@ mod tests {
     use super::*;
     fn pseudo_payload(blocks: usize) -> Vec<u8> {
         let mut s = 0x1234_5678_9abc_def0u64;
-        let mut rnd = move || { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s };
+        let mut rnd = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
         let mut out = Vec::with_capacity(blocks * 6);
         for _ in 0..blocks {
             let cand = (rnd() % 256) as u8;
@@ -413,7 +573,12 @@ mod tests {
     fn context_payload_roundtrip_and_shrinks() {
         let payload = pseudo_payload(50_000);
         let blob = context_compress_payload(&payload);
-        assert!(blob.len() < payload.len(), "{} !< {}", blob.len(), payload.len());
+        assert!(
+            blob.len() < payload.len(),
+            "{} !< {}",
+            blob.len(),
+            payload.len()
+        );
         assert_eq!(context_decompress_payload(&blob, 50_000).unwrap(), payload);
         assert!(context_decompress_payload(&[1, 2], 10).is_err());
     }
@@ -446,18 +611,28 @@ mod tests {
     fn sample_weights(n: usize) -> Vec<f32> {
         // correlated subvectors: shared per-group factor + noise
         let mut s = 0x9e37_79b9_7f4a_7c15u64;
-        let mut rnd = move || { s ^= s << 13; s ^= s >> 7; s ^= s << 17;
-            (s % 10000) as f32 / 10000.0 - 0.5 };
+        let mut rnd = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s % 10000) as f32 / 10000.0 - 0.5
+        };
         let mut out = Vec::with_capacity(n);
         while out.len() < n {
             let g = rnd() * 0.08;
-            for _ in 0..8 { out.push(g + rnd() * 0.02); }
+            for _ in 0..8 {
+                out.push(g + rnd() * 0.02);
+            }
         }
         out.truncate(n);
         out
     }
     fn mse(a: &[f32], b: &[f32]) -> f64 {
-        a.iter().zip(b).map(|(x, y)| (*x - *y) as f64 * (*x - *y) as f64).sum::<f64>() / a.len() as f64
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (*x - *y) as f64 * (*x - *y) as f64)
+            .sum::<f64>()
+            / a.len() as f64
     }
     #[test]
     fn pq_and_rvq_roundtrip_rate() {
@@ -473,6 +648,9 @@ mod tests {
         let rvq = ResidualQuantizer::train(&w, 8, &[256, 256, 256], 6, 7);
         assert!((rvq.bpw() - 3.0).abs() < 1e-9);
         let rec2 = rvq.decode(&rvq.encode(&w));
-        assert!(mse(&w, &rec2) < mse(&w, &rec), "rvq 3bpw should beat pq 2bpw");
+        assert!(
+            mse(&w, &rec2) < mse(&w, &rec),
+            "rvq 3bpw should beat pq 2bpw"
+        );
     }
 }

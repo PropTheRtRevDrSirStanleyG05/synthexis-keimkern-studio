@@ -47,7 +47,9 @@ pub fn strip_net_saving_per_layer(
 /// attention. Returns 0 when even rank 1 does not pay.
 pub fn breakeven_rank(attn_params: usize, feature_width: usize, hidden: usize) -> usize {
     let per_rank = feature_width + hidden;
-    if per_rank == 0 { return 0; }
+    if per_rank == 0 {
+        return 0;
+    }
     attn_params / per_rank
 }
 
@@ -116,9 +118,19 @@ pub fn select_drop_by_sensitivity(scores: &[f64], count: usize, allow_edges: boo
         .filter(|&i| allow_edges || (i > 0 && i + 1 < layers))
         .collect();
     cand.sort_by(|&a, &b| {
-        let sa = if scores[a].is_finite() { scores[a] } else { f64::INFINITY };
-        let sb = if scores[b].is_finite() { scores[b] } else { f64::INFINITY };
-        sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b))
+        let sa = if scores[a].is_finite() {
+            scores[a]
+        } else {
+            f64::INFINITY
+        };
+        let sb = if scores[b].is_finite() {
+            scores[b]
+        } else {
+            f64::INFINITY
+        };
+        sa.partial_cmp(&sb)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(&b))
     });
     let mut out: Vec<usize> = cand.into_iter().take(count).collect();
     out.sort_unstable();
@@ -128,7 +140,11 @@ pub fn select_drop_by_sensitivity(scores: &[f64], count: usize, allow_edges: boo
 /// GB saved by dropping layers, given per-layer seed bytes.
 /// `layer_bytes[i]` is the stored size of layer i (attn+MLP+norms).
 pub fn drop_saving_gb(layer_bytes: &[f64], dropped: &[usize]) -> f64 {
-    dropped.iter().filter_map(|&i| layer_bytes.get(i)).sum::<f64>() / 1e9
+    dropped
+        .iter()
+        .filter_map(|&i| layer_bytes.get(i))
+        .sum::<f64>()
+        / 1e9
 }
 
 /// Uniform-layer approximation: fraction of model params removed when
@@ -168,7 +184,11 @@ pub struct ExpertSelection {
 /// "keep everything" needs no selector. Non-finite usage counts as 0.
 pub fn select_experts(pool: &ExpertPool, keep_k: usize) -> ExpertSelection {
     let n = pool.usage.len();
-    let total_usage: f64 = pool.usage.iter().map(|u| if u.is_finite() { *u } else { 0.0 }).sum();
+    let total_usage: f64 = pool
+        .usage
+        .iter()
+        .map(|u| if u.is_finite() { *u } else { 0.0 })
+        .sum();
     if n == 0 || keep_k == 0 || keep_k >= n {
         return ExpertSelection {
             keep: (0..n).collect(),
@@ -178,18 +198,40 @@ pub fn select_experts(pool: &ExpertPool, keep_k: usize) -> ExpertSelection {
     }
     let mut idx: Vec<usize> = (0..n).collect();
     idx.sort_by(|&a, &b| {
-        let ua = if pool.usage[a].is_finite() { pool.usage[a] } else { 0.0 };
-        let ub = if pool.usage[b].is_finite() { pool.usage[b] } else { 0.0 };
-        ub.partial_cmp(&ua).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b))
+        let ua = if pool.usage[a].is_finite() {
+            pool.usage[a]
+        } else {
+            0.0
+        };
+        let ub = if pool.usage[b].is_finite() {
+            pool.usage[b]
+        } else {
+            0.0
+        };
+        ub.partial_cmp(&ua)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(&b))
     });
     let kept: Vec<usize> = idx[..keep_k].to_vec();
-    let kept_usage: f64 = kept.iter()
-        .map(|&i| if pool.usage[i].is_finite() { pool.usage[i] } else { 0.0 }).sum();
+    let kept_usage: f64 = kept
+        .iter()
+        .map(|&i| {
+            if pool.usage[i].is_finite() {
+                pool.usage[i]
+            } else {
+                0.0
+            }
+        })
+        .sum();
     let mut keep = kept;
     keep.sort_unstable();
     ExpertSelection {
         keep,
-        usage_coverage: if total_usage > 0.0 { kept_usage / total_usage } else { 0.0 },
+        usage_coverage: if total_usage > 0.0 {
+            kept_usage / total_usage
+        } else {
+            0.0
+        },
         saved_gb: (n - keep_k) as f64 * pool.bytes_per_expert / 1e9,
     }
 }
@@ -199,7 +241,9 @@ pub fn select_experts(pool: &ExpertPool, keep_k: usize) -> ExpertSelection {
 /// possible with zero/negative usage mass).
 pub fn experts_for_coverage(pool: &ExpertPool, target: f64) -> usize {
     let n = pool.usage.len();
-    if n == 0 { return 0; }
+    if n == 0 {
+        return 0;
+    }
     for k in 1..n {
         if select_experts(pool, k).usage_coverage >= target {
             return k;
@@ -290,9 +334,15 @@ mod tests {
 
     #[test]
     fn drop_policies() {
-        assert_eq!(select_drop_layers(30, 4, DropPolicy::Middle), vec![13, 14, 15, 16]);
+        assert_eq!(
+            select_drop_layers(30, 4, DropPolicy::Middle),
+            vec![13, 14, 15, 16]
+        );
         assert_eq!(select_drop_layers(30, 2, DropPolicy::Middle), vec![14, 15]);
-        assert_eq!(select_drop_layers(30, 4, DropPolicy::Last), vec![26, 27, 28, 29]);
+        assert_eq!(
+            select_drop_layers(30, 4, DropPolicy::Last),
+            vec![26, 27, 28, 29]
+        );
         let even = select_drop_layers(30, 6, DropPolicy::EvenStride);
         assert_eq!(even.len(), 6);
         assert!(!even.contains(&0));
@@ -341,7 +391,10 @@ mod tests {
         assert_eq!(select_experts(&pool, 0).saved_gb, 0.0);
         assert_eq!(select_experts(&pool, 8).keep.len(), 8);
         // Uniform usage: coverage == keep fraction (no free lunch).
-        let uni = ExpertPool { bytes_per_expert: 1e9, usage: vec![1.0; 8] };
+        let uni = ExpertPool {
+            bytes_per_expert: 1e9,
+            usage: vec![1.0; 8],
+        };
         assert!((select_experts(&uni, 4).usage_coverage - 0.5).abs() < 1e-9);
     }
 

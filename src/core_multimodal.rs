@@ -138,21 +138,27 @@ pub fn project_image_bytes(
                 features.push(mean);
                 features.push(var.sqrt());
             }
-            features.push(if cols > 1 { c as f32 / (cols - 1) as f32 * 2.0 - 1.0 } else { 0.0 });
-            features.push(if rows > 1 { r as f32 / (rows - 1) as f32 * 2.0 - 1.0 } else { 0.0 });
+            features.push(if cols > 1 {
+                c as f32 / (cols - 1) as f32 * 2.0 - 1.0
+            } else {
+                0.0
+            });
+            features.push(if rows > 1 {
+                r as f32 / (rows - 1) as f32 * 2.0 - 1.0
+            } else {
+                0.0
+            });
             let mut emb = project_features(&features, seed, IMAGE_SALT, hidden);
             // 2D position term (Gemma 4 12B adds coordinate information).
-            let pos = project_features(
-                &[features[198], features[199]],
-                seed,
-                POS_SALT,
-                hidden,
-            );
+            let pos = project_features(&[features[198], features[199]], seed, POS_SALT, hidden);
             for i in 0..hidden {
                 emb[i] += 0.5 * pos[i] + offset[i];
             }
             rms_norm(&mut emb, 1.0);
-            tokens.push(CoreMediaToken { modality: CoreModality::ImagePatch, embedding: emb });
+            tokens.push(CoreMediaToken {
+                modality: CoreModality::ImagePatch,
+                embedding: emb,
+            });
         }
     }
     Ok(tokens)
@@ -210,7 +216,11 @@ pub fn decode_wav_mono(bytes: &[u8]) -> Result<(Vec<f32>, u32), String> {
                 mono.push((acc / ch as f32).clamp(-1.0, 1.0));
             }
         }
-        _ => return Err(format!("unsupported WAV format tag {fmt_tag} bits {bits} (PCM16/float32 only)")),
+        _ => {
+            return Err(format!(
+                "unsupported WAV format tag {fmt_tag} bits {bits} (PCM16/float32 only)"
+            ))
+        }
     }
     if mono.is_empty() {
         return Err("WAV contains no samples".into());
@@ -233,10 +243,12 @@ pub fn project_audio_pcm(
     let resampled: Vec<f32> = if sample_rate_hz == AUDIO_SAMPLE_RATE_HZ {
         samples.to_vec()
     } else {
-        let n = (samples.len() as u64 * AUDIO_SAMPLE_RATE_HZ as u64 / sample_rate_hz as u64)
-            as usize;
+        let n =
+            (samples.len() as u64 * AUDIO_SAMPLE_RATE_HZ as u64 / sample_rate_hz as u64) as usize;
         (0..n)
-            .map(|i| samples[(i as u64 * sample_rate_hz as u64 / AUDIO_SAMPLE_RATE_HZ as u64) as usize])
+            .map(|i| {
+                samples[(i as u64 * sample_rate_hz as u64 / AUDIO_SAMPLE_RATE_HZ as u64) as usize]
+            })
             .collect()
     };
     if resampled.len() > AUDIO_SAMPLE_RATE_HZ as usize * MAX_AUDIO_SECONDS {
@@ -252,7 +264,10 @@ pub fn project_audio_pcm(
             emb[i] += offset[i];
         }
         rms_norm(&mut emb, 1.0);
-        tokens.push(CoreMediaToken { modality: CoreModality::AudioChunk, embedding: emb });
+        tokens.push(CoreMediaToken {
+            modality: CoreModality::AudioChunk,
+            embedding: emb,
+        });
     }
     Ok(tokens)
 }
@@ -486,7 +501,9 @@ mod tests {
         let wav = fixture_wav();
         let tokens = project_audio_bytes(&wav, 42, 192).unwrap();
         assert_eq!(tokens.len(), 3); // ceil(1600/640)
-        assert!(tokens.iter().all(|t| t.modality == CoreModality::AudioChunk));
+        assert!(tokens
+            .iter()
+            .all(|t| t.modality == CoreModality::AudioChunk));
         assert!(project_audio_bytes(b"not wav", 42, 192).is_err());
     }
 
@@ -507,7 +524,11 @@ mod tests {
         model.tokenizer = Some(tok);
         let media = project_image_bytes(&fixture_png(), model.cfg.seed, model.cfg.hidden).unwrap();
         let mut state = model.new_state(ROLE_CHAT);
-        let params = SamplingParams { max_tokens: 8, temperature: 0.0, ..Default::default() };
+        let params = SamplingParams {
+            max_tokens: 8,
+            temperature: 0.0,
+            ..Default::default()
+        };
         let report = generate_with_media(
             &model,
             &mut state,

@@ -45,7 +45,9 @@
 /// Deterministic RNG (splitmix64), same family as core / paradigms.
 pub struct Rng(pub u64);
 impl Rng {
-    pub fn new(seed: u64) -> Self { Rng(seed) }
+    pub fn new(seed: u64) -> Self {
+        Rng(seed)
+    }
     pub fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
@@ -78,18 +80,26 @@ pub trait SeqModel {
     }
     /// True if `verify_batch` is cheaper than `tokens.len()` sequential
     /// steps (batched expert/teacher). Reporting only; never affects output.
-    fn verify_is_batched(&self) -> bool { false }
+    fn verify_is_batched(&self) -> bool {
+        false
+    }
     /// Roll state back to `snapshot`, then advance over `tokens`
     /// (accepted + correction), returning next-token logits and the
     /// number of model steps actually paid. Default: restore + replay
     /// (the only option for a recurrent state, which cannot un-consume
     /// tokens). A KV-cache target overrides this with O(1) truncation:
     /// restore the snapshot length, no re-computation.
-    fn rewind(&self, state: &mut Self::State, snapshot: &Self::State,
-              tokens: &[usize]) -> (Vec<f32>, usize) {
+    fn rewind(
+        &self,
+        state: &mut Self::State,
+        snapshot: &Self::State,
+        tokens: &[usize],
+    ) -> (Vec<f32>, usize) {
         *state = snapshot.clone();
         let mut logits = Vec::new();
-        for &t in tokens { logits = self.step(state, t); }
+        for &t in tokens {
+            logits = self.step(state, t);
+        }
         (logits, tokens.len())
     }
 }
@@ -115,8 +125,14 @@ pub struct SpecConfig {
 impl Default for SpecConfig {
     fn default() -> Self {
         SpecConfig {
-            gamma: 4, temperature: 0.0, top_k: 0, max_tokens: 128,
-            eos: None, seed: 42, adaptive_gamma: false, gamma_max: 16,
+            gamma: 4,
+            temperature: 0.0,
+            top_k: 0,
+            max_tokens: 128,
+            eos: None,
+            seed: 42,
+            adaptive_gamma: false,
+            gamma_max: 16,
         }
     }
 }
@@ -143,20 +159,35 @@ pub struct SpecStats {
 }
 impl SpecStats {
     pub fn acceptance_rate(&self) -> f64 {
-        if self.drafted == 0 { 0.0 } else { self.accepted as f64 / self.drafted as f64 }
+        if self.drafted == 0 {
+            0.0
+        } else {
+            self.accepted as f64 / self.drafted as f64
+        }
     }
     pub fn mean_accepted_per_round(&self) -> f64 {
-        if self.rounds == 0 { 0.0 } else { self.accepted as f64 / self.rounds as f64 }
+        if self.rounds == 0 {
+            0.0
+        } else {
+            self.accepted as f64 / self.rounds as f64
+        }
     }
     pub fn tok_per_sec(&self) -> f64 {
-        if self.seconds > 0.0 { self.emitted as f64 / self.seconds } else { 0.0 }
+        if self.seconds > 0.0 {
+            self.emitted as f64 / self.seconds
+        } else {
+            0.0
+        }
     }
     /// Expected tokens per round at per-token acceptance `alpha` and
     /// draft length `gamma`: (1 - alpha^(gamma+1)) / (1 - alpha).
     /// (Standard result; assumes iid acceptance — an approximation.)
     pub fn expected_tokens_per_round(alpha: f64, gamma: usize) -> f64 {
-        if alpha >= 1.0 { (gamma + 1) as f64 }
-        else { (1.0 - alpha.powi(gamma as i32 + 1)) / (1.0 - alpha) }
+        if alpha >= 1.0 {
+            (gamma + 1) as f64
+        } else {
+            (1.0 - alpha.powi(gamma as i32 + 1)) / (1.0 - alpha)
+        }
     }
     /// Modelled speedup vs target-only AR given draft/target step-cost
     /// ratio `c = draft_cost / target_cost`. Batched verify: round cost
@@ -170,7 +201,11 @@ impl SpecStats {
     pub fn modelled_speedup(alpha: f64, gamma: usize, c: f64, batched_verify: bool) -> f64 {
         let toks = Self::expected_tokens_per_round(alpha, gamma);
         let cost = gamma as f64 * c
-            + if batched_verify { 1.0 } else { gamma as f64 + 1.0 };
+            + if batched_verify {
+                1.0
+            } else {
+                gamma as f64 + 1.0
+            };
         toks / cost
     }
     pub fn summary_line(&self) -> String {
@@ -178,10 +213,19 @@ impl SpecStats {
             "rounds={} drafted={} accepted={} acceptance={:.3} emitted={} \
              draft_steps={} target_steps={} verify_calls={} verify_tokens={} \
              replay_steps={} gamma_final={} tok/s={:.1}",
-            self.rounds, self.drafted, self.accepted, self.acceptance_rate(),
-            self.emitted, self.draft_steps, self.target_steps,
-            self.verify_calls, self.verify_tokens, self.replay_steps,
-            self.final_gamma, self.tok_per_sec())
+            self.rounds,
+            self.drafted,
+            self.accepted,
+            self.acceptance_rate(),
+            self.emitted,
+            self.draft_steps,
+            self.target_steps,
+            self.verify_calls,
+            self.verify_tokens,
+            self.replay_steps,
+            self.final_gamma,
+            self.tok_per_sec()
+        )
     }
     /// JSON for API/GUI exposure (hand-rolled; no serde dep in this module).
     pub fn to_json(&self) -> String {
@@ -189,25 +233,53 @@ impl SpecStats {
             "{{\"rounds\":{},\"drafted\":{},\"accepted\":{},\"acceptance_rate\":{:.4},\
              \"emitted\":{},\"draft_steps\":{},\"target_steps\":{},\"verify_calls\":{},\
              \"verify_tokens\":{},\"replay_steps\":{},\"final_gamma\":{},\"tok_per_sec\":{:.2}}}",
-            self.rounds, self.drafted, self.accepted, self.acceptance_rate(),
-            self.emitted, self.draft_steps, self.target_steps,
-            self.verify_calls, self.verify_tokens, self.replay_steps,
-            self.final_gamma, self.tok_per_sec())
+            self.rounds,
+            self.drafted,
+            self.accepted,
+            self.acceptance_rate(),
+            self.emitted,
+            self.draft_steps,
+            self.target_steps,
+            self.verify_calls,
+            self.verify_tokens,
+            self.replay_steps,
+            self.final_gamma,
+            self.tok_per_sec()
+        )
     }
     /// Standalone GUI panel content (render as label lines; wiring into
     /// lib.rs deferred while parallel rounds own that file).
     pub fn panel_lines(&self, batched_verify: bool) -> Vec<String> {
         vec![
-            format!("Speculative decoding ({})",
-                if batched_verify { "batched verify" } else { "sequential verify" }),
-            format!("acceptance {:.1}%  ({}/{} drafted, {:.2}/round)",
-                100.0 * self.acceptance_rate(), self.accepted, self.drafted,
-                self.mean_accepted_per_round()),
-            format!("emitted {} tokens in {} rounds, {:.1} tok/s",
-                self.emitted, self.rounds, self.tok_per_sec()),
-            format!("draft steps {} · target steps {} · verify {} calls/{} tok · replay {}",
-                self.draft_steps, self.target_steps, self.verify_calls,
-                self.verify_tokens, self.replay_steps),
+            format!(
+                "Speculative decoding ({})",
+                if batched_verify {
+                    "batched verify"
+                } else {
+                    "sequential verify"
+                }
+            ),
+            format!(
+                "acceptance {:.1}%  ({}/{} drafted, {:.2}/round)",
+                100.0 * self.acceptance_rate(),
+                self.accepted,
+                self.drafted,
+                self.mean_accepted_per_round()
+            ),
+            format!(
+                "emitted {} tokens in {} rounds, {:.1} tok/s",
+                self.emitted,
+                self.rounds,
+                self.tok_per_sec()
+            ),
+            format!(
+                "draft steps {} · target steps {} · verify {} calls/{} tok · replay {}",
+                self.draft_steps,
+                self.target_steps,
+                self.verify_calls,
+                self.verify_tokens,
+                self.replay_steps
+            ),
         ]
     }
 }
@@ -237,20 +309,28 @@ pub fn probs_from_logits(logits: &[f32], temperature: f32, top_k: usize) -> Vec<
         p[i] = e;
         z += e;
     }
-    if z > 0.0 { for v in p.iter_mut() { *v /= z; } }
+    if z > 0.0 {
+        for v in p.iter_mut() {
+            *v /= z;
+        }
+    }
     p
 }
 
 pub fn argmax(xs: &[f32]) -> usize {
-    xs.iter().enumerate()
+    xs.iter()
+        .enumerate()
         .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-        .map(|(i, _)| i).unwrap_or(0)
+        .map(|(i, _)| i)
+        .unwrap_or(0)
 }
 
 fn sample_from(p: &[f64], rng: &mut Rng) -> usize {
     let mut r = rng.unit();
     for (i, &pi) in p.iter().enumerate() {
-        if r < pi { return i; }
+        if r < pi {
+            return i;
+        }
         r -= pi;
     }
     p.len() - 1
@@ -261,16 +341,28 @@ fn sample_from(p: &[f64], rng: &mut Rng) -> usize {
 /// mode: correction ~ norm(max(0, p-q)); greedy: correction = argmax p).
 /// Exposed for distribution tests.
 pub fn accept_or_correct(
-    p_logits: &[f32], q: &[f64], draft_token: usize,
-    temperature: f32, top_k: usize, rng: &mut Rng,
+    p_logits: &[f32],
+    q: &[f64],
+    draft_token: usize,
+    temperature: f32,
+    top_k: usize,
+    rng: &mut Rng,
 ) -> Result<(), usize> {
     if temperature <= 0.0 {
         let best = argmax(p_logits);
-        return if draft_token == best { Ok(()) } else { Err(best) };
+        return if draft_token == best {
+            Ok(())
+        } else {
+            Err(best)
+        };
     }
     let p = probs_from_logits(p_logits, temperature, top_k);
     let qx = q[draft_token];
-    let accept_prob = if qx > 0.0 { (p[draft_token] / qx).min(1.0) } else { 0.0 };
+    let accept_prob = if qx > 0.0 {
+        (p[draft_token] / qx).min(1.0)
+    } else {
+        0.0
+    };
     if rng.unit() < accept_prob {
         Ok(())
     } else {
@@ -282,7 +374,9 @@ pub fn accept_or_correct(
             // fall back to sampling p itself.
             return Err(sample_from(&p, rng));
         }
-        for v in resid.iter_mut() { *v /= z; }
+        for v in resid.iter_mut() {
+            *v /= z;
+        }
         Err(sample_from(&resid, rng))
     }
 }
@@ -294,10 +388,16 @@ pub fn accept_or_correct(
 /// Invariants (tested): greedy output == target-only greedy output;
 /// sampling output distribution == target-only sampling distribution.
 pub fn speculative_generate<D: SeqModel, T: SeqModel>(
-    draft: &D, target: &T, prompt: &[usize], cfg: &SpecConfig,
+    draft: &D,
+    target: &T,
+    prompt: &[usize],
+    cfg: &SpecConfig,
 ) -> (Vec<usize>, SpecStats) {
-    assert_eq!(draft.vocab(), target.vocab(),
-        "draft and target must share the BPE vocabulary");
+    assert_eq!(
+        draft.vocab(),
+        target.vocab(),
+        "draft and target must share the BPE vocabulary"
+    );
     assert!(!prompt.is_empty(), "prompt must contain at least one token");
     let start = std::time::Instant::now();
     let mut stats = SpecStats::default();
@@ -353,11 +453,24 @@ pub fn speculative_generate<D: SeqModel, T: SeqModel>(
         let mut accepted = 0usize;
         let mut correction: Option<usize> = None;
         for i in 0..g {
-            let p_logits = if i == 0 { &t_logits } else { &verify_rows[i - 1] };
-            match accept_or_correct(p_logits, &draft_qs[i], draft_tokens[i],
-                                    cfg.temperature, cfg.top_k, &mut rng) {
+            let p_logits = if i == 0 {
+                &t_logits
+            } else {
+                &verify_rows[i - 1]
+            };
+            match accept_or_correct(
+                p_logits,
+                &draft_qs[i],
+                draft_tokens[i],
+                cfg.temperature,
+                cfg.top_k,
+                &mut rng,
+            ) {
                 Ok(()) => accepted += 1,
-                Err(c) => { correction = Some(c); break; }
+                Err(c) => {
+                    correction = Some(c);
+                    break;
+                }
             }
         }
         stats.accepted += accepted;
@@ -372,8 +485,10 @@ pub fn speculative_generate<D: SeqModel, T: SeqModel>(
                 if cfg.temperature <= 0.0 {
                     argmax(bonus_logits)
                 } else {
-                    sample_from(&probs_from_logits(bonus_logits, cfg.temperature, cfg.top_k),
-                                &mut rng)
+                    sample_from(
+                        &probs_from_logits(bonus_logits, cfg.temperature, cfg.top_k),
+                        &mut rng,
+                    )
                 }
             }
         };
@@ -431,7 +546,9 @@ pub fn speculative_generate<D: SeqModel, T: SeqModel>(
 /// Target-only autoregressive baseline (same prompt priming, same
 /// temperature/top-k/eos semantics) for exactness + tok/s comparison.
 pub fn autoregressive_generate<T: SeqModel>(
-    target: &T, prompt: &[usize], cfg: &SpecConfig,
+    target: &T,
+    prompt: &[usize],
+    cfg: &SpecConfig,
 ) -> (Vec<usize>, SpecStats) {
     assert!(!prompt.is_empty());
     let start = std::time::Instant::now();
@@ -447,9 +564,14 @@ pub fn autoregressive_generate<T: SeqModel>(
         let tok = if cfg.temperature <= 0.0 {
             argmax(&logits)
         } else {
-            sample_from(&probs_from_logits(&logits, cfg.temperature, cfg.top_k), &mut rng)
+            sample_from(
+                &probs_from_logits(&logits, cfg.temperature, cfg.top_k),
+                &mut rng,
+            )
         };
-        if Some(tok) == cfg.eos { break; }
+        if Some(tok) == cfg.eos {
+            break;
+        }
         out.push(tok);
         stats.target_steps += 1;
         if out.len() < cfg.max_tokens {
@@ -468,11 +590,17 @@ mod tests {
 
     /// Markov fixture: next-token logits depend only on the last token.
     /// `rows[last]` = logits. State = last token (Clone, trivially).
-    struct Markov { rows: Vec<Vec<f32>> }
+    struct Markov {
+        rows: Vec<Vec<f32>>,
+    }
     impl SeqModel for Markov {
         type State = usize;
-        fn vocab(&self) -> usize { self.rows.len() }
-        fn fresh_state(&self) -> usize { 0 }
+        fn vocab(&self) -> usize {
+            self.rows.len()
+        }
+        fn fresh_state(&self) -> usize {
+            0
+        }
         fn step(&self, state: &mut usize, token: usize) -> Vec<f32> {
             *state = token;
             self.rows[token].clone()
@@ -480,9 +608,15 @@ mod tests {
     }
     fn fixture(seed: u64, vocab: usize, scale: f32) -> Markov {
         let mut rng = Rng::new(seed);
-        Markov { rows: (0..vocab).map(|_| {
-            (0..vocab).map(|_| (rng.unit() as f32 * 2.0 - 1.0) * scale).collect()
-        }).collect() }
+        Markov {
+            rows: (0..vocab)
+                .map(|_| {
+                    (0..vocab)
+                        .map(|_| (rng.unit() as f32 * 2.0 - 1.0) * scale)
+                        .collect()
+                })
+                .collect(),
+        }
     }
 
     #[test]
@@ -491,7 +625,11 @@ mod tests {
             let draft = fixture(dseed, 16, 2.0);
             let target = fixture(tseed, 16, 2.0);
             for gamma in [1usize, 3, 5, 8] {
-                let cfg = SpecConfig { gamma, max_tokens: 64, ..Default::default() };
+                let cfg = SpecConfig {
+                    gamma,
+                    max_tokens: 64,
+                    ..Default::default()
+                };
                 let (spec, st) = speculative_generate(&draft, &target, &[3, 1, 4], &cfg);
                 let (ar, _) = autoregressive_generate(&target, &[3, 1, 4], &cfg);
                 assert_eq!(spec, ar, "gamma={gamma} seeds {dseed}/{tseed}");
@@ -505,7 +643,11 @@ mod tests {
     fn greedy_exact_when_draft_equals_target() {
         // Identical models: every draft token accepted, 1 bonus per round.
         let m = fixture(9, 12, 3.0);
-        let cfg = SpecConfig { gamma: 4, max_tokens: 50, ..Default::default() };
+        let cfg = SpecConfig {
+            gamma: 4,
+            max_tokens: 50,
+            ..Default::default()
+        };
         let (spec, st) = speculative_generate(&m, &m, &[2], &cfg);
         let (ar, _) = autoregressive_generate(&m, &[2], &cfg);
         assert_eq!(spec, ar);
@@ -528,14 +670,21 @@ mod tests {
         let mut counts = vec![0usize; vocab];
         for t in 0..trials {
             let cfg = SpecConfig {
-                gamma: 3, temperature: 1.0, max_tokens: 1,
-                seed: 1000 + t as u64, ..Default::default()
+                gamma: 3,
+                temperature: 1.0,
+                max_tokens: 1,
+                seed: 1000 + t as u64,
+                ..Default::default()
             };
             let (out, _) = speculative_generate(&draft, &target, &prompt, &cfg);
             counts[out[0]] += 1;
         }
-        let tv: f64 = counts.iter().zip(&p)
-            .map(|(c, pi)| (*c as f64 / trials as f64 - pi).abs()).sum::<f64>() / 2.0;
+        let tv: f64 = counts
+            .iter()
+            .zip(&p)
+            .map(|(c, pi)| (*c as f64 / trials as f64 - pi).abs())
+            .sum::<f64>()
+            / 2.0;
         assert!(tv < 0.02, "TV distance {tv} counts {counts:?} p {p:?}");
     }
 
@@ -558,8 +707,10 @@ mod tests {
             }
         }
         let measured = acc as f64 / trials as f64;
-        assert!((measured - analytic).abs() < 0.015,
-            "measured {measured} analytic {analytic}");
+        assert!(
+            (measured - analytic).abs() < 0.015,
+            "measured {measured} analytic {analytic}"
+        );
     }
 
     #[test]
@@ -567,14 +718,31 @@ mod tests {
         let draft = fixture(41, 8, 2.0);
         let target = fixture(42, 8, 2.0);
         // Find target greedy first token, set it as eos: nothing emitted.
-        let cfg0 = SpecConfig { max_tokens: 8, ..Default::default() };
+        let cfg0 = SpecConfig {
+            max_tokens: 8,
+            ..Default::default()
+        };
         let (ar, _) = autoregressive_generate(&target, &[1], &cfg0);
-        let cfg = SpecConfig { gamma: 4, max_tokens: 8, eos: Some(ar[0]), ..Default::default() };
+        let cfg = SpecConfig {
+            gamma: 4,
+            max_tokens: 8,
+            eos: Some(ar[0]),
+            ..Default::default()
+        };
         let (spec, _) = speculative_generate(&draft, &target, &[1], &cfg);
-        assert!(spec.is_empty(), "eos first token must stop emission: {spec:?}");
+        assert!(
+            spec.is_empty(),
+            "eos first token must stop emission: {spec:?}"
+        );
         // Sampling mode also stops at eos and never emits it.
-        let cfg2 = SpecConfig { gamma: 4, temperature: 0.8, max_tokens: 32,
-                                eos: Some(3), seed: 5, ..Default::default() };
+        let cfg2 = SpecConfig {
+            gamma: 4,
+            temperature: 0.8,
+            max_tokens: 32,
+            eos: Some(3),
+            seed: 5,
+            ..Default::default()
+        };
         let (spec2, _) = speculative_generate(&draft, &target, &[1], &cfg2);
         assert!(!spec2.contains(&3));
         assert!(spec2.len() <= 32);
@@ -583,19 +751,38 @@ mod tests {
     #[test]
     fn adaptive_gamma_grows_on_full_accept_shrinks_on_reject() {
         let m = fixture(51, 10, 3.0);
-        let cfg = SpecConfig { gamma: 2, max_tokens: 60, adaptive_gamma: true,
-                               gamma_max: 8, ..Default::default() };
+        let cfg = SpecConfig {
+            gamma: 2,
+            max_tokens: 60,
+            adaptive_gamma: true,
+            gamma_max: 8,
+            ..Default::default()
+        };
         let (_, st) = speculative_generate(&m, &m, &[1], &cfg);
         assert_eq!(st.final_gamma, 8, "identical draft must grow gamma to cap");
         // Anti-correlated draft: argmax always differs -> gamma collapses.
         let vocab = 10;
         let target = fixture(52, vocab, 3.0);
-        let anti = Markov { rows: target.rows.iter()
-            .map(|r| r.iter().map(|x| -x).collect()).collect() };
-        let cfg2 = SpecConfig { gamma: 8, max_tokens: 40, adaptive_gamma: true,
-                                gamma_max: 8, ..Default::default() };
+        let anti = Markov {
+            rows: target
+                .rows
+                .iter()
+                .map(|r| r.iter().map(|x| -x).collect())
+                .collect(),
+        };
+        let cfg2 = SpecConfig {
+            gamma: 8,
+            max_tokens: 40,
+            adaptive_gamma: true,
+            gamma_max: 8,
+            ..Default::default()
+        };
         let (_, st2) = speculative_generate(&anti, &target, &[1], &cfg2);
-        assert!(st2.final_gamma <= 2, "gamma should shrink, got {}", st2.final_gamma);
+        assert!(
+            st2.final_gamma <= 2,
+            "gamma should shrink, got {}",
+            st2.final_gamma
+        );
         assert!(st2.acceptance_rate() < 0.2);
     }
 
@@ -622,14 +809,23 @@ mod tests {
         let trials = 30_000;
         let mut counts = vec![0usize; vocab];
         for t in 0..trials {
-            let cfg = SpecConfig { gamma: 2, temperature: 1.0, top_k: 3,
-                                   max_tokens: 1, seed: 5000 + t as u64,
-                                   ..Default::default() };
+            let cfg = SpecConfig {
+                gamma: 2,
+                temperature: 1.0,
+                top_k: 3,
+                max_tokens: 1,
+                seed: 5000 + t as u64,
+                ..Default::default()
+            };
             let (out, _) = speculative_generate(&draft, &target, &[4], &cfg);
             counts[out[0]] += 1;
         }
-        let tv: f64 = counts.iter().zip(&p)
-            .map(|(c, pi)| (*c as f64 / trials as f64 - pi).abs()).sum::<f64>() / 2.0;
+        let tv: f64 = counts
+            .iter()
+            .zip(&p)
+            .map(|(c, pi)| (*c as f64 / trials as f64 - pi).abs())
+            .sum::<f64>()
+            / 2.0;
         assert!(tv < 0.025, "top-k TV {tv}");
     }
 }

@@ -35,6 +35,8 @@ payload — every route carries the user's own payload text verbatim.
   through their canonical mechanism.
 - `lib.rs`: `pub mod natural_intent;`
 
+Separately, the API uses `is_explicit_coding_request` as a generation-role hint when the request omits `role`. Explicit `chat`, `code`, `tool`, and `text` values remain authoritative. A clear code-producing/editing action paired with a code artifact or language context can select the code role; general programming questions, generic help, and ambiguous requests stay on chat. This hint selects a generation role only: it does not answer the request or force the Pseudo-AI mechanism router to accept it.
+
 ## Coverage (57 intents)
 
 Round-1 pseudo: spell, grammar, lint, format-code, typecheck,
@@ -54,9 +56,12 @@ chart, physics (projectile/pendulum/free-fall/orbit), fsm-dialogue.
 
 Dialogue: summarize, paraphrase, forms (reminder/meeting).
 Tools (plan only): web-search, weather, fetch-url, read-file,
-send-email. Scope rule: bare "search for / look up" follows
-pseudo_tools semantics (web plan); local BM25 search requires an
-explicit local scope ("search my docs for ...").
+send-email. Weather and latest-news routes require an anchored query
+or request with a place/topic; incidental mentions do not create a
+tool plan. Support-dialogue routing likewise requires an explicit
+support prefix plus an issue keyword. Scope rule: bare "search for /
+look up" follows pseudo_tools semantics (web plan); local BM25 search
+requires an explicit local scope ("search my docs for ...").
 
 Examples: "could you check the spelling of teh recieve?" →
 `spellcheck: teh recieve?`; "classify this: outlook is overcast and
@@ -84,9 +89,10 @@ humidity is high" → `classify outlook=overcast humidity=high`;
   chain) never route. Already-canonical shapes return `None`:
   direct tiers own them.
 - Tool routes only plan, labelled `tool plan (not executed): ...`;
-  execution stays sandbox/MCP-owned. Macro/template routes expand
-  text only — "run git status" is not routed to a macro. Medical
-  wording never routes to the expert system.
+  execution stays sandbox/MCP-owned. Mention-only weather/news text
+  is not routed as a request. Macro/template routes expand text only —
+  "run git status" is not routed to a macro. Medical wording never
+  routes to the expert system.
 - The payload is data: once rewritten behind a canonical prefix,
   instruction-like text inside it is processed by the mechanism
   (spellchecked, extracted, summarized), never re-routed.
@@ -111,10 +117,12 @@ the delta is routing alone):
 Rerun with `rustc -O --edition 2021 examples/natural_intent_bench.rs
 -o /tmp/nib && /tmp/nib`.
 
-Tests: `rustc -O --edition 2021 --test src/natural_intent.rs` —
-5/5 (payload mechanisms, symbolic/search/dialogue/tools, round-2,
-anti-hijack declines, confidence/payload-is-data), plus cascade
-natural-routing/ablation and API chat/route-endpoint tests.
+Tests: `rustc --edition=2021 --test src/natural_intent.rs -o /tmp/natural_intent_tests && /tmp/natural_intent_tests` —
+7/7, including mention-only weather/support/news regressions and
+positive request routes. Cascade natural-routing/ablation and API
+chat/route-endpoint tests are separate crate-level coverage; the
+current API lazy-GGUF regression is documented in
+[`orion-synthexis-api.md`](orion-synthexis-api.md).
 
 ## Honest limits
 

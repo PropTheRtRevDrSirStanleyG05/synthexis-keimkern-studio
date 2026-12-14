@@ -334,7 +334,9 @@ fn call_tool(params: &Value) -> Value {
         }
         "read_project_notes" => {
             if let Some(unknown) = arguments.keys().find(|key| key.as_str() != "root") {
-                return tool_error(format!("Unsupported read_project_notes argument `{unknown}`."));
+                return tool_error(format!(
+                    "Unsupported read_project_notes argument `{unknown}`."
+                ));
             }
             workspace::read_project_notes(&root).map(|notes| {
                 json!({
@@ -349,7 +351,9 @@ fn call_tool(params: &Value) -> Value {
                 .keys()
                 .find(|key| !["root", "notes"].contains(&key.as_str()))
             {
-                return tool_error(format!("Unsupported write_project_notes argument `{unknown}`."));
+                return tool_error(format!(
+                    "Unsupported write_project_notes argument `{unknown}`."
+                ));
             }
             let Some(notes) = arguments.get("notes").and_then(Value::as_str) else {
                 return tool_error("write_project_notes requires a string `notes` value.");
@@ -415,7 +419,10 @@ mod tests {
         assert_eq!(tools[4]["name"], "read_project_notes");
         assert_eq!(tools[5]["name"], "write_project_notes");
         assert_eq!(tools[2]["inputSchema"]["additionalProperties"], false);
-        assert_eq!(tools[5]["inputSchema"]["properties"]["notes"]["maxLength"], 16384);
+        assert_eq!(
+            tools[5]["inputSchema"]["properties"]["notes"]["maxLength"],
+            16384
+        );
     }
 
     #[test]
@@ -459,14 +466,20 @@ mod tests {
             "name": "read_project_notes",
             "arguments": {"root": root_arg.clone()}
         }));
-        assert_eq!(read["structuredContent"]["notes"], "Remember: migration is deferred.");
+        assert_eq!(
+            read["structuredContent"]["notes"],
+            "Remember: migration is deferred."
+        );
 
         let oversized = call_tool(&json!({
             "name": "write_project_notes",
             "arguments": {"root": root_arg, "notes": "x".repeat(workspace::MAX_PROJECT_NOTES_BYTES + 1)}
         }));
         assert_eq!(oversized["isError"], true);
-        assert_eq!(std::fs::read_to_string(root.join("README.md")).unwrap(), "original source\n");
+        assert_eq!(
+            std::fs::read_to_string(root.join("README.md")).unwrap(),
+            "original source\n"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

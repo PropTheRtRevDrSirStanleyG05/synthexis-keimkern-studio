@@ -56,7 +56,13 @@ pub struct MemoryConfig {
 }
 impl Default for MemoryConfig {
     fn default() -> Self {
-        MemoryConfig { d: 24, h: 48, hdc_dim: 4096, write_passes: 60, abstain_below: 0.06 }
+        MemoryConfig {
+            d: 24,
+            h: 48,
+            hdc_dim: 4096,
+            write_passes: 60,
+            abstain_below: 0.06,
+        }
     }
 }
 
@@ -64,25 +70,37 @@ impl Default for MemoryConfig {
 /// Regenerable from the text alone; nothing stored per embedding.
 pub fn text_embedding(text: &str, d: usize) -> Vec<f32> {
     let mut emb = vec![0f32; d];
-    let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty()).collect();
+    let words: Vec<&str> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
     let words = if words.is_empty() { vec![text] } else { words };
     for w in &words {
         let mut rng = Rng::new(hash_str(&w.to_lowercase()));
-        for e in emb.iter_mut() { *e += rng.gauss(); }
+        for e in emb.iter_mut() {
+            *e += rng.gauss();
+        }
     }
     let n = norm(&emb);
     // Scale to per-dim RMS 0.5: unit-norm embeddings give MSE ~1/d, far
     // below the Titans surprise gate's operating range (first writes
     // would be gated out as "not surprising"). Cosine recall is
     // scale-invariant, so this only sets the loss scale.
-    if n > 0.0 { let s = 0.5 * (d as f32).sqrt() / n; for e in emb.iter_mut() { *e *= s; } }
+    if n > 0.0 {
+        let s = 0.5 * (d as f32).sqrt() / n;
+        for e in emb.iter_mut() {
+            *e *= s;
+        }
+    }
     emb
 }
 
 /// Deterministic symbol hypervector for a string (hash-seeded).
 pub fn symbol_hv(text: &str, dim: usize) -> HyperVec {
-    HyperVec::random(dim, &mut Rng::new(hash_str(&text.to_lowercase()) ^ 0x4844_435f_5359_4d42))
+    HyperVec::random(
+        dim,
+        &mut Rng::new(hash_str(&text.to_lowercase()) ^ 0x4844_435f_5359_4d42),
+    )
 }
 
 pub fn hash_str(s: &str) -> u64 {
@@ -135,8 +153,11 @@ impl AgentMemory {
             agent_id: agent_id.to_string(),
             project_id: project_id.to_string(),
             hdc_counts: vec![0; cfg.hdc_dim],
-            cfg, titans,
-            keys: Vec::new(), values: Vec::new(), fact_count: 0,
+            cfg,
+            titans,
+            keys: Vec::new(),
+            values: Vec::new(),
+            fact_count: 0,
         }
     }
 
@@ -147,9 +168,14 @@ impl AgentMemory {
             // Ties broken pseudo-randomly per dimension: an all-+1 tie
             // bias (even fact counts) corrupts every similarity.
             let bit = c > 0 || (c == 0 && hash_str(&i.to_string()) & 1 == 0);
-            if bit { words[i / 64] |= 1 << (i % 64); }
+            if bit {
+                words[i / 64] |= 1 << (i % 64);
+            }
         }
-        HyperVec { dim: self.cfg.hdc_dim, words }
+        HyperVec {
+            dim: self.cfg.hdc_dim,
+            words,
+        }
     }
 
     /// Store one fact. Returns number of Titans writes actually performed
@@ -158,22 +184,26 @@ impl AgentMemory {
     /// the newer fact wins only insofar as counts/weights shift; there is
     /// no explicit delete (documented limitation).
     pub fn remember(&mut self, key: &str, value: &str) -> usize {
-        if !self.keys.iter().any(|k| k == key) { self.keys.push(key.to_string()); }
-        if !self.values.iter().any(|v| v == value) { self.values.push(value.to_string()); }
+        if !self.keys.iter().any(|k| k == key) {
+            self.keys.push(key.to_string());
+        }
+        if !self.values.iter().any(|v| v == value) {
+            self.values.push(value.to_string());
+        }
         // HDC binding.
-        let bound = symbol_hv(key, self.cfg.hdc_dim)
-            .bind(&symbol_hv(value, self.cfg.hdc_dim));
+        let bound = symbol_hv(key, self.cfg.hdc_dim).bind(&symbol_hv(value, self.cfg.hdc_dim));
         for i in 0..self.cfg.hdc_dim {
             let bit = (bound.words[i / 64] >> (i % 64)) & 1 == 1;
-            self.hdc_counts[i] = self.hdc_counts[i]
-                .saturating_add(if bit { 1 } else { -1 });
+            self.hdc_counts[i] = self.hdc_counts[i].saturating_add(if bit { 1 } else { -1 });
         }
         // Titans associative write, surprise-gated.
         let k = text_embedding(key, self.cfg.d);
         let v = text_embedding(value, self.cfg.d);
         let before = self.titans.writes;
         for _ in 0..self.cfg.write_passes {
-            if !self.titans.present(&k, &v, true) { break; }
+            if !self.titans.present(&k, &v, true) {
+                break;
+            }
         }
         self.fact_count += 1;
         self.titans.writes - before
@@ -182,16 +212,26 @@ impl AgentMemory {
     /// Ranked recall for `key` over candidate values. Empty if no values
     /// stored. Use `recall` for the abstaining top-1 form.
     pub fn recall_ranked(&self, key: &str) -> Vec<RecallHit> {
-        if self.values.is_empty() { return Vec::new(); }
+        if self.values.is_empty() {
+            return Vec::new();
+        }
         let unbound = self.bundle().bind(&symbol_hv(key, self.cfg.hdc_dim));
         let readout = self.titans.read(&text_embedding(key, self.cfg.d));
         let rn = norm(&readout);
-        let raw: Vec<(String, f32, f32)> = self.values.iter().map(|value| {
-            let hdc_sim = unbound.similarity(&symbol_hv(value, self.cfg.hdc_dim));
-            let vemb = text_embedding(value, self.cfg.d);
-            let titans_cos = if rn > 0.0 { dot(&readout, &vemb) / (rn * norm(&vemb)) } else { 0.0 };
-            (value.clone(), hdc_sim, titans_cos)
-        }).collect();
+        let raw: Vec<(String, f32, f32)> = self
+            .values
+            .iter()
+            .map(|value| {
+                let hdc_sim = unbound.similarity(&symbol_hv(value, self.cfg.hdc_dim));
+                let vemb = text_embedding(value, self.cfg.d);
+                let titans_cos = if rn > 0.0 {
+                    dot(&readout, &vemb) / (rn * norm(&vemb))
+                } else {
+                    0.0
+                };
+                (value.clone(), hdc_sim, titans_cos)
+            })
+            .collect();
         // Gated fusion (measured, bench section 3): at 64 facts HDC
         // recall@1 is 64/64 and Titans 6/64; any fixed blend with enough
         // Titans weight to help paraphrases destroys exact-key recall
@@ -202,13 +242,19 @@ impl AgentMemory {
         // key — whole-string symbol hv gives ~0 sim) rank by Titans.
         let max_hdc = raw.iter().map(|r| r.1).fold(f32::MIN, f32::max);
         let hdc_mode = max_hdc >= 0.025; // ranking threshold; abstention threshold is stricter (0.05)
-        let mut hits: Vec<RecallHit> = raw.into_iter().map(|(value, hdc_sim, titans_cos)| {
-            RecallHit {
-                value, hdc_sim, titans_cos,
-                score: if hdc_mode { hdc_sim + 0.02 * titans_cos }
-                       else { titans_cos + 0.02 * hdc_sim },
-            }
-        }).collect();
+        let mut hits: Vec<RecallHit> = raw
+            .into_iter()
+            .map(|(value, hdc_sim, titans_cos)| RecallHit {
+                value,
+                hdc_sim,
+                titans_cos,
+                score: if hdc_mode {
+                    hdc_sim + 0.02 * titans_cos
+                } else {
+                    titans_cos + 0.02 * hdc_sim
+                },
+            })
+            .collect();
         hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
         hits
     }
@@ -222,10 +268,16 @@ impl AgentMemory {
     pub fn recall(&self, key: &str) -> Option<RecallHit> {
         let hits = self.recall_ranked(key);
         let top = hits.first()?;
-        if top.hdc_sim < 0.05 { return None; }
-        if top.score < self.cfg.abstain_below { return None; }
+        if top.hdc_sim < 0.05 {
+            return None;
+        }
+        if top.score < self.cfg.abstain_below {
+            return None;
+        }
         if let Some(second) = hits.get(1) {
-            if top.score - second.score < 0.02 { return None; }
+            if top.score - second.score < 0.02 {
+                return None;
+            }
         }
         Some(top.clone())
     }
@@ -236,12 +288,20 @@ impl AgentMemory {
     pub fn byte_breakdown(&self) -> (usize, usize, usize, usize) {
         let titans = self.titans.payload_bytes();
         let hdc = self.hdc_counts.len() * 2;
-        let strings: usize = self.keys.iter().chain(&self.values)
-            .map(|s| s.len() + 4).sum::<usize>()
-            + self.agent_id.len() + self.project_id.len() + 8;
+        let strings: usize = self
+            .keys
+            .iter()
+            .chain(&self.values)
+            .map(|s| s.len() + 4)
+            .sum::<usize>()
+            + self.agent_id.len()
+            + self.project_id.len()
+            + 8;
         (titans, hdc, strings, self.to_bytes().len())
     }
-    pub fn kilobytes(&self) -> f64 { self.to_bytes().len() as f64 / 1024.0 }
+    pub fn kilobytes(&self) -> f64 {
+        self.to_bytes().len() as f64 / 1024.0
+    }
 
     pub fn panel_lines(&self) -> Vec<String> {
         let (titans, hdc, strings, total) = self.byte_breakdown();
@@ -260,9 +320,15 @@ impl AgentMemory {
         format!(
             "{{\"agent\":{:?},\"project\":{:?},\"facts\":{},\"keys\":{},\"values\":{},\
              \"titans_writes\":{},\"persisted_bytes\":{},\"kilobytes\":{:.2}}}",
-            self.agent_id, self.project_id, self.fact_count,
-            self.keys.len(), self.values.len(), self.titans.writes,
-            total, total as f64 / 1024.0)
+            self.agent_id,
+            self.project_id,
+            self.fact_count,
+            self.keys.len(),
+            self.values.len(),
+            self.titans.writes,
+            total,
+            total as f64 / 1024.0
+        )
     }
 
     // ------------------------------------------------------- persistence
@@ -272,41 +338,70 @@ impl AgentMemory {
         buf.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
         put_str(&mut buf, &self.agent_id);
         put_str(&mut buf, &self.project_id);
-        for v in [self.cfg.d, self.cfg.h, self.cfg.hdc_dim, self.cfg.write_passes] {
+        for v in [
+            self.cfg.d,
+            self.cfg.h,
+            self.cfg.hdc_dim,
+            self.cfg.write_passes,
+        ] {
             buf.extend_from_slice(&(v as u64).to_le_bytes());
         }
         buf.extend_from_slice(&self.cfg.abstain_below.to_le_bytes());
-        for v in [self.titans.eta, self.titans.theta, self.titans.alpha,
-                  self.titans.gate_frac, self.titans.gate_floor,
-                  self.titans.surprise_ema] {
+        for v in [
+            self.titans.eta,
+            self.titans.theta,
+            self.titans.alpha,
+            self.titans.gate_frac,
+            self.titans.gate_floor,
+            self.titans.surprise_ema,
+        ] {
             buf.extend_from_slice(&v.to_le_bytes());
         }
         buf.extend_from_slice(&(self.titans.writes as u64).to_le_bytes());
         buf.extend_from_slice(&(self.titans.seen as u64).to_le_bytes());
         buf.extend_from_slice(&(self.fact_count as u64).to_le_bytes());
-        for w in [&self.titans.w1, &self.titans.b1, &self.titans.w2, &self.titans.b2] {
-            for x in w { buf.extend_from_slice(&x.to_le_bytes()); }
+        for w in [
+            &self.titans.w1,
+            &self.titans.b1,
+            &self.titans.w2,
+            &self.titans.b2,
+        ] {
+            for x in w {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
         }
-        for c in &self.hdc_counts { buf.extend_from_slice(&c.to_le_bytes()); }
+        for c in &self.hdc_counts {
+            buf.extend_from_slice(&c.to_le_bytes());
+        }
         buf.extend_from_slice(&(self.keys.len() as u64).to_le_bytes());
-        for k in &self.keys { put_str(&mut buf, k); }
+        for k in &self.keys {
+            put_str(&mut buf, k);
+        }
         buf.extend_from_slice(&(self.values.len() as u64).to_le_bytes());
-        for v in &self.values { put_str(&mut buf, v); }
+        for v in &self.values {
+            put_str(&mut buf, v);
+        }
         let crc = crc32(&buf);
         buf.extend_from_slice(&crc.to_le_bytes());
         buf
     }
 
     pub fn from_bytes(buf: &[u8]) -> Result<Self, String> {
-        if buf.len() < 8 + 4 + 4 { return Err("memory file too short".into()); }
-        if &buf[..8] != FORMAT_MAGIC { return Err("bad memory magic".into()); }
+        if buf.len() < 8 + 4 + 4 {
+            return Err("memory file too short".into());
+        }
+        if &buf[..8] != FORMAT_MAGIC {
+            return Err("bad memory magic".into());
+        }
         let version = u32::from_le_bytes(buf[8..12].try_into().unwrap());
         if version != FORMAT_VERSION {
             return Err(format!("unsupported memory format version {version}"));
         }
         let (body, crc_bytes) = buf.split_at(buf.len() - 4);
         let stored_crc = u32::from_le_bytes(crc_bytes.try_into().unwrap());
-        if crc32(body) != stored_crc { return Err("memory checksum mismatch".into()); }
+        if crc32(body) != stored_crc {
+            return Err("memory checksum mismatch".into());
+        }
 
         let mut r = Reader { buf: body, pos: 12 };
         let agent_id = r.string()?;
@@ -315,14 +410,29 @@ impl AgentMemory {
         let h = r.u64()? as usize;
         let hdc_dim = r.u64()? as usize;
         let write_passes = r.u64()? as usize;
-        if d == 0 || d > 4096 || h == 0 || h > 8192
-            || hdc_dim == 0 || hdc_dim > 1_000_000 || write_passes > 100_000 {
+        if d == 0
+            || d > 4096
+            || h == 0
+            || h > 8192
+            || hdc_dim == 0
+            || hdc_dim > 1_000_000
+            || write_passes > 100_000
+        {
             return Err(format!("insane memory dims d={d} h={h} hdc_dim={hdc_dim}"));
         }
         let abstain_below = r.f32()?;
-        let cfg = MemoryConfig { d, h, hdc_dim, write_passes, abstain_below };
-        let eta = r.f32()?; let theta = r.f32()?; let alpha = r.f32()?;
-        let gate_frac = r.f32()?; let gate_floor = r.f32()?;
+        let cfg = MemoryConfig {
+            d,
+            h,
+            hdc_dim,
+            write_passes,
+            abstain_below,
+        };
+        let eta = r.f32()?;
+        let theta = r.f32()?;
+        let alpha = r.f32()?;
+        let gate_frac = r.f32()?;
+        let gate_floor = r.f32()?;
         let surprise_ema = r.f32()?;
         let writes = r.u64()? as usize;
         let seen = r.u64()? as usize;
@@ -332,21 +442,33 @@ impl AgentMemory {
         mem.titans.b1 = r.f32s(h)?;
         mem.titans.w2 = r.f32s(d * h)?;
         mem.titans.b2 = r.f32s(d)?;
-        mem.titans.eta = eta; mem.titans.theta = theta; mem.titans.alpha = alpha;
-        mem.titans.gate_frac = gate_frac; mem.titans.gate_floor = gate_floor;
+        mem.titans.eta = eta;
+        mem.titans.theta = theta;
+        mem.titans.alpha = alpha;
+        mem.titans.gate_frac = gate_frac;
+        mem.titans.gate_floor = gate_floor;
         mem.titans.surprise_ema = surprise_ema;
-        mem.titans.writes = writes; mem.titans.seen = seen;
+        mem.titans.writes = writes;
+        mem.titans.seen = seen;
         mem.hdc_counts = r.i16s(hdc_dim)?;
         let n_keys = r.u64()? as usize;
-        if n_keys > 1_000_000 { return Err("insane key count".into()); }
+        if n_keys > 1_000_000 {
+            return Err("insane key count".into());
+        }
         mem.keys = (0..n_keys).map(|_| r.string()).collect::<Result<_, _>>()?;
         let n_values = r.u64()? as usize;
-        if n_values > 1_000_000 { return Err("insane value count".into()); }
-        mem.values = (0..n_values).map(|_| r.string()).collect::<Result<_, _>>()?;
+        if n_values > 1_000_000 {
+            return Err("insane value count".into());
+        }
+        mem.values = (0..n_values)
+            .map(|_| r.string())
+            .collect::<Result<_, _>>()?;
         mem.fact_count = fact_count;
         if r.pos != body.len() {
-            return Err(format!("trailing bytes in memory file ({} unread)",
-                                body.len() - r.pos));
+            return Err(format!(
+                "trailing bytes in memory file ({} unread)",
+                body.len() - r.pos
+            ));
         }
         Ok(mem)
     }
@@ -360,14 +482,15 @@ impl AgentMemory {
         Ok(bytes.len())
     }
     pub fn load(path: &std::path::Path) -> Result<Self, String> {
-        let buf = std::fs::read(path)
-            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        let buf = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
         Self::from_bytes(&buf)
     }
 }
 
 /// Directory of per-(agent, project) memory files.
-pub struct MemoryStore { pub dir: std::path::PathBuf }
+pub struct MemoryStore {
+    pub dir: std::path::PathBuf,
+}
 impl MemoryStore {
     pub fn new(dir: impl Into<std::path::PathBuf>) -> Self {
         MemoryStore { dir: dir.into() }
@@ -376,32 +499,50 @@ impl MemoryStore {
     /// path traversal in ids cannot escape the store directory).
     pub fn path_for(&self, agent_id: &str, project_id: &str) -> std::path::PathBuf {
         let slug = |s: &str| -> String {
-            let mut out: String = s.chars()
-                .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-                .take(32).collect();
-            if out.is_empty() { out.push_str("unnamed"); }
+            let mut out: String = s
+                .chars()
+                .map(|c| {
+                    if c.is_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .take(32)
+                .collect();
+            if out.is_empty() {
+                out.push_str("unnamed");
+            }
             out
         };
         let hash = hash_str(agent_id) ^ hash_str(project_id).rotate_left(32);
-        self.dir.join(format!("{}--{}--{:016x}.keimmem",
-                              slug(agent_id), slug(project_id), hash))
+        self.dir.join(format!(
+            "{}--{}--{:016x}.keimmem",
+            slug(agent_id),
+            slug(project_id),
+            hash
+        ))
     }
     pub fn save(&self, mem: &AgentMemory) -> std::io::Result<usize> {
         std::fs::create_dir_all(&self.dir)?;
         mem.save(&self.path_for(&mem.agent_id, &mem.project_id))
     }
     /// Load if present; `Ok(None)` if no memory file exists yet.
-    pub fn load(&self, agent_id: &str, project_id: &str)
-        -> Result<Option<AgentMemory>, String>
-    {
+    pub fn load(&self, agent_id: &str, project_id: &str) -> Result<Option<AgentMemory>, String> {
         let path = self.path_for(agent_id, project_id);
-        if !path.exists() { return Ok(None); }
+        if !path.exists() {
+            return Ok(None);
+        }
         Ok(Some(AgentMemory::load(&path)?))
     }
-    pub fn load_or_new(&self, agent_id: &str, project_id: &str, cfg: MemoryConfig)
-        -> Result<AgentMemory, String>
-    {
-        Ok(self.load(agent_id, project_id)?
+    pub fn load_or_new(
+        &self,
+        agent_id: &str,
+        project_id: &str,
+        cfg: MemoryConfig,
+    ) -> Result<AgentMemory, String> {
+        Ok(self
+            .load(agent_id, project_id)?
             .unwrap_or_else(|| AgentMemory::new(agent_id, project_id, cfg)))
     }
 }
@@ -411,10 +552,15 @@ fn put_str(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(s.as_bytes());
 }
 
-struct Reader<'a> { buf: &'a [u8], pos: usize }
+struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
 impl Reader<'_> {
     fn take(&mut self, n: usize) -> Result<&[u8], String> {
-        if self.pos + n > self.buf.len() { return Err("truncated memory file".into()); }
+        if self.pos + n > self.buf.len() {
+            return Err("truncated memory file".into());
+        }
         let s = &self.buf[self.pos..self.pos + n];
         self.pos += n;
         Ok(s)
@@ -429,11 +575,15 @@ impl Reader<'_> {
         (0..n).map(|_| self.f32()).collect()
     }
     fn i16s(&mut self, n: usize) -> Result<Vec<i16>, String> {
-        (0..n).map(|_| Ok(i16::from_le_bytes(self.take(2)?.try_into().unwrap()))).collect()
+        (0..n)
+            .map(|_| Ok(i16::from_le_bytes(self.take(2)?.try_into().unwrap())))
+            .collect()
     }
     fn string(&mut self) -> Result<String, String> {
         let len = u32::from_le_bytes(self.take(4)?.try_into().unwrap()) as usize;
-        if len > 1_000_000 { return Err("insane string length".into()); }
+        if len > 1_000_000 {
+            return Err("insane string length".into());
+        }
         String::from_utf8(self.take(len)?.to_vec())
             .map_err(|_| "invalid utf-8 in memory file".to_string())
     }
@@ -445,7 +595,11 @@ pub fn crc32(data: &[u8]) -> u32 {
     for &b in data {
         crc ^= b as u32;
         for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
         }
     }
     !crc
@@ -473,12 +627,22 @@ mod tests {
     #[test]
     fn recall_top1_on_stored_facts() {
         let mem = sample_memory();
-        for (k, v) in [("favorite color", "teal"), ("home city", "tacoma"),
-                       ("gpu", "rtx3070"), ("project name", "synthexis")] {
+        for (k, v) in [
+            ("favorite color", "teal"),
+            ("home city", "tacoma"),
+            ("gpu", "rtx3070"),
+            ("project name", "synthexis"),
+        ] {
             let ranked = mem.recall_ranked(k);
-            assert_eq!(ranked[0].value, v,
-                "key {k:?} ranked {:?}", ranked.iter()
-                    .map(|h| (h.value.clone(), h.score)).collect::<Vec<_>>());
+            assert_eq!(
+                ranked[0].value,
+                v,
+                "key {k:?} ranked {:?}",
+                ranked
+                    .iter()
+                    .map(|h| (h.value.clone(), h.score))
+                    .collect::<Vec<_>>()
+            );
         }
     }
 
@@ -487,21 +651,30 @@ mod tests {
         let mem = sample_memory();
         let bytes = mem.to_bytes();
         let back = AgentMemory::from_bytes(&bytes).expect("round trip");
-        assert_eq!(back.to_bytes(), bytes, "re-serialized bytes must be identical");
+        assert_eq!(
+            back.to_bytes(),
+            bytes,
+            "re-serialized bytes must be identical"
+        );
         assert_eq!(back.agent_id, "orion");
         assert_eq!(back.fact_count, mem.fact_count);
         assert_eq!(back.titans.w1, mem.titans.w1);
         assert_eq!(back.hdc_counts, mem.hdc_counts);
         assert_eq!(back.bundle(), mem.bundle());
         for k in &mem.keys {
-            assert_eq!(back.recall_ranked(k)[0].value,
-                       mem.recall_ranked(k)[0].value);
+            assert_eq!(
+                back.recall_ranked(k)[0].value,
+                mem.recall_ranked(k)[0].value
+            );
         }
         // Byte accounting matches the actual file size.
         let (_, _, _, total) = mem.byte_breakdown();
         assert_eq!(total, bytes.len());
-        assert!(mem.kilobytes() > 1.0 && mem.kilobytes() < 64.0,
-            "{:.1} KiB", mem.kilobytes());
+        assert!(
+            mem.kilobytes() > 1.0 && mem.kilobytes() < 64.0,
+            "{:.1} KiB",
+            mem.kilobytes()
+        );
     }
 
     #[test]
@@ -512,16 +685,25 @@ mod tests {
         let mut bad = bytes.clone();
         let mid = bad.len() / 2;
         bad[mid] ^= 0xff;
-        assert!(AgentMemory::from_bytes(&bad).err().unwrap().contains("checksum"));
+        assert!(AgentMemory::from_bytes(&bad)
+            .err()
+            .unwrap()
+            .contains("checksum"));
         // Bad magic.
         let mut bad2 = bytes.clone();
         bad2[0] = b'X';
-        assert!(AgentMemory::from_bytes(&bad2).err().unwrap().contains("magic"));
+        assert!(AgentMemory::from_bytes(&bad2)
+            .err()
+            .unwrap()
+            .contains("magic"));
         // Wrong version (fix CRC so version check is what fires... version
         // is checked before CRC, so no fix needed).
         let mut bad3 = bytes.clone();
         bad3[8..12].copy_from_slice(&99u32.to_le_bytes());
-        assert!(AgentMemory::from_bytes(&bad3).err().unwrap().contains("version"));
+        assert!(AgentMemory::from_bytes(&bad3)
+            .err()
+            .unwrap()
+            .contains("version"));
         // Truncation.
         assert!(AgentMemory::from_bytes(&bytes[..bytes.len() - 10]).is_err());
         assert!(AgentMemory::from_bytes(&[]).is_err());
@@ -529,8 +711,7 @@ mod tests {
 
     #[test]
     fn store_isolation_and_path_safety() {
-        let dir = std::env::temp_dir()
-            .join(format!("keimmem-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("keimmem-test-{}", std::process::id()));
         let store = MemoryStore::new(&dir);
         let mut a = AgentMemory::new("agent-a", "proj", MemoryConfig::default());
         a.remember("favorite color", "teal");
@@ -568,8 +749,7 @@ mod tests {
         let known = mem.recall_ranked("favorite color")[0].score;
         match mem.recall("quantum chromodynamics lattice spacing") {
             None => {}
-            Some(hit) => assert!(hit.score < known,
-                "unknown {} vs known {known}", hit.score),
+            Some(hit) => assert!(hit.score < known, "unknown {} vs known {known}", hit.score),
         }
     }
 

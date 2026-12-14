@@ -296,6 +296,17 @@ struct TraceSeededTanhProjection {
 }
 
 #[derive(Clone)]
+struct TraceJepa {
+    state_dim: usize,
+    input_dim: usize,
+    hid: usize,
+    w1: Vec<usize>,
+    b1: Vec<usize>,
+    w2: Vec<usize>,
+    b2: Vec<usize>,
+}
+
+#[derive(Clone)]
 struct TraceLayer {
     mixer_kind: RunnableMixerKind,
     input_dim: usize,
@@ -309,6 +320,7 @@ struct TraceLayer {
     state_matrix: Option<TraceStateMatrix>,
     ttt_hidden_state: Option<TraceTttHiddenState>,
     rosa: Option<TraceRosa>,
+    jepa: Option<TraceJepa>,
 }
 
 #[derive(Clone)]
@@ -408,16 +420,18 @@ fn trace_layer(
 ) -> TraceLayer {
     let input_weights = take_indices(parameters, cursor, layer.input_weights.len());
     let recurrent_weights = take_indices(parameters, cursor, layer.recurrent_weights.len());
-    let seeded_tanh_projection = layer.seeded_tanh_projection.as_ref().map(|projection| {
-        TraceSeededTanhProjection {
-            seed: projection.seed,
-            residual_rank: projection.residual_rank,
-            input_left: take_indices(parameters, cursor, projection.input_left.len()),
-            input_right: take_indices(parameters, cursor, projection.input_right.len()),
-            recurrent_left: take_indices(parameters, cursor, projection.recurrent_left.len()),
-            recurrent_right: take_indices(parameters, cursor, projection.recurrent_right.len()),
-        }
-    });
+    let seeded_tanh_projection =
+        layer
+            .seeded_tanh_projection
+            .as_ref()
+            .map(|projection| TraceSeededTanhProjection {
+                seed: projection.seed,
+                residual_rank: projection.residual_rank,
+                input_left: take_indices(parameters, cursor, projection.input_left.len()),
+                input_right: take_indices(parameters, cursor, projection.input_right.len()),
+                recurrent_left: take_indices(parameters, cursor, projection.recurrent_left.len()),
+                recurrent_right: take_indices(parameters, cursor, projection.recurrent_right.len()),
+            });
     let hidden_bias = take_indices(parameters, cursor, layer.hidden_bias.len());
     let liv = layer.liv.as_ref().map(|mixer| TraceLiv {
         input_projection: take_indices(parameters, cursor, mixer.input_projection.len()),
@@ -483,6 +497,15 @@ fn trace_layer(
         embedding_one: take_indices(parameters, cursor, mixer.embedding_one.len()),
         input_gradient_tau_micros: mixer.input_gradient_tau_micros,
     });
+    let jepa = layer.jepa.as_ref().map(|predictor| TraceJepa {
+        state_dim: predictor.state_dim,
+        input_dim: predictor.input_dim,
+        hid: predictor.hid,
+        w1: take_indices(parameters, cursor, predictor.w1.len()),
+        b1: take_indices(parameters, cursor, predictor.b1.len()),
+        w2: take_indices(parameters, cursor, predictor.w2.len()),
+        b2: take_indices(parameters, cursor, predictor.b2.len()),
+    });
     TraceLayer {
         mixer_kind: layer.mixer_kind,
         input_dim: layer.input_dim,
@@ -496,6 +519,7 @@ fn trace_layer(
         state_matrix,
         ttt_hidden_state,
         rosa,
+        jepa,
     }
 }
 
@@ -553,6 +577,7 @@ fn trace_model(
             state_matrix: mixer.state_matrix.clone(),
             ttt_hidden_state: mixer.ttt_hidden_state.clone(),
             rosa: mixer.rosa.clone(),
+            jepa: mixer.jepa.clone(),
         },
         parameter_nodes,
         &mut cursor,
@@ -715,24 +740,14 @@ fn trace_layer_forward(
                     let mut preactivation = tape.constant(0.0);
                     for (dimension, &input_value) in input.iter().enumerate() {
                         let weight = trace_tanh_projection_weight(
-                            tape,
-                            layer,
-                            unit,
-                            dimension,
-                            input_dim,
-                            false,
+                            tape, layer, unit, dimension, input_dim, false,
                         );
                         let product = tape.mul(weight, input_value);
                         preactivation = tape.add(preactivation, product);
                     }
                     for (dimension, &previous_value) in previous.iter().enumerate() {
                         let weight = trace_tanh_projection_weight(
-                            tape,
-                            layer,
-                            unit,
-                            dimension,
-                            hidden_dim,
-                            true,
+                            tape, layer, unit, dimension, hidden_dim, true,
                         );
                         let product = tape.mul(weight, previous_value);
                         preactivation = tape.add(preactivation, product);
@@ -778,6 +793,44 @@ fn trace_layer_forward(
             inputs,
             tape,
         ),
+        RunnableMixerKind::JepaPredictor => {
+            let predictor = layer
+                .jepa
+                .as_ref()
+                .expect("JEPA predictor parameters required");
+            let mut outputs = Vec::with_capacity(inputs.len());
+            let mut previous = zero_vector(tape, predictor.state_dim);
+            let joined_dim = predictor.state_dim + predictor.input_dim;
+            for input in inputs {
+                let mut hidden = Vec::with_capacity(predictor.hid);
+                for unit in 0..predictor.hid {
+                    let mut activation = predictor.b1[unit];
+                    for (dimension, &state) in previous.iter().enumerate() {
+                        let product = tape.mul(predictor.w1[unit * joined_dim + dimension], state);
+                        activation = tape.add(activation, product);
+                    }
+                    for (dimension, &input_value) in input.iter().enumerate() {
+                        let product = tape.mul(
+                            predictor.w1[unit * joined_dim + predictor.state_dim + dimension],
+                            input_value,
+                        );
+                        activation = tape.add(activation, product);
+                    }
+                    hidden.push(tape.tanh(activation));
+                }
+                let mut output = predictor.b2.clone();
+                for (state, output_value) in output.iter_mut().enumerate() {
+                    for unit in 0..predictor.hid {
+                        let product =
+                            tape.mul(predictor.w2[state * predictor.hid + unit], hidden[unit]);
+                        *output_value = tape.add(*output_value, product);
+                    }
+                }
+                previous = output.clone();
+                outputs.push(output);
+            }
+            outputs
+        }
         RunnableMixerKind::Rosa => trace_rosa_forward(
             layer.rosa.as_ref().expect("validated ROSA parameters"),
             inputs,

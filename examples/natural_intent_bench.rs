@@ -4,18 +4,19 @@
 //! deterministic core/expert stubs — mechanics, not model quality.
 //! Tool routes count separately: they plan, they do not execute or
 //! answer. Anti-hijack queries must escalate in both arms.
-//! Run: rustc -O --edition 2021 examples/natural_intent_bench.rs -o /tmp/nib && /tmp/nib
-#[path = "../src/cascade.rs"]
-mod cascade;
-use cascade::*;
+//! Run: cargo run --release --example natural_intent_bench
+use seedcore_lab::cascade::*;
 use std::collections::HashMap;
 use std::time::Instant;
 
 struct Stub(f32, usize);
 impl Responder for Stub {
     fn answer(&mut self, q: &str) -> (String, f32) {
-        (format!("stub:{}", normalize(q)), self.0) }
-    fn resident_bytes(&self) -> usize { self.1 }
+        (format!("stub:{}", normalize(q)), self.0)
+    }
+    fn resident_bytes(&self) -> usize {
+        self.1
+    }
 }
 
 fn build(natural_on: bool) -> Cascade<Stub, Stub> {
@@ -24,25 +25,36 @@ fn build(natural_on: bool) -> Cascade<Stub, Stub> {
         suffix: SuffixModel::train(&["the capital of france is paris"]),
         hdc: HdcMemory::new(),
         retrieval: Retrieval::index(&["unrelated filler document text"]),
-        familiar: ["the", "rust", "water"].iter()
-            .map(|s| s.to_string()).collect(),
-        core: Stub(0.7, 582_436), expert: Stub(0.95, 1 << 30),
+        familiar: ["the", "rust", "water"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        core: Stub(0.7, 582_436),
+        expert: Stub(0.95, 1 << 30),
         thresholds: Thresholds::default(),
-        stats: HashMap::new(), total: 0, last_tier: None,
+        stats: HashMap::new(),
+        total: 0,
+        last_tier: None,
     };
     c.thresholds.natural_enabled = natural_on;
     let e = &mut c.thresholds.pseudo;
-    e.bm25.add("rust ownership and borrowing prevent data races at compile time");
+    e.bm25
+        .add("rust ownership and borrowing prevent data races at compile time");
     e.bm25.add("photosynthesis converts sunlight into oxygen");
-    e.contacts.insert("stanley".into(), "stanley@example.com".into());
-    e.events.push(("2026-12-12".into(), "ship natural routing".into()));
+    e.contacts
+        .insert("stanley".into(), "stanley@example.com".into());
+    e.events
+        .push(("2026-12-12".into(), "ship natural routing".into()));
     let rows: Vec<(Vec<String>, String)> = [
         (vec!["sunny".into(), "high".into()], "no".into()),
         (vec!["overcast".into(), "high".into()], "yes".into()),
         (vec!["rain".into(), "normal".into()], "yes".into()),
-    ].to_vec();
-    e.tree = Some((vec!["outlook".into(), "humidity".into()],
-        pseudo_ai::train_tree(&rows, 4)));
+    ]
+    .to_vec();
+    e.tree = Some((
+        vec!["outlook".into(), "humidity".into()],
+        pseudo_ai::train_tree(&rows, 4),
+    ));
     c
 }
 
@@ -98,8 +110,7 @@ fn main() {
     for on in [false, true] {
         let mut c = build(on);
         let t0 = Instant::now();
-        let (mut correct, mut pseudo, mut plans, mut core, mut expert) =
-            (0, 0, 0, 0, 0);
+        let (mut correct, mut pseudo, mut plans, mut core, mut expert) = (0, 0, 0, 0, 0);
         let mut intents: HashMap<&str, usize> = HashMap::new();
         for (q, want, kind) in workload {
             if on {
@@ -112,15 +123,20 @@ fn main() {
                 "escalate" => a.tier != Tier::Pseudo,
                 _ => a.tier == Tier::Pseudo && a.text.contains(want),
             };
-            if ok { correct += 1; }
-            else if on {
-                println!("  MISS {:?} -> {:?} {:?} (want {:?})",
-                         q, a.tier, a.text, want);
+            if ok {
+                correct += 1;
+            } else if on {
+                println!(
+                    "  MISS {:?} -> {:?} {:?} (want {:?})",
+                    q, a.tier, a.text, want
+                );
             }
             match a.tier {
                 Tier::Pseudo => {
                     pseudo += 1;
-                    if a.text.starts_with("tool plan") { plans += 1; }
+                    if a.text.starts_with("tool plan") {
+                        plans += 1;
+                    }
                 }
                 Tier::Core => core += 1,
                 Tier::Expert => expert += 1,
@@ -128,19 +144,32 @@ fn main() {
             }
         }
         let us = t0.elapsed().as_micros() as f64 / workload.len() as f64;
-        println!("natural {}: correct {}/{} pseudo {} (tool-plans {}) \
+        println!(
+            "natural {}: correct {}/{} pseudo {} (tool-plans {}) \
                   core {} expert-wakes {} generation-wakes {} \
                   resident-pseudo {} B avg {:.1} us/req",
-            if on { "ON " } else { "OFF" }, correct, workload.len(),
-            pseudo, plans, core, expert, core + expert,
-            c.tier_bytes(Tier::Pseudo), us);
+            if on { "ON " } else { "OFF" },
+            correct,
+            workload.len(),
+            pseudo,
+            plans,
+            core,
+            expert,
+            core + expert,
+            c.tier_bytes(Tier::Pseudo),
+            us
+        );
         if on {
             let mut v: Vec<_> = intents.into_iter().collect();
             v.sort();
-            println!("  routed intents ({}): {}",
+            println!(
+                "  routed intents ({}): {}",
                 v.iter().map(|(_, n)| n).sum::<usize>(),
-                v.iter().map(|(i, n)| format!("{i}×{n}"))
-                    .collect::<Vec<_>>().join(", "));
+                v.iter()
+                    .map(|(i, n)| format!("{i}×{n}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
     }
 }

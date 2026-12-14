@@ -1,0 +1,29 @@
+name: Validate knowledge contribution packs
+
+on:
+  pull_request:
+    paths:
+      - "community-contributions/packs/**"
+      - "schemas/pseudo-ai-knowledge-pack-v1.schema.json"
+      - "scripts/validate_knowledge_packs.py"
+      - ".github/workflows/validate-knowledge-packs.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "community-contributions/packs/**"
+      - "schemas/pseudo-ai-knowledge-pack-v1.schema.json"
+      - "scripts/validate_knowledge_packs.py"
+      - ".github/workflows/validate-knowledge-packs.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  validate-packs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out pull request
+        uses: actions/checkout@v4
+      - name: Validate pack structure and bounds
+        run: python3 scripts/validate_knowledge_packs.py

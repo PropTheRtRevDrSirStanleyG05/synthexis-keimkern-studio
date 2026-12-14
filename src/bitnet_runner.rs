@@ -18,8 +18,10 @@
 //! Weights are preloaded packed (I2_S bytes + F16 embedding,
 //! ~1.2 GB for 2B4T); matvecs parallelize over rows on 4 threads.
 
-use crate::native_export::{decode_seeded_tensor, encode_blocks, meta_get, open_gguf2,
-    parse_metadata, peak_rss_kib, Gguf, Meta, SeededTensor};
+use crate::native_export::{
+    decode_seeded_tensor, encode_blocks, meta_get, open_gguf2, parse_metadata, peak_rss_kib, Gguf,
+    Meta, SeededTensor,
+};
 use crate::native_lowbit::f16_to_f32;
 use std::collections::HashMap;
 
@@ -66,7 +68,10 @@ impl Bpe {
             .and_then(|m| m.as_str_arr())
             .ok_or("tokenizer.ggml.merges missing")?;
         let id_of: HashMap<String, u32> = tokens
-            .iter().enumerate().map(|(i, t)| (t.clone(), i as u32)).collect();
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.clone(), i as u32))
+            .collect();
         let mut merges = HashMap::with_capacity(merge_strs.len());
         for (rank, m) in merge_strs.iter().enumerate() {
             if let Some((a, b)) = m.split_once(' ') {
@@ -79,8 +84,11 @@ impl Bpe {
             }
         }
         let byte_enc = bytes_to_unicode();
-        let byte_dec = byte_enc.iter().enumerate()
-            .map(|(b, &c)| (c, b as u8)).collect();
+        let byte_dec = byte_enc
+            .iter()
+            .enumerate()
+            .map(|(b, &c)| (c, b as u8))
+            .collect();
         let mut byte_ids = [u32::MAX; 256];
         for b in 0..256 {
             let sym = byte_enc[b].to_string();
@@ -88,7 +96,13 @@ impl Bpe {
                 byte_ids[b] = id;
             }
         }
-        Ok(Bpe { tokens, byte_ids, merges, byte_enc, byte_dec })
+        Ok(Bpe {
+            tokens,
+            byte_ids,
+            merges,
+            byte_enc,
+            byte_dec,
+        })
     }
     fn bpe_piece(&self, piece: &str, out: &mut Vec<u32>) -> Result<(), String> {
         let mut syms: Vec<u32> = Vec::with_capacity(piece.len());
@@ -100,7 +114,9 @@ impl Bpe {
             syms.push(id);
         }
         loop {
-            if syms.len() < 2 { break; }
+            if syms.len() < 2 {
+                break;
+            }
             let mut best: Option<(u32, usize, u32)> = None;
             for i in 0..syms.len() - 1 {
                 if let Some(&(rank, merged)) = self.merges.get(&(syms[i], syms[i + 1])) {
@@ -136,7 +152,9 @@ impl Bpe {
             }
             let c = chars[i];
             if c.is_alphabetic() {
-                while i < chars.len() && chars[i].is_alphabetic() { i += 1; }
+                while i < chars.len() && chars[i].is_alphabetic() {
+                    i += 1;
+                }
             } else if c.is_ascii_digit() {
                 let mut n = 0;
                 while i < chars.len() && chars[i].is_ascii_digit() && n < 3 {
@@ -144,12 +162,11 @@ impl Bpe {
                     n += 1;
                 }
             } else if c.is_whitespace() {
-                while i < chars.len() && chars[i].is_whitespace() { i += 1; }
+                while i < chars.len() && chars[i].is_whitespace() {
+                    i += 1;
+                }
             } else {
-                while i < chars.len()
-                    && !chars[i].is_alphanumeric()
-                    && !chars[i].is_whitespace()
-                {
+                while i < chars.len() && !chars[i].is_alphanumeric() && !chars[i].is_whitespace() {
                     i += 1;
                 }
             }
@@ -215,8 +232,13 @@ struct Layer {
     attn_sub_norm: Vec<f32>,
     ffn_norm: Vec<f32>,
     ffn_sub_norm: Vec<f32>,
-    q: Mat, k: Mat, v: Mat, o: Mat,
-    gate: Mat, up: Mat, down: Mat,
+    q: Mat,
+    k: Mat,
+    v: Mat,
+    o: Mat,
+    gate: Mat,
+    up: Mat,
+    down: Mat,
 }
 pub struct BitNet {
     pub hidden: usize,
@@ -249,8 +271,10 @@ fn bytes_to_u16(bytes: Vec<u8>) -> Vec<u16> {
             )
         }
     } else {
-        bytes.chunks_exact(2)
-            .map(|c| u16::from_le_bytes(c.try_into().unwrap())).collect()
+        bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
+            .collect()
     }
 }
 
@@ -258,21 +282,27 @@ fn load_norm(g: &Gguf, name: &str) -> Result<Vec<f32>, String> {
     let t = g.tensor(name).ok_or_else(|| format!("missing {name}"))?;
     let bytes = g.read_tensor(t)?;
     Ok(match t.ty {
-        0 => bytes.chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
-        1 => bytes.chunks_exact(2)
-            .map(|c| f16_to_f32(u16::from_le_bytes(c.try_into().unwrap()))).collect(),
+        0 => bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect(),
+        1 => bytes
+            .chunks_exact(2)
+            .map(|c| f16_to_f32(u16::from_le_bytes(c.try_into().unwrap())))
+            .collect(),
         other => return Err(format!("{name}: norm type {other}")),
     })
 }
 fn load_i2s(g: &Gguf, name: &str) -> Result<Mat, String> {
     let t = g.tensor(name).ok_or_else(|| format!("missing {name}"))?;
     if t.ty != 36 {
-        return Err(format!("{name}: expected I2_S (36), got {} — run exact export first", t.ty));
+        return Err(format!(
+            "{name}: expected I2_S (36), got {} — run exact export first",
+            t.ty
+        ));
     }
     let bytes = g.read_tensor(t)?;
-    let scale = f32::from_le_bytes(
-        bytes[bytes.len() - 4..].try_into().unwrap());
+    let scale = f32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
     Ok(Mat::Ram(bytes[..bytes.len() - 4].to_vec(), scale))
 }
 
@@ -283,7 +313,8 @@ impl BitNet {
             return Err(format!("arch {} != bitnet-b1.58", g.arch()));
         }
         let get = |k: &str| -> Result<i64, String> {
-            meta_get(&g.kv, k).and_then(|m| m.as_i64())
+            meta_get(&g.kv, k)
+                .and_then(|m| m.as_i64())
                 .ok_or_else(|| format!("metadata {k} missing"))
         };
         let hidden = get("bitnet-b1.58.embedding_length")? as usize;
@@ -293,14 +324,20 @@ impl BitNet {
         let ff = get("bitnet-b1.58.feed_forward_length")? as usize;
         let vocab = get("bitnet-b1.58.vocab_size")? as usize;
         let eps = meta_get(&g.kv, "bitnet-b1.58.attention.layer_norm_rms_epsilon")
-            .and_then(|m| m.as_f64()).unwrap_or(1e-5) as f32;
+            .and_then(|m| m.as_f64())
+            .unwrap_or(1e-5) as f32;
         let rope_base = meta_get(&g.kv, "bitnet-b1.58.rope.freq_base")
-            .and_then(|m| m.as_f64()).unwrap_or(500000.0) as f32;
+            .and_then(|m| m.as_f64())
+            .unwrap_or(500000.0) as f32;
         let bos = meta_get(&g.kv, "tokenizer.ggml.bos_token_id")
-            .and_then(|m| m.as_i64()).unwrap_or(128000) as u32;
+            .and_then(|m| m.as_i64())
+            .unwrap_or(128000) as u32;
         let eos = meta_get(&g.kv, "tokenizer.ggml.eos_token_id")
-            .and_then(|m| m.as_i64()).unwrap_or(128001) as u32;
-        let emb_t = g.tensor("token_embd.weight").ok_or("missing token_embd.weight")?;
+            .and_then(|m| m.as_i64())
+            .unwrap_or(128001) as u32;
+        let emb_t = g
+            .tensor("token_embd.weight")
+            .ok_or("missing token_embd.weight")?;
         if emb_t.ty != 1 {
             return Err(format!("token_embd type {} != F16", emb_t.ty));
         }
@@ -326,11 +363,20 @@ impl BitNet {
             });
         }
         Ok(BitNet {
-            hidden, layers_n, heads, kv_heads, ff, vocab, eps, rope_base,
-            emb: Emb::Ram(emb), layers,
+            hidden,
+            layers_n,
+            heads,
+            kv_heads,
+            ff,
+            vocab,
+            eps,
+            rope_base,
+            emb: Emb::Ram(emb),
+            layers,
             output_norm: load_norm(&g, "output_norm.weight")?,
             f16_table: (0..65536).map(|i| f16_to_f32(i as u16)).collect(),
-            bos, eos,
+            bos,
+            eos,
         })
     }
 
@@ -341,12 +387,14 @@ impl BitNet {
         let seeded = crate::native_seed::open_native_seed(path)?;
         let kv = parse_metadata(&seeded.metadata_raw)?;
         let arch = meta_get(&kv, "general.architecture")
-            .and_then(|m| m.as_str()).unwrap_or("");
+            .and_then(|m| m.as_str())
+            .unwrap_or("");
         if arch != "bitnet-b1.58" {
             return Err(format!("arch {arch} != bitnet-b1.58"));
         }
         let get = |k: &str| -> Result<i64, String> {
-            meta_get(&kv, k).and_then(|m| m.as_i64())
+            meta_get(&kv, k)
+                .and_then(|m| m.as_i64())
                 .ok_or_else(|| format!("metadata {k} missing"))
         };
         let hidden = get("bitnet-b1.58.embedding_length")? as usize;
@@ -356,15 +404,23 @@ impl BitNet {
         let ff = get("bitnet-b1.58.feed_forward_length")? as usize;
         let vocab = get("bitnet-b1.58.vocab_size")? as usize;
         let eps = meta_get(&kv, "bitnet-b1.58.attention.layer_norm_rms_epsilon")
-            .and_then(|m| m.as_f64()).unwrap_or(1e-5) as f32;
+            .and_then(|m| m.as_f64())
+            .unwrap_or(1e-5) as f32;
         let rope_base = meta_get(&kv, "bitnet-b1.58.rope.freq_base")
-            .and_then(|m| m.as_f64()).unwrap_or(500000.0) as f32;
+            .and_then(|m| m.as_f64())
+            .unwrap_or(500000.0) as f32;
         let bos = meta_get(&kv, "tokenizer.ggml.bos_token_id")
-            .and_then(|m| m.as_i64()).unwrap_or(128000) as u32;
+            .and_then(|m| m.as_i64())
+            .unwrap_or(128000) as u32;
         let eos = meta_get(&kv, "tokenizer.ggml.eos_token_id")
-            .and_then(|m| m.as_i64()).unwrap_or(128001) as u32;
-        let idx_of: HashMap<String, usize> = seeded.tensors.iter().enumerate()
-            .map(|(i, t)| (t.name.clone(), i)).collect();
+            .and_then(|m| m.as_i64())
+            .unwrap_or(128001) as u32;
+        let idx_of: HashMap<String, usize> = seeded
+            .tensors
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.name.clone(), i))
+            .collect();
         let dense = |name: &str| -> Result<Vec<u8>, String> {
             let idx = *idx_of.get(name).ok_or_else(|| format!("missing {name}"))?;
             match decode_seeded_tensor(path, idx)? {
@@ -374,13 +430,17 @@ impl BitNet {
         };
         let norm = |name: &str| -> Result<Vec<f32>, String> {
             let bytes = dense(name)?;
-            Ok(bytes.chunks_exact(4)
-                .map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
+            Ok(bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect())
         };
         let i2s = |name: &str| -> Result<Mat, String> {
             let idx = *idx_of.get(name).ok_or_else(|| format!("missing {name}"))?;
             match decode_seeded_tensor(path, idx)? {
-                SeededTensor::Native { codes, i2_scale, .. } => Ok(Mat::Ram(
+                SeededTensor::Native {
+                    codes, i2_scale, ..
+                } => Ok(Mat::Ram(
                     encode_blocks(36, &codes, &[], None)?,
                     i2_scale.ok_or("I2_S scale missing")?,
                 )),
@@ -408,13 +468,25 @@ impl BitNet {
                 down: i2s(&format!("{p}.ffn_down.weight"))?,
             });
         }
-        Ok((BitNet {
-            hidden, layers_n, heads, kv_heads, ff, vocab, eps, rope_base,
-            emb: Emb::Ram(emb), layers,
-            output_norm: norm("output_norm.weight")?,
-            f16_table: (0..65536).map(|i| f16_to_f32(i as u16)).collect(),
-            bos, eos,
-        }, kv))
+        Ok((
+            BitNet {
+                hidden,
+                layers_n,
+                heads,
+                kv_heads,
+                ff,
+                vocab,
+                eps,
+                rope_base,
+                emb: Emb::Ram(emb),
+                layers,
+                output_norm: norm("output_norm.weight")?,
+                f16_table: (0..65536).map(|i| f16_to_f32(i as u16)).collect(),
+                bos,
+                eos,
+            },
+            kv,
+        ))
     }
 
     /// Load from .keimnsd via a packed cache file (emb F16 + I2_S
@@ -431,12 +503,14 @@ impl BitNet {
         let seeded = crate::native_seed::open_native_seed(path)?;
         let kv = parse_metadata(&seeded.metadata_raw)?;
         let arch = meta_get(&kv, "general.architecture")
-            .and_then(|m| m.as_str()).unwrap_or("");
+            .and_then(|m| m.as_str())
+            .unwrap_or("");
         if arch != "bitnet-b1.58" {
             return Err(format!("arch {arch} != bitnet-b1.58"));
         }
         let get = |k: &str| -> Result<i64, String> {
-            meta_get(&kv, k).and_then(|m| m.as_i64())
+            meta_get(&kv, k)
+                .and_then(|m| m.as_i64())
                 .ok_or_else(|| format!("metadata {k} missing"))
         };
         let hidden = get("bitnet-b1.58.embedding_length")? as usize;
@@ -446,31 +520,48 @@ impl BitNet {
         let ff = get("bitnet-b1.58.feed_forward_length")? as usize;
         let vocab = get("bitnet-b1.58.vocab_size")? as usize;
         let eps = meta_get(&kv, "bitnet-b1.58.attention.layer_norm_rms_epsilon")
-            .and_then(|m| m.as_f64()).unwrap_or(1e-5) as f32;
+            .and_then(|m| m.as_f64())
+            .unwrap_or(1e-5) as f32;
         let rope_base = meta_get(&kv, "bitnet-b1.58.rope.freq_base")
-            .and_then(|m| m.as_f64()).unwrap_or(500000.0) as f32;
+            .and_then(|m| m.as_f64())
+            .unwrap_or(500000.0) as f32;
         let bos = meta_get(&kv, "tokenizer.ggml.bos_token_id")
-            .and_then(|m| m.as_i64()).unwrap_or(128000) as u32;
+            .and_then(|m| m.as_i64())
+            .unwrap_or(128000) as u32;
         let eos = meta_get(&kv, "tokenizer.ggml.eos_token_id")
-            .and_then(|m| m.as_i64()).unwrap_or(128001) as u32;
-        let idx_of: HashMap<String, usize> = seeded.tensors.iter().enumerate()
-            .map(|(i, t)| (t.name.clone(), i)).collect();
+            .and_then(|m| m.as_i64())
+            .unwrap_or(128001) as u32;
+        let idx_of: HashMap<String, usize> = seeded
+            .tensors
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.name.clone(), i))
+            .collect();
         let mat_names: Vec<String> = (0..layers_n)
             .flat_map(|l| {
-                ["attn_q", "attn_k", "attn_v", "attn_output",
-                 "ffn_gate", "ffn_up", "ffn_down"]
-                    .iter()
-                    .map(move |n| format!("blk.{l}.{n}.weight"))
+                [
+                    "attn_q",
+                    "attn_k",
+                    "attn_v",
+                    "attn_output",
+                    "ffn_gate",
+                    "ffn_up",
+                    "ffn_down",
+                ]
+                .iter()
+                .map(move |n| format!("blk.{l}.{n}.weight"))
             })
             .collect();
-        let mat_lens: Vec<usize> = mat_names.iter().map(|n| {
-            seeded.tensors[idx_of[n]].numel() / 4
-        }).collect();
+        let mat_lens: Vec<usize> = mat_names
+            .iter()
+            .map(|n| seeded.tensors[idx_of[n]].numel() / 4)
+            .collect();
         let header_len = 8 + mat_names.len() * 4;
         let emb_len = vocab * hidden * 2;
         let expected = (header_len + emb_len + mat_lens.iter().sum::<usize>()) as u64;
         let cache_ok = std::fs::metadata(cache_path)
-            .map(|m| m.len() == expected).unwrap_or(false);
+            .map(|m| m.len() == expected)
+            .unwrap_or(false);
         let scales: Vec<f32>;
         if cache_ok {
             let f = std::fs::File::open(cache_path).map_err(|e| e.to_string())?;
@@ -479,14 +570,15 @@ impl BitNet {
             if &hdr[..8] != b"KEIMBN1\0" {
                 return Err("bitnet cache: bad magic (delete cache)".into());
             }
-            scales = hdr[8..].chunks_exact(4)
-                .map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            scales = hdr[8..]
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
             eprintln!("bitnet cache hit: {cache_path} ({expected} bytes)");
         } else {
             eprintln!("building bitnet cache {cache_path} ({expected} bytes)...");
             let dense = |name: &str| -> Result<Vec<u8>, String> {
-                let idx = *idx_of.get(name)
-                    .ok_or_else(|| format!("missing {name}"))?;
+                let idx = *idx_of.get(name).ok_or_else(|| format!("missing {name}"))?;
                 match decode_seeded_tensor(path, idx)? {
                     SeededTensor::Dense(b) => Ok(b),
                     _ => Err(format!("{name}: expected dense")),
@@ -496,12 +588,15 @@ impl BitNet {
             // packed tensor to a temp body file to bound RAM.
             let body_path = format!("{cache_path}.body");
             let mut body = std::io::BufWriter::new(
-                std::fs::File::create(&body_path).map_err(|e| e.to_string())?);
+                std::fs::File::create(&body_path).map_err(|e| e.to_string())?,
+            );
             let mut sc = Vec::with_capacity(mat_names.len());
             for name in &mat_names {
                 let idx = idx_of[name];
                 match decode_seeded_tensor(path, idx)? {
-                    SeededTensor::Native { codes, i2_scale, .. } => {
+                    SeededTensor::Native {
+                        codes, i2_scale, ..
+                    } => {
                         let packed = encode_blocks(36, &codes, &[], None)?;
                         body.write_all(&packed).map_err(|e| e.to_string())?;
                         sc.push(i2_scale.ok_or("I2_S scale missing")?);
@@ -516,7 +611,8 @@ impl BitNet {
                 return Err("embedding size mismatch".into());
             }
             let mut out = std::io::BufWriter::new(
-                std::fs::File::create(cache_path).map_err(|e| e.to_string())?);
+                std::fs::File::create(cache_path).map_err(|e| e.to_string())?,
+            );
             out.write_all(b"KEIMBN1\0").map_err(|e| e.to_string())?;
             for s in &sc {
                 out.write_all(&s.to_le_bytes()).map_err(|e| e.to_string())?;
@@ -531,13 +627,14 @@ impl BitNet {
             scales = sc;
             eprintln!("bitnet cache built");
         }
-        let file = std::sync::Arc::new(
-            std::fs::File::open(cache_path).map_err(|e| e.to_string())?);
+        let file = std::sync::Arc::new(std::fs::File::open(cache_path).map_err(|e| e.to_string())?);
         let norm = |name: &str| -> Result<Vec<f32>, String> {
             let idx = *idx_of.get(name).ok_or_else(|| format!("missing {name}"))?;
             match decode_seeded_tensor(path, idx)? {
-                SeededTensor::Dense(bytes) => Ok(bytes.chunks_exact(4)
-                    .map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()),
+                SeededTensor::Dense(bytes) => Ok(bytes
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect()),
                 _ => Err(format!("{name}: expected dense")),
             }
         };
@@ -564,14 +661,25 @@ impl BitNet {
                 down: mat_iter.next().unwrap(),
             });
         }
-        Ok((BitNet {
-            hidden, layers_n, heads, kv_heads, ff, vocab, eps, rope_base,
-            emb: Emb::File(file, header_len as u64),
-            layers,
-            output_norm: norm("output_norm.weight")?,
-            f16_table: (0..65536).map(|i| f16_to_f32(i as u16)).collect(),
-            bos, eos,
-        }, kv))
+        Ok((
+            BitNet {
+                hidden,
+                layers_n,
+                heads,
+                kv_heads,
+                ff,
+                vocab,
+                eps,
+                rope_base,
+                emb: Emb::File(file, header_len as u64),
+                layers,
+                output_norm: norm("output_norm.weight")?,
+                f16_table: (0..65536).map(|i| f16_to_f32(i as u16)).collect(),
+                bos,
+                eos,
+            },
+            kv,
+        ))
     }
 
     fn rmsnorm(&self, x: &[f32], w: &[f32]) -> Vec<f32> {
@@ -617,13 +725,13 @@ impl BitNet {
 
     fn emb_row(&self, token: u32) -> Vec<u16> {
         match &self.emb {
-            Emb::Ram(emb) => emb[token as usize * self.hidden
-                ..(token as usize + 1) * self.hidden].to_vec(),
+            Emb::Ram(emb) => {
+                emb[token as usize * self.hidden..(token as usize + 1) * self.hidden].to_vec()
+            }
             Emb::File(f, base) => {
                 use std::os::unix::fs::FileExt;
                 let mut buf = vec![0u8; self.hidden * 2];
-                f.read_exact_at(&mut buf,
-                    base + token as u64 * self.hidden as u64 * 2)
+                f.read_exact_at(&mut buf, base + token as u64 * self.hidden as u64 * 2)
                     .expect("emb pread");
                 bytes_to_u16(buf)
             }
@@ -639,13 +747,11 @@ impl BitNet {
         while row0 < self.vocab {
             let rows = rows_per_chunk.min(self.vocab - row0);
             let chunk_emb: Vec<u16> = match &self.emb {
-                Emb::Ram(emb) => emb[row0 * self.hidden
-                    ..(row0 + rows) * self.hidden].to_vec(),
+                Emb::Ram(emb) => emb[row0 * self.hidden..(row0 + rows) * self.hidden].to_vec(),
                 Emb::File(f, base) => {
                     use std::os::unix::fs::FileExt;
                     let mut buf = vec![0u8; rows * self.hidden * 2];
-                    f.read_exact_at(&mut buf,
-                        base + row0 as u64 * self.hidden as u64 * 2)
+                    f.read_exact_at(&mut buf, base + row0 as u64 * self.hidden as u64 * 2)
                         .expect("emb head pread");
                     bytes_to_u16(buf)
                 }
@@ -693,16 +799,14 @@ impl BitNet {
 
     /// One forward step; kv cache: per layer (keys, values) each
     /// [seq][kv_heads*head_dim]. Returns logits.
-    pub fn forward(
-        &self,
-        token: u32,
-        pos: usize,
-        kv: &mut Vec<(Vec<f32>, Vec<f32>)>,
-    ) -> Vec<f32> {
+    pub fn forward(&self, token: u32, pos: usize, kv: &mut Vec<(Vec<f32>, Vec<f32>)>) -> Vec<f32> {
         let head_dim = self.hidden / self.heads;
         let kv_dim = self.kv_heads * head_dim;
-        let mut x: Vec<f32> = self.emb_row(token)
-            .iter().map(|&b| self.f16_table[b as usize]).collect();
+        let mut x: Vec<f32> = self
+            .emb_row(token)
+            .iter()
+            .map(|&b| self.f16_table[b as usize])
+            .collect();
         for (li, layer) in self.layers.iter().enumerate() {
             // attention
             let h = self.rmsnorm(&x, &layer.attn_norm);
@@ -721,8 +825,8 @@ impl BitNet {
                 let qh = &q[head * head_dim..(head + 1) * head_dim];
                 let mut scores = vec![0f32; seq];
                 for s in 0..seq {
-                    let kh = &kv[li].0[s * kv_dim + kv_head * head_dim
-                        ..s * kv_dim + (kv_head + 1) * head_dim];
+                    let kh = &kv[li].0
+                        [s * kv_dim + kv_head * head_dim..s * kv_dim + (kv_head + 1) * head_dim];
                     scores[s] = qh.iter().zip(kh.iter()).map(|(a, b)| a * b).sum::<f32>()
                         / (head_dim as f32).sqrt();
                 }
@@ -732,10 +836,12 @@ impl BitNet {
                     *s = (*s - max).exp();
                     sum += *s;
                 }
-                for s in scores.iter_mut() { *s /= sum; }
+                for s in scores.iter_mut() {
+                    *s /= sum;
+                }
                 for s in 0..seq {
-                    let vh = &kv[li].1[s * kv_dim + kv_head * head_dim
-                        ..s * kv_dim + (kv_head + 1) * head_dim];
+                    let vh = &kv[li].1
+                        [s * kv_dim + kv_head * head_dim..s * kv_dim + (kv_head + 1) * head_dim];
                     for d in 0..head_dim {
                         attn[head * head_dim + d] += scores[s] * vh[d];
                     }
@@ -743,12 +849,16 @@ impl BitNet {
             }
             let attn = self.rmsnorm(&attn, &layer.attn_sub_norm);
             let o = self.matvec_i2s(&layer.o, self.hidden, self.hidden, &attn);
-            for i in 0..self.hidden { x[i] += o[i]; }
+            for i in 0..self.hidden {
+                x[i] += o[i];
+            }
             // FFN ReLU^2 gated
             let h = self.rmsnorm(&x, &layer.ffn_norm);
             let gate = self.matvec_i2s(&layer.gate, self.ff, self.hidden, &h);
             let up = self.matvec_i2s(&layer.up, self.ff, self.hidden, &h);
-            let mut act: Vec<f32> = gate.iter().zip(up.iter())
+            let mut act: Vec<f32> = gate
+                .iter()
+                .zip(up.iter())
                 .map(|(g, u)| {
                     let r = g.max(0.0);
                     r * r * u
@@ -756,7 +866,9 @@ impl BitNet {
                 .collect();
             act = self.rmsnorm(&act, &layer.ffn_sub_norm);
             let down = self.matvec_i2s(&layer.down, self.hidden, self.ff, &act);
-            for i in 0..self.hidden { x[i] += down[i]; }
+            for i in 0..self.hidden {
+                x[i] += down[i];
+            }
         }
         let x = self.rmsnorm(&x, &self.output_norm);
         self.head_logits(&x)
@@ -765,8 +877,9 @@ impl BitNet {
     /// Greedy generation. Returns (generated ids, seconds, peak rss kib).
     pub fn generate(&self, prompt_ids: &[u32], n: usize) -> (Vec<u32>, f64, u64) {
         let start = std::time::Instant::now();
-        let mut kv: Vec<(Vec<f32>, Vec<f32>)> =
-            (0..self.layers_n).map(|_| (Vec::new(), Vec::new())).collect();
+        let mut kv: Vec<(Vec<f32>, Vec<f32>)> = (0..self.layers_n)
+            .map(|_| (Vec::new(), Vec::new()))
+            .collect();
         let mut logits = Vec::new();
         for (pos, &tok) in prompt_ids.iter().enumerate() {
             logits = self.forward(tok, pos, &mut kv);
@@ -774,9 +887,12 @@ impl BitNet {
         let mut out = Vec::new();
         let mut pos = prompt_ids.len();
         for _ in 0..n {
-            let next = logits.iter().enumerate()
+            let next = logits
+                .iter()
+                .enumerate()
                 .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-                .map(|(i, _)| i as u32).unwrap_or(self.eos);
+                .map(|(i, _)| i as u32)
+                .unwrap_or(self.eos);
             out.push(next);
             if next == self.eos || next == 128009 {
                 break;
@@ -794,17 +910,40 @@ mod tests {
     #[test]
     fn bpe_roundtrip_synthetic() {
         let g_kv = vec![
-            ("tokenizer.ggml.tokens".to_string(), crate::native_export::Meta::Arr(8, vec![
-                "H", "e", "l", "o", "Ġ", "He", "ll", "Ġw", "w", "r", "d",
-                "Hell", "Hello", "Ġwor", "Ġworld", "Ġwo", "Ġworl",
-            ].into_iter().map(|s| crate::native_export::Meta::Str(s.to_string())).collect())),
-            ("tokenizer.ggml.merges".to_string(), crate::native_export::Meta::Arr(8, vec![
-                "H e", "l l", "He ll", "Hell o", "Ġ w", "Ġw o", "Ġwo r", "Ġwor l", "Ġworl d",
-            ].into_iter().map(|s| crate::native_export::Meta::Str(s.to_string())).collect())),
+            (
+                "tokenizer.ggml.tokens".to_string(),
+                crate::native_export::Meta::Arr(
+                    8,
+                    vec![
+                        "H", "e", "l", "o", "Ġ", "He", "ll", "Ġw", "w", "r", "d", "Hell", "Hello",
+                        "Ġwor", "Ġworld", "Ġwo", "Ġworl",
+                    ]
+                    .into_iter()
+                    .map(|s| crate::native_export::Meta::Str(s.to_string()))
+                    .collect(),
+                ),
+            ),
+            (
+                "tokenizer.ggml.merges".to_string(),
+                crate::native_export::Meta::Arr(
+                    8,
+                    vec![
+                        "H e", "l l", "He ll", "Hell o", "Ġ w", "Ġw o", "Ġwo r", "Ġwor l",
+                        "Ġworl d",
+                    ]
+                    .into_iter()
+                    .map(|s| crate::native_export::Meta::Str(s.to_string()))
+                    .collect(),
+                ),
+            ),
         ];
         let g = Gguf {
-            path: String::new(), file_bytes: 0, metadata_raw: Vec::new(),
-            kv: g_kv, tensors: Vec::new(), data_start: 0,
+            path: String::new(),
+            file_bytes: 0,
+            metadata_raw: Vec::new(),
+            kv: g_kv,
+            tensors: Vec::new(),
+            data_start: 0,
         };
         let bpe = Bpe::from_gguf(&g).unwrap();
         let ids = bpe.encode("Hello world").unwrap();

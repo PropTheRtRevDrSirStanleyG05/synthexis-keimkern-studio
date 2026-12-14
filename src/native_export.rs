@@ -51,9 +51,17 @@ pub enum ExportMode {
 
 pub fn type_name(ty: u32) -> &'static str {
     match ty {
-        0 => "F32", 1 => "F16", 8 => "Q8_0", 30 => "BF16",
-        34 => "TQ1_0", 35 => "TQ2_0", 36 => "I2_S",
-        41 => "Q1_0", 42 => "Q2_0", 142 => "PQ2_0", 143 => "PTQ1_0",
+        0 => "F32",
+        1 => "F16",
+        8 => "Q8_0",
+        30 => "BF16",
+        34 => "TQ1_0",
+        35 => "TQ2_0",
+        36 => "I2_S",
+        41 => "Q1_0",
+        42 => "Q2_0",
+        142 => "PQ2_0",
+        143 => "PTQ1_0",
         _ => "UNKNOWN",
     }
 }
@@ -66,11 +74,15 @@ pub fn gguf_byte_len(ty: u32, numel: usize) -> Result<u64, String> {
         0 => numel as u64 * 4,
         1 | 30 => numel as u64 * 2,
         8 => {
-            if numel % 32 != 0 { return Err("Q8_0 numel not multiple of 32".into()); }
+            if numel % 32 != 0 {
+                return Err("Q8_0 numel not multiple of 32".into());
+            }
             (numel / 32 * 34) as u64
         }
         42 => {
-            if numel % 64 != 0 { return Err("Q2_0 numel not multiple of 64".into()); }
+            if numel % 64 != 0 {
+                return Err("Q2_0 numel not multiple of 64".into());
+            }
             (numel / 64 * 18) as u64
         }
         other => return Err(format!("unsupported gguf tensor type {other}")),
@@ -81,7 +93,8 @@ fn stock_type(arch: &str, ty: u32) -> Result<u32, String> {
     if arch == "maple" {
         return Err("stock export refused: arch 'maple' exists only in the \
                     DeepGrove/stamsam llama.cpp fork (no upstream runtime at \
-                    any tensor type); use exact export for the fork".into());
+                    any tensor type); use exact export for the fork"
+            .into());
     }
     Ok(match ty {
         142 | 143 => 42, // PQ2_0/PTQ1_0 g128 -> Q2_0 g64 (Hadamard metadata kept)
@@ -93,25 +106,45 @@ fn stock_type(arch: &str, ty: u32) -> Result<u32, String> {
 // ------------------------------------------------------------- metadata KV
 #[derive(Clone, Debug, PartialEq)]
 pub enum Meta {
-    U8(u8), I8(i8), U16(u16), I16(i16), U32(u32), I32(i32), F32(f32),
-    Bool(bool), Str(String), Arr(u32, Vec<Meta>), U64(u64), I64(i64), F64(f64),
+    U8(u8),
+    I8(i8),
+    U16(u16),
+    I16(i16),
+    U32(u32),
+    I32(i32),
+    F32(f32),
+    Bool(bool),
+    Str(String),
+    Arr(u32, Vec<Meta>),
+    U64(u64),
+    I64(i64),
+    F64(f64),
 }
 impl Meta {
     pub fn as_str(&self) -> Option<&str> {
-        if let Meta::Str(s) = self { Some(s) } else { None }
+        if let Meta::Str(s) = self {
+            Some(s)
+        } else {
+            None
+        }
     }
     pub fn as_i64(&self) -> Option<i64> {
         match self {
-            Meta::U8(v) => Some(*v as i64), Meta::I8(v) => Some(*v as i64),
-            Meta::U16(v) => Some(*v as i64), Meta::I16(v) => Some(*v as i64),
-            Meta::U32(v) => Some(*v as i64), Meta::I32(v) => Some(*v as i64),
-            Meta::U64(v) => Some(*v as i64), Meta::I64(v) => Some(*v),
+            Meta::U8(v) => Some(*v as i64),
+            Meta::I8(v) => Some(*v as i64),
+            Meta::U16(v) => Some(*v as i64),
+            Meta::I16(v) => Some(*v as i64),
+            Meta::U32(v) => Some(*v as i64),
+            Meta::I32(v) => Some(*v as i64),
+            Meta::U64(v) => Some(*v as i64),
+            Meta::I64(v) => Some(*v),
             _ => None,
         }
     }
     pub fn as_f64(&self) -> Option<f64> {
         match self {
-            Meta::F32(v) => Some(*v as f64), Meta::F64(v) => Some(*v),
+            Meta::F32(v) => Some(*v as f64),
+            Meta::F64(v) => Some(*v),
             _ => self.as_i64().map(|v| v as f64),
         }
     }
@@ -129,10 +162,15 @@ impl Meta {
 }
 
 pub fn parse_metadata(raw: &[u8]) -> Result<Vec<(String, Meta)>, String> {
-    struct P<'a> { b: &'a [u8], pos: usize }
+    struct P<'a> {
+        b: &'a [u8],
+        pos: usize,
+    }
     impl<'a> P<'a> {
         fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-            if self.pos + n > self.b.len() { return Err("metadata: truncated".into()); }
+            if self.pos + n > self.b.len() {
+                return Err("metadata: truncated".into());
+            }
             let s = &self.b[self.pos..self.pos + n];
             self.pos += n;
             Ok(s)
@@ -161,9 +199,13 @@ pub fn parse_metadata(raw: &[u8]) -> Result<Vec<(String, Meta)>, String> {
                 9 => {
                     let et = self.u32()?;
                     let n = self.u64()?;
-                    if n > 16_000_000 { return Err("metadata: array too large".into()); }
+                    if n > 16_000_000 {
+                        return Err("metadata: array too large".into());
+                    }
                     let mut v = Vec::with_capacity(n as usize);
-                    for _ in 0..n { v.push(self.value(et)?); }
+                    for _ in 0..n {
+                        v.push(self.value(et)?);
+                    }
                     Meta::Arr(et, v)
                 }
                 10 => Meta::U64(self.u64()?),
@@ -197,7 +239,9 @@ pub struct GgufTensor {
     pub offset: u64, // relative to data_start
 }
 impl GgufTensor {
-    pub fn numel(&self) -> usize { self.shape.iter().product() }
+    pub fn numel(&self) -> usize {
+        self.shape.iter().product()
+    }
 }
 pub struct Gguf {
     pub path: String,
@@ -210,7 +254,9 @@ pub struct Gguf {
 impl Gguf {
     pub fn arch(&self) -> String {
         meta_get(&self.kv, "general.architecture")
-            .and_then(|m| m.as_str()).unwrap_or("").to_string()
+            .and_then(|m| m.as_str())
+            .unwrap_or("")
+            .to_string()
     }
     pub fn tensor(&self, name: &str) -> Option<&GgufTensor> {
         self.tensors.iter().find(|t| t.name == name)
@@ -218,9 +264,11 @@ impl Gguf {
     pub fn read_tensor(&self, t: &GgufTensor) -> Result<Vec<u8>, String> {
         let len = gguf_byte_len(t.ty, t.numel())?;
         let mut f = std::fs::File::open(&self.path).map_err(|e| e.to_string())?;
-        f.seek(SeekFrom::Start(self.data_start + t.offset)).map_err(|e| e.to_string())?;
+        f.seek(SeekFrom::Start(self.data_start + t.offset))
+            .map_err(|e| e.to_string())?;
         let mut b = vec![0u8; len as usize];
-        f.read_exact(&mut b).map_err(|e| format!("read {}: {e}", t.name))?;
+        f.read_exact(&mut b)
+            .map_err(|e| format!("read {}: {e}", t.name))?;
         Ok(b)
     }
 }
@@ -235,14 +283,20 @@ pub fn open_gguf2(path: &str) -> Result<Gguf, String> {
     }
     let mut pos = 0usize;
     fn take(head: &[u8], pos: &mut usize, n: usize) -> Result<Vec<u8>, String> {
-        if *pos + n > head.len() { return Err("gguf: header beyond front slice".into()); }
+        if *pos + n > head.len() {
+            return Err("gguf: header beyond front slice".into());
+        }
         let s = head[*pos..*pos + n].to_vec();
         *pos += n;
         Ok(s)
     }
-    if take(&head, &mut pos, 4)? != b"GGUF" { return Err("gguf: bad magic".into()); }
+    if take(&head, &mut pos, 4)? != b"GGUF" {
+        return Err("gguf: bad magic".into());
+    }
     let version = u32::from_le_bytes(take(&head, &mut pos, 4)?.try_into().unwrap());
-    if !(2..=3).contains(&version) { return Err(format!("gguf: version {version}")); }
+    if !(2..=3).contains(&version) {
+        return Err(format!("gguf: version {version}"));
+    }
     let tensor_count = u64::from_le_bytes(take(&head, &mut pos, 8)?.try_into().unwrap());
     let kv_count = u64::from_le_bytes(take(&head, &mut pos, 8)?.try_into().unwrap());
     if tensor_count > 1_000_000 || kv_count > 1_000_000 {
@@ -254,44 +308,63 @@ pub fn open_gguf2(path: &str) -> Result<Gguf, String> {
         // Find KV end: parse with a cursor over head[kv_start..].
         let mut p = kv_start;
         let rd_u32 = |p: &mut usize| -> Result<u32, String> {
-            if *p + 4 > head.len() { return Err("gguf: kv truncated".into()); }
+            if *p + 4 > head.len() {
+                return Err("gguf: kv truncated".into());
+            }
             let v = u32::from_le_bytes(head[*p..*p + 4].try_into().unwrap());
             *p += 4;
             Ok(v)
         };
         let rd_u64 = |p: &mut usize| -> Result<u64, String> {
-            if *p + 8 > head.len() { return Err("gguf: kv truncated".into()); }
+            if *p + 8 > head.len() {
+                return Err("gguf: kv truncated".into());
+            }
             let v = u64::from_le_bytes(head[*p..*p + 8].try_into().unwrap());
             *p += 8;
             Ok(v)
         };
         fn skip_val(head: &[u8], p: &mut usize, ty: u32) -> Result<(), String> {
             let n = match ty {
-                0 | 1 | 7 => 1, 2 | 3 => 2, 4 | 5 | 6 => 4, 10 | 11 | 12 => 8,
+                0 | 1 | 7 => 1,
+                2 | 3 => 2,
+                4 | 5 | 6 => 4,
+                10 | 11 | 12 => 8,
                 8 => {
-                    if *p + 8 > head.len() { return Err("gguf: kv truncated".into()); }
+                    if *p + 8 > head.len() {
+                        return Err("gguf: kv truncated".into());
+                    }
                     let len = u64::from_le_bytes(head[*p..*p + 8].try_into().unwrap());
                     *p += 8;
                     len as usize
                 }
                 9 => {
-                    if *p + 12 > head.len() { return Err("gguf: kv truncated".into()); }
+                    if *p + 12 > head.len() {
+                        return Err("gguf: kv truncated".into());
+                    }
                     let et = u32::from_le_bytes(head[*p..*p + 4].try_into().unwrap());
                     let cnt = u64::from_le_bytes(head[*p + 4..*p + 12].try_into().unwrap());
                     *p += 12;
-                    if cnt > 16_000_000 { return Err("gguf: kv array too large".into()); }
-                    for _ in 0..cnt { skip_val(head, p, et)?; }
+                    if cnt > 16_000_000 {
+                        return Err("gguf: kv array too large".into());
+                    }
+                    for _ in 0..cnt {
+                        skip_val(head, p, et)?;
+                    }
                     return Ok(());
                 }
                 other => return Err(format!("gguf: metadata type {other}")),
             };
-            if *p + n > head.len() { return Err("gguf: kv truncated".into()); }
+            if *p + n > head.len() {
+                return Err("gguf: kv truncated".into());
+            }
             *p += n;
             Ok(())
         }
         for _ in 0..kv_count {
             let klen = rd_u64(&mut p)? as usize;
-            if p + klen > head.len() { return Err("gguf: kv truncated".into()); }
+            if p + klen > head.len() {
+                return Err("gguf: kv truncated".into());
+            }
             p += klen;
             let ty = rd_u32(&mut p)?;
             skip_val(&head, &mut p, ty)?;
@@ -300,9 +373,12 @@ pub fn open_gguf2(path: &str) -> Result<Gguf, String> {
     }
     let metadata_raw = head[kv_start..pos].to_vec();
     let kv = parse_metadata(&metadata_raw)?;
-    if kv.len() as u64 != kv_count { return Err("gguf: kv count mismatch".into()); }
+    if kv.len() as u64 != kv_count {
+        return Err("gguf: kv count mismatch".into());
+    }
     let alignment = meta_get(&kv, "general.alignment")
-        .and_then(|m| m.as_i64()).unwrap_or(32) as u64;
+        .and_then(|m| m.as_i64())
+        .unwrap_or(32) as u64;
     if alignment == 0 || !alignment.is_power_of_two() || alignment > 4096 {
         return Err(format!("gguf: bad alignment {alignment}"));
     }
@@ -311,7 +387,9 @@ pub fn open_gguf2(path: &str) -> Result<Gguf, String> {
         let nlen = u64::from_le_bytes(take(&head, &mut pos, 8)?.try_into().unwrap()) as usize;
         let name = String::from_utf8_lossy(&take(&head, &mut pos, nlen)?).into_owned();
         let nd = u32::from_le_bytes(take(&head, &mut pos, 4)?.try_into().unwrap()) as usize;
-        if nd > 8 { return Err(format!("gguf: tensor {name} ndim {nd}")); }
+        if nd > 8 {
+            return Err(format!("gguf: tensor {name} ndim {nd}"));
+        }
         let mut dims = Vec::new();
         for _ in 0..nd {
             dims.push(u64::from_le_bytes(take(&head, &mut pos, 8)?.try_into().unwrap()) as usize);
@@ -319,10 +397,22 @@ pub fn open_gguf2(path: &str) -> Result<Gguf, String> {
         dims.reverse();
         let ty = u32::from_le_bytes(take(&head, &mut pos, 4)?.try_into().unwrap());
         let offset = u64::from_le_bytes(take(&head, &mut pos, 8)?.try_into().unwrap());
-        tensors.push(GgufTensor { name, shape: dims, ty, offset });
+        tensors.push(GgufTensor {
+            name,
+            shape: dims,
+            ty,
+            offset,
+        });
     }
     let data_start = (pos as u64 + alignment - 1) / alignment * alignment;
-    Ok(Gguf { path: path.to_string(), file_bytes, metadata_raw, kv, tensors, data_start })
+    Ok(Gguf {
+        path: path.to_string(),
+        file_bytes,
+        metadata_raw,
+        kv,
+        tensors,
+        data_start,
+    })
 }
 
 // ------------------------------------------------------------- encoders
@@ -341,13 +431,20 @@ fn trit_byte5(d: [i8; 5]) -> u8 {
         let mut seen = vec![false; 243];
         for b in 0..=255u8 {
             let mut idx = 0usize;
-            for n in 0..5 { idx = idx * 3 + (trit_digit(b, n) + 1) as usize; }
-            if !seen[idx] { seen[idx] = true; t[idx] = b; }
+            for n in 0..5 {
+                idx = idx * 3 + (trit_digit(b, n) + 1) as usize;
+            }
+            if !seen[idx] {
+                seen[idx] = true;
+                t[idx] = b;
+            }
         }
         t
     });
     let mut idx = 0usize;
-    for n in 0..5 { idx = idx * 3 + (d[n] + 1) as usize; }
+    for n in 0..5 {
+        idx = idx * 3 + (d[n] + 1) as usize;
+    }
     table[idx]
 }
 fn trit_byte4(d: [i8; 4]) -> u8 {
@@ -373,8 +470,11 @@ pub fn encode_blocks(
                 out.extend_from_slice(&scales[bi].to_le_bytes());
                 let mut bytes = [0u8; 16];
                 for (j, &c) in blk.iter().enumerate() {
-                    if c > 0 { bytes[j / 8] |= 1 << (j % 8); }
-                    else if c != -1 { return Err("Q1_0 code not +-1".into()); }
+                    if c > 0 {
+                        bytes[j / 8] |= 1 << (j % 8);
+                    } else if c != -1 {
+                        return Err("Q1_0 code not +-1".into());
+                    }
                 }
                 out.extend_from_slice(&bytes);
             }
@@ -385,7 +485,9 @@ pub fn encode_blocks(
                 out.extend_from_slice(&scales[bi].to_le_bytes());
                 let mut bytes = [0u8; 32];
                 for (j, &c) in blk.iter().enumerate() {
-                    if !(-1..=2).contains(&c) { return Err("PQ2_0 code range".into()); }
+                    if !(-1..=2).contains(&c) {
+                        return Err("PQ2_0 code range".into());
+                    }
                     bytes[j / 4] |= ((c + 1) as u8) << ((j % 4) * 2);
                 }
                 out.extend_from_slice(&bytes);
@@ -398,7 +500,9 @@ pub fn encode_blocks(
                 out.extend_from_slice(&scales[bi / 2].to_le_bytes());
                 let mut bytes = [0u8; 16];
                 for (j, &c) in blk.iter().enumerate() {
-                    if !(-1..=2).contains(&c) { return Err("Q2_0 code range".into()); }
+                    if !(-1..=2).contains(&c) {
+                        return Err("Q2_0 code range".into());
+                    }
                     bytes[j / 4] |= ((c + 1) as u8) << ((j % 4) * 2);
                 }
                 out.extend_from_slice(&bytes);
@@ -415,7 +519,9 @@ pub fn encode_blocks(
                         for m in 0..32 {
                             let c = blk[idx];
                             idx += 1;
-                            if !(-1..=2).contains(&c) { return Err("TQ2_0 code range".into()); }
+                            if !(-1..=2).contains(&c) {
+                                return Err("TQ2_0 code range".into());
+                            }
                             bytes[j + m] |= ((c + 1) as u8) << (l * 2);
                         }
                     }
@@ -427,8 +533,11 @@ pub fn encode_blocks(
         34 | 143 => {
             // TQ1_0 (256: qs48+qh4+d) / PTQ1_0 (128: qs24+qh2+d).
             // Inverse of decoder stage order.
-            let (blk_len, qs_len, qh_len, stages): (usize, usize, usize, &[usize]) =
-                if ty == 34 { (256, 48, 4, &[32, 16]) } else { (128, 24, 2, &[32, 16, 8]) };
+            let (blk_len, qs_len, qh_len, stages): (usize, usize, usize, &[usize]) = if ty == 34 {
+                (256, 48, 4, &[32, 16])
+            } else {
+                (128, 24, 2, &[32, 16, 8])
+            };
             for (bi, blk) in codes.chunks_exact(blk_len).enumerate() {
                 // order[pos] = list of (byte_index, digit_n)
                 let mut digits = vec![[-1i8; 5]; qs_len + qh_len];
@@ -451,12 +560,18 @@ pub fn encode_blocks(
                         idx += 1;
                     }
                 }
-                if idx != blk_len { return Err("trit block order mismatch".into()); }
+                if idx != blk_len {
+                    return Err("trit block order mismatch".into());
+                }
                 for (i, d) in digits.iter().enumerate() {
                     if d.iter().any(|&c| !(-1..=1).contains(&c)) {
                         return Err("trit code range".into());
                     }
-                    out.push(if i < qs_len { trit_byte5(*d) } else { trit_byte4([d[0], d[1], d[2], d[3]]) });
+                    out.push(if i < qs_len {
+                        trit_byte5(*d)
+                    } else {
+                        trit_byte4([d[0], d[1], d[2], d[3]])
+                    });
                 }
                 out.extend_from_slice(&scales[bi].to_le_bytes());
             }
@@ -469,7 +584,9 @@ pub fn encode_blocks(
                 for pos in 0..32 {
                     for g in 0..4 {
                         let c = blk[g * 32 + pos];
-                        if !(-1..=1).contains(&c) { return Err("I2_S code range".into()); }
+                        if !(-1..=1).contains(&c) {
+                            return Err("I2_S code range".into());
+                        }
                         bytes[pos] |= ((c + 1) as u8) << (6 - 2 * g);
                     }
                 }
@@ -481,7 +598,14 @@ pub fn encode_blocks(
         }
         other => return Err(format!("encode_blocks: unsupported type {other}")),
     }
-    if codes.len() % match ty { 34 | 35 => 256, 42 => 64, _ => 128 } != 0 {
+    if codes.len()
+        % match ty {
+            34 | 35 => 256,
+            42 => 64,
+            _ => 128,
+        }
+        != 0
+    {
         return Err("encode_blocks: codes not multiple of block".into());
     }
     Ok(out)
@@ -505,19 +629,26 @@ pub fn decode_q2_0(bytes: &[u8], numel: usize) -> Result<(Vec<i8>, Vec<u16>), St
 
 /// Decode any supported native/stock tensor bytes to codes+scales.
 /// I2_S returns empty scales and Some(f32).
-pub fn decode_any(ty: u32, bytes: &[u8], numel: usize)
-    -> Result<(Vec<i8>, Vec<u16>, Option<f32>), String> {
+pub fn decode_any(
+    ty: u32,
+    bytes: &[u8],
+    numel: usize,
+) -> Result<(Vec<i8>, Vec<u16>, Option<f32>), String> {
     if ty == 42 {
         let (c, s) = decode_q2_0(bytes, numel)?;
         return Ok((c, s, None));
     }
-    let nt = GgufNativeType::from_id(ty)
-        .ok_or_else(|| format!("decode_any: type {ty} not native"))?;
+    let nt =
+        GgufNativeType::from_id(ty).ok_or_else(|| format!("decode_any: type {ty} not native"))?;
     decode_gguf_native_ex(nt, bytes, numel)
 }
 
 // ------------------------------------------------- streaming .keimnsd decode
-struct ChunkRef { offset: u64, len: usize, want: usize }
+struct ChunkRef {
+    offset: u64,
+    len: usize,
+    want: usize,
+}
 enum Payload {
     Native {
         chunks: Vec<ChunkRef>,
@@ -526,8 +657,12 @@ enum Payload {
         group: usize,
         alphabet: usize,
     },
-    DenseChunks { chunks: Vec<(u64, usize, u64, usize)> }, // (even_off, even_len, odd_off, odd_len) + part_len in want via separate vec
-    DenseWhole { bytes: Vec<u8> },
+    DenseChunks {
+        chunks: Vec<(u64, usize, u64, usize)>,
+    }, // (even_off, even_len, odd_off, odd_len) + part_len in want via separate vec
+    DenseWhole {
+        bytes: Vec<u8>,
+    },
 }
 
 fn read_at(f: &mut std::fs::File, offset: u64, len: usize) -> Result<Vec<u8>, String> {
@@ -537,7 +672,9 @@ fn read_at(f: &mut std::fs::File, offset: u64, len: usize) -> Result<Vec<u8>, St
     Ok(b)
 }
 fn u32_at(f: &mut std::fs::File, offset: u64) -> Result<u32, String> {
-    Ok(u32::from_le_bytes(read_at(f, offset, 4)?.try_into().unwrap()))
+    Ok(u32::from_le_bytes(
+        read_at(f, offset, 4)?.try_into().unwrap(),
+    ))
 }
 
 /// Parse one tensor payload header (seeking over chunk streams) and
@@ -550,8 +687,8 @@ fn open_payload(
     let mode = read_at(f, base, 1)?[0];
     match mode {
         0 => {
-            let nt = GgufNativeType::from_id(t.gguf_ty)
-                .ok_or("payload mode0 on non-native tensor")?;
+            let nt =
+                GgufNativeType::from_id(t.gguf_ty).ok_or("payload mode0 on non-native tensor")?;
             let alphabet = match nt.kind() {
                 NativeKind::Binary => 2,
                 NativeKind::TernaryDense => 3,
@@ -567,11 +704,19 @@ fn open_payload(
                 pos += 4;
                 let want = CHUNK_CODES.min(t.numel() - scheduled);
                 scheduled += want;
-                chunks.push(ChunkRef { offset: pos, len, want });
+                chunks.push(ChunkRef {
+                    offset: pos,
+                    len,
+                    want,
+                });
                 pos += len as u64;
             }
             if scheduled != t.numel() {
-                return Err(format!("{}: chunk codes {scheduled} != {}", t.name, t.numel()));
+                return Err(format!(
+                    "{}: chunk codes {scheduled} != {}",
+                    t.name,
+                    t.numel()
+                ));
             }
             let (scales, i2_scale) = if nt == GgufNativeType::I2S {
                 let _n = u32_at(f, pos)?;
@@ -590,7 +735,16 @@ fn open_payload(
                     .collect();
                 (scales, None)
             };
-            Ok((Payload::Native { chunks, scales, i2_scale, group, alphabet }, Vec::new()))
+            Ok((
+                Payload::Native {
+                    chunks,
+                    scales,
+                    i2_scale,
+                    group,
+                    alphabet,
+                },
+                Vec::new(),
+            ))
         }
         1 | 2 => {
             let payload = read_at(f, base, t.byte_len as usize)?;
@@ -600,12 +754,16 @@ fn open_payload(
             } else {
                 let elen = u32::from_le_bytes(payload[1..5].try_into().unwrap()) as usize;
                 let even = arith_decode(&payload[5..5 + elen], 256, (raw_len + 1) / 2);
-                let olen = u32::from_le_bytes(
-                    payload[5 + elen..9 + elen].try_into().unwrap()) as usize;
+                let olen =
+                    u32::from_le_bytes(payload[5 + elen..9 + elen].try_into().unwrap()) as usize;
                 let odd = arith_decode(&payload[9 + elen..9 + elen + olen], 256, raw_len / 2);
                 let mut raw = vec![0u8; raw_len];
-                for i in 0..even.len() { raw[2 * i] = even[i]; }
-                for i in 0..odd.len() { raw[2 * i + 1] = odd[i]; }
+                for i in 0..even.len() {
+                    raw[2 * i] = even[i];
+                }
+                for i in 0..odd.len() {
+                    raw[2 * i + 1] = odd[i];
+                }
                 raw
             };
             if raw.len() != raw_len {
@@ -645,7 +803,12 @@ fn stream_code_batches<F: FnMut(Vec<(usize, Vec<i8>)>) -> Result<(), String>>(
     mut cb: F,
 ) -> Result<(), String> {
     let (chunks, group, alphabet) = match payload {
-        Payload::Native { chunks, group, alphabet, .. } => (chunks, *group, *alphabet),
+        Payload::Native {
+            chunks,
+            group,
+            alphabet,
+            ..
+        } => (chunks, *group, *alphabet),
         _ => return Err("stream_codes on dense payload".into()),
     };
     let seed = MASTER_SEED ^ (tensor_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -665,9 +828,15 @@ fn stream_code_batches<F: FnMut(Vec<(usize, Vec<i8>)>) -> Result<(), String>>(
                 .map(|(stream, want, start)| {
                     scope.spawn(move || {
                         let mut codes: Vec<i8> = arith_decode(&stream, alphabet, want)
-                            .iter().map(|&s| {
-                                if alphabet == 2 { s as i8 * 2 - 1 } else { s as i8 - 1 }
-                            }).collect();
+                            .iter()
+                            .map(|&s| {
+                                if alphabet == 2 {
+                                    s as i8 * 2 - 1
+                                } else {
+                                    s as i8 - 1
+                                }
+                            })
+                            .collect();
                         permute_groups_at(&mut codes, group, seed, true, start / group);
                         (start, codes)
                     })
@@ -725,8 +894,12 @@ fn stream_dense_batches<F: FnMut(Vec<Vec<u8>>) -> Result<(), String>>(
                                 let even = arith_decode(&even_s, 256, (part_len + 1) / 2);
                                 let odd = arith_decode(&odd_s, 256, part_len / 2);
                                 let mut part = vec![0u8; part_len];
-                                for i in 0..even.len() { part[2 * i] = even[i]; }
-                                for i in 0..odd.len() { part[2 * i + 1] = odd[i]; }
+                                for i in 0..even.len() {
+                                    part[2 * i] = even[i];
+                                }
+                                for i in 0..odd.len() {
+                                    part[2 * i + 1] = odd[i];
+                                }
                                 part
                             })
                         })
@@ -775,9 +948,9 @@ pub fn peak_rss_kib() -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|s| {
-            s.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| {
-                l.split_whitespace().nth(1).and_then(|v| v.parse().ok())
-            })
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse().ok()))
         })
         .unwrap_or(0)
 }
@@ -801,13 +974,14 @@ pub struct ExportReport {
     pub type_map: Vec<(u32, u32, usize)>, // (from, to, count)
 }
 
-pub fn export_gguf(input: &str, output: &str, mode: ExportMode)
-    -> Result<ExportReport, String> {
+pub fn export_gguf(input: &str, output: &str, mode: ExportMode) -> Result<ExportReport, String> {
     let start = std::time::Instant::now();
     let seeded: NativeSeedFile = open_native_seed(input)?;
     let kv = parse_metadata(&seeded.metadata_raw)?;
     let arch = meta_get(&kv, "general.architecture")
-        .and_then(|m| m.as_str()).unwrap_or("").to_string();
+        .and_then(|m| m.as_str())
+        .unwrap_or("")
+        .to_string();
     // Plan output types/offsets.
     let alignment = 32u64;
     let mut plan: Vec<(u32, u64, u64)> = Vec::new(); // (ty, offset, len)
@@ -819,7 +993,10 @@ pub fn export_gguf(input: &str, output: &str, mode: ExportMode)
         };
         let len = gguf_byte_len(out_ty, t.numel())?;
         plan.push((out_ty, 0, len));
-        if let Some(e) = type_map.iter_mut().find(|e| e.0 == t.gguf_ty && e.1 == out_ty) {
+        if let Some(e) = type_map
+            .iter_mut()
+            .find(|e| e.0 == t.gguf_ty && e.1 == out_ty)
+        {
             e.2 += 1;
         } else {
             type_map.push((t.gguf_ty, out_ty, 1));
@@ -832,8 +1009,11 @@ pub fn export_gguf(input: &str, output: &str, mode: ExportMode)
     header.extend_from_slice(&(seeded.tensors.len() as u64).to_le_bytes());
     header.extend_from_slice(&(kv.len() as u64).to_le_bytes());
     header.extend_from_slice(&seeded.metadata_raw);
-    let table_len: usize = seeded.tensors.iter()
-        .map(|t| 8 + t.name.len() + 4 + t.shape.len() * 8 + 4 + 8).sum();
+    let table_len: usize = seeded
+        .tensors
+        .iter()
+        .map(|t| 8 + t.name.len() + 4 + t.shape.len() * 8 + 4 + 8)
+        .sum();
     let data_start = ((header.len() + table_len) as u64 + alignment - 1) / alignment * alignment;
     let mut offset = 0u64;
     for p in plan.iter_mut() {
@@ -875,7 +1055,12 @@ pub fn export_gguf(input: &str, output: &str, mode: ExportMode)
         let (payload, part_lens) = open_payload(&mut in_file, t)?;
         let mut tensor_written = 0u64;
         match &payload {
-            Payload::Native { scales, i2_scale, group, .. } => {
+            Payload::Native {
+                scales,
+                i2_scale,
+                group,
+                ..
+            } => {
                 source_fnv = fnv1a(source_fnv, t.name.as_bytes());
                 for s in scales {
                     source_fnv = fnv1a(source_fnv, &s.to_le_bytes());
@@ -888,7 +1073,9 @@ pub fn export_gguf(input: &str, output: &str, mode: ExportMode)
                     let s32 = i2_scale.ok_or("I2_S without scale")?;
                     let s16 = f32_to_f16(s32);
                     let rel = ((f16_to_f32(s16) - s32) / s32).abs() as f64;
-                    if rel > max_scale_rel_err { max_scale_rel_err = rel; }
+                    if rel > max_scale_rel_err {
+                        max_scale_rel_err = rel;
+                    }
                     vec![s16; t.numel() / 256]
                 } else {
                     scales.clone()
@@ -913,36 +1100,41 @@ pub fn export_gguf(input: &str, output: &str, mode: ExportMode)
                                     scope.spawn(move || {
                                         let src_hash = chunk_hash(unsafe {
                                             std::slice::from_raw_parts(
-                                                codes.as_ptr() as *const u8, codes.len())
+                                                codes.as_ptr() as *const u8,
+                                                codes.len(),
+                                            )
                                         });
                                         let chunk_scales: &[u16] = if out_ty == 36 {
                                             &[]
                                         } else if out_ty == 35 && src_ty == 36 {
-                                            &out_scales_ref[start / 256
-                                                ..(start + codes.len()) / 256]
+                                            &out_scales_ref
+                                                [start / 256..(start + codes.len()) / 256]
                                         } else {
-                                            &out_scales_ref[start / group
-                                                ..(start + codes.len()) / group]
+                                            &out_scales_ref
+                                                [start / group..(start + codes.len()) / group]
                                         };
-                                        let encoded = encode_blocks(
-                                            out_ty, &codes, chunk_scales, None)?;
+                                        let encoded =
+                                            encode_blocks(out_ty, &codes, chunk_scales, None)?;
                                         let (dcodes, dscales, _) = if out_ty == 36 {
                                             let mut with_trailer = encoded.clone();
                                             with_trailer.extend_from_slice(
-                                                &i2.unwrap_or(0.0).to_le_bytes());
+                                                &i2.unwrap_or(0.0).to_le_bytes(),
+                                            );
                                             decode_any(out_ty, &with_trailer, codes.len())?
                                         } else {
                                             decode_any(out_ty, &encoded, codes.len())?
                                         };
                                         if dcodes != codes {
                                             return Err(format!(
-                                                "{tname}: encode/decode code mismatch"));
+                                                "{tname}: encode/decode code mismatch"
+                                            ));
                                         }
                                         if out_ty == 42 {
                                             for (k, ds) in dscales.iter().enumerate() {
                                                 if *ds != chunk_scales[k / 2] {
                                                     return Err(format!(
-                                                        "{tname}: Q2_0 scale mismatch"));
+                                                        "{tname}: Q2_0 scale mismatch"
+                                                    ));
                                                 }
                                             }
                                         } else if out_ty != 36 && dscales != chunk_scales {
@@ -981,7 +1173,8 @@ pub fn export_gguf(input: &str, output: &str, mode: ExportMode)
                 let mut tw = 0u64;
                 stream_dense_batches(input, &payload, &part_lens, |batch| {
                     let hashes: Vec<u64> = std::thread::scope(|scope| {
-                        let handles: Vec<_> = batch.iter()
+                        let handles: Vec<_> = batch
+                            .iter()
                             .map(|part| scope.spawn(move || chunk_hash(part)))
                             .collect();
                         handles.into_iter().map(|h| h.join().unwrap()).collect()
@@ -1001,7 +1194,9 @@ pub fn export_gguf(input: &str, output: &str, mode: ExportMode)
         }
         if tensor_written != t_len {
             return Err(format!(
-                "{}: wrote {tensor_written} != planned {t_len}", t.name));
+                "{}: wrote {tensor_written} != planned {t_len}",
+                t.name
+            ));
         }
         written += tensor_written;
     }
@@ -1063,7 +1258,12 @@ pub fn verify_export(seeded_path: &str, gguf_path: &str) -> Result<VerifyReport,
         weights += st.numel();
         let (payload, part_lens) = open_payload(&mut in_file, st)?;
         match &payload {
-            Payload::Native { scales, i2_scale, group, .. } => {
+            Payload::Native {
+                scales,
+                i2_scale,
+                group,
+                ..
+            } => {
                 let group = *group;
                 let g_len = gguf_byte_len(gt.ty, gt.numel())?;
                 let mut g_pos = 0u64;
@@ -1072,8 +1272,7 @@ pub fn verify_export(seeded_path: &str, gguf_path: &str) -> Result<VerifyReport,
                 let gt_ty = gt.ty;
                 let gt_numel = gt.numel();
                 let gt_base = gguf.data_start + gt.offset;
-                let mut gguf_file2 = std::fs::File::open(gguf_path)
-                    .map_err(|e| e.to_string())?;
+                let mut gguf_file2 = std::fs::File::open(gguf_path).map_err(|e| e.to_string())?;
                 // (codes_exact, scales_exact, dot, na, nb, max_rel_err)
                 let mut stats = (true, true, 0f64, 0f64, 0f64, 0f64);
                 stream_code_batches(seeded_path, st, i, &payload, |batch| {
@@ -1085,8 +1284,7 @@ pub fn verify_export(seeded_path: &str, gguf_path: &str) -> Result<VerifyReport,
                         } else {
                             (gguf_byte_len(gt_ty, codes.len())?, false)
                         };
-                        let mut bytes = read_at(
-                            &mut gguf_file2, gt_base + g_pos, span as usize)?;
+                        let mut bytes = read_at(&mut gguf_file2, gt_base + g_pos, span as usize)?;
                         g_pos += span;
                         if trailer {
                             let tr = read_at(&mut gguf_file2, gt_base + g_pos, 4)?;
@@ -1113,7 +1311,9 @@ pub fn verify_export(seeded_path: &str, gguf_path: &str) -> Result<VerifyReport,
                                         let mut se = true;
                                         let mut mre = 0f64;
                                         let src_scale = |idx: usize| -> f32 {
-                                            if let Some(s) = src_i2 { s } else {
+                                            if let Some(s) = src_i2 {
+                                                s
+                                            } else {
                                                 f16_to_f32(src_scales_ref[(start + idx) / group])
                                             }
                                         };
@@ -1137,34 +1337,42 @@ pub fn verify_export(seeded_path: &str, gguf_path: &str) -> Result<VerifyReport,
                                         } else if gt_ty == 35 && src_i2.is_some() {
                                             let s32 = src_i2.unwrap();
                                             for ds in &dscales {
-                                                let rel = ((f16_to_f32(*ds) - s32) / s32)
-                                                    .abs() as f64;
-                                                if rel > mre { mre = rel; }
-                                                if *ds != f32_to_f16(s32) { se = false; }
+                                                let rel =
+                                                    ((f16_to_f32(*ds) - s32) / s32).abs() as f64;
+                                                if rel > mre {
+                                                    mre = rel;
+                                                }
+                                                if *ds != f32_to_f16(s32) {
+                                                    se = false;
+                                                }
                                             }
                                         } else if gt_ty == 36 && trailer {
                                             if let Some(ds) = di2 {
-                                                if ds.to_bits()
-                                                    != src_i2.unwrap_or(0.0).to_bits() {
+                                                if ds.to_bits() != src_i2.unwrap_or(0.0).to_bits() {
                                                     se = false;
                                                 }
                                             }
                                         } else if gt_ty == 36 {
                                             // non-final chunk: trailer dummy
-                                        } else if dscales != src_scales_ref
-                                            [start / group..(start + codes.len()) / group] {
+                                        } else if dscales
+                                            != src_scales_ref
+                                                [start / group..(start + codes.len()) / group]
+                                        {
                                             se = false;
                                         }
                                         let (mut dot, mut na, mut nb) = (0f64, 0f64, 0f64);
                                         for (idx, (&c, &dc)) in
-                                            codes.iter().zip(dcodes.iter()).enumerate() {
+                                            codes.iter().zip(dcodes.iter()).enumerate()
+                                        {
                                             let a = c as f64 * src_scale(idx) as f64;
                                             let b = dc as f64 * dst_scale(idx) as f64;
                                             dot += a * b;
                                             na += a * a;
                                             nb += b * b;
                                         }
-                                        if !ce { ce = false; }
+                                        if !ce {
+                                            ce = false;
+                                        }
                                         Ok((ce, se, dot, na, nb, mre))
                                     })
                                 })
@@ -1178,7 +1386,9 @@ pub fn verify_export(seeded_path: &str, gguf_path: &str) -> Result<VerifyReport,
                         stats.2 += d;
                         stats.3 += a;
                         stats.4 += b;
-                        if mre > stats.5 { stats.5 = mre; }
+                        if mre > stats.5 {
+                            stats.5 = mre;
+                        }
                     }
                     Ok(())
                 })?;
@@ -1187,7 +1397,9 @@ pub fn verify_export(seeded_path: &str, gguf_path: &str) -> Result<VerifyReport,
                 dot += stats.2;
                 na += stats.3;
                 nb += stats.4;
-                if stats.5 > max_scale_rel_err { max_scale_rel_err = stats.5; }
+                if stats.5 > max_scale_rel_err {
+                    max_scale_rel_err = stats.5;
+                }
                 if g_pos != g_len {
                     return Err(format!("verify: {} gguf bytes {g_pos} != {g_len}", st.name));
                 }
@@ -1198,21 +1410,27 @@ pub fn verify_export(seeded_path: &str, gguf_path: &str) -> Result<VerifyReport,
                 let g_len = gguf_byte_len(gt.ty, gt.numel())?;
                 let mut g_pos = 0u64;
                 let mut exact = true;
-                let mut gguf_file2 = std::fs::File::open(gguf_path)
-                    .map_err(|e| e.to_string())?;
+                let mut gguf_file2 = std::fs::File::open(gguf_path).map_err(|e| e.to_string())?;
                 stream_dense_batches(seeded_path, &payload, &part_lens, |batch| {
                     for part in &batch {
                         let g_bytes = read_at(
                             &mut gguf_file2,
                             gguf.data_start + gt.offset + g_pos,
-                            part.len())?;
-                        if g_bytes != *part { exact = false; }
+                            part.len(),
+                        )?;
+                        if g_bytes != *part {
+                            exact = false;
+                        }
                         g_pos += part.len() as u64;
                     }
                     Ok(())
                 })?;
-                if g_pos != g_len { exact = false; }
-                if !exact { dense_exact = false; }
+                if g_pos != g_len {
+                    exact = false;
+                }
+                if !exact {
+                    dense_exact = false;
+                }
             }
         }
     }
@@ -1223,35 +1441,49 @@ pub fn verify_export(seeded_path: &str, gguf_path: &str) -> Result<VerifyReport,
         codes_exact,
         scales_exact,
         dense_exact,
-        native_cosine: if na > 0.0 && nb > 0.0 { (dot / (na.sqrt() * nb.sqrt())).clamp(-1.0, 1.0) } else { 1.0 },
+        native_cosine: if na > 0.0 && nb > 0.0 {
+            (dot / (na.sqrt() * nb.sqrt())).clamp(-1.0, 1.0)
+        } else {
+            1.0
+        },
         max_scale_rel_err,
         seconds: start.elapsed().as_secs_f64(),
         peak_rss_kib: peak_rss_kib(),
     })
 }
 
-
 /// Fully decode one seeded tensor (bounded by that tensor's size).
 /// Used by runners loading a single model; export/verify stream.
 pub enum SeededTensor {
-    Native { codes: Vec<i8>, scales: Vec<u16>, i2_scale: Option<f32> },
+    Native {
+        codes: Vec<i8>,
+        scales: Vec<u16>,
+        i2_scale: Option<f32>,
+    },
     Dense(Vec<u8>),
 }
 pub fn decode_seeded_tensor(path: &str, tensor_idx: usize) -> Result<SeededTensor, String> {
     let seeded = open_native_seed(path)?;
-    let t = seeded.tensors.get(tensor_idx)
-        .ok_or_else(|| format!("tensor index {tensor_idx} out of range"))?.clone();
+    let t = seeded
+        .tensors
+        .get(tensor_idx)
+        .ok_or_else(|| format!("tensor index {tensor_idx} out of range"))?
+        .clone();
     let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let (payload, part_lens) = open_payload(&mut f, &t)?;
     match &payload {
-        Payload::Native { scales, i2_scale, .. } => {
+        Payload::Native {
+            scales, i2_scale, ..
+        } => {
             let mut codes = Vec::with_capacity(t.numel());
             stream_codes(path, &t, tensor_idx, &payload, |_start, chunk| {
                 codes.extend_from_slice(chunk);
                 Ok(())
             })?;
             Ok(SeededTensor::Native {
-                codes, scales: scales.clone(), i2_scale: *i2_scale,
+                codes,
+                scales: scales.clone(),
+                i2_scale: *i2_scale,
             })
         }
         _ => {
@@ -1265,7 +1497,6 @@ pub fn decode_seeded_tensor(path: &str, tensor_idx: usize) -> Result<SeededTenso
     }
 }
 
-
 /// Real-data encoder proof for models too large to full-export under
 /// host contention: decode the smallest tensor of each native type,
 /// re-encode exact and (where applicable) stock, decode and compare
@@ -1274,7 +1505,9 @@ pub fn sample_check(path: &str) -> Result<Vec<String>, String> {
     let seeded = open_native_seed(path)?;
     let kv = parse_metadata(&seeded.metadata_raw)?;
     let arch = meta_get(&kv, "general.architecture")
-        .and_then(|m| m.as_str()).unwrap_or("").to_string();
+        .and_then(|m| m.as_str())
+        .unwrap_or("")
+        .to_string();
     let mut lines = vec![format!(
         "{path}: arch={arch} tensors={} weights={}",
         seeded.tensors.len(),
@@ -1294,12 +1527,19 @@ pub fn sample_check(path: &str) -> Result<Vec<String>, String> {
         }
     }
     for ty in types {
-        let (idx, t) = seeded.tensors.iter().enumerate()
+        let (idx, t) = seeded
+            .tensors
+            .iter()
+            .enumerate()
             .filter(|(_, t)| t.gguf_ty == ty)
             .min_by_key(|(_, t)| t.numel())
             .unwrap();
         let (codes, scales, i2_scale) = match decode_seeded_tensor(path, idx)? {
-            SeededTensor::Native { codes, scales, i2_scale } => (codes, scales, i2_scale),
+            SeededTensor::Native {
+                codes,
+                scales,
+                i2_scale,
+            } => (codes, scales, i2_scale),
             _ => return Err("sample: expected native".into()),
         };
         let zeros = codes.iter().filter(|&&c| c == 0).count();
@@ -1324,13 +1564,18 @@ pub fn sample_check(path: &str) -> Result<Vec<String>, String> {
                 scales.clone()
             };
             let encoded = encode_blocks(
-                out_ty, &codes,
+                out_ty,
+                &codes,
                 if out_ty == 36 { &[] } else { &out_scales },
-                if out_ty == 36 { i2_scale } else { None })?;
+                if out_ty == 36 { i2_scale } else { None },
+            )?;
             let (dcodes, dscales, di2) = decode_any(out_ty, &encoded, codes.len())?;
             let codes_ok = dcodes == codes;
             let scales_ok = if out_ty == 42 {
-                dscales.iter().enumerate().all(|(k, ds)| *ds == scales[k / 2])
+                dscales
+                    .iter()
+                    .enumerate()
+                    .all(|(k, ds)| *ds == scales[k / 2])
             } else if out_ty == 36 {
                 di2.map(|v| v.to_bits()) == i2_scale.map(|v| v.to_bits())
             } else {
@@ -1340,7 +1585,11 @@ pub fn sample_check(path: &str) -> Result<Vec<String>, String> {
             let group = if ty == 34 || ty == 35 { 256 } else { 128 };
             let (mut dot, mut na, mut nb) = (0f64, 0f64, 0f64);
             for (i2, (&c, &dc)) in codes.iter().zip(dcodes.iter()).enumerate() {
-                let sa = if let Some(s) = i2_scale { s } else { f16_to_f32(scales[i2 / group]) };
+                let sa = if let Some(s) = i2_scale {
+                    s
+                } else {
+                    f16_to_f32(scales[i2 / group])
+                };
                 let sb = if out_ty == 36 {
                     i2_scale.unwrap_or(0.0)
                 } else if out_ty == 42 {
@@ -1357,7 +1606,9 @@ pub fn sample_check(path: &str) -> Result<Vec<String>, String> {
             }
             let cos = if na > 0.0 && nb > 0.0 {
                 (dot / (na.sqrt() * nb.sqrt())).clamp(-1.0, 1.0)
-            } else { 1.0 };
+            } else {
+                1.0
+            };
             lines.push(format!(
                 "    {mode:?} -> type {out_ty} {}: bytes={} codes_exact={codes_ok} scales_exact={scales_ok} cosine={cos:.12}",
                 type_name(out_ty), encoded.len()));
@@ -1369,11 +1620,16 @@ pub fn sample_check(path: &str) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
-fn projected_size(seeded: &NativeSeedFile, arch: &str, mode: ExportMode)
-    -> Result<u64, String> {
+fn projected_size(seeded: &NativeSeedFile, arch: &str, mode: ExportMode) -> Result<u64, String> {
     let kv = parse_metadata(&seeded.metadata_raw)?;
-    let header_len = 4 + 4 + 8 + 8 + seeded.metadata_raw.len()
-        + seeded.tensors.iter()
+    let header_len = 4
+        + 4
+        + 8
+        + 8
+        + seeded.metadata_raw.len()
+        + seeded
+            .tensors
+            .iter()
             .map(|t| 8 + t.name.len() + 4 + t.shape.len() * 8 + 4 + 8)
             .sum::<usize>();
     let data_start = ((header_len as u64) + 31) / 32 * 32;
@@ -1396,24 +1652,37 @@ mod tests {
     use crate::native_seed::seed_native_gguf;
 
     fn fixture_codes(n: usize, ternary: bool) -> Vec<i8> {
-        (0..n).map(|i| {
-            let v = ((i * 2654435761usize) >> 13) % 3;
-            if ternary { v as i8 - 1 } else if v == 0 { -1 } else { 1 }
-        }).collect()
+        (0..n)
+            .map(|i| {
+                let v = ((i * 2654435761usize) >> 13) % 3;
+                if ternary {
+                    v as i8 - 1
+                } else if v == 0 {
+                    -1
+                } else {
+                    1
+                }
+            })
+            .collect()
     }
 
     #[test]
     fn encoders_roundtrip_all_types() {
         // (ty, block, group for scales, ternary)
         for (ty, blk, ternary) in [
-            (41u32, 128usize, false), (142, 128, true), (143, 128, true),
-            (34, 256, true), (35, 256, true), (36, 128, true),
+            (41u32, 128usize, false),
+            (142, 128, true),
+            (143, 128, true),
+            (34, 256, true),
+            (35, 256, true),
+            (36, 128, true),
         ] {
             let n = blk * 37;
             let codes = fixture_codes(n, ternary);
             let group = if ty == 34 || ty == 35 { 256 } else { 128 };
             let scales: Vec<u16> = (0..n / group)
-                .map(|g| f32_to_f16(0.01 + g as f32 * 0.001)).collect();
+                .map(|g| f32_to_f16(0.01 + g as f32 * 0.001))
+                .collect();
             let bytes = if ty == 36 {
                 encode_blocks(ty, &codes, &[], Some(0.125)).unwrap()
             } else {
@@ -1430,7 +1699,9 @@ mod tests {
         }
         // Q2_0 stock reblock of g128 ternary: codes exact, scale duplicated.
         let codes = fixture_codes(128 * 11, true);
-        let scales: Vec<u16> = (0..11).map(|g| f32_to_f16(0.02 + g as f32 * 0.001)).collect();
+        let scales: Vec<u16> = (0..11)
+            .map(|g| f32_to_f16(0.02 + g as f32 * 0.001))
+            .collect();
         let bytes = encode_blocks(42, &codes, &scales, None).unwrap();
         let (dcodes, dscales) = decode_q2_0(&bytes, codes.len()).unwrap();
         assert_eq!(dcodes, codes);
@@ -1438,20 +1709,29 @@ mod tests {
             assert_eq!(*ds, scales[k / 2]);
         }
         // Trit table covers all 243 tuples.
-        for a in -1..=1 { for b in -1..=1 { for c in -1..=1 {
-            for d in -1..=1 { for e in -1..=1 {
-                let byte = trit_byte5([a, b, c, d, e]);
-                let got: Vec<i8> = (0..5).map(|n| trit_digit(byte, n)).collect();
-                assert_eq!(got, vec![a, b, c, d, e]);
-            } }
-        } } }
+        for a in -1..=1 {
+            for b in -1..=1 {
+                for c in -1..=1 {
+                    for d in -1..=1 {
+                        for e in -1..=1 {
+                            let byte = trit_byte5([a, b, c, d, e]);
+                            let got: Vec<i8> = (0..5).map(|n| trit_digit(byte, n)).collect();
+                            assert_eq!(got, vec![a, b, c, d, e]);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn write_synthetic_gguf(path: &str) {
         // Metadata: arch + name only.
         let mut kv = Vec::new();
         let mut kv_count = 0u64;
-        for (k, v) in [("general.architecture", "qwen35"), ("general.name", "synthetic")] {
+        for (k, v) in [
+            ("general.architecture", "qwen35"),
+            ("general.name", "synthetic"),
+        ] {
             kv.extend_from_slice(&(k.len() as u64).to_le_bytes());
             kv.extend_from_slice(k.as_bytes());
             kv.extend_from_slice(&8u32.to_le_bytes());
@@ -1473,7 +1753,8 @@ mod tests {
             let codes = fixture_codes(n, ternary);
             let group = if ty == 34 || ty == 35 { 256 } else { 128 };
             let scales: Vec<u16> = (0..n / group)
-                .map(|g| f32_to_f16(0.01 + g as f32 * 0.0007)).collect();
+                .map(|g| f32_to_f16(0.01 + g as f32 * 0.0007))
+                .collect();
             let bytes = if ty == 36 {
                 encode_blocks(ty, &codes, &[], Some(0.03125)).unwrap()
             } else {
@@ -1483,10 +1764,13 @@ mod tests {
         }
         // Dense F32 norm + F16 embedding-ish (chunked dense path needs
         // >1MiB; keep small here, real files cover mode 3).
-        let norm: Vec<u8> = (0..256).flat_map(|i| (0.5f32 + i as f32 * 0.001).to_le_bytes()).collect();
+        let norm: Vec<u8> = (0..256)
+            .flat_map(|i| (0.5f32 + i as f32 * 0.001).to_le_bytes())
+            .collect();
         tensors.push(("blk.0.attn_norm.weight".into(), vec![256], 0, norm));
         let emb: Vec<u8> = (0..64 * 256)
-            .flat_map(|i| f32_to_f16((i as f32 * 0.0001).sin()).to_le_bytes()).collect();
+            .flat_map(|i| f32_to_f16((i as f32 * 0.0001).sin()).to_le_bytes())
+            .collect();
         tensors.push(("token_embd.weight".into(), vec![64, 256], 1, emb));
 
         let mut header = Vec::new();
@@ -1495,8 +1779,10 @@ mod tests {
         header.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
         header.extend_from_slice(&kv_count.to_le_bytes());
         header.extend_from_slice(&kv);
-        let table_len: usize = tensors.iter()
-            .map(|t| 8 + t.0.len() + 4 + t.1.len() * 8 + 4 + 8).sum();
+        let table_len: usize = tensors
+            .iter()
+            .map(|t| 8 + t.0.len() + 4 + t.1.len() * 8 + 4 + 8)
+            .sum();
         let data_start = ((header.len() + table_len) as u64 + 31) / 32 * 32;
         let mut offset = 0u64;
         let mut offsets = Vec::new();
@@ -1522,7 +1808,8 @@ mod tests {
         for (t, off) in tensors.iter().zip(offsets.iter()) {
             let target = data_start + off;
             if written < target {
-                f.write_all(&vec![0u8; (target - written) as usize]).unwrap();
+                f.write_all(&vec![0u8; (target - written) as usize])
+                    .unwrap();
                 written = target;
             }
             f.write_all(&t.3).unwrap();
@@ -1532,13 +1819,17 @@ mod tests {
 
     #[test]
     fn seed_export_verify_exact_and_stock() {
-        let dir = std::env::temp_dir().join(format!("keim-native-export-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("keim-native-export-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("synthetic.gguf").to_string_lossy().into_owned();
         let seeded = dir.join("synthetic.keimnsd").to_string_lossy().into_owned();
         write_synthetic_gguf(&src);
         seed_native_gguf(&src, &seeded).unwrap();
-        for (mode, name) in [(ExportMode::Exact, "exact.gguf"), (ExportMode::Stock, "stock.gguf")] {
+        for (mode, name) in [
+            (ExportMode::Exact, "exact.gguf"),
+            (ExportMode::Stock, "stock.gguf"),
+        ] {
             let out = dir.join(name).to_string_lossy().into_owned();
             let rep = export_gguf(&seeded, &out, mode).unwrap();
             assert_eq!(rep.tensors, 8);
@@ -1556,7 +1847,10 @@ mod tests {
                 let g = open_gguf2(&out).unwrap();
                 let tys: Vec<u32> = g.tensors.iter().map(|t| t.ty).collect();
                 assert!(tys.contains(&42), "stock has Q2_0: {tys:?}");
-                assert!(!tys.contains(&143) && !tys.contains(&36), "stock types {tys:?}");
+                assert!(
+                    !tys.contains(&143) && !tys.contains(&36),
+                    "stock types {tys:?}"
+                );
             }
         }
         // Maple stock refusal.

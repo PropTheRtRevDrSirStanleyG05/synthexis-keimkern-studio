@@ -5,7 +5,7 @@
 //! seed-initialized fast-weight matrix. At each token, a value prediction error drives a rank-one
 //! inner update to that matrix; the state is discarded after the sequence. All continuous layer
 //! tensors, including the initial state, are trainable by the normal CPU BPTT and procedural TTT
-//! paths. No persistent streaming cache is used.
+//! paths. Training is sequence-local; shared serving may carry the fast state across input tokens.
 
 use crate::architecture::{
     TttHiddenStateConfig, MAX_TTT_HIDDEN_STATE_RATE_MICROS, MIN_TTT_HIDDEN_STATE_RATE_MICROS,
@@ -80,6 +80,42 @@ impl TttHiddenStateMixer {
             + 1
     }
 
+    /// Flat optimizer order shared with `apply_adam_gradients`.
+    pub(crate) fn parameter_values(&self) -> Vec<f32> {
+        let mut values = Vec::with_capacity(self.parameter_count());
+        values.extend_from_slice(&self.qkv_projection);
+        values.extend_from_slice(&self.qkv_bias);
+        values.extend_from_slice(&self.decay_projection);
+        values.extend_from_slice(&self.decay_bias);
+        values.extend_from_slice(&self.update_projection);
+        values.extend_from_slice(&self.initial_state);
+        values.push(self.update_bias);
+        values.push(self.inner_learning_rate);
+        values
+    }
+
+    pub(crate) fn set_parameter_values(&mut self, values: &[f32]) -> Result<(), String> {
+        if values.len() != self.parameter_count() {
+            return Err(format!(
+                "TTT parameter length mismatch: expected {}, got {}",
+                self.parameter_count(),
+                values.len()
+            ));
+        }
+        let mut source = values.iter().copied();
+        self.visit_parameters_mut(&mut |parameter, _| {
+            *parameter = source.next().expect("validated TTT parameter count");
+        });
+        Ok(())
+    }
+
+    pub(crate) fn clamp_inner_learning_rate(&mut self) {
+        self.inner_learning_rate = self.inner_learning_rate.clamp(
+            MIN_TTT_HIDDEN_STATE_RATE_MICROS as f32 / 1_000_000.0,
+            MAX_TTT_HIDDEN_STATE_RATE_MICROS as f32 / 1_000_000.0,
+        );
+    }
+
     pub(crate) fn visit_parameters_mut(&mut self, visit: &mut impl FnMut(&mut f32, bool)) {
         for values in [
             &mut self.qkv_projection,
@@ -126,80 +162,98 @@ impl TttHiddenStateMixer {
         self.config.validate()
     }
 
+    pub(crate) fn step_in_place(&self, input: &[f32], state: &mut Vec<f32>) -> Vec<f32> {
+        debug_assert_eq!(input.len(), self.input_dim);
+        let expected_state = self.hidden_dim * self.hidden_dim;
+        if state.len() != expected_state {
+            *state = self.initial_state.clone();
+        }
+        let (output, next_state, _) = self.forward_step(input, state);
+        *state = next_state;
+        output
+    }
+
     pub(crate) fn forward(
         &self,
         inputs: &[Vec<f32>],
     ) -> (Vec<Vec<f32>>, TttHiddenStateForwardCache) {
         debug_assert!(inputs.iter().all(|input| input.len() == self.input_dim));
-        let width = self.hidden_dim;
-        let qkv_block = width * self.input_dim;
-        let output_scale = (width as f32).sqrt().recip();
-        let step_rate = self.inner_learning_rate;
         let mut state = self.initial_state.clone();
         let mut outputs = Vec::with_capacity(inputs.len());
         let mut steps = Vec::with_capacity(inputs.len());
-
         for input in inputs {
-            let mut qkv = vec![0.0; 3 * width];
-            for projection in 0..3 {
-                for row in 0..width {
-                    let start = projection * qkv_block + row * self.input_dim;
-                    qkv[projection * width + row] = self.qkv_bias[projection * width + row]
-                        + dot(&self.qkv_projection[start..start + self.input_dim], input);
-                    qkv[projection * width + row] = qkv[projection * width + row].tanh();
-                }
-            }
-            let query = qkv[..width].to_vec();
-            let key = qkv[width..2 * width].to_vec();
-            let value = qkv[2 * width..].to_vec();
-            let decay = (0..width)
-                .map(|row| {
-                    sigmoid(
-                        dot(
-                            &self.decay_projection
-                                [row * self.input_dim..(row + 1) * self.input_dim],
-                            input,
-                        ) + self.decay_bias[row],
-                    )
-                })
-                .collect::<Vec<_>>();
-            let update_gate = sigmoid(dot(&self.update_projection, input) + self.update_bias);
-            let eta = step_rate * update_gate;
-            let previous_state = state;
-            let mut next_state = vec![0.0; width * width];
-            let mut prediction_error = vec![0.0; width];
-            for row in 0..width {
-                let row_start = row * width;
-                let predicted = dot(&previous_state[row_start..row_start + width], &key);
-                prediction_error[row] = value[row] - predicted;
-                for column in 0..width {
-                    let index = row_start + column;
-                    next_state[index] = decay[row] * previous_state[index]
-                        + eta * prediction_error[row] * key[column];
-                }
-            }
-            let output = (0..width)
-                .map(|row| {
-                    (dot(&next_state[row * width..(row + 1) * width], &query) * output_scale).tanh()
-                })
-                .collect::<Vec<_>>();
-            steps.push(TttHiddenStateStepCache {
-                input: input.clone(),
-                query,
-                key,
-                value,
-                decay,
-                update_gate,
-                eta,
-                prediction_error,
-                previous_state,
-                next_state: next_state.clone(),
-                output: output.clone(),
-            });
+            let (output, next_state, cache) = self.forward_step(input, &state);
             state = next_state;
             outputs.push(output);
+            steps.push(cache);
         }
         (outputs, TttHiddenStateForwardCache { steps })
+    }
+
+    fn forward_step(
+        &self,
+        input: &[f32],
+        state: &[f32],
+    ) -> (Vec<f32>, Vec<f32>, TttHiddenStateStepCache) {
+        let width = self.hidden_dim;
+        let qkv_block = width * self.input_dim;
+        let output_scale = (width as f32).sqrt().recip();
+        let mut qkv = vec![0.0; 3 * width];
+        for projection in 0..3 {
+            for row in 0..width {
+                let start = projection * qkv_block + row * self.input_dim;
+                qkv[projection * width + row] = self.qkv_bias[projection * width + row]
+                    + dot(&self.qkv_projection[start..start + self.input_dim], input);
+                qkv[projection * width + row] = qkv[projection * width + row].tanh();
+            }
+        }
+        let query = qkv[..width].to_vec();
+        let key = qkv[width..2 * width].to_vec();
+        let value = qkv[2 * width..].to_vec();
+        let decay = (0..width)
+            .map(|row| {
+                sigmoid(
+                    dot(
+                        &self.decay_projection[row * self.input_dim..(row + 1) * self.input_dim],
+                        input,
+                    ) + self.decay_bias[row],
+                )
+            })
+            .collect::<Vec<_>>();
+        let update_gate = sigmoid(dot(&self.update_projection, input) + self.update_bias);
+        let eta = self.inner_learning_rate * update_gate;
+        let previous_state = state.to_vec();
+        let mut next_state = vec![0.0; width * width];
+        let mut prediction_error = vec![0.0; width];
+        for row in 0..width {
+            let row_start = row * width;
+            let predicted = dot(&previous_state[row_start..row_start + width], &key);
+            prediction_error[row] = value[row] - predicted;
+            for column in 0..width {
+                let index = row_start + column;
+                next_state[index] =
+                    decay[row] * previous_state[index] + eta * prediction_error[row] * key[column];
+            }
+        }
+        let output = (0..width)
+            .map(|row| {
+                (dot(&next_state[row * width..(row + 1) * width], &query) * output_scale).tanh()
+            })
+            .collect::<Vec<_>>();
+        let cache = TttHiddenStateStepCache {
+            input: input.to_vec(),
+            query,
+            key,
+            value,
+            decay,
+            update_gate,
+            eta,
+            prediction_error,
+            previous_state,
+            next_state: next_state.clone(),
+            output: output.clone(),
+        };
+        (output, next_state, cache)
     }
 
     pub(crate) fn backward(
@@ -343,6 +397,61 @@ impl TttHiddenStateMixer {
             MAX_TTT_HIDDEN_STATE_RATE_MICROS as f32 / 1_000_000.0,
         );
     }
+
+    pub(crate) fn apply_adam_gradients(
+        &mut self,
+        gradients: &TttHiddenStateGradients,
+        adam_m: &mut [f32],
+        adam_v: &mut [f32],
+        step: usize,
+        learning_rate: f32,
+    ) {
+        debug_assert_eq!(adam_m.len(), self.parameter_count());
+        debug_assert_eq!(adam_v.len(), self.parameter_count());
+        let b1 = 0.9f32;
+        let b2 = 0.999f32;
+        let bc1 = 1.0 - b1.powi(step as i32);
+        let bc2 = 1.0 - b2.powi(step as i32);
+        let mut index = 0;
+        for (parameter, gradient) in self
+            .qkv_projection
+            .iter_mut()
+            .zip(&gradients.qkv_projection)
+            .chain(self.qkv_bias.iter_mut().zip(&gradients.qkv_bias))
+            .chain(
+                self.decay_projection
+                    .iter_mut()
+                    .zip(&gradients.decay_projection),
+            )
+            .chain(self.decay_bias.iter_mut().zip(&gradients.decay_bias))
+            .chain(
+                self.update_projection
+                    .iter_mut()
+                    .zip(&gradients.update_projection),
+            )
+            .chain(self.initial_state.iter_mut().zip(&gradients.initial_state))
+            .chain(std::iter::once((
+                &mut self.update_bias,
+                &gradients.update_bias,
+            )))
+            .chain(std::iter::once((
+                &mut self.inner_learning_rate,
+                &gradients.inner_learning_rate,
+            )))
+        {
+            let g = gradient.clamp(-5.0, 5.0);
+            adam_m[index] = b1 * adam_m[index] + (1.0 - b1) * g;
+            adam_v[index] = b2 * adam_v[index] + (1.0 - b2) * g * g;
+            let mhat = adam_m[index] / bc1;
+            let vhat = adam_v[index] / bc2;
+            *parameter -= learning_rate * (mhat / (vhat.sqrt() + 1e-8) + 0.005 * *parameter);
+            index += 1;
+        }
+        self.inner_learning_rate = self.inner_learning_rate.clamp(
+            MIN_TTT_HIDDEN_STATE_RATE_MICROS as f32 / 1_000_000.0,
+            MAX_TTT_HIDDEN_STATE_RATE_MICROS as f32 / 1_000_000.0,
+        );
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -392,6 +501,78 @@ impl TttHiddenStateGradients {
             inputs: Vec::new(),
         }
     }
+
+    pub(crate) fn accumulate_parameters(&mut self, other: &Self) {
+        for (target, source) in self
+            .qkv_projection
+            .iter_mut()
+            .zip(&other.qkv_projection)
+            .chain(self.qkv_bias.iter_mut().zip(&other.qkv_bias))
+            .chain(
+                self.decay_projection
+                    .iter_mut()
+                    .zip(&other.decay_projection),
+            )
+            .chain(self.decay_bias.iter_mut().zip(&other.decay_bias))
+            .chain(
+                self.update_projection
+                    .iter_mut()
+                    .zip(&other.update_projection),
+            )
+            .chain(self.initial_state.iter_mut().zip(&other.initial_state))
+        {
+            *target += *source;
+        }
+        self.update_bias += other.update_bias;
+        self.inner_learning_rate += other.inner_learning_rate;
+    }
+
+    pub(crate) fn parameter_values(&self) -> Vec<f32> {
+        let mut values = Vec::with_capacity(
+            self.qkv_projection.len()
+                + self.qkv_bias.len()
+                + self.decay_projection.len()
+                + self.decay_bias.len()
+                + self.update_projection.len()
+                + self.initial_state.len()
+                + 2,
+        );
+        values.extend_from_slice(&self.qkv_projection);
+        values.extend_from_slice(&self.qkv_bias);
+        values.extend_from_slice(&self.decay_projection);
+        values.extend_from_slice(&self.decay_bias);
+        values.extend_from_slice(&self.update_projection);
+        values.extend_from_slice(&self.initial_state);
+        values.push(self.update_bias);
+        values.push(self.inner_learning_rate);
+        values
+    }
+
+    pub(crate) fn set_parameter_values(&mut self, values: &[f32]) -> Result<(), String> {
+        let expected = self.parameter_values().len();
+        if values.len() != expected {
+            return Err(format!(
+                "TTT gradient length mismatch: expected {expected}, got {}",
+                values.len()
+            ));
+        }
+        let mut cursor = 0;
+        for target in [
+            &mut self.qkv_projection,
+            &mut self.qkv_bias,
+            &mut self.decay_projection,
+            &mut self.decay_bias,
+            &mut self.update_projection,
+            &mut self.initial_state,
+        ] {
+            let end = cursor + target.len();
+            target.copy_from_slice(&values[cursor..end]);
+            cursor = end;
+        }
+        self.update_bias = values[cursor];
+        self.inner_learning_rate = values[cursor + 1];
+        Ok(())
+    }
 }
 
 fn seeded_weight(seed: u64, index: usize, salt: u64, scale: f32) -> f32 {
@@ -431,6 +612,27 @@ mod tests {
             .flat_map(|(output, weight)| output.iter().zip(weight))
             .map(|(output, weight)| output * weight)
             .sum()
+    }
+
+    #[test]
+    fn packed_ttt_parameter_and_gradient_layout_roundtrips() {
+        let config = TttHiddenStateConfig::default();
+        let mut mixer = TttHiddenStateMixer::new(31, 3, 4, config);
+        let original = mixer.parameter_values();
+        let expected_count = mixer.parameter_count();
+        assert_eq!(original.len(), expected_count);
+        mixer.set_parameter_values(&original).unwrap();
+        assert_eq!(mixer.parameter_values(), original);
+
+        let mut gradients = TttHiddenStateGradients::zeros(&mixer);
+        let values: Vec<f32> = (0..expected_count)
+            .map(|index| index as f32 * 0.01)
+            .collect();
+        gradients.set_parameter_values(&values).unwrap();
+        assert_eq!(gradients.parameter_values(), values);
+        assert!(gradients
+            .set_parameter_values(&values[..values.len() - 1])
+            .is_err());
     }
 
     #[test]

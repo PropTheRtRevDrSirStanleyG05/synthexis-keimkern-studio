@@ -27,7 +27,7 @@ Unknown output ids are reported, not silently dropped.
 Exit code: 0 if every patch task passed, 1 otherwise, 2 on usage/IO error.
 
 Self-test receipts (gold patches pass, no-op/buggy patches fail):
-  python3 eval/gen_tasks.py --split heldout --count 60 --out eval/heldout_tasks.jsonl
+  python3 eval/gen_tasks.py --split heldout --count 160 --out eval/heldout_tasks.jsonl
   python3 -c 'import json; [print(json.dumps({"id":r["id"],"patch":r["gold_patch"]}))
               for r in map(json.loads, open("eval/heldout_tasks.jsonl"))
               if r["family"]=="code_patch"]' > /tmp/gold.jsonl

@@ -195,7 +195,8 @@ impl ReadoutTensorRecipe {
     }
 
     pub fn dense_f32_equivalent_bytes(&self) -> usize {
-        self.weight_count().saturating_mul(std::mem::size_of::<f32>())
+        self.weight_count()
+            .saturating_mul(std::mem::size_of::<f32>())
     }
 
     pub fn packed_ternary_bytes(&self) -> usize {
@@ -623,9 +624,7 @@ impl HypernetworkRecipe {
 
     /// Materialize only a contiguous row block `row_start..row_end` (end exclusive).
     pub fn materialize_row_block_f32(&self, row_start: usize, row_count: usize) -> Vec<f32> {
-        let row_end = row_start
-            .saturating_add(row_count)
-            .min(self.input_width);
+        let row_end = row_start.saturating_add(row_count).min(self.input_width);
         let actual_rows = row_end.saturating_sub(row_start);
         let mut block = Vec::with_capacity(actual_rows.saturating_mul(self.output_width));
         let mut hidden = vec![0.0_f32; self.hidden_width];
@@ -759,11 +758,16 @@ impl ProceduralTensorKind {
             Self::Readout(recipe) => recipe.materialize_row_block(row_start, row_count),
             Self::BlockScaled(recipe) => recipe.materialize_row_block_f32(row_start, row_count),
             Self::Hypernetwork(recipe) => recipe.materialize_row_block_f32(row_start, row_count),
-            Self::SeededTanhRnnBase { seed, salt, rows, cols, .. } => {
+            Self::SeededTanhRnnBase {
+                seed,
+                salt,
+                rows,
+                cols,
+                ..
+            } => {
                 let row_end = row_start.saturating_add(row_count).min(*rows);
-                let mut block = Vec::with_capacity(
-                    row_end.saturating_sub(row_start).saturating_mul(*cols),
-                );
+                let mut block =
+                    Vec::with_capacity(row_end.saturating_sub(row_start).saturating_mul(*cols));
                 for row in row_start..row_end {
                     let base = row.saturating_mul(*cols);
                     for col in 0..*cols {
@@ -779,7 +783,9 @@ impl ProceduralTensorKind {
         match self {
             Self::Linear(recipe) => recipe.seed_payload_bytes(),
             Self::Readout(recipe) => recipe.seed_payload_bytes(),
-            Self::SeededTanhRnnBase { stored_seed_bytes, .. } => *stored_seed_bytes,
+            Self::SeededTanhRnnBase {
+                stored_seed_bytes, ..
+            } => *stored_seed_bytes,
             Self::Hypernetwork(recipe) => recipe.seed_payload_bytes(),
             Self::BlockScaled(recipe) => recipe.seed_payload_bytes(),
         }
@@ -823,7 +829,13 @@ impl ProceduralTensorKind {
     /// Returns `None` for non-continuous-base kinds.
     pub fn seeded_tanh_rnn_base_weight_at(&self, index: usize) -> Option<f32> {
         match self {
-            Self::SeededTanhRnnBase { seed, salt, rows, cols, .. } => {
+            Self::SeededTanhRnnBase {
+                seed,
+                salt,
+                rows,
+                cols,
+                ..
+            } => {
                 debug_assert!(index < rows.saturating_mul(*cols));
                 Some(seeded_tanh_rnn_base_weight(*seed, index, *salt))
             }
@@ -843,7 +855,11 @@ pub struct ProceduralManifestEntry {
 }
 
 impl ProceduralManifestEntry {
-    pub fn new(name: impl Into<String>, kind: ProceduralTensorKind, stored_seed_bytes: usize) -> Self {
+    pub fn new(
+        name: impl Into<String>,
+        kind: ProceduralTensorKind,
+        stored_seed_bytes: usize,
+    ) -> Self {
         Self {
             name: name.into(),
             kind,
@@ -1165,7 +1181,10 @@ impl ProceduralReconstructionManifest {
                     row_width,
                     row_block: plan.row_block,
                     pass_count: plan.passes(),
-                    transient_buffer_bytes: plan.row_block.saturating_mul(plan.row_width()).saturating_mul(std::mem::size_of::<f32>()),
+                    transient_buffer_bytes: plan
+                        .row_block
+                        .saturating_mul(plan.row_width())
+                        .saturating_mul(std::mem::size_of::<f32>()),
                     seed_payload_bytes: entry.stored_seed_bytes,
                     dense_f32_equivalent_bytes: entry.kind.dense_f32_equivalent_bytes(),
                 }
@@ -1203,7 +1222,12 @@ impl ProceduralTensorRecipe {
     }
 
     pub fn ternary(input_width: usize, output_width: usize, seed: u64) -> Self {
-        Self::new(input_width, output_width, seed, WeightScheme::BalancedTernary)
+        Self::new(
+            input_width,
+            output_width,
+            seed,
+            WeightScheme::BalancedTernary,
+        )
     }
 
     pub fn weight_count(&self) -> usize {
@@ -1217,7 +1241,8 @@ impl ProceduralTensorRecipe {
     }
 
     pub fn dense_f32_weight_bytes(&self) -> usize {
-        self.weight_count().saturating_mul(std::mem::size_of::<f32>())
+        self.weight_count()
+            .saturating_mul(std::mem::size_of::<f32>())
     }
 
     pub fn packed_weight_bytes(&self) -> usize {
@@ -1255,9 +1280,7 @@ impl ProceduralTensorRecipe {
     /// This is the explicit compute-for-memory knob: smaller blocks keep less
     /// transient weight memory at the cost of more frequent reconstruction.
     pub fn materialize_row_block_f32(&self, row_start: usize, row_count: usize) -> Vec<f32> {
-        let row_end = row_start
-            .saturating_add(row_count)
-            .min(self.input_width);
+        let row_end = row_start.saturating_add(row_count).min(self.input_width);
         let actual_rows = row_end.saturating_sub(row_start);
         let mut block = Vec::with_capacity(actual_rows.saturating_mul(self.output_width));
         for row in row_start..row_end {
@@ -1315,11 +1338,7 @@ impl ProceduralTensorRecipe {
     /// Matrix-vector multiply that materializes only `row_block` rows at a time.
     /// This keeps transient weight memory bounded to `row_block * output_width * 4`
     /// bytes while still reusing reconstructed rows within the block.
-    pub fn forward_row_blocked(
-        &self,
-        input: &[f32],
-        row_block: usize,
-    ) -> Result<Vec<f32>, String> {
+    pub fn forward_row_blocked(&self, input: &[f32], row_block: usize) -> Result<Vec<f32>, String> {
         if input.len() != self.input_width {
             return Err(format!(
                 "Expected {} input values, received {}.",
@@ -1387,8 +1406,9 @@ pub fn unpack_scheme_weight(
     let values_per_byte = scheme.values_per_packed_byte();
     let byte_index = index / values_per_byte;
     let Some(&byte) = packed.get(byte_index) else {
-        return Err("Packed procedural weight payload ended before all weights were decoded."
-            .to_string());
+        return Err(
+            "Packed procedural weight payload ended before all weights were decoded.".to_string(),
+        );
     };
     let radix = scheme.radix();
     let max_encoded = match scheme {
@@ -1705,7 +1725,9 @@ impl ReconstructionPlan {
     /// `(context_buckets * vocabulary_size) x rank` rows.
     pub fn for_readout(recipe: ReadoutTensorRecipe, budget_bytes: usize) -> Self {
         Self::for_shape(
-            recipe.context_buckets.saturating_mul(recipe.vocabulary_size),
+            recipe
+                .context_buckets
+                .saturating_mul(recipe.vocabulary_size),
             recipe.rank,
             recipe.seed_payload_bytes(),
             recipe.packed_ternary_bytes(),
@@ -1873,7 +1895,12 @@ pub fn run_readout_reconstruction_benchmark(
     if context_buckets == 0 || vocabulary_size == 0 || rank == 0 {
         return Err("Readout benchmark dimensions must be non-zero.".to_string());
     }
-    let recipe = ReadoutTensorRecipe::new(0x5EED_CAFE_77AA_1234, context_buckets, vocabulary_size, rank);
+    let recipe = ReadoutTensorRecipe::new(
+        0x5EED_CAFE_77AA_1234,
+        context_buckets,
+        vocabulary_size,
+        rank,
+    );
     let row_block = row_block.clamp(1, context_buckets.saturating_mul(vocabulary_size));
     let weight_count = recipe.weight_count();
     let packed = recipe.pack_ternary();
@@ -2000,7 +2027,9 @@ pub fn run_readout_reconstruction_benchmark(
         packed_payload_bytes: packed.len(),
         dense_f32_payload_bytes: recipe.dense_f32_equivalent_bytes(),
         row_block,
-        row_block_payload_bytes: row_block.saturating_mul(rank).saturating_mul(std::mem::size_of::<f32>()),
+        row_block_payload_bytes: row_block
+            .saturating_mul(rank)
+            .saturating_mul(std::mem::size_of::<f32>()),
         on_the_fly_elapsed,
         packed_elapsed,
         row_block_elapsed,
@@ -2528,13 +2557,25 @@ pub fn approximate_target_with_hypernetwork_search_with_features(
     let candidates = candidates.max(1);
     let mut rng = SplitMix64::new(search_seed);
     let mut best_seed = rng.next();
-    let first = HypernetworkRecipe::with_features(input_width, output_width, best_seed, hidden_width, features);
+    let first = HypernetworkRecipe::with_features(
+        input_width,
+        output_width,
+        best_seed,
+        hidden_width,
+        features,
+    );
     let mut best_mse = hypernetwork_mse(first, target);
     let initial_mse = best_mse;
     let mut evaluated = 1usize;
     while evaluated < candidates {
         let seed = rng.next();
-        let recipe = HypernetworkRecipe::with_features(input_width, output_width, seed, hidden_width, features);
+        let recipe = HypernetworkRecipe::with_features(
+            input_width,
+            output_width,
+            seed,
+            hidden_width,
+            features,
+        );
         let mse = hypernetwork_mse(recipe, target);
         if mse < best_mse {
             best_mse = mse;
@@ -2542,7 +2583,13 @@ pub fn approximate_target_with_hypernetwork_search_with_features(
         }
         evaluated += 1;
     }
-    let best = HypernetworkRecipe::with_features(input_width, output_width, best_seed, hidden_width, features);
+    let best = HypernetworkRecipe::with_features(
+        input_width,
+        output_width,
+        best_seed,
+        hidden_width,
+        features,
+    );
     Ok(HypernetworkApproximationReport {
         input_width,
         output_width,
@@ -2564,8 +2611,8 @@ fn hypernetwork_mse(recipe: HypernetworkRecipe, target: &[f32]) -> f32 {
     let mut hidden = vec![0.0_f32; recipe.hidden_width];
     for row in 0..recipe.input_width {
         for col in 0..recipe.output_width {
-            let diff =
-                recipe.weight_at_buf(row, col, &mut hidden) - target[row * recipe.output_width + col];
+            let diff = recipe.weight_at_buf(row, col, &mut hidden)
+                - target[row * recipe.output_width + col];
             total += diff * diff;
         }
     }
@@ -2658,10 +2705,18 @@ pub fn compare_approximation_schemes_for_target(
         });
     }
 
-    let block_len = (output_width * 2).max(8).min(input_width.saturating_mul(output_width).max(1));
+    let block_len = (output_width * 2)
+        .max(8)
+        .min(input_width.saturating_mul(output_width).max(1));
     for (affine, name) in [
-        (false, format!("PRNG block-scaled quinary (block={block_len})")),
-        (true, format!("PRNG block-scaled affine quinary (block={block_len})")),
+        (
+            false,
+            format!("PRNG block-scaled quinary (block={block_len})"),
+        ),
+        (
+            true,
+            format!("PRNG block-scaled affine quinary (block={block_len})"),
+        ),
     ] {
         let mut block_rng = SplitMix64::new(base_seed);
         let mut best_seed = block_rng.next();
@@ -2761,7 +2816,13 @@ pub fn run_approximation_scheme_comparison() -> Result<SchemeApproximationCompar
     let target = (0..input_width * output_width)
         .map(|_| ((rng.next() % 2001) as f32 / 1000.0) - 1.0)
         .collect::<Vec<_>>();
-    compare_approximation_schemes_for_target(input_width, output_width, &target, candidates, 0x5EED_0000_0000_0001)
+    compare_approximation_schemes_for_target(
+        input_width,
+        output_width,
+        &target,
+        candidates,
+        0x5EED_0000_0000_0001,
+    )
 }
 
 fn block_scaled_mse(
@@ -2956,7 +3017,10 @@ mod tests {
                 .zip(&on_the_fly)
                 .map(|(l, r)| (l - r).abs())
                 .fold(0.0_f32, f32::max);
-            assert!(packed_diff <= 1e-6, "scheme={scheme:?} packed diff {packed_diff}");
+            assert!(
+                packed_diff <= 1e-6,
+                "scheme={scheme:?} packed diff {packed_diff}"
+            );
         }
     }
 
@@ -3072,7 +3136,10 @@ mod tests {
 
         assert!(minimal.transient_f32_bytes < budgeted.transient_f32_bytes);
         assert!(budgeted.transient_f32_bytes < full.transient_f32_bytes);
-        assert_eq!(budgeted.persistent_packed_bytes, (128usize * 64).div_ceil(5));
+        assert_eq!(
+            budgeted.persistent_packed_bytes,
+            (128usize * 64).div_ceil(5)
+        );
         assert_eq!(budgeted.dense_f32_bytes, 128 * 64 * 4);
     }
 
@@ -3162,7 +3229,10 @@ mod tests {
         assert_eq!(recipe.weight_count(), 16 * 32 * 4);
         assert_eq!(recipe.seed_payload_bytes(), 8);
         assert_eq!(recipe.dense_f32_equivalent_bytes(), 16 * 32 * 4 * 4);
-        assert_eq!(recipe.packed_ternary_bytes(), (16usize * 32 * 4).div_ceil(5));
+        assert_eq!(
+            recipe.packed_ternary_bytes(),
+            (16usize * 32 * 4).div_ceil(5)
+        );
 
         for context in 0..4_usize {
             for output in 0..6_usize {
@@ -3202,7 +3272,8 @@ mod tests {
         assert_eq!(manifest.entries[1].name, "hidden_to_basis_projection");
 
         let readout = ReadoutTensorRecipe::new(seed, context_buckets, vocab, rank);
-        let projection = ReadoutTensorRecipe::new(seed ^ RNN_PROJECTION_SEED_SALT, hidden_dim, rank, 1);
+        let projection =
+            ReadoutTensorRecipe::new(seed ^ RNN_PROJECTION_SEED_SALT, hidden_dim, rank, 1);
         assert_eq!(
             manifest.entries[0].kind,
             ProceduralTensorKind::Readout(readout)
@@ -3227,7 +3298,10 @@ mod tests {
 
         let expected_readout_weights = context_buckets * vocab * rank;
         let expected_projection_weights = hidden_dim * rank;
-        assert_eq!(manifest.total_logical_weight_count(), expected_readout_weights + expected_projection_weights);
+        assert_eq!(
+            manifest.total_logical_weight_count(),
+            expected_readout_weights + expected_projection_weights
+        );
         assert_eq!(manifest.entries[0].stored_seed_bytes, 8);
         assert_eq!(manifest.entries[1].stored_seed_bytes, 0); // same model seed; salt is a code constant
         assert_eq!(manifest.total_seed_payload_bytes(), 8);
@@ -3291,7 +3365,10 @@ mod tests {
         assert_eq!(input.kind.seed_payload_bytes(), 8);
         assert_eq!(recurrent.kind.seed_payload_bytes(), 0);
         // Continuous bases have no ternary packed form.
-        assert_eq!(input.kind.packed_bytes(), input.kind.dense_f32_equivalent_bytes());
+        assert_eq!(
+            input.kind.packed_bytes(),
+            input.kind.dense_f32_equivalent_bytes()
+        );
         // Total seed payload counts the shared layer seed once.
         assert_eq!(
             manifest.total_seed_payload_bytes(),
@@ -3301,9 +3378,11 @@ mod tests {
         let value = input.kind.seeded_tanh_rnn_base_weight_at(3).unwrap();
         let expected = seeded_tanh_rnn_base_weight(99, 3, TANH_RNN_INPUT_GENERATOR_SALT);
         assert_eq!(value.to_bits(), expected.to_bits());
-        assert!(ProceduralTensorKind::Linear(ProceduralTensorRecipe::ternary(2, 2, 1))
-            .seeded_tanh_rnn_base_weight_at(0)
-            .is_none());
+        assert!(
+            ProceduralTensorKind::Linear(ProceduralTensorRecipe::ternary(2, 2, 1))
+                .seeded_tanh_rnn_base_weight_at(0)
+                .is_none()
+        );
     }
 
     #[test]
@@ -3378,7 +3457,9 @@ mod tests {
         let b = recipe.materialize_f32();
         assert_eq!(a, b);
         assert_eq!(a.len(), 8 * 6);
-        assert!(a.iter().all(|value| value.is_finite() && *value >= -1.0 && *value <= 1.0));
+        assert!(a
+            .iter()
+            .all(|value| value.is_finite() && *value >= -1.0 && *value <= 1.0));
         assert_eq!(recipe.seed_payload_bytes(), 8);
         assert_eq!(recipe.generator_parameter_count(), 4 * 5 + 1);
         assert_eq!(recipe.dense_f32_weight_bytes(), 8 * 6 * 4);
@@ -3409,8 +3490,7 @@ mod tests {
             .collect::<Vec<_>>();
         let report =
             approximate_target_with_hypernetwork_search(6, 5, 4, &target, 999, 64).unwrap();
-        let again =
-            approximate_target_with_hypernetwork_search(6, 5, 4, &target, 999, 64).unwrap();
+        let again = approximate_target_with_hypernetwork_search(6, 5, 4, &target, 999, 64).unwrap();
         assert_eq!(report.best_seed, again.best_seed);
         assert_eq!(
             report.best_mean_squared_error.to_bits(),
@@ -3426,11 +3506,12 @@ mod tests {
     #[test]
     fn manifest_can_describe_hypernetwork_recipe() {
         let recipe = HypernetworkRecipe::new(16, 8, 77, 4);
-        let mut manifest = ProceduralReconstructionManifest::new(vec![ProceduralManifestEntry::new(
-            "hyper_layer",
-            ProceduralTensorKind::Hypernetwork(recipe),
-            recipe.seed_payload_bytes(),
-        )]);
+        let mut manifest =
+            ProceduralReconstructionManifest::new(vec![ProceduralManifestEntry::new(
+                "hyper_layer",
+                ProceduralTensorKind::Hypernetwork(recipe),
+                recipe.seed_payload_bytes(),
+            )]);
         assert_eq!(manifest.entries.len(), 1);
         assert_eq!(manifest.total_seed_payload_bytes(), 8);
         assert_eq!(manifest.total_logical_weight_count(), 16 * 8);
@@ -3455,7 +3536,10 @@ mod tests {
                 .zip(&full)
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0_f32, f32::max);
-            assert!(max_diff <= 1e-5, "row_block={row_block} max_diff={max_diff}");
+            assert!(
+                max_diff <= 1e-5,
+                "row_block={row_block} max_diff={max_diff}"
+            );
         }
     }
 
@@ -3471,7 +3555,10 @@ mod tests {
         assert_eq!(report.dense_f32_payload_bytes, 16 * 12 * 4);
         assert_eq!(report.row_block, 5);
         assert_eq!(report.row_block_payload_bytes, 5 * 12 * 4);
-        assert_eq!(report.coordinate_features, HypernetworkCoordinateFeatures::RowColBias);
+        assert_eq!(
+            report.coordinate_features,
+            HypernetworkCoordinateFeatures::RowColBias
+        );
         assert!(report.maximum_on_the_fly_difference <= 1e-5);
         assert!(report.maximum_row_block_difference <= 1e-5);
     }
@@ -3551,9 +3638,17 @@ mod tests {
                 dense[col] += input[row] * a[row * 6 + col];
             }
         }
-        let max_diff = on_the_fly.iter().zip(&dense).map(|(l, r)| (l - r).abs()).fold(0.0_f32, f32::max);
+        let max_diff = on_the_fly
+            .iter()
+            .zip(&dense)
+            .map(|(l, r)| (l - r).abs())
+            .fold(0.0_f32, f32::max);
         assert!(max_diff <= 1e-6);
-        let max_block = blocked.iter().zip(&dense).map(|(l, r)| (l - r).abs()).fold(0.0_f32, f32::max);
+        let max_block = blocked
+            .iter()
+            .zip(&dense)
+            .map(|(l, r)| (l - r).abs())
+            .fold(0.0_f32, f32::max);
         assert!(max_block <= 1e-6);
     }
 
@@ -3614,15 +3709,31 @@ mod tests {
         assert_eq!((rows, width), (2, 15)); // (context_buckets, vocab*rank)
         let block = readout.materialize_row_block_f32(1, 1);
         assert_eq!(block.len(), 15);
-        assert_eq!(block, ReadoutTensorRecipe::new(7, 2, 5, 3).materialize_row_block(1, 1));
+        assert_eq!(
+            block,
+            ReadoutTensorRecipe::new(7, 2, 5, 3).materialize_row_block(1, 1)
+        );
 
         let hyper = ProceduralTensorKind::Hypernetwork(HypernetworkRecipe::new(4, 3, 11, 2));
         let block = hyper.materialize_row_block_f32(0, 2);
-        assert_eq!(block, HypernetworkRecipe::new(4, 3, 11, 2).materialize_row_block_f32(0, 2));
+        assert_eq!(
+            block,
+            HypernetworkRecipe::new(4, 3, 11, 2).materialize_row_block_f32(0, 2)
+        );
 
-        let scaled = ProceduralTensorKind::BlockScaled(BlockScaledRecipe::new(4, 3, 12, WeightScheme::Quinary, 2));
+        let scaled = ProceduralTensorKind::BlockScaled(BlockScaledRecipe::new(
+            4,
+            3,
+            12,
+            WeightScheme::Quinary,
+            2,
+        ));
         let block = scaled.materialize_row_block_f32(2, 2);
-        assert_eq!(block, BlockScaledRecipe::new(4, 3, 12, WeightScheme::Quinary, 2).materialize_row_block_f32(2, 2));
+        assert_eq!(
+            block,
+            BlockScaledRecipe::new(4, 3, 12, WeightScheme::Quinary, 2)
+                .materialize_row_block_f32(2, 2)
+        );
 
         let base = ProceduralTensorKind::SeededTanhRnnBase {
             seed: 99,
@@ -3633,8 +3744,14 @@ mod tests {
         };
         let block = base.materialize_row_block_f32(1, 2);
         assert_eq!(block.len(), 8);
-        assert_eq!(block[0], seeded_tanh_rnn_base_weight(99, 4, TANH_RNN_INPUT_GENERATOR_SALT));
-        assert_eq!(block[7], seeded_tanh_rnn_base_weight(99, 11, TANH_RNN_INPUT_GENERATOR_SALT));
+        assert_eq!(
+            block[0],
+            seeded_tanh_rnn_base_weight(99, 4, TANH_RNN_INPUT_GENERATOR_SALT)
+        );
+        assert_eq!(
+            block[7],
+            seeded_tanh_rnn_base_weight(99, 11, TANH_RNN_INPUT_GENERATOR_SALT)
+        );
     }
 
     #[test]
@@ -3642,12 +3759,24 @@ mod tests {
         let mut manifest = ProceduralReconstructionManifest::for_readout_model(7, 4, 8, 2, 6);
         manifest.push_seeded_tanh_rnn_base("recurrent.main", 99, 6, 8);
         let summary = manifest.summary();
-        assert_eq!(summary.schema_version, ProceduralReconstructionManifest::SCHEMA_VERSION);
+        assert_eq!(
+            summary.schema_version,
+            ProceduralReconstructionManifest::SCHEMA_VERSION
+        );
         assert_eq!(summary.entry_count, manifest.entries.len());
-        assert_eq!(summary.total_seed_payload_bytes, manifest.total_seed_payload_bytes());
-        assert_eq!(summary.total_logical_weight_count, manifest.total_logical_weight_count());
+        assert_eq!(
+            summary.total_seed_payload_bytes,
+            manifest.total_seed_payload_bytes()
+        );
+        assert_eq!(
+            summary.total_logical_weight_count,
+            manifest.total_logical_weight_count()
+        );
         assert_eq!(summary.total_packed_bytes, manifest.total_packed_bytes());
-        assert_eq!(summary.total_dense_f32_equivalent_bytes, manifest.total_dense_f32_equivalent_bytes());
+        assert_eq!(
+            summary.total_dense_f32_equivalent_bytes,
+            manifest.total_dense_f32_equivalent_bytes()
+        );
     }
 
     #[test]
@@ -3673,7 +3802,13 @@ mod tests {
         manifest.push_seeded_tanh_rnn_base("recurrent.main", 99, 6, 8);
         manifest.entries.push(ProceduralManifestEntry::new(
             "scaled",
-            ProceduralTensorKind::BlockScaled(BlockScaledRecipe::new_affine(8, 6, 0x1234, WeightScheme::Quinary, 5)),
+            ProceduralTensorKind::BlockScaled(BlockScaledRecipe::new_affine(
+                8,
+                6,
+                0x1234,
+                WeightScheme::Quinary,
+                5,
+            )),
             8,
         ));
         manifest.entries.push(ProceduralManifestEntry::new(
@@ -3688,7 +3823,11 @@ mod tests {
             let (rows, width) = entry.kind.reconstruction_shape();
             assert_eq!(planned.row_count, rows);
             assert_eq!(planned.row_width, width);
-            let expected_passes = if rows == 0 { 0 } else { (rows + planned.row_block - 1) / planned.row_block };
+            let expected_passes = if rows == 0 {
+                0
+            } else {
+                (rows + planned.row_block - 1) / planned.row_block
+            };
             assert_eq!(planned.pass_count, expected_passes);
 
             let mut reconstructed = Vec::with_capacity(rows * width);
@@ -3741,11 +3880,19 @@ mod tests {
         assert!(plan.entries[0].transient_buffer_bytes <= 256);
         assert!(plan.entries[0].transient_buffer_bytes >= 16 * 4);
         // hidden_to_basis_projection is (hidden_dim, rank) = (6, 2)
-        let projection = plan.entries.iter().find(|e| e.name == "hidden_to_basis_projection").unwrap();
+        let projection = plan
+            .entries
+            .iter()
+            .find(|e| e.name == "hidden_to_basis_projection")
+            .unwrap();
         assert_eq!(projection.row_count, 6);
         assert_eq!(projection.row_width, 2);
         // tanh input base: (hidden_dim, input_dim) = (8, 6)
-        let input_base = plan.entries.iter().find(|e| e.name == "recurrent.main.input_base").unwrap();
+        let input_base = plan
+            .entries
+            .iter()
+            .find(|e| e.name == "recurrent.main.input_base")
+            .unwrap();
         assert_eq!(input_base.row_count, 8);
         assert_eq!(input_base.row_width, 6);
         assert!(input_base.transient_buffer_bytes <= 256);
@@ -3782,14 +3929,21 @@ mod tests {
             4,
             HypernetworkCoordinateFeatures::RowColBiasProduct,
         );
-        assert_eq!(product.features, HypernetworkCoordinateFeatures::RowColBiasProduct);
+        assert_eq!(
+            product.features,
+            HypernetworkCoordinateFeatures::RowColBiasProduct
+        );
         assert_eq!(product.generator_parameter_count(), 4 * 6 + 1); // d=4
         assert_eq!(product.seed_payload_bytes(), 8);
 
         let a = product.materialize_f32();
         let b = product.materialize_f32();
         assert_eq!(a, b);
-        assert_ne!(a, base.materialize_f32(), "different feature set should change generated weights");
+        assert_ne!(
+            a,
+            base.materialize_f32(),
+            "different feature set should change generated weights"
+        );
 
         let manifest = ProceduralReconstructionManifest::new(vec![ProceduralManifestEntry::new(
             "hyper_product",

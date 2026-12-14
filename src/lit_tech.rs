@@ -30,7 +30,13 @@ pub struct Lfsr64 {
 impl Lfsr64 {
     pub fn new(seed: u64) -> Self {
         // LFSR state must be non-zero.
-        Lfsr64 { state: if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed } }
+        Lfsr64 {
+            state: if seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                seed
+            },
+        }
     }
     pub fn next_u64(&mut self) -> u64 {
         let mut s = self.state;
@@ -67,7 +73,12 @@ pub fn lfsr_basis_tile(seed: u64, k: usize, rows: usize, cols: usize) -> Vec<f32
 /// B_k[row,:] with per-row coefficients (PRANC/SeedLM style), returning
 /// (alphas, mse). Basis tiles supplied by caller so trit-hash and LFSR
 /// bases can be compared at matched coefficient count.
-pub fn fit_basis_rows(target: &[f32], rows: usize, cols: usize, bases: &[Vec<f32>]) -> (Vec<f32>, f64) {
+pub fn fit_basis_rows(
+    target: &[f32],
+    rows: usize,
+    cols: usize,
+    bases: &[Vec<f32>],
+) -> (Vec<f32>, f64) {
     let k = bases.len();
     let mut alphas = vec![0f32; rows * k];
     let mut sse = 0f64;
@@ -121,7 +132,15 @@ fn solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Vec<f64> {
             }
         }
     }
-    (0..n).map(|i| if a[i][i].abs() < 1e-12 { 0.0 } else { b[i] / a[i][i] }).collect()
+    (0..n)
+        .map(|i| {
+            if a[i][i].abs() < 1e-12 {
+                0.0
+            } else {
+                b[i] / a[i][i]
+            }
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------- ACT halting
@@ -161,7 +180,10 @@ pub fn standardize_logits(logits: &[f32]) -> Vec<f32> {
 
 fn softmax_t(logits: &[f32], t: f32) -> Vec<f64> {
     let max = logits.iter().cloned().fold(f32::MIN, f32::max) / t;
-    let exps: Vec<f64> = logits.iter().map(|v| ((v / t) - max).exp() as f64).collect();
+    let exps: Vec<f64> = logits
+        .iter()
+        .map(|v| ((v / t) - max).exp() as f64)
+        .collect();
     let sum: f64 = exps.iter().sum();
     exps.iter().map(|e| e / sum).collect()
 }
@@ -178,7 +200,13 @@ pub fn kd_loss(student: &[f32], teacher: &[f32], temperature: f32, standardize: 
     let kl: f64 = pt
         .iter()
         .zip(&ps)
-        .map(|(q, p)| if *q > 0.0 { q * (q / p.max(1e-12)).ln() } else { 0.0 })
+        .map(|(q, p)| {
+            if *q > 0.0 {
+                q * (q / p.max(1e-12)).ln()
+            } else {
+                0.0
+            }
+        })
         .sum();
     kl * (temperature as f64).powi(2)
 }
@@ -224,7 +252,11 @@ pub fn dkd_loss(
 pub fn participation_ratio(spectrum: &[f64]) -> f64 {
     let s: f64 = spectrum.iter().map(|v| v.abs()).sum();
     let sq: f64 = spectrum.iter().map(|v| v * v).sum();
-    if sq <= 0.0 { 0.0 } else { s * s / sq }
+    if sq <= 0.0 {
+        0.0
+    } else {
+        s * s / sq
+    }
 }
 
 /// FiLM conditioning (Perez et al., 2018) as hypernetwork output:
@@ -264,8 +296,7 @@ mod tests {
             .map(|i| ((i % cols) as f32 * 0.1).sin() * ((i / cols) as f32 * 0.2).cos())
             .collect();
         let mse = |k: usize| {
-            let bases: Vec<Vec<f32>> =
-                (0..k).map(|j| lfsr_basis_tile(7, j, rows, cols)).collect();
+            let bases: Vec<Vec<f32>> = (0..k).map(|j| lfsr_basis_tile(7, j, rows, cols)).collect();
             fit_basis_rows(&target, rows, cols, &bases).1
         };
         assert!(mse(4) < mse(1), "k=4 {} vs k=1 {}", mse(4), mse(1));

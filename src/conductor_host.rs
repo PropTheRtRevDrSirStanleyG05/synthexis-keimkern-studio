@@ -242,10 +242,8 @@ impl SeedStreamer {
         let first_block = start / cfg.block;
         let last_block = (start + len).div_ceil(cfg.block);
         let n_blocks = last_block - first_block;
-        f.seek(SeekFrom::Start(
-            t.offset + first_block as u64 * bpb as u64,
-        ))
-        .map_err(|e| e.to_string())?;
+        f.seek(SeekFrom::Start(t.offset + first_block as u64 * bpb as u64))
+            .map_err(|e| e.to_string())?;
         let mut packed = vec![0u8; n_blocks * bpb];
         f.read_exact(&mut packed).map_err(|e| e.to_string())?;
         self.peak_chunk_bytes = self
@@ -291,7 +289,12 @@ impl SeedStreamer {
 
 /// Max |streamed - reconstruct_seed_tensor| over a slice; harness check
 /// that the streaming decoder is bit-faithful to seedify's own decode.
-pub fn verify_streamer(path: &str, tensor_name: &str, start: usize, len: usize) -> Result<f32, String> {
+pub fn verify_streamer(
+    path: &str,
+    tensor_name: &str,
+    start: usize,
+    len: usize,
+) -> Result<f32, String> {
     let mut st = SeedStreamer::open(path)?;
     let idx = st
         .tensor_idx(tensor_name)
@@ -645,8 +648,7 @@ impl ExpertMlp {
         })
     }
     pub fn resident_bytes(&self) -> usize {
-        self.streamer.resident_bytes()
-            + self.norms.iter().map(|n| n.len() * 4).sum::<usize>()
+        self.streamer.resident_bytes() + self.norms.iter().map(|n| n.len() * 4).sum::<usize>()
     }
     /// Expert MLP delta for xin [T,hidden] (already expert-normed).
     /// Dense: 3 streamed matvecs. MoE: router decoded (small), then
@@ -666,11 +668,7 @@ impl ExpertMlp {
             let up = self
                 .streamer
                 .matvec_rows(el.up_idx, 0, inter, hidden, xin, t)?;
-            let act: Vec<f32> = gate
-                .iter()
-                .zip(&up)
-                .map(|(g, u)| silu(*g) * u)
-                .collect();
+            let act: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * u).collect();
             return self
                 .streamer
                 .matvec_rows(el.down_idx, 0, hidden, inter, &act, t);
@@ -693,31 +691,17 @@ impl ExpertMlp {
             let x1 = &xin[tt * hidden..(tt + 1) * hidden];
             for (ci, &e) in chosen.iter().enumerate() {
                 let wgt = weights[ci] / wsum;
-                let gate = self.streamer.matvec_rows(
-                    el.gate_idx,
-                    e * inter,
-                    inter,
-                    hidden,
-                    x1,
-                    1,
-                )?;
+                let gate =
+                    self.streamer
+                        .matvec_rows(el.gate_idx, e * inter, inter, hidden, x1, 1)?;
                 let up = self
                     .streamer
                     .matvec_rows(el.up_idx, e * inter, inter, hidden, x1, 1)?;
-                let act: Vec<f32> = gate
-                    .iter()
-                    .zip(&up)
-                    .map(|(g, u)| silu(*g) * u)
-                    .collect();
+                let act: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * u).collect();
                 // down_exps shape [E, hidden, inter]
-                let down = self.streamer.matvec_rows(
-                    el.down_idx,
-                    e * hidden,
-                    hidden,
-                    inter,
-                    &act,
-                    1,
-                )?;
+                let down =
+                    self.streamer
+                        .matvec_rows(el.down_idx, e * hidden, hidden, inter, &act, 1)?;
                 for i in 0..hidden {
                     out[tt * hidden + i] += wgt * down[i];
                 }
@@ -856,11 +840,7 @@ impl HostBackbone {
         let layer = &self.layers[l];
         let gate = matmul_t(xn2, &layer.w_gate, t, self.cfg.inter, self.cfg.hidden);
         let up = matmul_t(xn2, &layer.w_up, t, self.cfg.inter, self.cfg.hidden);
-        let act: Vec<f32> = gate
-            .iter()
-            .zip(&up)
-            .map(|(g, u)| silu(*g) * u)
-            .collect();
+        let act: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * u).collect();
         matmul_t(&act, &layer.w_down, t, self.cfg.hidden, self.cfg.inter)
     }
 }
@@ -879,9 +859,16 @@ pub struct ConductorConfig {
 }
 impl Default for ConductorConfig {
     fn default() -> Self {
-        Self { alpha: 0.1, rank: 32, adapter_rank: 16, mix_every: 1,
-               max_mix_layers: None, jepa_tau: 0.5, use_jepa_gate: true,
-               bridge_lr: 0.05 }
+        Self {
+            alpha: 0.1,
+            rank: 32,
+            adapter_rank: 16,
+            mix_every: 1,
+            max_mix_layers: None,
+            jepa_tau: 0.5,
+            use_jepa_gate: true,
+            bridge_lr: 0.05,
+        }
     }
 }
 #[derive(Clone, Debug, Default)]
@@ -909,29 +896,67 @@ impl ConductorHost {
     pub fn new(host: HostBackbone, expert: Option<ExpertMlp>, cfg: ConductorConfig) -> Self {
         let hl = host.cfg.layers;
         let mixed: Vec<bool> = match cfg.max_mix_layers {
-            Some(m) if m > 0 && m < hl => (0..hl)
-                .map(|l| (0..m).any(|i| i * hl / m == l)).collect(),
+            Some(m) if m > 0 && m < hl => {
+                (0..hl).map(|l| (0..m).any(|i| i * hl / m == l)).collect()
+            }
             _ => (0..hl).map(|l| l % cfg.mix_every.max(1) == 0).collect(),
         };
         let el = expert.as_ref().map(|e| e.layers.len()).unwrap_or(0);
         let expert_layer_of: Vec<usize> = (0..hl)
-            .map(|l| if el == 0 { 0 } else { l * el / hl }).collect();
+            .map(|l| if el == 0 { 0 } else { l * el / hl })
+            .collect();
         let (mut adapters_in, mut adapters_out, mut bridges) = (Vec::new(), Vec::new(), Vec::new());
         for l in 0..hl {
             if mixed[l] && expert.is_some() {
                 let eh = expert.as_ref().unwrap().hidden;
-                adapters_in.push(Some(DimAdapter::new(host.cfg.hidden, eh, cfg.adapter_rank, 1000 + l as u64)));
-                adapters_out.push(Some(DimAdapter::new(eh, host.cfg.hidden, cfg.adapter_rank, 2000 + l as u64)));
-                bridges.push(Some(TttBridge::new(host.cfg.hidden, cfg.rank, cfg.bridge_lr, 0.02, 3000 + l as u64)));
+                adapters_in.push(Some(DimAdapter::new(
+                    host.cfg.hidden,
+                    eh,
+                    cfg.adapter_rank,
+                    1000 + l as u64,
+                )));
+                adapters_out.push(Some(DimAdapter::new(
+                    eh,
+                    host.cfg.hidden,
+                    cfg.adapter_rank,
+                    2000 + l as u64,
+                )));
+                bridges.push(Some(TttBridge::new(
+                    host.cfg.hidden,
+                    cfg.rank,
+                    cfg.bridge_lr,
+                    0.02,
+                    3000 + l as u64,
+                )));
             } else {
-                adapters_in.push(None); adapters_out.push(None); bridges.push(None);
+                adapters_in.push(None);
+                adapters_out.push(None);
+                bridges.push(None);
             }
         }
         let gates = (0..hl).map(|_| JepaLayerGate::new(cfg.jepa_tau)).collect();
-        Self { host, expert, cfg, mixed, expert_layer_of, adapters_in, adapters_out, bridges, gates }
+        Self {
+            host,
+            expert,
+            cfg,
+            mixed,
+            expert_layer_of,
+            adapters_in,
+            adapters_out,
+            bridges,
+            gates,
+        }
     }
-    pub fn mixed_layers(&self) -> usize { self.mixed.iter().filter(|&&m| m).count() }
-    fn expert_delta(&mut self, l: usize, xn2: &[f32], da: &[f32], t: usize) -> Result<Vec<f32>, String> {
+    pub fn mixed_layers(&self) -> usize {
+        self.mixed.iter().filter(|&&m| m).count()
+    }
+    fn expert_delta(
+        &mut self,
+        l: usize,
+        xn2: &[f32],
+        da: &[f32],
+        t: usize,
+    ) -> Result<Vec<f32>, String> {
         let el = self.expert_layer_of[l];
         let xin = self.adapters_in[l].as_ref().unwrap().apply(xn2, t);
         let (norm, eps, eh) = {
@@ -947,12 +972,17 @@ impl ConductorHost {
     /// (da, db_pre_bridge) pairs. Collected pairs come from the mixed
     /// trajectory; set alpha=0 for the Risk1 pure-host-stream protocol
     /// (db still computed when collect).
-    pub fn forward(&mut self, ids: &[usize], collect: bool)
-        -> Result<(Vec<f32>, Vec<Option<(Vec<f32>, Vec<f32>)>>), String> {
+    pub fn forward(
+        &mut self,
+        ids: &[usize],
+        collect: bool,
+    ) -> Result<(Vec<f32>, Vec<Option<(Vec<f32>, Vec<f32>)>>), String> {
         let cfg = self.host.cfg.clone();
         let (t, d) = (ids.len(), cfg.hidden);
         let mut x: Vec<f32> = Vec::with_capacity(t * d);
-        for &id in ids { x.extend_from_slice(&self.host.emb[id * d..(id + 1) * d]); }
+        for &id in ids {
+            x.extend_from_slice(&self.host.emb[id * d..(id + 1) * d]);
+        }
         let mut pairs: Vec<Option<(Vec<f32>, Vec<f32>)>> = (0..cfg.layers).map(|_| None).collect();
         for l in 0..cfg.layers {
             let layer = &self.host.layers[l];
@@ -972,13 +1002,16 @@ impl ConductorHost {
                         let mut acc = 0.0;
                         for i in 0..cfg.head_dim {
                             acc += q[(tt * cfg.heads + head) * cfg.head_dim + i]
-                                 * k[(s * cfg.kv_heads + kv) * cfg.head_dim + i];
+                                * k[(s * cfg.kv_heads + kv) * cfg.head_dim + i];
                         }
                         scores[s] = acc / (cfg.head_dim as f32).sqrt();
                     }
                     let max = scores.iter().cloned().fold(f32::MIN, f32::max);
                     let mut sum = 0.0;
-                    for s in scores.iter_mut() { *s = (*s - max).exp(); sum += *s; }
+                    for s in scores.iter_mut() {
+                        *s = (*s - max).exp();
+                        sum += *s;
+                    }
                     for s in 0..=tt {
                         let wgt = scores[s] / sum;
                         for i in 0..cfg.head_dim {
@@ -989,22 +1022,34 @@ impl ConductorHost {
                 }
             }
             let o = matmul_t(&attn, &layer.wo, t, d, cfg.heads * cfg.head_dim);
-            for i in 0..x.len() { x[i] += o[i]; }
+            for i in 0..x.len() {
+                x[i] += o[i];
+            }
             let xn2 = rms_norm_rows(&x, &self.host.layers[l].ffn_norm, d, cfg.rms_eps);
             let da = self.host.mlp_delta(l, &xn2, t);
             let mut delta = da.clone();
             if self.mixed[l] && self.expert.is_some() && (self.cfg.alpha > 0.0 || collect) {
                 let db = self.expert_delta(l, &xn2, &da, t)?;
-                if collect { pairs[l] = Some((da.clone(), db.clone())); }
+                if collect {
+                    pairs[l] = Some((da.clone(), db.clone()));
+                }
                 if self.cfg.alpha > 0.0 {
                     let mut db_corr = vec![0.0f32; db.len()];
                     self.bridges[l].as_ref().unwrap().apply(&db, &mut db_corr);
-                    let gf = if self.cfg.use_jepa_gate { self.gates[l].factor() } else { 1.0 };
+                    let gf = if self.cfg.use_jepa_gate {
+                        self.gates[l].factor()
+                    } else {
+                        1.0
+                    };
                     let a = self.cfg.alpha * gf;
-                    for i in 0..delta.len() { delta[i] = (1.0 - a) * da[i] + a * db_corr[i]; }
+                    for i in 0..delta.len() {
+                        delta[i] = (1.0 - a) * da[i] + a * db_corr[i];
+                    }
                 }
             }
-            for i in 0..x.len() { x[i] += delta[i]; }
+            for i in 0..x.len() {
+                x[i] += delta[i];
+            }
         }
         let h = rms_norm_rows(&x, &self.host.final_norm, d, cfg.rms_eps);
         let logits = matmul_t(&h, &self.host.emb, t, cfg.vocab, d);
@@ -1018,8 +1063,12 @@ impl ConductorHost {
             for tt in 0..ids.len() - 1 {
                 let row = &logits[tt * vocab..(tt + 1) * vocab];
                 let max = row.iter().cloned().fold(f32::MIN, f32::max);
-                let lse = max as f64 + row.iter()
-                    .map(|v| (*v - max).exp() as f64).sum::<f64>().ln();
+                let lse = max as f64
+                    + row
+                        .iter()
+                        .map(|v| (*v - max).exp() as f64)
+                        .sum::<f64>()
+                        .ln();
                 tot += lse - row[ids[tt + 1]] as f64;
                 cnt += 1;
             }
@@ -1038,15 +1087,20 @@ impl ConductorHost {
                 let mut db_corr = vec![0.0f32; db.len()];
                 self.bridges[l].as_ref().unwrap().apply(db, &mut db_corr);
                 self.gates[l].observe(&db_corr, da, d);
-                tot += loss; n += 1;
+                tot += loss;
+                n += 1;
             }
         }
         Ok(if n == 0 { 0.0 } else { tot / n as f32 })
     }
     /// Greedy generation; prefix recomputed each step (no KV cache —
     /// streamed expert decode dominates tok/s; stated in doc).
-    pub fn generate(&mut self, prompt_ids: &[usize], max_new: usize, eos_id: usize)
-        -> Result<(Vec<usize>, f64), String> {
+    pub fn generate(
+        &mut self,
+        prompt_ids: &[usize],
+        max_new: usize,
+        eos_id: usize,
+    ) -> Result<(Vec<usize>, f64), String> {
         let start = Instant::now();
         let mut ids = prompt_ids.to_vec();
         let mut out = Vec::new();
@@ -1054,27 +1108,52 @@ impl ConductorHost {
             let (logits, _) = self.forward(&ids, false)?;
             let vocab = self.host.cfg.vocab;
             let row = &logits[(ids.len() - 1) * vocab..ids.len() * vocab];
-            let next = row.iter().enumerate()
-                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).map(|(i, _)| i).unwrap();
-            if next == eos_id { break; }
-            out.push(next); ids.push(next);
+            let next = row
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .map(|(i, _)| i)
+                .unwrap();
+            if next == eos_id {
+                break;
+            }
+            out.push(next);
+            ids.push(next);
         }
         Ok((out, start.elapsed().as_secs_f64()))
     }
     pub fn resident_report(&self) -> ResidentReport {
         let mut ab = 0usize;
         for l in 0..self.mixed.len() {
-            if let Some(a) = &self.adapters_in[l] { ab += a.state_bytes_fp16(); }
-            if let Some(a) = &self.adapters_out[l] { ab += a.state_bytes_fp16(); }
-            if let Some(b) = &self.bridges[l] { ab += b.total_state_bytes(); }
+            if let Some(a) = &self.adapters_in[l] {
+                ab += a.state_bytes_fp16();
+            }
+            if let Some(a) = &self.adapters_out[l] {
+                ab += a.state_bytes_fp16();
+            }
+            if let Some(b) = &self.bridges[l] {
+                ab += b.total_state_bytes();
+            }
         }
         ResidentReport {
             host_bytes: self.host.resident_bytes(),
-            expert_streamer_bytes: self.expert.as_ref().map(|e| e.resident_bytes()).unwrap_or(0),
-            expert_peak_chunk_bytes: self.expert.as_ref().map(|e| e.streamer.peak_chunk_bytes).unwrap_or(0),
+            expert_streamer_bytes: self
+                .expert
+                .as_ref()
+                .map(|e| e.resident_bytes())
+                .unwrap_or(0),
+            expert_peak_chunk_bytes: self
+                .expert
+                .as_ref()
+                .map(|e| e.streamer.peak_chunk_bytes)
+                .unwrap_or(0),
             adapter_bridge_bytes_fp16: ab,
             peak_rss_kib: peak_rss_kib(),
-            expert_decoded_elems: self.expert.as_ref().map(|e| e.streamer.decoded_elems).unwrap_or(0),
+            expert_decoded_elems: self
+                .expert
+                .as_ref()
+                .map(|e| e.streamer.decoded_elems)
+                .unwrap_or(0),
         }
     }
 }
@@ -1082,51 +1161,134 @@ impl ConductorHost {
 // ------------------------------------------------- tokenizer (no serde)
 // Minimal JSON parser, just enough for tokenizer.json.
 #[derive(Clone, Debug)]
-enum Json { Null, Bool(bool), Num(f64), Str(String), Arr(Vec<Json>), Obj(Vec<(String, Json)>) }
+enum Json {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
 impl Json {
     fn get(&self, key: &str) -> Option<&Json> {
-        if let Json::Obj(m) = self { m.iter().find(|(k, _)| k == key).map(|(_, v)| v) } else { None }
+        if let Json::Obj(m) = self {
+            m.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+        } else {
+            None
+        }
     }
-    fn as_str(&self) -> Option<&str> { if let Json::Str(s) = self { Some(s) } else { None } }
-    fn as_arr(&self) -> Option<&Vec<Json>> { if let Json::Arr(a) = self { Some(a) } else { None } }
-    fn as_obj(&self) -> Option<&Vec<(String, Json)>> { if let Json::Obj(m) = self { Some(m) } else { None } }
-    fn as_usize(&self) -> Option<usize> { if let Json::Num(n) = self { Some(*n as usize) } else { None } }
+    fn as_str(&self) -> Option<&str> {
+        if let Json::Str(s) = self {
+            Some(s)
+        } else {
+            None
+        }
+    }
+    fn as_arr(&self) -> Option<&Vec<Json>> {
+        if let Json::Arr(a) = self {
+            Some(a)
+        } else {
+            None
+        }
+    }
+    fn as_obj(&self) -> Option<&Vec<(String, Json)>> {
+        if let Json::Obj(m) = self {
+            Some(m)
+        } else {
+            None
+        }
+    }
+    fn as_usize(&self) -> Option<usize> {
+        if let Json::Num(n) = self {
+            Some(*n as usize)
+        } else {
+            None
+        }
+    }
 }
-struct JsonParser<'a> { b: &'a [u8], i: usize }
+struct JsonParser<'a> {
+    b: &'a [u8],
+    i: usize,
+}
 impl<'a> JsonParser<'a> {
-    fn ws(&mut self) { while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() { self.i += 1; } }
+    fn ws(&mut self) {
+        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
+            self.i += 1;
+        }
+    }
     fn parse(&mut self) -> Result<Json, String> {
         self.ws();
         match *self.b.get(self.i).ok_or("json: eof")? {
-            b'{' => { self.i += 1; let mut m = Vec::new();
-                loop { self.ws();
-                    if self.b.get(self.i) == Some(&b'}') { self.i += 1; break; }
-                    let k = match self.parse()? { Json::Str(s) => s, _ => return Err("json: key".into()) };
+            b'{' => {
+                self.i += 1;
+                let mut m = Vec::new();
+                loop {
                     self.ws();
-                    if self.b.get(self.i) != Some(&b':') { return Err("json: colon".into()); }
+                    if self.b.get(self.i) == Some(&b'}') {
+                        self.i += 1;
+                        break;
+                    }
+                    let k = match self.parse()? {
+                        Json::Str(s) => s,
+                        _ => return Err("json: key".into()),
+                    };
+                    self.ws();
+                    if self.b.get(self.i) != Some(&b':') {
+                        return Err("json: colon".into());
+                    }
                     self.i += 1;
                     let v = self.parse()?;
                     m.push((k, v));
                     self.ws();
-                    if self.b.get(self.i) == Some(&b',') { self.i += 1; }
+                    if self.b.get(self.i) == Some(&b',') {
+                        self.i += 1;
+                    }
                 }
-                Ok(Json::Obj(m)) }
-            b'[' => { self.i += 1; let mut a = Vec::new();
-                loop { self.ws();
-                    if self.b.get(self.i) == Some(&b']') { self.i += 1; break; }
+                Ok(Json::Obj(m))
+            }
+            b'[' => {
+                self.i += 1;
+                let mut a = Vec::new();
+                loop {
+                    self.ws();
+                    if self.b.get(self.i) == Some(&b']') {
+                        self.i += 1;
+                        break;
+                    }
                     a.push(self.parse()?);
                     self.ws();
-                    if self.b.get(self.i) == Some(&b',') { self.i += 1; }
+                    if self.b.get(self.i) == Some(&b',') {
+                        self.i += 1;
+                    }
                 }
-                Ok(Json::Arr(a)) }
+                Ok(Json::Arr(a))
+            }
             b'"' => Ok(Json::Str(self.string()?)),
-            b't' => { self.i += 4; Ok(Json::Bool(true)) }
-            b'f' => { self.i += 5; Ok(Json::Bool(false)) }
-            b'n' => { self.i += 4; Ok(Json::Null) }
-            _ => { let start = self.i;
-                while self.i < self.b.len() && matches!(self.b[self.i], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') { self.i += 1; }
+            b't' => {
+                self.i += 4;
+                Ok(Json::Bool(true))
+            }
+            b'f' => {
+                self.i += 5;
+                Ok(Json::Bool(false))
+            }
+            b'n' => {
+                self.i += 4;
+                Ok(Json::Null)
+            }
+            _ => {
+                let start = self.i;
+                while self.i < self.b.len()
+                    && matches!(
+                        self.b[self.i],
+                        b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'
+                    )
+                {
+                    self.i += 1;
+                }
                 let s = std::str::from_utf8(&self.b[start..self.i]).map_err(|e| e.to_string())?;
-                Ok(Json::Num(s.parse().map_err(|_| "json: num".to_string())?)) }
+                Ok(Json::Num(s.parse().map_err(|_| "json: num".to_string())?))
+            }
         }
     }
     fn string(&mut self) -> Result<String, String> {
@@ -1142,23 +1304,31 @@ impl<'a> JsonParser<'a> {
                     let e = *self.b.get(self.i).ok_or("json: escape eof")?;
                     self.i += 1;
                     match e {
-                        b'n' => out.push('\n'), b't' => out.push('\t'),
-                        b'r' => out.push('\r'), b'b' => out.push('\u{8}'),
-                        b'f' => out.push('\u{c}'), b'/' => out.push('/'),
-                        b'\\' => out.push('\\'), b'"' => out.push('"'),
+                        b'n' => out.push('\n'),
+                        b't' => out.push('\t'),
+                        b'r' => out.push('\r'),
+                        b'b' => out.push('\u{8}'),
+                        b'f' => out.push('\u{c}'),
+                        b'/' => out.push('/'),
+                        b'\\' => out.push('\\'),
+                        b'"' => out.push('"'),
                         b'u' => {
                             let hex = |p: &mut Self| -> Result<u32, String> {
-                                let s = std::str::from_utf8(p.b.get(p.i..p.i + 4).ok_or("json: \\u")?)
-                                    .map_err(|e| e.to_string())?;
+                                let s =
+                                    std::str::from_utf8(p.b.get(p.i..p.i + 4).ok_or("json: \\u")?)
+                                        .map_err(|e| e.to_string())?;
                                 p.i += 4;
                                 u32::from_str_radix(s, 16).map_err(|_| "json: \\u hex".to_string())
                             };
                             let mut cp = hex(self)?;
                             if (0xd800..0xdc00).contains(&cp) {
-                                if self.b.get(self.i) == Some(&b'\\') && self.b.get(self.i + 1) == Some(&b'u') {
+                                if self.b.get(self.i) == Some(&b'\\')
+                                    && self.b.get(self.i + 1) == Some(&b'u')
+                                {
                                     self.i += 2;
                                     let lo = hex(self)?;
-                                    cp = 0x10000 + ((cp - 0xd800) << 10) + (lo.wrapping_sub(0xdc00));
+                                    cp =
+                                        0x10000 + ((cp - 0xd800) << 10) + (lo.wrapping_sub(0xdc00));
                                 }
                             }
                             out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
@@ -1170,8 +1340,12 @@ impl<'a> JsonParser<'a> {
                     // copy full UTF-8 char
                     let start = self.i - 1;
                     let mut end = self.i;
-                    while end < self.b.len() && (self.b[end] & 0xc0) == 0x80 { end += 1; }
-                    out.push_str(std::str::from_utf8(&self.b[start..end]).map_err(|e| e.to_string())?);
+                    while end < self.b.len() && (self.b[end] & 0xc0) == 0x80 {
+                        end += 1;
+                    }
+                    out.push_str(
+                        std::str::from_utf8(&self.b[start..end]).map_err(|e| e.to_string())?,
+                    );
                     self.i = end;
                 }
             }
@@ -1181,17 +1355,23 @@ impl<'a> JsonParser<'a> {
 }
 fn byte_unicode() -> ([char; 256], HashMap<char, u8>) {
     let mut bs: Vec<u8> = (b'!'..=b'~').collect();
-    bs.extend(0xa1..=0xac); bs.extend(0xae..=0xff);
+    bs.extend(0xa1..=0xac);
+    bs.extend(0xae..=0xff);
     let mut cs: Vec<u32> = bs.iter().map(|&b| b as u32).collect();
     let mut n = 0u32;
     for b in 0..=255u8 {
-        if !bs.contains(&b) { bs.push(b); cs.push(256 + n); n += 1; }
+        if !bs.contains(&b) {
+            bs.push(b);
+            cs.push(256 + n);
+            n += 1;
+        }
     }
     let mut fwd = ['\0'; 256];
     let mut rev = HashMap::new();
     for (b, c) in bs.iter().zip(cs.iter()) {
         let ch = char::from_u32(*c).unwrap();
-        fwd[*b as usize] = ch; rev.insert(ch, *b);
+        fwd[*b as usize] = ch;
+        rev.insert(ch, *b);
     }
     (fwd, rev)
 }
@@ -1207,7 +1387,10 @@ pub struct ConductorTokenizer {
 impl ConductorTokenizer {
     pub fn load(path: &str) -> Result<Self, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
-        let mut p = JsonParser { b: text.as_bytes(), i: 0 };
+        let mut p = JsonParser {
+            b: text.as_bytes(),
+            i: 0,
+        };
         let v = p.parse()?;
         let model = v.get("model").ok_or("tokenizer: no model")?;
         if model.get("type").and_then(|t| t.as_str()) != Some("BPE") {
@@ -1215,36 +1398,69 @@ impl ConductorTokenizer {
         }
         let mut vocab = HashMap::new();
         let mut id_piece: Vec<String> = Vec::new();
-        for (piece, id) in model.get("vocab").and_then(|x| x.as_obj()).ok_or("tokenizer: no vocab")? {
+        for (piece, id) in model
+            .get("vocab")
+            .and_then(|x| x.as_obj())
+            .ok_or("tokenizer: no vocab")?
+        {
             let id = id.as_usize().ok_or("tokenizer: bad id")?;
             vocab.insert(piece.clone(), id);
-            if id >= id_piece.len() { id_piece.resize(id + 1, String::new()); }
+            if id >= id_piece.len() {
+                id_piece.resize(id + 1, String::new());
+            }
             id_piece[id] = piece.clone();
         }
         let mut ranks = HashMap::new();
-        for (i, m) in model.get("merges").and_then(|x| x.as_arr()).ok_or("tokenizer: no merges")?.iter().enumerate() {
+        for (i, m) in model
+            .get("merges")
+            .and_then(|x| x.as_arr())
+            .ok_or("tokenizer: no merges")?
+            .iter()
+            .enumerate()
+        {
             let (a, b) = if let Some(s) = m.as_str() {
                 let mut it = s.splitn(2, ' ');
-                (it.next().unwrap_or("").to_string(), it.next().unwrap_or("").to_string())
+                (
+                    it.next().unwrap_or("").to_string(),
+                    it.next().unwrap_or("").to_string(),
+                )
             } else if let Some(arr) = m.as_arr() {
-                (arr[0].as_str().unwrap_or("").to_string(), arr[1].as_str().unwrap_or("").to_string())
-            } else { continue };
+                (
+                    arr[0].as_str().unwrap_or("").to_string(),
+                    arr[1].as_str().unwrap_or("").to_string(),
+                )
+            } else {
+                continue;
+            };
             ranks.insert((a, b), i);
         }
         let mut added = Vec::new();
         if let Some(arr) = v.get("added_tokens").and_then(|x| x.as_arr()) {
             for a in arr {
-                if let (Some(c), Some(id)) = (a.get("content").and_then(|x| x.as_str()),
-                                              a.get("id").and_then(|x| x.as_usize())) {
+                if let (Some(c), Some(id)) = (
+                    a.get("content").and_then(|x| x.as_str()),
+                    a.get("id").and_then(|x| x.as_usize()),
+                ) {
                     added.push((c.to_string(), id));
-                    if id >= id_piece.len() { id_piece.resize(id + 1, String::new()); }
-                    if id_piece[id].is_empty() { id_piece[id] = c.to_string(); }
+                    if id >= id_piece.len() {
+                        id_piece.resize(id + 1, String::new());
+                    }
+                    if id_piece[id].is_empty() {
+                        id_piece[id] = c.to_string();
+                    }
                 }
             }
         }
         added.sort_by_key(|(c, _)| std::cmp::Reverse(c.len()));
         let (byte_fwd, byte_rev) = byte_unicode();
-        Ok(Self { vocab, id_piece, ranks, added, byte_fwd, byte_rev })
+        Ok(Self {
+            vocab,
+            id_piece,
+            ranks,
+            added,
+            byte_fwd,
+            byte_rev,
+        })
     }
     fn pretokenize(&self, text: &str) -> Vec<String> {
         // GPT-2 byte-level approximation + individual digits (SmolLM2).
@@ -1254,39 +1470,66 @@ impl ConductorTokenizer {
         while i < chars.len() {
             let c = chars[i];
             if c.is_ascii_digit() {
-                pieces.push(c.to_string()); i += 1;
+                pieces.push(c.to_string());
+                i += 1;
             } else if c == ' ' && i + 1 < chars.len() && chars[i + 1].is_alphabetic() {
                 let mut j = i + 1;
-                while j < chars.len() && chars[j].is_alphabetic() { j += 1; }
-                pieces.push(chars[i..j].iter().collect()); i = j;
+                while j < chars.len() && chars[j].is_alphabetic() {
+                    j += 1;
+                }
+                pieces.push(chars[i..j].iter().collect());
+                i = j;
             } else if c.is_alphabetic() {
                 let mut j = i;
-                while j < chars.len() && chars[j].is_alphabetic() { j += 1; }
-                pieces.push(chars[i..j].iter().collect()); i = j;
+                while j < chars.len() && chars[j].is_alphabetic() {
+                    j += 1;
+                }
+                pieces.push(chars[i..j].iter().collect());
+                i = j;
             } else if c == ' ' && i + 1 < chars.len() && !chars[i + 1].is_whitespace() {
-                pieces.push(chars[i..i + 2].iter().collect()); i += 2;
+                pieces.push(chars[i..i + 2].iter().collect());
+                i += 2;
             } else if c.is_whitespace() {
                 let mut j = i;
-                while j < chars.len() && chars[j].is_whitespace() { j += 1; }
-                let end = if j < chars.len() && j - i > 1 { j - 1 } else { j };
-                pieces.push(chars[i..end].iter().collect()); i = end;
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                let end = if j < chars.len() && j - i > 1 {
+                    j - 1
+                } else {
+                    j
+                };
+                pieces.push(chars[i..end].iter().collect());
+                i = end;
             } else {
                 let mut j = i;
-                while j < chars.len() && !chars[j].is_alphanumeric() && !chars[j].is_whitespace() { j += 1; }
-                pieces.push(chars[i..j].iter().collect()); i = j;
+                while j < chars.len() && !chars[j].is_alphanumeric() && !chars[j].is_whitespace() {
+                    j += 1;
+                }
+                pieces.push(chars[i..j].iter().collect());
+                i = j;
             }
         }
         pieces.into_iter().filter(|p| !p.is_empty()).collect()
     }
     fn bpe(&self, piece: &str, out: &mut Vec<usize>) {
-        let mut word: Vec<String> = piece.bytes().map(|b| self.byte_fwd[b as usize].to_string()).collect();
-        if word.is_empty() { return; }
+        let mut word: Vec<String> = piece
+            .bytes()
+            .map(|b| self.byte_fwd[b as usize].to_string())
+            .collect();
+        if word.is_empty() {
+            return;
+        }
         loop {
-            if word.len() < 2 { break; }
+            if word.len() < 2 {
+                break;
+            }
             let mut best: Option<(usize, usize)> = None;
             for i in 0..word.len() - 1 {
                 if let Some(&r) = self.ranks.get(&(word[i].clone(), word[i + 1].clone())) {
-                    if best.map(|(br, _)| r < br).unwrap_or(true) { best = Some((r, i)); }
+                    if best.map(|(br, _)| r < br).unwrap_or(true) {
+                        best = Some((r, i));
+                    }
                 }
             }
             let Some((_, i)) = best else { break };
@@ -1294,10 +1537,13 @@ impl ConductorTokenizer {
             word.splice(i..i + 2, [merged]);
         }
         for w in word {
-            if let Some(&id) = self.vocab.get(&w) { out.push(id); }
-            else {
+            if let Some(&id) = self.vocab.get(&w) {
+                out.push(id);
+            } else {
                 for ch in w.chars() {
-                    if let Some(&id) = self.vocab.get(&ch.to_string()) { out.push(id); }
+                    if let Some(&id) = self.vocab.get(&ch.to_string()) {
+                        out.push(id);
+                    }
                 }
             }
         }
@@ -1309,19 +1555,29 @@ impl ConductorTokenizer {
             let mut hit: Option<(usize, usize, usize)> = None;
             for (content, id) in &self.added {
                 if let Some(pos) = rest.find(content.as_str()) {
-                    if hit.map(|(p, l, _)| pos < p || (pos == p && content.len() > l)).unwrap_or(true) {
+                    if hit
+                        .map(|(p, l, _)| pos < p || (pos == p && content.len() > l))
+                        .unwrap_or(true)
+                    {
                         hit = Some((pos, content.len(), *id));
                     }
                 }
             }
             match hit {
-                Some((0, len, id)) => { out.push(id); rest = &rest[len..]; }
+                Some((0, len, id)) => {
+                    out.push(id);
+                    rest = &rest[len..];
+                }
                 Some((pos, _, _)) => {
-                    for piece in self.pretokenize(&rest[..pos]) { self.bpe(&piece, &mut out); }
+                    for piece in self.pretokenize(&rest[..pos]) {
+                        self.bpe(&piece, &mut out);
+                    }
                     rest = &rest[pos..];
                 }
                 None => {
-                    for piece in self.pretokenize(rest) { self.bpe(&piece, &mut out); }
+                    for piece in self.pretokenize(rest) {
+                        self.bpe(&piece, &mut out);
+                    }
                     break;
                 }
             }
@@ -1331,12 +1587,16 @@ impl ConductorTokenizer {
     pub fn decode(&self, ids: &[usize]) -> String {
         let mut s = String::new();
         for &id in ids {
-            let Some(piece) = self.id_piece.get(id) else { continue };
+            let Some(piece) = self.id_piece.get(id) else {
+                continue;
+            };
             if self.added.iter().any(|(_, aid)| *aid == id) {
                 s.push_str(piece);
             } else {
-                let bytes: Vec<u8> = piece.chars()
-                    .filter_map(|c| self.byte_rev.get(&c).copied()).collect();
+                let bytes: Vec<u8> = piece
+                    .chars()
+                    .filter_map(|c| self.byte_rev.get(&c).copied())
+                    .collect();
                 s.push_str(&String::from_utf8_lossy(&bytes));
             }
         }
@@ -1350,43 +1610,68 @@ pub fn run_self_tests() -> Result<usize, String> {
     let mut n = 0usize;
     let mut check = |cond: bool, msg: &str| -> Result<(), String> {
         n += 1;
-        if cond { Ok(()) } else { Err(format!("self-test failed: {msg}")) }
+        if cond {
+            Ok(())
+        } else {
+            Err(format!("self-test failed: {msg}"))
+        }
     };
     // adapter identity-pad exact at init (both directions)
     let ad = DimAdapter::new(4, 6, 3, 7);
     let x = vec![1.0, 2.0, 3.0, 4.0];
-    check(ad.apply(&x, 1) == vec![1.0, 2.0, 3.0, 4.0, 0.0, 0.0], "adapter pad")?;
+    check(
+        ad.apply(&x, 1) == vec![1.0, 2.0, 3.0, 4.0, 0.0, 0.0],
+        "adapter pad",
+    )?;
     let ad2 = DimAdapter::new(6, 4, 3, 7);
-    check(ad2.apply(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 1) == vec![1.0, 2.0, 3.0, 4.0], "adapter truncate")?;
+    check(
+        ad2.apply(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 1) == vec![1.0, 2.0, 3.0, 4.0],
+        "adapter truncate",
+    )?;
     // adapter grad finite difference (nonzero B)
     let mut ad3 = DimAdapter::new(5, 4, 2, 11);
-    for (i, v) in ad3.b.iter_mut().enumerate() { *v = 0.05 * (i as f32 - 3.0); }
+    for (i, v) in ad3.b.iter_mut().enumerate() {
+        *v = 0.05 * (i as f32 - 3.0);
+    }
     let x3: Vec<f32> = (0..10).map(|i| 0.1 * i as f32 - 0.4).collect();
     let up3: Vec<f32> = (0..8).map(|i| 0.07 * i as f32 - 0.2).collect();
-    let loss3 = |a: &DimAdapter| -> f32 {
-        a.apply(&x3, 2).iter().zip(&up3).map(|(y, u)| y * u).sum()
-    };
+    let loss3 =
+        |a: &DimAdapter| -> f32 { a.apply(&x3, 2).iter().zip(&up3).map(|(y, u)| y * u).sum() };
     let (ga, gb) = ad3.grad(&x3, 2, &up3);
     let eps = 1e-3f32;
     for idx in [0usize, 3, 9] {
         let orig = ad3.a[idx];
-        ad3.a[idx] = orig + eps; let lp = loss3(&ad3);
-        ad3.a[idx] = orig - eps; let lm = loss3(&ad3);
+        ad3.a[idx] = orig + eps;
+        let lp = loss3(&ad3);
+        ad3.a[idx] = orig - eps;
+        let lm = loss3(&ad3);
         ad3.a[idx] = orig;
-        check(((lp - lm) / (2.0 * eps) - ga[idx]).abs() < 2e-2, "adapter grad A FD")?;
+        check(
+            ((lp - lm) / (2.0 * eps) - ga[idx]).abs() < 2e-2,
+            "adapter grad A FD",
+        )?;
     }
     for idx in [0usize, 5, 7] {
         let orig = ad3.b[idx];
-        ad3.b[idx] = orig + eps; let lp = loss3(&ad3);
-        ad3.b[idx] = orig - eps; let lm = loss3(&ad3);
+        ad3.b[idx] = orig + eps;
+        let lp = loss3(&ad3);
+        ad3.b[idx] = orig - eps;
+        let lm = loss3(&ad3);
         ad3.b[idx] = orig;
-        check(((lp - lm) / (2.0 * eps) - gb[idx]).abs() < 2e-2, "adapter grad B FD")?;
+        check(
+            ((lp - lm) / (2.0 * eps) - gb[idx]).abs() < 2e-2,
+            "adapter grad B FD",
+        )?;
     }
     // bridge LM grad finite difference
     let mut br = TttBridge::new(8, 3, 0.05, 0.02, 42);
-    for (i, v) in br.u.iter_mut().enumerate() { *v = 0.03 * ((i % 5) as f32 - 2.0); }
+    for (i, v) in br.u.iter_mut().enumerate() {
+        *v = 0.03 * ((i % 5) as f32 - 2.0);
+    }
     br.gate_logit = 0.7;
-    let db: Vec<f32> = (0..32).map(|i| 0.05 * ((i * 7 % 11) as f32 - 5.0)).collect();
+    let db: Vec<f32> = (0..32)
+        .map(|i| 0.05 * ((i * 7 % 11) as f32 - 5.0))
+        .collect();
     let up: Vec<f32> = (0..32).map(|i| 0.04 * ((i * 3 % 7) as f32 - 3.0)).collect();
     let lossb = |b: &TttBridge| -> f32 {
         let mut out = vec![0.0f32; db.len()];
@@ -1396,24 +1681,39 @@ pub fn run_self_tests() -> Result<usize, String> {
     let (gu, gv, ggate) = bridge_lm_grad(&br, &db, &up);
     for idx in [0usize, 7, 23] {
         let orig = br.u[idx];
-        br.u[idx] = orig + eps; let lp = lossb(&br);
-        br.u[idx] = orig - eps; let lm = lossb(&br);
+        br.u[idx] = orig + eps;
+        let lp = lossb(&br);
+        br.u[idx] = orig - eps;
+        let lm = lossb(&br);
         br.u[idx] = orig;
-        check(((lp - lm) / (2.0 * eps) - gu[idx]).abs() < 2e-2, "bridge LM grad U FD")?;
+        check(
+            ((lp - lm) / (2.0 * eps) - gu[idx]).abs() < 2e-2,
+            "bridge LM grad U FD",
+        )?;
     }
     for idx in [1usize, 10, 22] {
         let orig = br.v[idx];
-        br.v[idx] = orig + eps; let lp = lossb(&br);
-        br.v[idx] = orig - eps; let lm = lossb(&br);
+        br.v[idx] = orig + eps;
+        let lp = lossb(&br);
+        br.v[idx] = orig - eps;
+        let lm = lossb(&br);
         br.v[idx] = orig;
-        check(((lp - lm) / (2.0 * eps) - gv[idx]).abs() < 2e-2, "bridge LM grad V FD")?;
+        check(
+            ((lp - lm) / (2.0 * eps) - gv[idx]).abs() < 2e-2,
+            "bridge LM grad V FD",
+        )?;
     }
     {
         let orig = br.gate_logit;
-        br.gate_logit = orig + eps; let lp = lossb(&br);
-        br.gate_logit = orig - eps; let lm = lossb(&br);
+        br.gate_logit = orig + eps;
+        let lp = lossb(&br);
+        br.gate_logit = orig - eps;
+        let lm = lossb(&br);
         br.gate_logit = orig;
-        check(((lp - lm) / (2.0 * eps) - ggate).abs() < 2e-2, "bridge LM grad gate FD")?;
+        check(
+            ((lp - lm) / (2.0 * eps) - ggate).abs() < 2e-2,
+            "bridge LM grad gate FD",
+        )?;
     }
     // JEPA gate: aligned -> factor near 1, orthogonal -> near 0, monotone
     let mut g1 = JepaLayerGate::new(0.5);
@@ -1430,10 +1730,22 @@ pub fn run_self_tests() -> Result<usize, String> {
     let rms = (nm.iter().map(|v| v * v).sum::<f32>() / 2.0).sqrt();
     check((rms - (0.5f32).sqrt()).abs() < 1e-5, "norm-match rms")?;
     // mini-json
-    let mut p = JsonParser { b: br#"{"a":[1,"xA",true],"b":{"c":2.5}}"#, i: 0 };
+    let mut p = JsonParser {
+        b: br#"{"a":[1,"xA",true],"b":{"c":2.5}}"#,
+        i: 0,
+    };
     let v = p.parse()?;
-    check(v.get("b").and_then(|b| b.get("c")).and_then(|c| c.as_usize()) == Some(2), "mini json")?;
-    check(v.get("a").and_then(|a| a.as_arr()).map(|a| a.len()) == Some(3), "mini json arr")?;
+    check(
+        v.get("b")
+            .and_then(|b| b.get("c"))
+            .and_then(|c| c.as_usize())
+            == Some(2),
+        "mini json",
+    )?;
+    check(
+        v.get("a").and_then(|a| a.as_arr()).map(|a| a.len()) == Some(3),
+        "mini json arr",
+    )?;
     // f16 decode
     check((f16_to_f32(0x3c00) - 1.0).abs() < 1e-6, "f16 1.0")?;
     check((f16_to_f32(0xc000) + 2.0).abs() < 1e-6, "f16 -2.0")?;

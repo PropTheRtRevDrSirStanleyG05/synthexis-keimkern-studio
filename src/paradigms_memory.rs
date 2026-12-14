@@ -41,7 +41,9 @@
 /// Deterministic RNG (splitmix64), same family as core / jepa.rs.
 pub struct Rng(pub u64);
 impl Rng {
-    pub fn new(seed: u64) -> Self { Rng(seed) }
+    pub fn new(seed: u64) -> Self {
+        Rng(seed)
+    }
     pub fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
@@ -49,20 +51,30 @@ impl Rng {
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
     }
-    pub fn below(&mut self, n: usize) -> usize { (self.next_u64() % n as u64) as usize }
-    pub fn unit(&mut self) -> f32 { (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32 }
+    pub fn below(&mut self, n: usize) -> usize {
+        (self.next_u64() % n as u64) as usize
+    }
+    pub fn unit(&mut self) -> f32 {
+        (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
+    }
     pub fn gauss(&mut self) -> f32 {
         let u1 = ((self.next_u64() >> 11) as f64 / (1u64 << 53) as f64).max(1e-12);
         let u2 = (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
         ((-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()) as f32
     }
     pub fn shuffle<T>(&mut self, v: &mut [T]) {
-        for i in (1..v.len()).rev() { v.swap(i, self.below(i + 1)); }
+        for i in (1..v.len()).rev() {
+            v.swap(i, self.below(i + 1));
+        }
     }
 }
 
-pub fn dot(a: &[f32], b: &[f32]) -> f32 { a.iter().zip(b).map(|(x, y)| x * y).sum() }
-pub fn norm(a: &[f32]) -> f32 { dot(a, a).sqrt() }
+pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+pub fn norm(a: &[f32]) -> f32 {
+    dot(a, a).sqrt()
+}
 pub fn mse(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f32>() / a.len() as f32
 }
@@ -84,21 +96,36 @@ pub fn ridge_fit(x: &[Vec<f32>], y: &[f32], lambda: f32) -> Vec<f32> {
             }
         }
     }
-    for i in 0..d - 1 { a[i][i] += lambda as f64; }
+    for i in 0..d - 1 {
+        a[i][i] += lambda as f64;
+    }
     // Gaussian elimination with partial pivoting.
     for col in 0..d {
-        let piv = (col..d).max_by(|&r1, &r2| a[r1][col].abs().partial_cmp(&a[r2][col].abs()).unwrap()).unwrap();
-        a.swap(col, piv); b.swap(col, piv);
+        let piv = (col..d)
+            .max_by(|&r1, &r2| a[r1][col].abs().partial_cmp(&a[r2][col].abs()).unwrap())
+            .unwrap();
+        a.swap(col, piv);
+        b.swap(col, piv);
         let diag = a[col][col];
         for r in 0..d {
             if r != col && diag.abs() > 1e-12 {
                 let f = a[r][col] / diag;
-                for c in col..d { a[r][c] -= f * a[col][c]; }
+                for c in col..d {
+                    a[r][c] -= f * a[col][c];
+                }
                 b[r] -= f * b[col];
             }
         }
     }
-    (0..d).map(|i| if a[i][i].abs() > 1e-12 { (b[i] / a[i][i]) as f32 } else { 0.0 }).collect()
+    (0..d)
+        .map(|i| {
+            if a[i][i].abs() > 1e-12 {
+                (b[i] / a[i][i]) as f32
+            } else {
+                0.0
+            }
+        })
+        .collect()
 }
 pub fn ridge_predict(w: &[f32], x: &[f32]) -> f32 {
     dot(&w[..x.len()], x) + w[x.len()]
@@ -120,12 +147,15 @@ pub struct TitansMemory {
     pub b1: Vec<f32>, // h
     pub w2: Vec<f32>, // d x h
     pub b2: Vec<f32>, // d
-    s_w1: Vec<f32>, s_b1: Vec<f32>, s_w2: Vec<f32>, s_b2: Vec<f32>, // momentum state
-    pub eta: f32,       // momentum decay
-    pub theta: f32,     // write learning rate
-    pub alpha: f32,     // forgetting gate (weight decay per write)
+    s_w1: Vec<f32>,
+    s_b1: Vec<f32>,
+    s_w2: Vec<f32>,
+    s_b2: Vec<f32>, // momentum state
+    pub eta: f32,   // momentum decay
+    pub theta: f32, // write learning rate
+    pub alpha: f32, // forgetting gate (weight decay per write)
     pub surprise_ema: f32,
-    pub gate_frac: f32, // write only if loss > gate_frac * surprise_ema
+    pub gate_frac: f32,  // write only if loss > gate_frac * surprise_ema
     pub gate_floor: f32, // ...and loss > this absolute floor (memorized)
     pub writes: usize,
     pub seen: usize,
@@ -136,30 +166,49 @@ impl TitansMemory {
         let s1 = (1.0 / d as f32).sqrt();
         let s2 = (1.0 / h as f32).sqrt();
         TitansMemory {
-            d, h,
+            d,
+            h,
             w1: (0..h * d).map(|_| rng.gauss() * s1).collect(),
             b1: vec![0.0; h],
             w2: (0..d * h).map(|_| rng.gauss() * s2).collect(),
             b2: vec![0.0; d],
-            s_w1: vec![0.0; h * d], s_b1: vec![0.0; h],
-            s_w2: vec![0.0; d * h], s_b2: vec![0.0; d],
-            eta: 0.9, theta: 0.05, alpha: 0.0005,
-            surprise_ema: 1.0, gate_frac: 0.3, gate_floor: 0.005, writes: 0, seen: 0,
+            s_w1: vec![0.0; h * d],
+            s_b1: vec![0.0; h],
+            s_w2: vec![0.0; d * h],
+            s_b2: vec![0.0; d],
+            eta: 0.9,
+            theta: 0.05,
+            alpha: 0.0005,
+            surprise_ema: 1.0,
+            gate_frac: 0.3,
+            gate_floor: 0.005,
+            writes: 0,
+            seen: 0,
         }
     }
     /// Stored payload bytes (weights only; momentum is runtime state,
     /// reported separately by `state_bytes`).
-    pub fn payload_bytes(&self) -> usize { (self.w1.len() + self.b1.len() + self.w2.len() + self.b2.len()) * 4 }
-    pub fn state_bytes(&self) -> usize { self.payload_bytes() } // momentum mirror
+    pub fn payload_bytes(&self) -> usize {
+        (self.w1.len() + self.b1.len() + self.w2.len() + self.b2.len()) * 4
+    }
+    pub fn state_bytes(&self) -> usize {
+        self.payload_bytes()
+    } // momentum mirror
 
     fn hidden(&self, k: &[f32]) -> Vec<f32> {
-        (0..self.h).map(|i| (dot(&self.w1[i * self.d..(i + 1) * self.d], k) + self.b1[i]).tanh()).collect()
+        (0..self.h)
+            .map(|i| (dot(&self.w1[i * self.d..(i + 1) * self.d], k) + self.b1[i]).tanh())
+            .collect()
     }
     pub fn read(&self, k: &[f32]) -> Vec<f32> {
         let hid = self.hidden(k);
-        (0..self.d).map(|i| dot(&self.w2[i * self.h..(i + 1) * self.h], &hid) + self.b2[i]).collect()
+        (0..self.d)
+            .map(|i| dot(&self.w2[i * self.h..(i + 1) * self.h], &hid) + self.b2[i])
+            .collect()
     }
-    pub fn loss(&self, k: &[f32], v: &[f32]) -> f32 { mse(&self.read(k), v) }
+    pub fn loss(&self, k: &[f32], v: &[f32]) -> f32 {
+        mse(&self.read(k), v)
+    }
 
     /// Present one (key, value) pair. If `gated`, low-surprise pairs are
     /// skipped. Returns true iff a write happened.
@@ -167,21 +216,32 @@ impl TitansMemory {
         self.seen += 1;
         let hid = self.hidden(k);
         let out: Vec<f32> = (0..self.d)
-            .map(|i| dot(&self.w2[i * self.h..(i + 1) * self.h], &hid) + self.b2[i]).collect();
+            .map(|i| dot(&self.w2[i * self.h..(i + 1) * self.h], &hid) + self.b2[i])
+            .collect();
         let loss = mse(&out, v);
         // NB: a pure relative gate fails once everything is memorized —
         // the EMA sinks to the memorized loss and nothing looks redundant.
         // The absolute floor is what actually recognizes "already known".
         let surprising = loss > self.gate_frac * self.surprise_ema && loss > self.gate_floor;
         self.surprise_ema = 0.99 * self.surprise_ema + 0.01 * loss;
-        if gated && !surprising { return false; }
+        if gated && !surprising {
+            return false;
+        }
         // Gradient of mean-squared error.
-        let d_out: Vec<f32> = out.iter().zip(v).map(|(o, t)| 2.0 * (o - t) / self.d as f32).collect();
+        let d_out: Vec<f32> = out
+            .iter()
+            .zip(v)
+            .map(|(o, t)| 2.0 * (o - t) / self.d as f32)
+            .collect();
         let mut d_hid = vec![0f32; self.h];
         for i in 0..self.d {
-            for j in 0..self.h { d_hid[j] += d_out[i] * self.w2[i * self.h + j]; }
+            for j in 0..self.h {
+                d_hid[j] += d_out[i] * self.w2[i * self.h + j];
+            }
         }
-        for j in 0..self.h { d_hid[j] *= 1.0 - hid[j] * hid[j]; }
+        for j in 0..self.h {
+            d_hid[j] *= 1.0 - hid[j] * hid[j];
+        }
         // Momentum surprise + forgetting, per parameter block.
         let upd = |w: &mut [f32], s: &mut [f32], grad: &[f32], eta: f32, theta: f32, alpha: f32| {
             for i in 0..w.len() {
@@ -190,13 +250,49 @@ impl TitansMemory {
             }
         };
         let mut g_w2 = vec![0f32; self.d * self.h];
-        for i in 0..self.d { for j in 0..self.h { g_w2[i * self.h + j] = d_out[i] * hid[j]; } }
+        for i in 0..self.d {
+            for j in 0..self.h {
+                g_w2[i * self.h + j] = d_out[i] * hid[j];
+            }
+        }
         let mut g_w1 = vec![0f32; self.h * self.d];
-        for j in 0..self.h { for i in 0..self.d { g_w1[j * self.d + i] = d_hid[j] * k[i]; } }
-        upd(&mut self.w2, &mut self.s_w2, &g_w2, self.eta, self.theta, self.alpha);
-        upd(&mut self.b2, &mut self.s_b2, &d_out, self.eta, self.theta, self.alpha);
-        upd(&mut self.w1, &mut self.s_w1, &g_w1, self.eta, self.theta, self.alpha);
-        upd(&mut self.b1, &mut self.s_b1, &d_hid, self.eta, self.theta, self.alpha);
+        for j in 0..self.h {
+            for i in 0..self.d {
+                g_w1[j * self.d + i] = d_hid[j] * k[i];
+            }
+        }
+        upd(
+            &mut self.w2,
+            &mut self.s_w2,
+            &g_w2,
+            self.eta,
+            self.theta,
+            self.alpha,
+        );
+        upd(
+            &mut self.b2,
+            &mut self.s_b2,
+            &d_out,
+            self.eta,
+            self.theta,
+            self.alpha,
+        );
+        upd(
+            &mut self.w1,
+            &mut self.s_w1,
+            &g_w1,
+            self.eta,
+            self.theta,
+            self.alpha,
+        );
+        upd(
+            &mut self.b1,
+            &mut self.s_b1,
+            &d_hid,
+            self.eta,
+            self.theta,
+            self.alpha,
+        );
         self.writes += 1;
         true
     }
@@ -209,16 +305,27 @@ pub struct KvBuffer {
     pub pairs: Vec<(Vec<f32>, Vec<f32>)>,
 }
 impl KvBuffer {
-    pub fn new(cap_pairs: usize) -> Self { KvBuffer { cap_pairs, pairs: Vec::new() } }
-    pub fn payload_bytes(&self, d: usize) -> usize { self.cap_pairs * 2 * d * 4 }
+    pub fn new(cap_pairs: usize) -> Self {
+        KvBuffer {
+            cap_pairs,
+            pairs: Vec::new(),
+        }
+    }
+    pub fn payload_bytes(&self, d: usize) -> usize {
+        self.cap_pairs * 2 * d * 4
+    }
     pub fn present(&mut self, k: &[f32], v: &[f32]) {
-        if self.pairs.len() >= self.cap_pairs { self.pairs.remove(0); }
+        if self.pairs.len() >= self.cap_pairs {
+            self.pairs.remove(0);
+        }
         self.pairs.push((k.to_vec(), v.to_vec()));
     }
     pub fn read(&self, k: &[f32]) -> Vec<f32> {
-        self.pairs.iter()
+        self.pairs
+            .iter()
             .min_by(|a, b| mse(&a.0, k).partial_cmp(&mse(&b.0, k)).unwrap())
-            .map(|p| p.1.clone()).unwrap_or_else(|| vec![0.0; k.len()])
+            .map(|p| p.1.clone())
+            .unwrap_or_else(|| vec![0.0; k.len()])
     }
 }
 
@@ -238,30 +345,42 @@ impl ModernHopfield {
         let d = patterns[0].len();
         ModernHopfield { d, patterns, beta }
     }
-    pub fn payload_bytes(&self) -> usize { self.patterns.len() * self.d * 4 }
+    pub fn payload_bytes(&self) -> usize {
+        self.patterns.len() * self.d * 4
+    }
     /// Soft retrieval (continuous), then caller may sign() it.
     pub fn retrieve_soft(&self, q: &[f32]) -> Vec<f32> {
-        let scores: Vec<f32> = self.patterns.iter()
-            .map(|p| self.beta * dot(p, q) / self.d as f32).collect();
+        let scores: Vec<f32> = self
+            .patterns
+            .iter()
+            .map(|p| self.beta * dot(p, q) / self.d as f32)
+            .collect();
         let mx = scores.iter().cloned().fold(f32::MIN, f32::max);
         let exps: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
         let z: f32 = exps.iter().sum();
         let mut out = vec![0f32; self.d];
         for (p, e) in self.patterns.iter().zip(&exps) {
             let w = e / z;
-            for i in 0..self.d { out[i] += w * p[i]; }
+            for i in 0..self.d {
+                out[i] += w * p[i];
+            }
         }
         out
     }
     pub fn retrieve(&self, q: &[f32]) -> Vec<f32> {
-        self.retrieve_soft(q).iter().map(|x| if *x >= 0.0 { 1.0 } else { -1.0 }).collect()
+        self.retrieve_soft(q)
+            .iter()
+            .map(|x| if *x >= 0.0 { 1.0 } else { -1.0 })
+            .collect()
     }
     /// Hard nearest-neighbor baseline over the SAME stored patterns
     /// (identical bytes; isolates softmax retrieval vs argmax).
     pub fn retrieve_nn(&self, q: &[f32]) -> Vec<f32> {
-        self.patterns.iter()
+        self.patterns
+            .iter()
             .max_by(|a, b| dot(a, q).partial_cmp(&dot(b, q)).unwrap())
-            .unwrap().clone()
+            .unwrap()
+            .clone()
     }
 }
 
@@ -276,18 +395,37 @@ impl ClassicalHopfield {
         let d = patterns[0].len();
         let mut w = vec![0f32; d * d];
         for p in patterns {
-            for i in 0..d { for j in 0..d { if i != j { w[i * d + j] += p[i] * p[j] / d as f32; } } }
+            for i in 0..d {
+                for j in 0..d {
+                    if i != j {
+                        w[i * d + j] += p[i] * p[j] / d as f32;
+                    }
+                }
+            }
         }
         ClassicalHopfield { d, w }
     }
-    pub fn payload_bytes(&self) -> usize { self.d * self.d * 4 }
+    pub fn payload_bytes(&self) -> usize {
+        self.d * self.d * 4
+    }
     pub fn retrieve(&self, q: &[f32], iters: usize) -> Vec<f32> {
-        let mut s: Vec<f32> = q.iter().map(|x| if *x >= 0.0 { 1.0 } else { -1.0 }).collect();
+        let mut s: Vec<f32> = q
+            .iter()
+            .map(|x| if *x >= 0.0 { 1.0 } else { -1.0 })
+            .collect();
         for _ in 0..iters {
-            let next: Vec<f32> = (0..self.d).map(|i| {
-                if dot(&self.w[i * self.d..(i + 1) * self.d], &s) >= 0.0 { 1.0 } else { -1.0 }
-            }).collect();
-            if next == s { break; }
+            let next: Vec<f32> = (0..self.d)
+                .map(|i| {
+                    if dot(&self.w[i * self.d..(i + 1) * self.d], &s) >= 0.0 {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+                })
+                .collect();
+            if next == s {
+                break;
+            }
             s = next;
         }
         s
@@ -309,12 +447,25 @@ impl HyperVec {
     pub fn random(dim: usize, rng: &mut Rng) -> Self {
         let mut words: Vec<u64> = (0..dim.div_ceil(64)).map(|_| rng.next_u64()).collect();
         let excess = words.len() * 64 - dim;
-        if excess > 0 { let last = words.len() - 1; words[last] &= u64::MAX >> excess; }
+        if excess > 0 {
+            let last = words.len() - 1;
+            words[last] &= u64::MAX >> excess;
+        }
         HyperVec { dim, words }
     }
-    pub fn payload_bytes(&self) -> usize { self.dim.div_ceil(8) }
+    pub fn payload_bytes(&self) -> usize {
+        self.dim.div_ceil(8)
+    }
     pub fn bind(&self, other: &HyperVec) -> HyperVec {
-        HyperVec { dim: self.dim, words: self.words.iter().zip(&other.words).map(|(a, b)| a ^ b).collect() }
+        HyperVec {
+            dim: self.dim,
+            words: self
+                .words
+                .iter()
+                .zip(&other.words)
+                .map(|(a, b)| a ^ b)
+                .collect(),
+        }
     }
     /// Bundle (superpose) a set: majority vote per dimension, ties broken
     /// by the first vector's bit (deterministic).
@@ -323,13 +474,20 @@ impl HyperVec {
         let mut counts = vec![0i32; dim];
         for v in vs {
             for i in 0..dim {
-                counts[i] += if (v.words[i / 64] >> (i % 64)) & 1 == 1 { 1 } else { -1 };
+                counts[i] += if (v.words[i / 64] >> (i % 64)) & 1 == 1 {
+                    1
+                } else {
+                    -1
+                };
             }
         }
         let mut words = vec![0u64; dim.div_ceil(64)];
         for i in 0..dim {
-            let bit = counts[i] > 0 || (counts[i] == 0 && (vs[0].words[i / 64] >> (i % 64)) & 1 == 1);
-            if bit { words[i / 64] |= 1 << (i % 64); }
+            let bit =
+                counts[i] > 0 || (counts[i] == 0 && (vs[0].words[i / 64] >> (i % 64)) & 1 == 1);
+            if bit {
+                words[i / 64] |= 1 << (i % 64);
+            }
         }
         HyperVec { dim, words }
     }
@@ -342,11 +500,19 @@ impl HyperVec {
                 words[j / 64] |= 1 << (j % 64);
             }
         }
-        HyperVec { dim: self.dim, words }
+        HyperVec {
+            dim: self.dim,
+            words,
+        }
     }
     /// Normalized similarity in [-1, 1]: 1 - 2*hamming/dim.
     pub fn similarity(&self, other: &HyperVec) -> f32 {
-        let ham: u32 = self.words.iter().zip(&other.words).map(|(a, b)| (a ^ b).count_ones()).sum();
+        let ham: u32 = self
+            .words
+            .iter()
+            .zip(&other.words)
+            .map(|(a, b)| (a ^ b).count_ones())
+            .sum();
         1.0 - 2.0 * ham as f32 / self.dim as f32
     }
 }
@@ -354,21 +520,37 @@ impl HyperVec {
 /// Matched-byte float baseline for HDC: dense f32 vectors, bind =
 /// elementwise product, bundle = sum, decode = max cosine. At equal bytes
 /// it gets dim/32 dimensions (4 bytes per dimension vs 1 bit).
-pub struct FloatVsa { pub dim: usize }
+pub struct FloatVsa {
+    pub dim: usize,
+}
 impl FloatVsa {
     pub fn random_vec(&self, rng: &mut Rng) -> Vec<f32> {
-        (0..self.dim).map(|_| if rng.unit() < 0.5 { -1.0 } else { 1.0 }).collect()
+        (0..self.dim)
+            .map(|_| if rng.unit() < 0.5 { -1.0 } else { 1.0 })
+            .collect()
     }
-    pub fn payload_bytes(&self) -> usize { self.dim * 4 }
-    pub fn bind(a: &[f32], b: &[f32]) -> Vec<f32> { a.iter().zip(b).map(|(x, y)| x * y).collect() }
+    pub fn payload_bytes(&self) -> usize {
+        self.dim * 4
+    }
+    pub fn bind(a: &[f32], b: &[f32]) -> Vec<f32> {
+        a.iter().zip(b).map(|(x, y)| x * y).collect()
+    }
     pub fn bundle(vs: &[Vec<f32>]) -> Vec<f32> {
         let mut out = vec![0f32; vs[0].len()];
-        for v in vs { for i in 0..out.len() { out[i] += v[i]; } }
+        for v in vs {
+            for i in 0..out.len() {
+                out[i] += v[i];
+            }
+        }
         out
     }
     pub fn similarity(a: &[f32], b: &[f32]) -> f32 {
         let (na, nb) = (norm(a), norm(b));
-        if na == 0.0 || nb == 0.0 { 0.0 } else { dot(a, b) / (na * nb) }
+        if na == 0.0 || nb == 0.0 {
+            0.0
+        } else {
+            dot(a, b) / (na * nb)
+        }
     }
 }
 
@@ -394,12 +576,21 @@ pub struct EchoState {
     pub state: Vec<f32>,
 }
 impl EchoState {
-    pub fn new(n: usize, density: f32, spectral_radius: f32, input_scale: f32, leak: f32, rng: &mut Rng) -> Self {
+    pub fn new(
+        n: usize,
+        density: f32,
+        spectral_radius: f32,
+        input_scale: f32,
+        leak: f32,
+        rng: &mut Rng,
+    ) -> Self {
         let mut w: Vec<Vec<(usize, f32)>> = Vec::with_capacity(n);
         for _ in 0..n {
             let mut row = Vec::new();
             for j in 0..n {
-                if rng.unit() < density { row.push((j, rng.unit() * 2.0 - 1.0)); }
+                if rng.unit() < density {
+                    row.push((j, rng.unit() * 2.0 - 1.0));
+                }
             }
             w.push(row);
         }
@@ -408,35 +599,57 @@ impl EchoState {
         let mut rho = 0f32;
         for _ in 0..100 {
             let mut nv = vec![0f32; n];
-            for i in 0..n { for &(j, wij) in &w[i] { nv[i] += wij * v[j]; } }
+            for i in 0..n {
+                for &(j, wij) in &w[i] {
+                    nv[i] += wij * v[j];
+                }
+            }
             rho = norm(&nv);
-            if rho == 0.0 { break; }
-            for x in nv.iter_mut() { *x /= rho; }
+            if rho == 0.0 {
+                break;
+            }
+            for x in nv.iter_mut() {
+                *x /= rho;
+            }
             v = nv;
         }
         if rho > 0.0 {
             let s = spectral_radius / rho;
-            for row in w.iter_mut() { for e in row.iter_mut() { e.1 *= s; } }
+            for row in w.iter_mut() {
+                for e in row.iter_mut() {
+                    e.1 *= s;
+                }
+            }
         }
         EchoState {
-            n, w,
-            w_in: (0..n).map(|_| (rng.unit() * 2.0 - 1.0) * input_scale).collect(),
-            leak, state: vec![0.0; n],
+            n,
+            w,
+            w_in: (0..n)
+                .map(|_| (rng.unit() * 2.0 - 1.0) * input_scale)
+                .collect(),
+            leak,
+            state: vec![0.0; n],
         }
     }
     pub fn step(&mut self, u: f32) -> &[f32] {
         let mut next = vec![0f32; self.n];
         for i in 0..self.n {
             let mut acc = self.w_in[i] * u;
-            for &(j, wij) in &self.w[i] { acc += wij * self.state[j]; }
+            for &(j, wij) in &self.w[i] {
+                acc += wij * self.state[j];
+            }
             next[i] = (1.0 - self.leak) * self.state[i] + self.leak * acc.tanh();
         }
         self.state = next;
         &self.state
     }
-    pub fn reset(&mut self) { self.state = vec![0.0; self.n]; }
+    pub fn reset(&mut self) {
+        self.state = vec![0.0; self.n];
+    }
     /// Seed (8 B) + readout (n+1 f32). The procedural accounting.
-    pub fn procedural_bytes(&self) -> usize { 8 + (self.n + 1) * 4 }
+    pub fn procedural_bytes(&self) -> usize {
+        8 + (self.n + 1) * 4
+    }
     /// Explicit sparse W (index u16 + f32 per entry) + w_in + readout.
     pub fn materialized_bytes(&self) -> usize {
         let nnz: usize = self.w.iter().map(|r| r.len()).sum();
@@ -455,7 +668,13 @@ pub struct RandomFeatures {
 impl RandomFeatures {
     pub fn new(n: usize, window: usize, rng: &mut Rng) -> Self {
         let s = (1.0 / window as f32).sqrt();
-        RandomFeatures { n, window, w: (0..n).map(|_| (0..window).map(|_| rng.gauss() * s * 2.0).collect()).collect() }
+        RandomFeatures {
+            n,
+            window,
+            w: (0..n)
+                .map(|_| (0..window).map(|_| rng.gauss() * s * 2.0).collect())
+                .collect(),
+        }
     }
     pub fn features(&self, hist: &[f32]) -> Vec<f32> {
         // hist: most recent last; uses last `window` values (zero-padded).
@@ -464,7 +683,9 @@ impl RandomFeatures {
         inp[self.window - take..].copy_from_slice(&hist[hist.len() - take..]);
         self.w.iter().map(|row| dot(row, &inp).tanh()).collect()
     }
-    pub fn procedural_bytes(&self) -> usize { 8 + (self.n + 1) * 4 }
+    pub fn procedural_bytes(&self) -> usize {
+        8 + (self.n + 1) * 4
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -481,13 +702,26 @@ pub struct OjaUnits {
 }
 impl OjaUnits {
     pub fn new(d: usize, m: usize, rng: &mut Rng) -> Self {
-        OjaUnits { d, w: (0..m).map(|_| {
-            let mut v: Vec<f32> = (0..d).map(|_| rng.gauss()).collect();
-            let n = norm(&v); for x in v.iter_mut() { *x /= n; } v
-        }).collect() }
+        OjaUnits {
+            d,
+            w: (0..m)
+                .map(|_| {
+                    let mut v: Vec<f32> = (0..d).map(|_| rng.gauss()).collect();
+                    let n = norm(&v);
+                    for x in v.iter_mut() {
+                        *x /= n;
+                    }
+                    v
+                })
+                .collect(),
+        }
     }
-    pub fn payload_bytes(&self) -> usize { self.w.len() * self.d * 4 }
-    pub fn features(&self, x: &[f32]) -> Vec<f32> { self.w.iter().map(|row| dot(row, x)).collect() }
+    pub fn payload_bytes(&self) -> usize {
+        self.w.len() * self.d * 4
+    }
+    pub fn features(&self, x: &[f32]) -> Vec<f32> {
+        self.w.iter().map(|row| dot(row, x)).collect()
+    }
     pub fn present(&mut self, x: &[f32], lr: f32) {
         // Sequential deflation: unit i sees x with earlier units' span removed.
         let mut residual = x.to_vec();
@@ -497,9 +731,15 @@ impl OjaUnits {
                 self.w[i][j] += lr * y * (residual[j] - y * self.w[i][j]);
             }
             let n = norm(&self.w[i]);
-            if n > 0.0 { for v in self.w[i].iter_mut() { *v /= n; } }
+            if n > 0.0 {
+                for v in self.w[i].iter_mut() {
+                    *v /= n;
+                }
+            }
             let y2 = dot(&self.w[i], &residual);
-            for j in 0..self.d { residual[j] -= y2 * self.w[i][j]; }
+            for j in 0..self.d {
+                residual[j] -= y2 * self.w[i][j];
+            }
         }
     }
 }
@@ -509,21 +749,39 @@ impl OjaUnits {
 /// match to justify itself (its edge is online/local, not accuracy).
 pub fn pca_units(data: &[Vec<f32>], m: usize, rng: &mut Rng) -> Vec<Vec<f32>> {
     let d = data[0].len();
-    let mean: Vec<f32> = (0..d).map(|j| data.iter().map(|r| r[j]).sum::<f32>() / data.len() as f32).collect();
-    let mut resid: Vec<Vec<f32>> = data.iter()
-        .map(|r| r.iter().zip(&mean).map(|(x, mu)| x - mu).collect()).collect();
+    let mean: Vec<f32> = (0..d)
+        .map(|j| data.iter().map(|r| r[j]).sum::<f32>() / data.len() as f32)
+        .collect();
+    let mut resid: Vec<Vec<f32>> = data
+        .iter()
+        .map(|r| r.iter().zip(&mean).map(|(x, mu)| x - mu).collect())
+        .collect();
     let mut units = Vec::new();
     for _ in 0..m {
         let mut v: Vec<f32> = (0..d).map(|_| rng.gauss()).collect();
         for _ in 0..200 {
             let mut nv = vec![0f32; d];
-            for r in &resid { let s = dot(r, &v); for j in 0..d { nv[j] += s * r[j]; } }
+            for r in &resid {
+                let s = dot(r, &v);
+                for j in 0..d {
+                    nv[j] += s * r[j];
+                }
+            }
             let n = norm(&nv);
-            if n == 0.0 { break; }
-            for x in nv.iter_mut() { *x /= n; }
+            if n == 0.0 {
+                break;
+            }
+            for x in nv.iter_mut() {
+                *x /= n;
+            }
             v = nv;
         }
-        for r in resid.iter_mut() { let s = dot(r, &v); for j in 0..d { r[j] -= s * v[j]; } }
+        for r in resid.iter_mut() {
+            let s = dot(r, &v);
+            for j in 0..d {
+                r[j] -= s * v[j];
+            }
+        }
         units.push(v);
     }
     units
@@ -543,18 +801,34 @@ pub struct StdpTransitions {
 }
 impl StdpTransitions {
     pub fn new(n: usize) -> Self {
-        StdpTransitions { n, w: vec![vec![0.0; n]; n], a_plus: 0.05, a_minus: 0.04, decay: 0.999 }
+        StdpTransitions {
+            n,
+            w: vec![vec![0.0; n]; n],
+            a_plus: 0.05,
+            a_minus: 0.04,
+            decay: 0.999,
+        }
     }
-    pub fn payload_bytes(&self) -> usize { self.n * self.n * 4 }
+    pub fn payload_bytes(&self) -> usize {
+        self.n * self.n * 4
+    }
     /// Observe consecutive states (pre at t, post at t+1).
     pub fn observe_pair(&mut self, pre: usize, post: usize) {
-        for row in self.w.iter_mut() { for x in row.iter_mut() { *x *= self.decay; } }
-        self.w[pre][post] += self.a_plus;   // pre -> post: potentiate
-        self.w[post][pre] -= self.a_minus;  // reverse timing: depress
+        for row in self.w.iter_mut() {
+            for x in row.iter_mut() {
+                *x *= self.decay;
+            }
+        }
+        self.w[pre][post] += self.a_plus; // pre -> post: potentiate
+        self.w[post][pre] -= self.a_minus; // reverse timing: depress
     }
     pub fn predict_next(&self, state: usize) -> usize {
-        self.w[state].iter().enumerate()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).map(|(i, _)| i).unwrap()
+        self.w[state]
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .map(|(i, _)| i)
+            .unwrap()
     }
 }
 
@@ -566,31 +840,55 @@ mod tests {
     fn titans_memorizes_and_gate_skips_redundant() {
         let mut rng = Rng::new(7);
         let (d, h) = (8, 16);
-        let pairs: Vec<(Vec<f32>, Vec<f32>)> = (0..6).map(|_| {
-            ((0..d).map(|_| rng.gauss() * 0.5).collect::<Vec<_>>(),
-             (0..d).map(|_| rng.gauss() * 0.5).collect::<Vec<_>>())
-        }).collect();
+        let pairs: Vec<(Vec<f32>, Vec<f32>)> = (0..6)
+            .map(|_| {
+                (
+                    (0..d).map(|_| rng.gauss() * 0.5).collect::<Vec<_>>(),
+                    (0..d).map(|_| rng.gauss() * 0.5).collect::<Vec<_>>(),
+                )
+            })
+            .collect();
         let mut mem = TitansMemory::new(d, h, &mut rng);
         let before: f32 = pairs.iter().map(|(k, v)| mem.loss(k, v)).sum();
-        for _ in 0..300 { for (k, v) in &pairs { mem.present(k, v, false); } }
+        for _ in 0..300 {
+            for (k, v) in &pairs {
+                mem.present(k, v, false);
+            }
+        }
         let after: f32 = pairs.iter().map(|(k, v)| mem.loss(k, v)).sum();
         assert!(after < before * 0.2, "loss {before} -> {after}");
         // Now memorized: gated presentation should mostly skip.
         let w0 = mem.writes;
-        for _ in 0..50 { for (k, v) in &pairs { mem.present(k, v, true); } }
-        assert!(mem.writes - w0 < 50, "gate wrote {} of 300 redundant", mem.writes - w0);
+        for _ in 0..50 {
+            for (k, v) in &pairs {
+                mem.present(k, v, true);
+            }
+        }
+        assert!(
+            mem.writes - w0 < 50,
+            "gate wrote {} of 300 redundant",
+            mem.writes - w0
+        );
     }
 
     #[test]
     fn hopfield_recovers_corrupted_pattern() {
         let mut rng = Rng::new(11);
         let (d, n) = (64, 32);
-        let patterns: Vec<Vec<f32>> = (0..n).map(|_| {
-            (0..d).map(|_| if rng.unit() < 0.5 { -1.0 } else { 1.0 }).collect()
-        }).collect();
+        let patterns: Vec<Vec<f32>> = (0..n)
+            .map(|_| {
+                (0..d)
+                    .map(|_| if rng.unit() < 0.5 { -1.0 } else { 1.0 })
+                    .collect()
+            })
+            .collect();
         let modern = ModernHopfield::new(patterns.clone(), 12.0);
         let mut cue = patterns[3].clone();
-        for i in 0..d { if rng.unit() < 0.25 { cue[i] = -cue[i]; } }
+        for i in 0..d {
+            if rng.unit() < 0.25 {
+                cue[i] = -cue[i];
+            }
+        }
         assert_eq!(modern.retrieve(&cue), patterns[3]);
         assert_eq!(modern.retrieve_nn(&cue), patterns[3]);
         // Classical capacity is ~0.14*d patterns; test it inside capacity
@@ -625,47 +923,78 @@ mod tests {
     fn echo_state_bounded_and_fades() {
         let mut rng = Rng::new(17);
         let mut esn = EchoState::new(64, 0.1, 0.9, 1.0, 0.7, &mut rng);
-        for _ in 0..200 { esn.step(rng.unit()); }
+        for _ in 0..200 {
+            esn.step(rng.unit());
+        }
         assert!(esn.state.iter().all(|x| x.abs() <= 1.0));
         // Echo-state property: same input stream erases initial difference.
         let mut a = EchoState::new(64, 0.1, 0.9, 1.0, 0.7, &mut Rng::new(99));
         let mut b = EchoState::new(64, 0.1, 0.9, 1.0, 0.7, &mut Rng::new(99));
         b.state = vec![0.9; 64];
         let mut r2 = Rng::new(5);
-        for _ in 0..300 { let u = r2.unit(); a.step(u); b.step(u); }
-        let diff: f32 = a.state.iter().zip(&b.state).map(|(x, y)| (x - y).abs()).sum();
+        for _ in 0..300 {
+            let u = r2.unit();
+            a.step(u);
+            b.step(u);
+        }
+        let diff: f32 = a
+            .state
+            .iter()
+            .zip(&b.state)
+            .map(|(x, y)| (x - y).abs())
+            .sum();
         assert!(diff < 1e-3, "initial-condition diff {diff}");
     }
 
     #[test]
     fn oja_finds_dominant_direction() {
         let mut rng = Rng::new(19);
-        let dir: Vec<f32> = { let v: Vec<f32> = (0..16).map(|_| rng.gauss()).collect();
-            let n = norm(&v); v.iter().map(|x| x / n).collect() };
-        let data: Vec<Vec<f32>> = (0..2000).map(|_| {
-            let s = rng.gauss() * 3.0;
-            (0..16).map(|j| s * dir[j] + rng.gauss() * 0.3).collect()
-        }).collect();
+        let dir: Vec<f32> = {
+            let v: Vec<f32> = (0..16).map(|_| rng.gauss()).collect();
+            let n = norm(&v);
+            v.iter().map(|x| x / n).collect()
+        };
+        let data: Vec<Vec<f32>> = (0..2000)
+            .map(|_| {
+                let s = rng.gauss() * 3.0;
+                (0..16).map(|j| s * dir[j] + rng.gauss() * 0.3).collect()
+            })
+            .collect();
         let mut oja = OjaUnits::new(16, 1, &mut rng);
-        for x in &data { oja.present(x, 0.01); }
-        assert!(dot(&oja.w[0], &dir).abs() > 0.95, "cos {}", dot(&oja.w[0], &dir));
+        for x in &data {
+            oja.present(x, 0.01);
+        }
+        assert!(
+            dot(&oja.w[0], &dir).abs() > 0.95,
+            "cos {}",
+            dot(&oja.w[0], &dir)
+        );
     }
 
     #[test]
     fn stdp_learns_direction() {
         let mut stdp = StdpTransitions::new(4);
         // Cycle 0->1->2->3->0 ... direction must be learned, not reverse.
-        for rep in 0..200 { let s = rep % 4; stdp.observe_pair(s, (s + 1) % 4); }
-        for s in 0..4 { assert_eq!(stdp.predict_next(s), (s + 1) % 4); }
+        for rep in 0..200 {
+            let s = rep % 4;
+            stdp.observe_pair(s, (s + 1) % 4);
+        }
+        for s in 0..4 {
+            assert_eq!(stdp.predict_next(s), (s + 1) % 4);
+        }
         assert!(stdp.w[0][1] > stdp.w[1][0]);
     }
 
     #[test]
     fn ridge_recovers_linear_map() {
         let mut rng = Rng::new(23);
-        let x: Vec<Vec<f32>> = (0..200).map(|_| (0..4).map(|_| rng.gauss()).collect()).collect();
+        let x: Vec<Vec<f32>> = (0..200)
+            .map(|_| (0..4).map(|_| rng.gauss()).collect())
+            .collect();
         let y: Vec<f32> = x.iter().map(|r| 2.0 * r[0] - r[1] + 0.5).collect();
         let w = ridge_fit(&x, &y, 1e-6);
-        assert!((w[0] - 2.0).abs() < 0.01 && (w[1] + 1.0).abs() < 0.01 && (w[4] - 0.5).abs() < 0.01);
+        assert!(
+            (w[0] - 2.0).abs() < 0.01 && (w[1] + 1.0).abs() < 0.01 && (w[4] - 0.5).abs() < 0.01
+        );
     }
 }

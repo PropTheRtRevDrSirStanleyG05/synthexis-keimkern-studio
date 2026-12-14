@@ -4,19 +4,22 @@ use crate::architecture::{
     MAX_RUNNABLE_HIDDEN_DIM, MAX_RUNNABLE_READOUT_RANK, MIN_LIV_CONVOLUTION_WIDTH,
 };
 use crate::gated_delta::{GatedDeltaForwardCache, GatedDeltaMixer};
+use crate::jepa::StatePredictor;
 use crate::low_rank::{SeededAdapterConfig, SeededAdapterGradients, SeededLowRankAdapter};
 use crate::media_input::{decode_local_audio_pcm, decode_local_video};
 use crate::moslora::{MosLoraAdapter, MosLoraConfig, MosLoraForwardCache, MosLoraGradients};
-use crate::procedural::{mix64, ReadoutTensorRecipe, ReconstructionPlan, WeightScheme, RNN_PROJECTION_SEED_SALT};
 use crate::multimodal::{
     project_audio_pcm, project_local_image, project_local_media_parts, project_sampled_video,
     InputModality, ProjectedMultimodalInput, SampledVideoFrame, AUDIO_SAMPLE_RATE_HZ,
     MAX_MULTIMODAL_PARTS, MAX_MULTIMODAL_TOKENS,
 };
+use crate::procedural::{
+    mix64, ReadoutTensorRecipe, ReconstructionPlan, WeightScheme, RNN_PROJECTION_SEED_SALT,
+};
 use crate::rosa::{RosaForwardCache, RosaGradients, RosaInspiredAdapter, MAX_ROSA_SEQUENCE_STEPS};
 use crate::state_matrix::{StateMatrixForwardCache, StateMatrixMixer};
-use crate::tokenizer::BpeTokenizer;
 use crate::sulora::{SuLoraAdapter, SuLoraConfig, SuLoraForwardCache, SuLoraGradients};
+use crate::tokenizer::BpeTokenizer;
 use crate::ttt_hidden_state::{TttHiddenStateForwardCache, TttHiddenStateMixer};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -186,7 +189,10 @@ pub struct ProceduralStorageReport {
 impl ProceduralStorageReport {
     pub fn from_model(model: &SeededContextModel) -> Self {
         let manifest = model.procedural_manifest();
-        debug_assert!(manifest.validate().is_ok(), "procedural manifest must validate");
+        debug_assert!(
+            manifest.validate().is_ok(),
+            "procedural manifest must validate"
+        );
         let storage_profile = model.seed_weight_storage_profile();
         debug_assert_eq!(
             manifest.total_seed_payload_bytes(),
@@ -756,7 +762,6 @@ impl RecurrentTanhRnnInferenceCache {
             .fold(0usize, usize::saturating_add)
             .saturating_mul(std::mem::size_of::<f32>())
     }
-
 }
 
 struct TanhRnnProjectionCacheBudgetPlan {
@@ -813,9 +818,8 @@ impl TanhRnnGenerationState {
             .as_ref()
             .expect("eligible incremental generation requires recurrent parameters");
         let embedding_start = token_id * mixer.embedding_dim;
-        let mut layer_input = mixer.embeddings
-            [embedding_start..embedding_start + mixer.embedding_dim]
-            .to_vec();
+        let mut layer_input =
+            mixer.embeddings[embedding_start..embedding_start + mixer.embedding_dim].to_vec();
         let mut next_activations = Vec::with_capacity(self.previous_activations.len());
 
         for (layer_index, previous_activation) in self.previous_activations.iter().enumerate() {
@@ -1023,9 +1027,7 @@ impl SeededTanhRnnProjection {
             .map(|index| self.input_weight(index / input_dim, index % input_dim, input_dim))
             .collect();
         let recurrent_weights = (0..hidden_dim * hidden_dim)
-            .map(|index| {
-                self.recurrent_weight(index / hidden_dim, index % hidden_dim, hidden_dim)
-            })
+            .map(|index| self.recurrent_weight(index / hidden_dim, index % hidden_dim, hidden_dim))
             .collect();
         MaterializedTanhRnnProjection {
             input_weights,
@@ -1073,6 +1075,8 @@ pub struct DifferentiableRecurrentMixer {
     pub ttt_hidden_state: Option<TttHiddenStateMixer>,
     /// ROSA positioned as the first shared recurrence block, distinct from legacy adapter saves.
     pub rosa: Option<RosaInspiredAdapter>,
+    /// Active causal JEPA-inspired latent predictor at the first recurrence position, if selected.
+    pub jepa: Option<StatePredictor>,
     /// Additional blocks after the legacy first-mixer fields, in execution order.
     pub additional_layers: Vec<RecurrentMixerLayer>,
     pub adapter: Option<SeededLowRankAdapter>,
@@ -1101,6 +1105,8 @@ pub struct RecurrentMixerLayer {
     pub ttt_hidden_state: Option<TttHiddenStateMixer>,
     /// ROSA at this ordered recurrence position, distinct from legacy post-stack adapters.
     pub rosa: Option<RosaInspiredAdapter>,
+    /// Active causal JEPA-inspired latent predictor at this ordered recurrence position.
+    pub jepa: Option<StatePredictor>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1147,6 +1153,7 @@ impl RecurrentMixerLayer {
                 .rosa
                 .as_ref()
                 .map_or(0, RosaInspiredAdapter::parameter_count)
+            + self.jepa.as_ref().map_or(0, StatePredictor::params)
     }
 }
 
@@ -1283,7 +1290,12 @@ impl SeededContextModel {
         row_block: usize,
     ) -> Result<RecurrentProjectionRowBlockGenerationBenchmark, String> {
         benchmark_recurrent_projection_row_block_generation(
-            self, prompt, max_characters, temperature, sampling_seed, row_block,
+            self,
+            prompt,
+            max_characters,
+            temperature,
+            sampling_seed,
+            row_block,
         )
     }
 
@@ -1297,7 +1309,12 @@ impl SeededContextModel {
         projection_budget_bytes: usize,
     ) -> Result<ProjectionBudgetedGeneration, String> {
         generate_text_with_projection_memory_budget(
-            self, prompt, max_characters, temperature, sampling_seed, projection_budget_bytes,
+            self,
+            prompt,
+            max_characters,
+            temperature,
+            sampling_seed,
+            projection_budget_bytes,
         )
     }
 
@@ -1385,6 +1402,7 @@ impl SeededContextModel {
                         .rosa
                         .as_ref()
                         .map_or(0, RosaInspiredAdapter::parameter_count)
+                    + mixer.jepa.as_ref().map_or(0, StatePredictor::params)
                     + mixer
                         .additional_layers
                         .iter()
@@ -1429,18 +1447,21 @@ impl SeededContextModel {
         let mut tanh_rnn_projection_seed_count = 0usize;
         let mut tanh_rnn_projection_residual_scalars = 0usize;
         if let Some(mixer) = &self.recurrent {
-            let mut account = |input_dim: usize,
-                               hidden_dim: usize,
-                               projection: Option<&SeededTanhRnnProjection>| {
-                if let Some(projection) = projection {
-                    generated_tanh_rnn_projection_weights = generated_tanh_rnn_projection_weights
-                        .saturating_add(hidden_dim.saturating_mul(input_dim))
-                        .saturating_add(hidden_dim.saturating_mul(hidden_dim));
-                    tanh_rnn_projection_seed_count = tanh_rnn_projection_seed_count.saturating_add(1);
-                    tanh_rnn_projection_residual_scalars = tanh_rnn_projection_residual_scalars
-                        .saturating_add(projection.parameter_count());
-                }
-            };
+            let mut account =
+                |input_dim: usize,
+                 hidden_dim: usize,
+                 projection: Option<&SeededTanhRnnProjection>| {
+                    if let Some(projection) = projection {
+                        generated_tanh_rnn_projection_weights =
+                            generated_tanh_rnn_projection_weights
+                                .saturating_add(hidden_dim.saturating_mul(input_dim))
+                                .saturating_add(hidden_dim.saturating_mul(hidden_dim));
+                        tanh_rnn_projection_seed_count =
+                            tanh_rnn_projection_seed_count.saturating_add(1);
+                        tanh_rnn_projection_residual_scalars = tanh_rnn_projection_residual_scalars
+                            .saturating_add(projection.parameter_count());
+                    }
+                };
             account(
                 mixer.embedding_dim,
                 mixer.hidden_dim,
@@ -1498,11 +1519,14 @@ impl SeededContextModel {
                     RunnableMixerKind::GatedDeltaNet => {
                         "trainable projected Gated DeltaNet recurrence"
                     }
-                    RunnableMixerKind::StateMatrix => "project-defined Chimera State Matrix recurrence",
+                    RunnableMixerKind::StateMatrix => {
+                        "project-defined Chimera State Matrix recurrence"
+                    }
                     RunnableMixerKind::TttE2eHiddenState => {
                         "seed-initialized TTT-E2E Hidden State fast recurrence"
                     }
                     RunnableMixerKind::Rosa => "bounded ordered ROSA-inspired recurrence",
+                    RunnableMixerKind::JepaPredictor => "JEPA-inspired causal latent predictor",
                 };
                 format!("{input_representation} embedding + {recurrent} + seed-generated ternary readout")
             }
@@ -1619,10 +1643,7 @@ fn materialize_tanh_rnn_projections(model: &mut SeededContextModel) -> usize {
     materialized
 }
 
-fn recurrent_base_probabilities(
-    model: &SeededContextModel,
-    context_ids: &[usize],
-) -> Vec<f32> {
+fn recurrent_base_probabilities(model: &SeededContextModel, context_ids: &[usize]) -> Vec<f32> {
     recurrent_base_probabilities_with_projection_cache(model, context_ids, None)
 }
 
@@ -1749,7 +1770,8 @@ fn benchmark_incremental_tanh_rnn_generation_inner(
     let mut state_f32_bytes = 0;
     for (prompt, generated) in &traces {
         let mut context_ids = prompt.clone();
-        let mut state = TanhRnnGenerationState::from_context(model, &context_ids, projection_cache)?;
+        let mut state =
+            TanhRnnGenerationState::from_context(model, &context_ids, projection_cache)?;
         state_f32_bytes = state.f32_payload_bytes();
         for token in generated {
             let full_probabilities = recurrent_base_probabilities_with_projection_cache(
@@ -1791,12 +1813,9 @@ fn benchmark_incremental_tanh_rnn_generation_inner(
     let run_incremental_batch = || {
         for (prompt, generated) in &traces {
             let mut context_ids = prompt.clone();
-            let mut state = TanhRnnGenerationState::from_context(
-                model,
-                &context_ids,
-                projection_cache,
-            )
-            .expect("incremental benchmark uses an eligible tanh-RNN model");
+            let mut state =
+                TanhRnnGenerationState::from_context(model, &context_ids, projection_cache)
+                    .expect("incremental benchmark uses an eligible tanh-RNN model");
             for token in generated {
                 let context_id = context_bucket(
                     &context_ids,
@@ -1843,8 +1862,7 @@ fn benchmark_incremental_tanh_rnn_generation_inner(
         iterations,
         prompt_tokens,
         generated_tokens_per_context,
-        projection_cache_f32_bytes: projection_cache
-            .map_or(0, |cache| cache.f32_payload_bytes()),
+        projection_cache_f32_bytes: projection_cache.map_or(0, |cache| cache.f32_payload_bytes()),
         projection_cache_build_milliseconds,
         state_f32_bytes,
         full_recompute_elapsed_milliseconds: full_recompute_seconds * 1000.0,
@@ -1867,7 +1885,9 @@ pub fn benchmark_incremental_tanh_rnn_generation(
 ) -> Result<Option<IncrementalTanhRnnGenerationBenchmark>, String> {
     validate_model(model)?;
     if !(1..=256).contains(&iterations) {
-        return Err("Incremental generation benchmark iterations must be between 1 and 256.".into());
+        return Err(
+            "Incremental generation benchmark iterations must be between 1 and 256.".into(),
+        );
     }
     if !supports_incremental_tanh_rnn_generation(model) || model.context_length <= 1 {
         return Ok(None);
@@ -1905,20 +1925,20 @@ fn estimate_full_cache_build_break_even_contexts(
     {
         return None;
     }
-    let budgeted_setup_milliseconds =
-        budget_plan_milliseconds + budgeted_cache_build_milliseconds;
+    let budgeted_setup_milliseconds = budget_plan_milliseconds + budgeted_cache_build_milliseconds;
     let extra_full_cache_build_milliseconds =
         full_cache_build_milliseconds - budgeted_setup_milliseconds;
     let budgeted_extra_milliseconds_per_context =
         (budgeted_elapsed_milliseconds - full_cache_elapsed_milliseconds) / measured_contexts;
-    if extra_full_cache_build_milliseconds <= 0.0
-        || budgeted_extra_milliseconds_per_context <= 0.0
+    if extra_full_cache_build_milliseconds <= 0.0 || budgeted_extra_milliseconds_per_context <= 0.0
     {
         return None;
     }
     let break_even_contexts =
         extra_full_cache_build_milliseconds / budgeted_extra_milliseconds_per_context;
-    break_even_contexts.is_finite().then_some(break_even_contexts)
+    break_even_contexts
+        .is_finite()
+        .then_some(break_even_contexts)
 }
 
 /// Select a projection-cache strategy without materializing any seeded matrices or running inference.
@@ -1939,8 +1959,10 @@ pub fn estimate_tanh_rnn_projection_cache_budget(
     {
         return Ok(None);
     }
-    Ok(select_tanh_rnn_projection_cache_budget(model, projection_cache_budget_bytes)
-        .map(|(_, estimate)| estimate))
+    Ok(
+        select_tanh_rnn_projection_cache_budget(model, projection_cache_budget_bytes)
+            .map(|(_, estimate)| estimate),
+    )
 }
 
 /// Compare one caller-selected projection-cache budget with full-cache inference on fixed contexts.
@@ -1958,7 +1980,9 @@ pub fn benchmark_tanh_rnn_projection_cache_budget(
 ) -> Result<Option<TanhRnnProjectionCacheBudgetBenchmark>, String> {
     validate_model(model)?;
     if !(1..=256).contains(&iterations) {
-        return Err("Projection-cache budget benchmark iterations must be between 1 and 256.".into());
+        return Err(
+            "Projection-cache budget benchmark iterations must be between 1 and 256.".into(),
+        );
     }
     if model
         .seed_weight_storage_profile()
@@ -2002,12 +2026,11 @@ pub fn benchmark_tanh_rnn_projection_cache_budget(
     } else {
         0.0
     };
-    let measured_iterations =
-        if estimate.strategy == TanhRnnProjectionGenerationStrategy::Cached {
-            iterations
-        } else {
-            iterations.min(8)
-        };
+    let measured_iterations = if estimate.strategy == TanhRnnProjectionGenerationStrategy::Cached {
+        iterations
+    } else {
+        iterations.min(8)
+    };
     let (full_cache_storage, full_cache_build_milliseconds) =
         if estimate.strategy == TanhRnnProjectionGenerationStrategy::Cached {
             (None, budgeted_cache_build_milliseconds)
@@ -2027,18 +2050,20 @@ pub fn benchmark_tanh_rnn_projection_cache_budget(
     }
     .expect("eligible compact all-tanh-RNN model has a full-cache reference");
 
-    Ok(Some(benchmark_tanh_rnn_projection_cache_budget_with_full_reference(
-        model,
-        projection_cache_budget_bytes,
-        measured_iterations,
-        &estimate,
-        budgeted_projection_cache.as_ref(),
-        full_cache,
-        budget_plan_milliseconds,
-        full_cache_build_milliseconds,
-        budgeted_cache_build_milliseconds,
-        &contexts,
-    )))
+    Ok(Some(
+        benchmark_tanh_rnn_projection_cache_budget_with_full_reference(
+            model,
+            projection_cache_budget_bytes,
+            measured_iterations,
+            &estimate,
+            budgeted_projection_cache.as_ref(),
+            full_cache,
+            budget_plan_milliseconds,
+            full_cache_build_milliseconds,
+            budgeted_cache_build_milliseconds,
+            &contexts,
+        ),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2200,8 +2225,7 @@ pub fn benchmark_tanh_rnn_projection_cache_budget_sweep(
     let full_cache_build_started = Instant::now();
     let full_cache = RecurrentTanhRnnInferenceCache::from_model(model)
         .expect("eligible compact all-tanh-RNN model can build a full cache");
-    let full_cache_build_milliseconds =
-        full_cache_build_started.elapsed().as_secs_f64() * 1000.0;
+    let full_cache_build_milliseconds = full_cache_build_started.elapsed().as_secs_f64() * 1000.0;
     let full_cache_bytes = model
         .seed_weight_storage_profile()
         .tanh_rnn_projection_dense_f32_equivalent_bytes;
@@ -2210,11 +2234,9 @@ pub fn benchmark_tanh_rnn_projection_cache_budget_sweep(
     for budget_percent in BUDGET_PERCENTAGES {
         let budget_bytes = full_cache_bytes.saturating_mul(budget_percent) / 100;
         let budget_plan_started = Instant::now();
-        let (candidates, estimate) =
-            select_tanh_rnn_projection_cache_budget(model, budget_bytes)
-                .expect("eligible compact all-tanh-RNN model admits a cache plan");
-        let budget_plan_milliseconds =
-            budget_plan_started.elapsed().as_secs_f64() * 1000.0;
+        let (candidates, estimate) = select_tanh_rnn_projection_cache_budget(model, budget_bytes)
+            .expect("eligible compact all-tanh-RNN model admits a cache plan");
+        let budget_plan_milliseconds = budget_plan_started.elapsed().as_secs_f64() * 1000.0;
         let budgeted_cache_build_started = Instant::now();
         let budgeted_projection_cache =
             if estimate.strategy == TanhRnnProjectionGenerationStrategy::Cached {
@@ -2266,7 +2288,10 @@ pub fn benchmark_tanh_rnn_projection_cache_budget_sweep(
         });
     }
 
-    Ok(Some(TanhRnnProjectionCacheBudgetSweep { iterations, points }))
+    Ok(Some(TanhRnnProjectionCacheBudgetSweep {
+        iterations,
+        points,
+    }))
 }
 
 /// Compare compact inference with a dense materialization from the same trained snapshot. Timings
@@ -2317,15 +2342,12 @@ pub fn benchmark_seeded_tanh_rnn_projection_inference(
     } else {
         0.0
     };
-    let compact_transient_projection_cache_f32_bytes = compact_projection_cache
-        .as_ref()
-        .map_or(
-            compact_storage.tanh_rnn_projection_dense_f32_equivalent_bytes,
-            RecurrentTanhRnnInferenceCache::f32_payload_bytes,
-        );
+    let compact_transient_projection_cache_f32_bytes = compact_projection_cache.as_ref().map_or(
+        compact_storage.tanh_rnn_projection_dense_f32_equivalent_bytes,
+        RecurrentTanhRnnInferenceCache::f32_payload_bytes,
+    );
 
-    let on_demand_reconstruction_supported =
-        supports_incremental_tanh_rnn_generation(model);
+    let on_demand_reconstruction_supported = supports_incremental_tanh_rnn_generation(model);
     // Per-multiply PRNG regeneration is deliberately capped to bound the optional diagnostic cost.
     const MAX_ON_DEMAND_RECONSTRUCTION_ITERATIONS: usize = 8;
     let on_demand_iterations = if on_demand_reconstruction_supported {
@@ -2344,8 +2366,8 @@ pub fn benchmark_seeded_tanh_rnn_projection_inference(
         );
         let dense_probabilities = recurrent_base_probabilities(&dense_model, context);
         for (compact, dense) in compact_probabilities.iter().zip(dense_probabilities) {
-            maximum_base_probability_difference = maximum_base_probability_difference
-                .max((*compact - dense).abs());
+            maximum_base_probability_difference =
+                maximum_base_probability_difference.max((*compact - dense).abs());
         }
         if on_demand_reconstruction_supported {
             let (on_demand_probabilities, state_bytes) =
@@ -2354,11 +2376,9 @@ pub fn benchmark_seeded_tanh_rnn_projection_inference(
                 )
                 .expect("eligible stack can regenerate projection weights on demand");
             on_demand_state_f32_bytes = state_bytes;
-            for (compact, on_demand) in
-                compact_probabilities.iter().zip(on_demand_probabilities)
-            {
-                maximum_on_demand_probability_difference = maximum_on_demand_probability_difference
-                    .max((*compact - on_demand).abs());
+            for (compact, on_demand) in compact_probabilities.iter().zip(on_demand_probabilities) {
+                maximum_on_demand_probability_difference =
+                    maximum_on_demand_probability_difference.max((*compact - on_demand).abs());
             }
         }
     }
@@ -2379,16 +2399,17 @@ pub fn benchmark_seeded_tanh_rnn_projection_inference(
         }
     }
 
-    let measure_batch = |candidate: &SeededContextModel,
-                         projection_cache: Option<&RecurrentTanhRnnInferenceCache>| {
-        for context in &contexts {
-            std::hint::black_box(recurrent_inference_probabilities_with_projection_cache(
-                candidate,
-                context,
-                projection_cache,
-            ));
-        }
-    };
+    let measure_batch =
+        |candidate: &SeededContextModel,
+         projection_cache: Option<&RecurrentTanhRnnInferenceCache>| {
+            for context in &contexts {
+                std::hint::black_box(recurrent_inference_probabilities_with_projection_cache(
+                    candidate,
+                    context,
+                    projection_cache,
+                ));
+            }
+        };
     let measure_on_demand_batch = || {
         for context in &contexts {
             let (probabilities, _) =
@@ -2454,18 +2475,16 @@ pub fn benchmark_seeded_tanh_rnn_projection_inference(
         compact_projection_cache_build_milliseconds,
         iterations,
     );
-    let on_demand_projection_reconstruction = on_demand_reconstruction_supported.then_some(
-        TanhRnnProjectionRegenerationBenchmark {
+    let on_demand_projection_reconstruction =
+        on_demand_reconstruction_supported.then_some(TanhRnnProjectionRegenerationBenchmark {
             contexts: contexts.len(),
             iterations: on_demand_iterations,
             elapsed_milliseconds: on_demand_seconds * 1000.0,
-            contexts_per_second: (on_demand_iterations * contexts.len()) as f64
-                / on_demand_seconds,
+            contexts_per_second: (on_demand_iterations * contexts.len()) as f64 / on_demand_seconds,
             transient_projection_cache_f32_bytes: 0,
             recurrent_state_f32_bytes: on_demand_state_f32_bytes,
             maximum_probability_difference: maximum_on_demand_probability_difference,
-        },
-    );
+        });
 
     Ok(Some(TanhRnnProjectionInferenceBenchmark {
         contexts: contexts.len(),
@@ -2532,7 +2551,9 @@ fn validate_token_training_config(config: TokenTrainingConfig) -> Result<(), Str
         return Err("Token training epochs must be between 1 and 40.".into());
     }
     if !config.learning_rate.is_finite() || !(0.001..=0.5).contains(&config.learning_rate) {
-        return Err("Token training learning rate must be finite and between 0.001 and 0.5.".into());
+        return Err(
+            "Token training learning rate must be finite and between 0.001 and 0.5.".into(),
+        );
     }
     if !(1..=MAX_TOKEN_CONTEXT_LENGTH).contains(&config.context_length) {
         return Err(format!(
@@ -2565,18 +2586,18 @@ fn initialize_token_model(
         context_buckets: CONTEXT_BUCKET_COUNT,
         vocabulary: tokenizer.vocabulary().to_vec(),
         coefficients: (0..CONTEXT_BUCKET_COUNT * architecture.readout_rank)
-            .map(|index| {
-                ((mix64(seed ^ index as u64) % 2001) as f32 / 100_000.0) - 0.01
-            })
+            .map(|index| ((mix64(seed ^ index as u64) % 2001) as f32 / 100_000.0) - 0.01)
             .collect(),
         bias: vec![0.0; vocabulary_size],
         ttt_e2e: false,
-        recurrent: Some(initialize_recurrent_mixer_with_composition_and_projection_mode(
-            seed,
-            vocabulary_size,
-            &architecture,
-            projection_mode,
-        )),
+        recurrent: Some(
+            initialize_recurrent_mixer_with_composition_and_projection_mode(
+                seed,
+                vocabulary_size,
+                &architecture,
+                projection_mode,
+            ),
+        ),
         media_projectors: None,
         tokenizer: Some(tokenizer),
     }
@@ -3048,8 +3069,7 @@ fn validate_tanh_rnn_projection_mode(
                 .contains(&RunnableMixerKind::TanhRnn)
             {
                 return Err(
-                    "Seeded tanh-RNN projection mode requires at least one tanh-RNN block."
-                        .into(),
+                    "Seeded tanh-RNN projection mode requires at least one tanh-RNN block.".into(),
                 );
             }
             Ok(())
@@ -3235,14 +3255,7 @@ pub fn train_supervised_token_jsonl_with_projection_mode_cancellable(
     cancellation: &AtomicBool,
     progress: impl FnMut(TrainingProgress),
 ) -> Result<SupervisedTokenTrainingReport, String> {
-    train_supervised_token_jsonl_inner(
-        path,
-        config,
-        None,
-        projection_mode,
-        cancellation,
-        progress,
-    )
+    train_supervised_token_jsonl_inner(path, config, None, projection_mode, cancellation, progress)
 }
 
 /// Continue a BPE checkpoint on the same bounded supervised JSONL objective, reusing its
@@ -3288,9 +3301,7 @@ pub fn evaluate_supervised_token_generation_on_test_tail(
 ) -> Result<SupervisedTokenGenerationEvaluationReport, String> {
     validate_model(model)?;
     if model.tokenizer.is_none() || model.recurrent.is_none() {
-        return Err(
-            "Free-generation evaluation requires a recurrent BPE token checkpoint.".into(),
-        );
+        return Err("Free-generation evaluation requires a recurrent BPE token checkpoint.".into());
     }
     if max_new_characters > MAX_SUPERVISED_GENERATION_EVALUATION_CHARS {
         return Err(format!(
@@ -3302,10 +3313,7 @@ pub fn evaluate_supervised_token_generation_on_test_tail(
     let (_, validation_end) = split_boundaries(conversations.len(), SplitPlan::SeedSearchThreeWay);
     let test_conversations = conversations.len().saturating_sub(validation_end);
     let mut test_turns = Vec::new();
-    for (conversation_index, conversation) in conversations
-        .iter()
-        .enumerate()
-        .skip(validation_end)
+    for (conversation_index, conversation) in conversations.iter().enumerate().skip(validation_end)
     {
         for (assistant_turn_index, pair) in conversation.assistant_turns.iter().enumerate() {
             test_turns.push((conversation_index, assistant_turn_index, pair));
@@ -3399,7 +3407,9 @@ fn whitespace_token_overlap_f1_percent(reference: &str, generated: &str) -> f32 
     }
     let mut remaining_reference_tokens = HashMap::<String, usize>::new();
     for token in reference.split_whitespace() {
-        *remaining_reference_tokens.entry(token.to_string()).or_default() += 1;
+        *remaining_reference_tokens
+            .entry(token.to_string())
+            .or_default() += 1;
     }
     let mut overlapping_tokens = 0usize;
     for token in generated.split_whitespace() {
@@ -3435,12 +3445,12 @@ fn train_supervised_token_jsonl_inner(
         let architecture = RecurrentCompositionConfig::from(RecurrentArchitectureConfig::default());
         validate_tanh_rnn_projection_mode(projection_mode, &architecture)?;
     }
-    let (tokenizer_training_text, tokenizer_training_characters) =
-        if continued_from_existing_model {
-            (String::new(), 0)
-        } else {
-            supervised_tokenizer_training_text(&conversations[..training_end])
-        };
+    let (tokenizer_training_text, tokenizer_training_characters) = if continued_from_existing_model
+    {
+        (String::new(), 0)
+    } else {
+        supervised_tokenizer_training_text(&conversations[..training_end])
+    };
 
     let mut model = match initial_model {
         Some(model) => {
@@ -3502,16 +3512,15 @@ fn train_supervised_token_jsonl_inner(
             model.context_buckets,
             vocabulary_size,
         )?;
-    let (test_examples, test_response_tokens, test_assistant_turns) =
-        supervised_response_examples(
-            &conversations,
-            tokenizer,
-            model.context_length,
-            validation_end,
-            conversations.len(),
-            model.context_buckets,
-            vocabulary_size,
-        )?;
+    let (test_examples, test_response_tokens, test_assistant_turns) = supervised_response_examples(
+        &conversations,
+        tokenizer,
+        model.context_length,
+        validation_end,
+        conversations.len(),
+        model.context_buckets,
+        vocabulary_size,
+    )?;
     if training_examples.len() < 2 || validation_examples.is_empty() || test_examples.is_empty() {
         return Err(
             "Could not form non-empty supervised response-token train/validation/test splits."
@@ -3550,11 +3559,7 @@ fn train_supervised_token_jsonl_inner(
             order.swap(index, other);
         }
         for index in &order {
-            train_recurrent_one(
-                &mut model,
-                &training_examples[*index],
-                config.learning_rate,
-            );
+            train_recurrent_one(&mut model, &training_examples[*index], config.learning_rate);
         }
         (final_train_loss, _) = evaluate_recurrent(&model, &training_examples);
         (final_validation_loss, final_validation_accuracy_percent) =
@@ -3576,8 +3581,7 @@ fn train_supervised_token_jsonl_inner(
     }
 
     cancelled |= cancellation.load(Ordering::Relaxed) && epochs_completed < config.epochs;
-    let (final_test_loss, final_test_accuracy_percent) =
-        evaluate_recurrent(&model, &test_examples);
+    let (final_test_loss, final_test_accuracy_percent) = evaluate_recurrent(&model, &test_examples);
     Ok(SupervisedTokenTrainingReport {
         model,
         continued_from_existing_model,
@@ -3612,7 +3616,10 @@ fn read_supervised_jsonl(path: &Path) -> Result<(Vec<SupervisedConversation>, us
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| format!("Could not inspect supervised JSONL file: {error}"))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err("Supervised training requires a regular local JSONL file, not a folder or symlink.".into());
+        return Err(
+            "Supervised training requires a regular local JSONL file, not a folder or symlink."
+                .into(),
+        );
     }
     let mut bytes = Vec::new();
     File::open(path)
@@ -3641,9 +3648,8 @@ fn read_supervised_jsonl(path: &Path) -> Result<(Vec<SupervisedConversation>, us
             ));
         }
         let line_number = line_index + 1;
-        let value: Value = serde_json::from_str(line).map_err(|error| {
-            format!("Invalid supervised JSON on line {line_number}: {error}")
-        })?;
+        let value: Value = serde_json::from_str(line)
+            .map_err(|error| format!("Invalid supervised JSON on line {line_number}: {error}"))?;
         let conversation = parse_supervised_conversation(&value, line_number)?;
         for pair in &conversation.assistant_turns {
             if !seen_prompts.insert(pair.prompt.trim().to_string()) {
@@ -3654,7 +3660,9 @@ fn read_supervised_jsonl(path: &Path) -> Result<(Vec<SupervisedConversation>, us
             expanded_characters = expanded_characters
                 .checked_add(pair.prompt.chars().count())
                 .and_then(|count| count.checked_add(pair.response.chars().count()))
-                .ok_or_else(|| "Supervised dataset expansion exceeded its safety bound.".to_string())?;
+                .ok_or_else(|| {
+                    "Supervised dataset expansion exceeded its safety bound.".to_string()
+                })?;
             if expanded_characters > MAX_SUPERVISED_EXPANDED_CHARS {
                 return Err(format!(
                     "Expanded supervised prompts/responses exceed the {}-character safety limit.",
@@ -3680,9 +3688,9 @@ fn parse_supervised_conversation(
         format!("Supervised JSONL line {line_number} must contain one JSON object.")
     })?;
     if let Some(messages_value) = object.get("messages") {
-        let messages = messages_value.as_array().ok_or_else(|| {
-            format!("The messages field on line {line_number} must be an array.")
-        })?;
+        let messages = messages_value
+            .as_array()
+            .ok_or_else(|| format!("The messages field on line {line_number} must be an array."))?;
         if !(2..=MAX_SUPERVISED_MESSAGES_PER_CONVERSATION).contains(&messages.len()) {
             return Err(format!(
                 "Conversation on line {line_number} must contain 2–{MAX_SUPERVISED_MESSAGES_PER_CONVERSATION} messages."
@@ -3693,10 +3701,9 @@ fn parse_supervised_conversation(
         let mut assistant_turns = Vec::new();
         let mut saw_user = false;
         for message in messages {
-            let role = message
-                .get("role")
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("Every message on line {line_number} needs a string role."))?;
+            let role = message.get("role").and_then(Value::as_str).ok_or_else(|| {
+                format!("Every message on line {line_number} needs a string role.")
+            })?;
             if !matches!(role, "system" | "user" | "assistant") {
                 return Err(format!(
                     "Unsupported role {role:?} on line {line_number}; use system, user, or assistant."
@@ -3705,7 +3712,9 @@ fn parse_supervised_conversation(
             let content = message
                 .get("content")
                 .and_then(Value::as_str)
-                .ok_or_else(|| format!("Every message on line {line_number} needs string content."))?;
+                .ok_or_else(|| {
+                    format!("Every message on line {line_number} needs string content.")
+                })?;
             let content_characters = content.chars().count();
             if content.trim().is_empty() || content_characters > MAX_SUPERVISED_MESSAGE_CHARS {
                 return Err(format!(
@@ -3764,7 +3773,9 @@ fn parse_supervised_conversation(
     let prompt = object
         .get("prompt")
         .and_then(Value::as_str)
-        .ok_or_else(|| format!("JSONL line {line_number} needs a string prompt or messages array."))?;
+        .ok_or_else(|| {
+            format!("JSONL line {line_number} needs a string prompt or messages array.")
+        })?;
     let response = object
         .get("response")
         .and_then(Value::as_str)
@@ -3831,11 +3842,15 @@ fn supervised_response_examples(
             let prompt_ids = tokenizer.encode_suffix(&pair.prompt, context_length);
             let response_ids = tokenizer.encode(&pair.response);
             if response_ids.is_empty() {
-                return Err("A supervised assistant response produced no BPE target tokens.".into());
+                return Err(
+                    "A supervised assistant response produced no BPE target tokens.".into(),
+                );
             }
             response_tokens = response_tokens
                 .checked_add(response_ids.len())
-                .ok_or_else(|| "Supervised response-token count exceeded its safety bound.".to_string())?;
+                .ok_or_else(|| {
+                    "Supervised response-token count exceeded its safety bound.".to_string()
+                })?;
             assistant_turns += 1;
             encoded_pairs.push((prompt_ids, response_ids));
         }
@@ -3910,7 +3925,8 @@ fn train_tokenized_corpus_file_inner(
         let architecture = RecurrentCompositionConfig::from(RecurrentArchitectureConfig::default());
         validate_tanh_rnn_projection_mode(projection_mode, &architecture)?;
     }
-    let (tokenizer_training_text, tokenizer_training_characters) = if continued_from_existing_model {
+    let (tokenizer_training_text, tokenizer_training_characters) = if continued_from_existing_model
+    {
         (String::new(), 0)
     } else {
         let text = training_text
@@ -3955,8 +3971,11 @@ fn train_tokenized_corpus_file_inner(
     let training_token_ids = tokenizer.encode(&training_text);
     let validation_token_ids = tokenizer.encode(&validation_text);
     let test_token_ids = tokenizer.encode(&test_text);
-    if training_token_ids.len() < 3 || validation_token_ids.is_empty() || test_token_ids.is_empty() {
-        return Err("The BPE tokenizer did not form non-empty train/validation/test splits.".into());
+    if training_token_ids.len() < 3 || validation_token_ids.is_empty() || test_token_ids.is_empty()
+    {
+        return Err(
+            "The BPE tokenizer did not form non-empty train/validation/test splits.".into(),
+        );
     }
     let training_tokens = training_token_ids.len();
     let validation_tokens = validation_token_ids.len();
@@ -3992,7 +4011,9 @@ fn train_tokenized_corpus_file_inner(
         vocabulary_size,
     );
     if training_examples.len() < 2 || validation_examples.is_empty() || test_examples.is_empty() {
-        return Err("Could not form non-empty token training, validation, and test examples.".into());
+        return Err(
+            "Could not form non-empty token training, validation, and test examples.".into(),
+        );
     }
 
     let initial_train_loss = evaluate_recurrent(&model, &training_examples).0;
@@ -4005,10 +4026,11 @@ fn train_tokenized_corpus_file_inner(
     let mut cancelled = false;
     let mut history = Vec::with_capacity(config.epochs);
     let mut order = (0..training_examples.len()).collect::<Vec<_>>();
-    let shuffle_seed = training_text.bytes().fold(
-        0x4250_455f_5452_4149 ^ config.seed,
-        |state, byte| mix64(state ^ u64::from(byte)),
-    );
+    let shuffle_seed = training_text
+        .bytes()
+        .fold(0x4250_455f_5452_4149 ^ config.seed, |state, byte| {
+            mix64(state ^ u64::from(byte))
+        });
     let mut shuffle = SplitMix64(shuffle_seed);
     let started = Instant::now();
 
@@ -4022,11 +4044,7 @@ fn train_tokenized_corpus_file_inner(
             order.swap(index, other);
         }
         for index in &order {
-            train_recurrent_one(
-                &mut model,
-                &training_examples[*index],
-                config.learning_rate,
-            );
+            train_recurrent_one(&mut model, &training_examples[*index], config.learning_rate);
         }
         (final_train_loss, _) = evaluate_recurrent(&model, &training_examples);
         (final_validation_loss, final_validation_accuracy_percent) =
@@ -4048,8 +4066,7 @@ fn train_tokenized_corpus_file_inner(
     }
 
     cancelled |= cancellation.load(Ordering::Relaxed) && epochs_completed < config.epochs;
-    let (final_test_loss, final_test_accuracy_percent) =
-        evaluate_recurrent(&model, &test_examples);
+    let (final_test_loss, final_test_accuracy_percent) = evaluate_recurrent(&model, &test_examples);
     Ok(TokenTrainingReport {
         model,
         continued_from_existing_model,
@@ -4207,7 +4224,9 @@ pub fn run_two_phase_pretraining_with_composition_and_projection_mode_cancellabl
     let dense_tanh_rnn_projection_control = if let Some(dense) = dense_control_training {
         let (test, test_examples) = evaluate_seed_search_test(&snapshot, &dense.model)?;
         if test_examples != independent_test_examples {
-            return Err("Dense projection control produced a different independent-test split.".into());
+            return Err(
+                "Dense projection control produced a different independent-test split.".into(),
+            );
         }
         Some(TanhRnnProjectionDenseControlReport {
             epochs_completed: dense.epochs_completed,
@@ -4232,29 +4251,27 @@ pub fn run_two_phase_pretraining_with_composition_and_projection_mode_cancellabl
         None
     };
 
-    let (evolution, evolution_error) = if config.evolve_seed
-        && !warmup.cancelled
-        && !cancellation.load(Ordering::Relaxed)
-    {
-        let warmup_evaluation = WarmupEvaluation {
-            report: &warmup,
-            test: warmup_test.clone(),
-            test_examples: independent_test_examples,
+    let (evolution, evolution_error) =
+        if config.evolve_seed && !warmup.cancelled && !cancellation.load(Ordering::Relaxed) {
+            let warmup_evaluation = WarmupEvaluation {
+                report: &warmup,
+                test: warmup_test.clone(),
+                test_examples: independent_test_examples,
+            };
+            match evolve_seed_from_warmup_snapshot(
+                path,
+                &snapshot,
+                &warmup_evaluation,
+                config,
+                cancellation,
+                |status| progress(TwoPhaseProgress::Evolution(status)),
+            ) {
+                Ok(report) => (Some(report), None),
+                Err(error) => (None, Some(error)),
+            }
+        } else {
+            (None, None)
         };
-        match evolve_seed_from_warmup_snapshot(
-            path,
-            &snapshot,
-            &warmup_evaluation,
-            config,
-            cancellation,
-            |status| progress(TwoPhaseProgress::Evolution(status)),
-        ) {
-            Ok(report) => (Some(report), None),
-            Err(error) => (None, Some(error)),
-        }
-    } else {
-        (None, None)
-    };
 
     Ok(TwoPhasePretrainingReport {
         warmup,
@@ -4612,7 +4629,9 @@ fn evaluate_seed_search_test(
 ) -> Result<(SeedOptimizerTestCandidate, usize), String> {
     validate_model(model)?;
     if model.tokenizer.is_some() {
-        return Err("Seed-search test scoring currently supports character-level checkpoints only.".into());
+        return Err(
+            "Seed-search test scoring currently supports character-level checkpoints only.".into(),
+        );
     }
     let source = normalize_seed_search_corpus(
         &corpus_snapshot[..corpus_snapshot.len().min(MAX_CORPUS_BYTES)],
@@ -6282,10 +6301,20 @@ enum RecurrentLayerCache {
     GatedDelta(GatedDeltaForwardCache),
     StateMatrix(StateMatrixForwardCache),
     TttHiddenState(TttHiddenStateForwardCache),
+    Jepa(JepaForwardCache),
     Rosa {
         input_start: usize,
         cache: RosaForwardCache,
     },
+}
+
+struct JepaStepCache {
+    previous_state: Vec<f32>,
+    hidden: Vec<f32>,
+}
+
+struct JepaForwardCache {
+    steps: Vec<JepaStepCache>,
 }
 
 struct LivStepCache {
@@ -6407,6 +6436,79 @@ fn liv_backward_sequence(
     debug_assert!(output_gradients
         .iter()
         .all(|gradient| gradient.len() == hidden_dim));
+    if !cache.steps.is_empty() && embedding_dim > 0 && hidden_dim > 0 && mixer.convolution_width > 0
+    {
+        static PHYSICAL_GPU_AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let prefer_gpu = *PHYSICAL_GPU_AVAILABLE.get_or_init(|| {
+            let info = crate::gpu::probe();
+            info.available && !info.device_type.eq_ignore_ascii_case("cpu")
+        });
+        if prefer_gpu {
+            let inputs: Vec<f32> = cache
+                .steps
+                .iter()
+                .flat_map(|step| step.input.iter().copied())
+                .collect();
+            let gate_b: Vec<f32> = cache
+                .steps
+                .iter()
+                .flat_map(|step| step.gate_b.iter().copied())
+                .collect();
+            let gate_c: Vec<f32> = cache
+                .steps
+                .iter()
+                .flat_map(|step| step.gate_c.iter().copied())
+                .collect();
+            let content: Vec<f32> = cache
+                .steps
+                .iter()
+                .flat_map(|step| step.content.iter().copied())
+                .collect();
+            let gated_input: Vec<f32> = cache
+                .steps
+                .iter()
+                .flat_map(|step| step.gated_input.iter().copied())
+                .collect();
+            let convolution: Vec<f32> = cache
+                .steps
+                .iter()
+                .flat_map(|step| step.convolution.iter().copied())
+                .collect();
+            let output_gradients: Vec<f32> = output_gradients
+                .iter()
+                .flat_map(|gradient| gradient.iter().copied())
+                .collect();
+            if let Ok(backward) = crate::gpu_liv_backward::liv_backward_sequence_with_fallback(
+                cache.steps.len(),
+                embedding_dim,
+                hidden_dim,
+                mixer.convolution_width,
+                &inputs,
+                &gate_b,
+                &gate_c,
+                &content,
+                &gated_input,
+                &convolution,
+                &mixer.input_projection,
+                &mixer.convolution_weights,
+                &mixer.output_projection,
+                &output_gradients,
+                true,
+            ) {
+                let embeddings = backward
+                    .embeddings
+                    .chunks_exact(embedding_dim)
+                    .map(|row| row.to_vec())
+                    .collect();
+                return LivConvolutionGradients {
+                    input_projection: backward.input_projection,
+                    convolution_weights: backward.convolution_weights,
+                    output_projection: backward.output_projection,
+                    embeddings,
+                };
+            }
+        }
+    }
     let projection_block = hidden_dim * embedding_dim;
     let mut input_projection = vec![0.0; mixer.input_projection.len()];
     let mut convolution_weights = vec![0.0; mixer.convolution_weights.len()];
@@ -6590,6 +6692,7 @@ fn initialize_recurrent_mixer_with_composition_and_projection_mode(
                 state_matrix: layer.state_matrix,
                 ttt_hidden_state: layer.ttt_hidden_state,
                 rosa: layer.rosa,
+                jepa: layer.jepa,
             }
         })
         .collect();
@@ -6609,6 +6712,7 @@ fn initialize_recurrent_mixer_with_composition_and_projection_mode(
         state_matrix: first.state_matrix,
         ttt_hidden_state: first.ttt_hidden_state,
         rosa: first.rosa,
+        jepa: first.jepa,
         additional_layers,
         adapter: architecture.adapter.map(|config| {
             SeededLowRankAdapter::new(seed, hidden_dim, hidden_dim, config)
@@ -6657,6 +6761,7 @@ fn initialize_recurrent_layer_with_projection_mode(
         state_matrix: None,
         ttt_hidden_state: None,
         rosa: None,
+        jepa: None,
     };
     match mixer_kind {
         RunnableMixerKind::TanhRnn => {
@@ -6725,13 +6830,21 @@ fn initialize_recurrent_layer_with_projection_mode(
                 .expect("validated ROSA recurrence configuration"),
             );
         }
+        RunnableMixerKind::JepaPredictor => {
+            layer.jepa = Some(StatePredictor::new(
+                hidden_dim,
+                input_dim,
+                hidden_dim.saturating_mul(2),
+                false,
+                seed ^ crate::jepa::STATE_PREDICTOR_SEED_SALT,
+            ));
+        }
     }
     layer
 }
 
 const TANH_RNN_INPUT_GENERATOR_SALT: u64 = crate::procedural::TANH_RNN_INPUT_GENERATOR_SALT;
-const TANH_RNN_RECURRENT_GENERATOR_SALT: u64 =
-    crate::procedural::TANH_RNN_RECURRENT_GENERATOR_SALT;
+const TANH_RNN_RECURRENT_GENERATOR_SALT: u64 = crate::procedural::TANH_RNN_RECURRENT_GENERATOR_SALT;
 
 pub(crate) fn seeded_tanh_input_base_weight(seed: u64, index: usize) -> f32 {
     recurrent_parameter_init(seed, index, TANH_RNN_INPUT_GENERATOR_SALT)
@@ -6753,15 +6866,11 @@ fn initialize_seeded_tanh_rnn_projection(
         seed,
         residual_rank,
         input_left: (0..hidden_dim * residual_rank)
-            .map(|index| {
-                recurrent_parameter_init(seed, index, 0x5345_4544_494e_4c46) * 4.0
-            })
+            .map(|index| recurrent_parameter_init(seed, index, 0x5345_4544_494e_4c46) * 4.0)
             .collect(),
         input_right: vec![0.0; residual_rank * input_dim],
         recurrent_left: (0..hidden_dim * residual_rank)
-            .map(|index| {
-                recurrent_parameter_init(seed, index, 0x5345_4544_5245_4c46) * 4.0
-            })
+            .map(|index| recurrent_parameter_init(seed, index, 0x5345_4544_5245_4c46) * 4.0)
             .collect(),
         recurrent_right: vec![0.0; residual_rank * hidden_dim],
     }
@@ -6805,7 +6914,12 @@ fn recurrent_forward_with_projection_cache(
     projection_cache: Option<&RecurrentTanhRnnInferenceCache>,
 ) -> RecurrentForward {
     recurrent_forward_with_projection_cache_and_readout_row_block(
-        model, example, embeddings, fast_bias, projection_cache, None,
+        model,
+        example,
+        embeddings,
+        fast_bias,
+        projection_cache,
+        None,
     )
 }
 
@@ -6923,12 +7037,7 @@ fn recurrent_forward_with_projection_cache_and_readout_row_block(
         )
         .expect("validated recurrent row-block readout inputs")
     } else {
-        recurrent_readout_logits(
-            model,
-            example.context_bucket,
-            &readout_hidden,
-            fast_bias,
-        )
+        recurrent_readout_logits(model, example.context_bucket, &readout_hidden, fast_bias)
     };
     RecurrentForward {
         logits,
@@ -7012,7 +7121,8 @@ pub fn recurrent_readout_logits_with_projection_row_block(
             context_bucket, model.context_buckets
         ));
     }
-    let features = projection_basis_features_with_row_block(model, readout_hidden, projection_row_block)?;
+    let features =
+        projection_basis_features_with_row_block(model, readout_hidden, projection_row_block)?;
     let mut logits = model.bias.clone();
     let row = context_bucket * model.rank;
     for basis in 0..model.rank {
@@ -7206,6 +7316,22 @@ fn visit_layer_parameters(layer: &mut RecurrentMixerLayer, visit: &mut impl FnMu
             visit(value);
         }
     }
+    if let Some(jepa) = &mut layer.jepa {
+        visit_jepa_parameters(jepa, visit);
+    }
+}
+
+fn visit_jepa_parameters(predictor: &mut StatePredictor, visit: &mut impl FnMut(&mut f32)) {
+    for values in [
+        &mut predictor.w1,
+        &mut predictor.b1,
+        &mut predictor.w2,
+        &mut predictor.b2,
+    ] {
+        for value in values {
+            visit(value);
+        }
+    }
 }
 
 /// Visit all differentiable f32 parameters in a stable order. Discrete procedural seeds and
@@ -7277,6 +7403,9 @@ fn visit_trainable_parameters_with_media(
             {
                 visit(value);
             }
+        }
+        if let Some(jepa) = &mut mixer.jepa {
+            visit_jepa_parameters(jepa, visit);
         }
         for layer in &mut mixer.additional_layers {
             visit_layer_parameters(layer, visit);
@@ -7529,6 +7658,7 @@ fn mixer_forward_sequence_with_projection_cache(
         mixer.state_matrix.as_ref(),
         mixer.ttt_hidden_state.as_ref(),
         mixer.rosa.as_ref(),
+        mixer.jepa.as_ref(),
         embeddings,
         projection_cache.and_then(|cache| cache.layer(0)),
     );
@@ -7576,6 +7706,7 @@ fn mixer_forward_sequence_with_projection_cache(
             layer.state_matrix.as_ref(),
             layer.ttt_hidden_state.as_ref(),
             layer.rosa.as_ref(),
+            layer.jepa.as_ref(),
             &inputs,
             projection_cache.and_then(|cache| cache.layer(layer_index + 1)),
         );
@@ -7649,6 +7780,7 @@ fn forward_recurrent_layer(
     state_matrix: Option<&StateMatrixMixer>,
     ttt_hidden_state: Option<&TttHiddenStateMixer>,
     rosa: Option<&RosaInspiredAdapter>,
+    jepa: Option<&StatePredictor>,
     inputs: &[Vec<f32>],
     inference_projection_cache: Option<&MaterializedTanhRnnProjection>,
 ) -> (Vec<Vec<f32>>, RecurrentLayerCache) {
@@ -7661,10 +7793,12 @@ fn forward_recurrent_layer(
                     .map(|projection| projection.materialize_weights(input_dim, hidden_dim))
             };
             let projection_weights = inference_projection_cache.or(retained_projection.as_ref());
-            let input_weights_for_forward = projection_weights
-                .map_or(input_weights, |cache| cache.input_weights.as_slice());
+            let input_weights_for_forward =
+                projection_weights.map_or(input_weights, |cache| cache.input_weights.as_slice());
             let recurrent_weights_for_forward = projection_weights
-                .map_or(recurrent_weights, |cache| cache.recurrent_weights.as_slice());
+                .map_or(recurrent_weights, |cache| {
+                    cache.recurrent_weights.as_slice()
+                });
             let mut outputs: Vec<Vec<f32>> = Vec::with_capacity(inputs.len());
             for input in inputs {
                 let previous = outputs
@@ -7712,6 +7846,44 @@ fn forward_recurrent_layer(
                 .forward(inputs);
             (outputs, RecurrentLayerCache::TttHiddenState(cache))
         }
+        RunnableMixerKind::JepaPredictor => {
+            let predictor = jepa.expect("JEPA predictor parameters required");
+            let mut outputs = Vec::with_capacity(inputs.len());
+            let mut steps = Vec::with_capacity(inputs.len());
+            let mut previous = vec![0.0; predictor.state_dim];
+            let joined_dim = predictor.state_dim + predictor.input_dim;
+            for input in inputs {
+                let mut hidden = vec![0.0; predictor.hid];
+                for unit in 0..predictor.hid {
+                    let mut activation = predictor.b1[unit];
+                    for (dimension, value) in previous.iter().copied().enumerate() {
+                        activation += predictor.w1[unit * joined_dim + dimension] * value;
+                    }
+                    for (dimension, value) in input.iter().copied().enumerate() {
+                        activation += predictor.w1
+                            [unit * joined_dim + predictor.state_dim + dimension]
+                            * value;
+                    }
+                    hidden[unit] = activation.tanh();
+                }
+                let mut output = predictor.b2.clone();
+                for (dimension, value) in output.iter_mut().enumerate() {
+                    for unit in 0..predictor.hid {
+                        *value += predictor.w2[dimension * predictor.hid + unit] * hidden[unit];
+                    }
+                }
+                steps.push(JepaStepCache {
+                    previous_state: previous,
+                    hidden,
+                });
+                previous = output.clone();
+                outputs.push(output);
+            }
+            (
+                outputs,
+                RecurrentLayerCache::Jepa(JepaForwardCache { steps }),
+            )
+        }
         RunnableMixerKind::Rosa => {
             let adapter = rosa.expect("ROSA recurrence parameters required");
             let input_start = inputs.len().saturating_sub(MAX_ROSA_SEQUENCE_STEPS);
@@ -7750,9 +7922,10 @@ fn recurrent_probabilities_with_projection_row_block_for_context(
         .ttt_e2e
         .then(|| ttt_adapt_model_for_context(model, context_ids, None));
     let adapted = adapted_storage.as_ref().unwrap_or(model);
-    let mixer = adapted.recurrent.as_ref().ok_or_else(|| {
-        "Projection row-block inference requires a recurrent model.".to_string()
-    })?;
+    let mixer = adapted
+        .recurrent
+        .as_ref()
+        .ok_or_else(|| "Projection row-block inference requires a recurrent model.".to_string())?;
     let embeddings = context_ids
         .iter()
         .map(|token| {
@@ -7840,8 +8013,7 @@ fn tanh_recurrent_step_with_regenerated_projection(
             value += projection.input_weight(unit, dimension, input_dim) * input_value;
         }
         for (dimension, previous_activation) in previous.iter().copied().enumerate() {
-            value += projection.recurrent_weight(unit, dimension, hidden_dim)
-                * previous_activation;
+            value += projection.recurrent_weight(unit, dimension, hidden_dim) * previous_activation;
         }
         *activation = value.tanh();
     }
@@ -7938,6 +8110,7 @@ fn mixer_multimodal_inputs(
             | RunnableMixerKind::StateMatrix
             | RunnableMixerKind::TttE2eHiddenState
             | RunnableMixerKind::Rosa
+            | RunnableMixerKind::JepaPredictor
     ) || multimodal_embeddings.is_empty()
     {
         return multimodal_embeddings
@@ -8033,6 +8206,7 @@ fn train_recurrent_one_raw(
                     | RunnableMixerKind::StateMatrix
                     | RunnableMixerKind::TttE2eHiddenState
                     | RunnableMixerKind::Rosa
+                    | RunnableMixerKind::JepaPredictor
             ),
         )
     };
@@ -8046,7 +8220,8 @@ fn train_recurrent_one_raw(
                 .enumerate()
                 .map(|(unit, activation)| {
                     activation
-                        * generated_trit(model.seed ^ RNN_PROJECTION_SEED_SALT, unit, basis, 0) as f32
+                        * generated_trit(model.seed ^ RNN_PROJECTION_SEED_SALT, unit, basis, 0)
+                            as f32
                         * normalization
                 })
                 .sum::<f32>()
@@ -8200,6 +8375,7 @@ fn train_recurrent_one_raw(
                 &mut mixer.state_matrix,
                 &mut mixer.ttt_hidden_state,
                 &mut mixer.rosa,
+                &mut mixer.jepa,
                 cache,
                 &output_gradients,
                 learning_rate,
@@ -8219,6 +8395,7 @@ fn train_recurrent_one_raw(
                 &mut layer.state_matrix,
                 &mut layer.ttt_hidden_state,
                 &mut layer.rosa,
+                &mut layer.jepa,
                 cache,
                 &output_gradients,
                 learning_rate,
@@ -8463,6 +8640,7 @@ fn train_recurrent_layer_parameters(
     state_matrix: &mut Option<StateMatrixMixer>,
     ttt_hidden_state: &mut Option<TttHiddenStateMixer>,
     rosa: &mut Option<RosaInspiredAdapter>,
+    jepa: &mut Option<StatePredictor>,
     forward: &RecurrentLayerForward,
     output_gradients: &[Vec<f32>],
     learning_rate: f32,
@@ -8474,20 +8652,26 @@ fn train_recurrent_layer_parameters(
                 .map_or(&*input_weights, |cache| cache.input_weights.as_slice());
             let recurrent_projection_weights = cached_projection
                 .as_ref()
-                .map_or(&*recurrent_weights, |cache| cache.recurrent_weights.as_slice());
+                .map_or(&*recurrent_weights, |cache| {
+                    cache.recurrent_weights.as_slice()
+                });
             let mut input_gradients = vec![vec![0.0; input_dim]; forward.inputs.len()];
             let mut input_weight_gradients = vec![0.0; input_weights.len()];
             let mut recurrent_weight_gradients = vec![0.0; recurrent_weights.len()];
             let mut bias_gradients = vec![0.0; hidden_bias.len()];
             let projection = seeded_tanh_projection.as_ref();
-            let mut input_left_gradients = projection
-                .map_or_else(Vec::new, |projection| vec![0.0; projection.input_left.len()]);
-            let mut input_right_gradients = projection
-                .map_or_else(Vec::new, |projection| vec![0.0; projection.input_right.len()]);
-            let mut recurrent_left_gradients = projection
-                .map_or_else(Vec::new, |projection| vec![0.0; projection.recurrent_left.len()]);
-            let mut recurrent_right_gradients = projection
-                .map_or_else(Vec::new, |projection| vec![0.0; projection.recurrent_right.len()]);
+            let mut input_left_gradients = projection.map_or_else(Vec::new, |projection| {
+                vec![0.0; projection.input_left.len()]
+            });
+            let mut input_right_gradients = projection.map_or_else(Vec::new, |projection| {
+                vec![0.0; projection.input_right.len()]
+            });
+            let mut recurrent_left_gradients = projection.map_or_else(Vec::new, |projection| {
+                vec![0.0; projection.recurrent_left.len()]
+            });
+            let mut recurrent_right_gradients = projection.map_or_else(Vec::new, |projection| {
+                vec![0.0; projection.recurrent_right.len()]
+            });
             let mut next_state_gradient = vec![0.0; hidden_dim];
             for time in (0..forward.inputs.len()).rev() {
                 let current = &forward.mixer_outputs[time];
@@ -8553,17 +8737,13 @@ fn train_recurrent_layer_parameters(
                 *parameter -= learning_rate * gradient.clamp(-5.0, 5.0);
             }
             if let Some(projection) = seeded_tanh_projection.as_mut() {
-                for (parameter, gradient) in projection
-                    .input_left
-                    .iter_mut()
-                    .zip(input_left_gradients)
+                for (parameter, gradient) in
+                    projection.input_left.iter_mut().zip(input_left_gradients)
                 {
                     *parameter -= learning_rate * gradient.clamp(-5.0, 5.0);
                 }
-                for (parameter, gradient) in projection
-                    .input_right
-                    .iter_mut()
-                    .zip(input_right_gradients)
+                for (parameter, gradient) in
+                    projection.input_right.iter_mut().zip(input_right_gradients)
                 {
                     *parameter -= learning_rate * gradient.clamp(-5.0, 5.0);
                 }
@@ -8653,6 +8833,63 @@ fn train_recurrent_layer_parameters(
                 .expect("TTT-E2E Hidden State parameters remain present")
                 .apply_gradients(&gradients, learning_rate);
             gradients.inputs
+        }
+        (RecurrentLayerCache::Jepa(cache), RunnableMixerKind::JepaPredictor) => {
+            let predictor = jepa
+                .as_mut()
+                .expect("JEPA forward cache requires predictor parameters");
+            let joined_dim = predictor.state_dim + predictor.input_dim;
+            let mut input_gradients = vec![vec![0.0; input_dim]; cache.steps.len()];
+            let mut w1_gradients = vec![0.0; predictor.w1.len()];
+            let mut b1_gradients = vec![0.0; predictor.b1.len()];
+            let mut w2_gradients = vec![0.0; predictor.w2.len()];
+            let mut b2_gradients = vec![0.0; predictor.b2.len()];
+            let mut next_state_gradient = vec![0.0; hidden_dim];
+            for time in (0..cache.steps.len()).rev() {
+                let step = &cache.steps[time];
+                let mut previous_gradient = vec![0.0; hidden_dim];
+                let mut hidden_gradient = vec![0.0; predictor.hid];
+                for state in 0..hidden_dim {
+                    let total_gradient = output_gradients[time][state] + next_state_gradient[state];
+                    b2_gradients[state] += total_gradient;
+                    for unit in 0..predictor.hid {
+                        let index = state * predictor.hid + unit;
+                        w2_gradients[index] += total_gradient * step.hidden[unit];
+                        hidden_gradient[unit] += predictor.w2[index] * total_gradient;
+                    }
+                }
+                for unit in 0..predictor.hid {
+                    let preactivation_gradient =
+                        hidden_gradient[unit] * (1.0 - step.hidden[unit] * step.hidden[unit]);
+                    b1_gradients[unit] += preactivation_gradient;
+                    for state in 0..hidden_dim {
+                        let index = unit * joined_dim + state;
+                        w1_gradients[index] += preactivation_gradient * step.previous_state[state];
+                        previous_gradient[state] += predictor.w1[index] * preactivation_gradient;
+                    }
+                    for dimension in 0..input_dim {
+                        let index = unit * joined_dim + hidden_dim + dimension;
+                        w1_gradients[index] +=
+                            preactivation_gradient * forward.inputs[time][dimension];
+                        input_gradients[time][dimension] +=
+                            predictor.w1[index] * preactivation_gradient;
+                    }
+                }
+                next_state_gradient = previous_gradient;
+            }
+            for (parameter, gradient) in predictor.w1.iter_mut().zip(w1_gradients) {
+                *parameter -= learning_rate * gradient.clamp(-5.0, 5.0);
+            }
+            for (parameter, gradient) in predictor.b1.iter_mut().zip(b1_gradients) {
+                *parameter -= learning_rate * gradient.clamp(-5.0, 5.0);
+            }
+            for (parameter, gradient) in predictor.w2.iter_mut().zip(w2_gradients) {
+                *parameter -= learning_rate * gradient.clamp(-5.0, 5.0);
+            }
+            for (parameter, gradient) in predictor.b2.iter_mut().zip(b2_gradients) {
+                *parameter -= learning_rate * gradient.clamp(-5.0, 5.0);
+            }
+            input_gradients
         }
         (RecurrentLayerCache::Rosa { input_start, cache }, RunnableMixerKind::Rosa) => {
             let gradients = rosa
@@ -8764,7 +9001,9 @@ pub fn predict_next_token(
     limit: usize,
 ) -> Result<Vec<(String, f32)>, String> {
     if model.tokenizer.is_none() {
-        return Err("This checkpoint is character-level; use predict_next_character instead.".into());
+        return Err(
+            "This checkpoint is character-level; use predict_next_character instead.".into(),
+        );
     }
     predict_next_symbols(model, context, limit)
 }
@@ -8779,20 +9018,20 @@ pub fn predict_next_token_with_on_demand_tanh_rnn_projections(
     limit: usize,
 ) -> Result<Vec<(String, f32)>, String> {
     if model.tokenizer.is_none() {
-        return Err("This checkpoint is character-level; use predict_next_character instead.".into());
+        return Err(
+            "This checkpoint is character-level; use predict_next_character instead.".into(),
+        );
     }
     validate_model(model)?;
     validate_on_demand_tanh_rnn_projection_support(model)?;
     let context_ids = context_ids_from_text(model, context);
-    let probabilities = recurrent_base_probabilities_with_on_demand_projection_reconstruction(
-        model,
-        &context_ids,
-    )
-    .map(|(probabilities, _)| probabilities)
-    .ok_or_else(|| {
-        "On-demand tanh-RNN projection reconstruction became ineligible during prediction."
-            .to_string()
-    })?;
+    let probabilities =
+        recurrent_base_probabilities_with_on_demand_projection_reconstruction(model, &context_ids)
+            .map(|(probabilities, _)| probabilities)
+            .ok_or_else(|| {
+                "On-demand tanh-RNN projection reconstruction became ineligible during prediction."
+                    .to_string()
+            })?;
     Ok(rank_next_symbols(model, probabilities, limit))
 }
 
@@ -8855,7 +9094,9 @@ pub fn predict_next_tokens_with_tanh_rnn_projection_cache_budget(
 
 fn validate_budgeted_bpe_prediction_model(model: &SeededContextModel) -> Result<(), String> {
     if model.tokenizer.is_none() {
-        return Err("This checkpoint is character-level; use predict_next_character instead.".into());
+        return Err(
+            "This checkpoint is character-level; use predict_next_character instead.".into(),
+        );
     }
     validate_model(model)?;
     validate_on_demand_tanh_rnn_projection_support(model)
@@ -8998,7 +9239,9 @@ pub fn predict_next_symbols_with_projection_row_block(
 ) -> Result<Vec<(String, f32)>, String> {
     validate_model(model)?;
     if model.recurrent.is_none() {
-        return Err("Projection row-block prediction currently supports recurrent models only.".into());
+        return Err(
+            "Projection row-block prediction currently supports recurrent models only.".into(),
+        );
     }
     let context_ids = context_ids_from_text(model, context);
     let probabilities = recurrent_probabilities_with_projection_row_block_for_context(
@@ -9094,9 +9337,11 @@ pub fn generate_text_with_readout_row_block(
         );
     }
     let mut context_ids = context_ids_from_text(model, prompt);
-    let prompt_hash = prompt.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    });
+    let prompt_hash = prompt
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
     let mut random = SplitMix64(model.seed ^ sampling_seed ^ prompt_hash);
     let mut output = String::with_capacity(max_characters);
 
@@ -9173,12 +9418,16 @@ pub fn generate_text_with_projection_row_block(
     validate_model(model)?;
     validate_generation_arguments(max_characters, temperature)?;
     if model.recurrent.is_none() {
-        return Err("Projection row-block generation currently supports recurrent models only.".into());
+        return Err(
+            "Projection row-block generation currently supports recurrent models only.".into(),
+        );
     }
     let mut context_ids = context_ids_from_text(model, prompt);
-    let prompt_hash = prompt.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    });
+    let prompt_hash = prompt
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
     let mut random = SplitMix64(model.seed ^ sampling_seed ^ prompt_hash);
     let mut output = String::with_capacity(max_characters);
 
@@ -9219,7 +9468,11 @@ pub fn generate_text_with_projection_row_block(
             let token = &model.vocabulary[selected];
             let generated_character = token.chars().next().filter(|_| token != "<unk>");
             output.push(generated_character.unwrap_or('?'));
-            context_ids.push(if generated_character.is_some() { selected } else { 0 });
+            context_ids.push(if generated_character.is_some() {
+                selected
+            } else {
+                0
+            });
         }
         if context_ids.len() > model.context_length {
             context_ids.remove(0);
@@ -9257,7 +9510,10 @@ pub fn plan_projection_row_block_for_budget(
         .as_ref()
         .map(|mixer| mixer.hidden_dim)
         .filter(|dimension| *dimension > 0)
-        .ok_or_else(|| "Projection row-block planning requires a recurrent model with hidden_dim > 0.".to_string())?;
+        .ok_or_else(|| {
+            "Projection row-block planning requires a recurrent model with hidden_dim > 0."
+                .to_string()
+        })?;
     let rank = model.rank.max(1);
     let row_block = crate::procedural::plan_row_block_for_budget(hidden_dim, rank, budget_bytes);
     let transient_projection_bytes = row_block
@@ -9761,9 +10017,8 @@ fn generate_text_internal_with_projection_cache_ref(
                     media,
                     projection_cache,
                 ),
-                None
-                    if model.recurrent.is_some()
-                        && reconstruct_missing_projection_layers_on_demand =>
+                None if model.recurrent.is_some()
+                    && reconstruct_missing_projection_layers_on_demand =>
                 {
                     recurrent_base_probabilities_with_projection_cache_and_on_demand_reconstruction(
                         model,
@@ -10013,11 +10268,7 @@ pub fn projection_basis_features_with_row_block(
     row_block: usize,
 ) -> Result<Vec<f32>, String> {
     validate_model(model)?;
-    let hidden_dim = model
-        .recurrent
-        .as_ref()
-        .map(|r| r.hidden_dim)
-        .unwrap_or(0);
+    let hidden_dim = model.recurrent.as_ref().map(|r| r.hidden_dim).unwrap_or(0);
     if hidden_dim == 0 {
         return Err("Model has no hidden-to-basis projection (hidden_dim == 0).".into());
     }
@@ -10028,7 +10279,12 @@ pub fn projection_basis_features_with_row_block(
             hidden_dim
         ));
     }
-    let recipe = ReadoutTensorRecipe::new(model.seed ^ RNN_PROJECTION_SEED_SALT, hidden_dim, model.rank, 1);
+    let recipe = ReadoutTensorRecipe::new(
+        model.seed ^ RNN_PROJECTION_SEED_SALT,
+        hidden_dim,
+        model.rank,
+        1,
+    );
     let normalization = (hidden_dim as f32).sqrt().recip();
     let mut features = vec![0.0_f32; model.rank];
     let mut row_start = 0usize;
@@ -10054,11 +10310,7 @@ pub fn projection_basis_features_on_the_fly(
     hidden: &[f32],
 ) -> Result<Vec<f32>, String> {
     validate_model(model)?;
-    let hidden_dim = model
-        .recurrent
-        .as_ref()
-        .map(|r| r.hidden_dim)
-        .unwrap_or(0);
+    let hidden_dim = model.recurrent.as_ref().map(|r| r.hidden_dim).unwrap_or(0);
     if hidden_dim == 0 {
         return Err("Model has no hidden-to-basis projection (hidden_dim == 0).".into());
     }
@@ -10101,11 +10353,7 @@ pub fn benchmark_projection_basis_row_block(
     row_block: usize,
 ) -> Result<ProjectionRowBlockBenchmark, String> {
     validate_model(model)?;
-    let hidden_dim = model
-        .recurrent
-        .as_ref()
-        .map(|r| r.hidden_dim)
-        .unwrap_or(0);
+    let hidden_dim = model.recurrent.as_ref().map(|r| r.hidden_dim).unwrap_or(0);
     if hidden_dim == 0 {
         return Err("Model has no hidden-to-basis projection (hidden_dim == 0).".into());
     }
@@ -10206,7 +10454,11 @@ pub fn benchmark_recurrent_projection_row_block_readout(
     }
     let row_block_elapsed = start.elapsed();
 
-    for (a, b) in on_the_fly_probs.iter().flatten().zip(row_block_probs.iter().flatten()) {
+    for (a, b) in on_the_fly_probs
+        .iter()
+        .flatten()
+        .zip(row_block_probs.iter().flatten())
+    {
         max_probability_difference = max_probability_difference.max((a - b).abs());
     }
 
@@ -10235,28 +10487,19 @@ pub fn compare_model_projection_basis_approximation_schemes(
     base_seed: u64,
 ) -> Result<crate::procedural::SchemeApproximationComparison, String> {
     validate_model(model)?;
-    let hidden_dim = model
-        .recurrent
-        .as_ref()
-        .map(|r| r.hidden_dim)
-        .unwrap_or(0);
+    let hidden_dim = model.recurrent.as_ref().map(|r| r.hidden_dim).unwrap_or(0);
     if hidden_dim == 0 {
         return Err("Model has no hidden-to-basis projection (hidden_dim == 0).".into());
     }
     let mut target = Vec::with_capacity(hidden_dim.saturating_mul(model.rank));
     for unit in 0..hidden_dim {
         for basis in 0..model.rank {
-            target.push(
-                generated_trit(model.seed ^ RNN_PROJECTION_SEED_SALT, unit, basis, 0) as f32,
-            );
+            target
+                .push(generated_trit(model.seed ^ RNN_PROJECTION_SEED_SALT, unit, basis, 0) as f32);
         }
     }
     crate::procedural::compare_approximation_schemes_for_target(
-        hidden_dim,
-        model.rank,
-        &target,
-        candidates,
-        base_seed,
+        hidden_dim, model.rank, &target, candidates, base_seed,
     )
 }
 
@@ -10287,7 +10530,9 @@ pub fn compare_model_manifest_entry_approximation_schemes(
             break;
         }
     }
-    crate::procedural::compare_approximation_schemes_for_target(rows, width, &target, candidates, base_seed)
+    crate::procedural::compare_approximation_schemes_for_target(
+        rows, width, &target, candidates, base_seed,
+    )
 }
 
 /// Diagnostic: compare default vs row-block readout generation for a non-recurrent model.
@@ -10324,8 +10569,14 @@ pub fn benchmark_readout_row_block_generation(
     let default_elapsed = start.elapsed();
 
     let start = std::time::Instant::now();
-    let blocked_output =
-        generate_text_with_readout_row_block(model, prompt, max_characters, temperature, sampling_seed, plan.row_block)?;
+    let blocked_output = generate_text_with_readout_row_block(
+        model,
+        prompt,
+        max_characters,
+        temperature,
+        sampling_seed,
+        plan.row_block,
+    )?;
     let row_block_elapsed = start.elapsed();
 
     Ok(ReadoutRowBlockGenerationBenchmark {
@@ -10530,9 +10781,7 @@ pub fn load_latest_versioned_checkpoint(
     Ok((path, model))
 }
 
-fn seeded_tanh_rnn_projection_checkpoint_value(
-    projection: &SeededTanhRnnProjection,
-) -> Value {
+fn seeded_tanh_rnn_projection_checkpoint_value(projection: &SeededTanhRnnProjection) -> Value {
     json!({
         "generator_version": projection.generator_version,
         "seed": projection.seed,
@@ -10598,7 +10847,7 @@ fn encode_checkpoint(model: &SeededContextModel) -> Result<Vec<u8>, String> {
     validate_model(model)?;
     let value = json!({
         "format": "synthexis-keimkern-seeded-context",
-        "version": 32,
+        "version": 33,
         "seed": model.seed,
         "rank": model.rank,
         "context_length": model.context_length,
@@ -10643,6 +10892,7 @@ fn encode_checkpoint(model: &SeededContextModel) -> Result<Vec<u8>, String> {
             "state_matrix": mixer.state_matrix.as_ref().map(state_matrix_checkpoint_value),
             "ttt_hidden_state": mixer.ttt_hidden_state.as_ref().map(ttt_hidden_state_checkpoint_value),
             "rosa_recurrence": mixer.rosa.as_ref().map(rosa_checkpoint_value),
+            "jepa_predictor": mixer.jepa.as_ref().map(jepa_checkpoint_value),
             "additional_layers": mixer.additional_layers.iter().map(|layer| json!({
                 "mixer_kind": recurrent_mixer_kind_name(layer.mixer_kind),
                 "input_dim": layer.input_dim,
@@ -10671,6 +10921,7 @@ fn encode_checkpoint(model: &SeededContextModel) -> Result<Vec<u8>, String> {
                 "state_matrix": layer.state_matrix.as_ref().map(state_matrix_checkpoint_value),
                 "ttt_hidden_state": layer.ttt_hidden_state.as_ref().map(ttt_hidden_state_checkpoint_value),
                 "rosa_recurrence": layer.rosa.as_ref().map(rosa_checkpoint_value),
+                "jepa_predictor": layer.jepa.as_ref().map(jepa_checkpoint_value),
             })).collect::<Vec<_>>(),
             "adapter": mixer.adapter.as_ref().map(|adapter| json!({
                 "rank": adapter.rank,
@@ -10732,7 +10983,21 @@ fn recurrent_mixer_kind_name(kind: RunnableMixerKind) -> &'static str {
         RunnableMixerKind::StateMatrix => "state_matrix_v1",
         RunnableMixerKind::TttE2eHiddenState => "ttt_e2e_hidden_state",
         RunnableMixerKind::Rosa => "rosa_recurrence",
+        RunnableMixerKind::JepaPredictor => "jepa_predictor",
     }
+}
+
+fn jepa_checkpoint_value(predictor: &StatePredictor) -> Value {
+    json!({
+        "state_dim": predictor.state_dim,
+        "input_dim": predictor.input_dim,
+        "hid": predictor.hid,
+        "residual": predictor.residual,
+        "w1": predictor.w1,
+        "b1": predictor.b1,
+        "w2": predictor.w2,
+        "b2": predictor.b2,
+    })
 }
 
 fn rosa_checkpoint_value(rosa: &RosaInspiredAdapter) -> Value {
@@ -10920,7 +11185,9 @@ pub fn load_checkpoint(path: &Path) -> Result<SeededContextModel, String> {
     let is_context_v27 = format == Some("synthexis-keimkern-seeded-context") && version == Some(27);
     let is_context_v29 = format == Some("synthexis-keimkern-seeded-context") && version == Some(29);
     let is_context_v30 = format == Some("synthexis-keimkern-seeded-context") && version == Some(30);
-    let is_context_v32 = format == Some("synthexis-keimkern-seeded-context") && version == Some(32);
+    let is_context_v33 = format == Some("synthexis-keimkern-seeded-context") && version == Some(33);
+    let is_context_v32 = format == Some("synthexis-keimkern-seeded-context")
+        && (version == Some(32) || is_context_v33);
     let is_context_v31 = format == Some("synthexis-keimkern-seeded-context")
         && (version == Some(31) || is_context_v32);
     let is_context_v28 = format == Some("synthexis-keimkern-seeded-context")
@@ -11082,6 +11349,7 @@ pub fn load_checkpoint(path: &Path) -> Result<SeededContextModel, String> {
                 is_context_v28,
                 is_context_v29 || is_context_v30 || is_context_v31,
                 is_context_v31,
+                is_context_v33,
             )?),
         }
     } else {
@@ -11162,6 +11430,7 @@ fn parse_recurrent_mixer(
     require_learned_ttt_rate: bool,
     require_state_matrix: bool,
     require_seeded_tanh_projection: bool,
+    require_jepa: bool,
 ) -> Result<DifferentiableRecurrentMixer, String> {
     let dimension = |name: &str| {
         value
@@ -11278,6 +11547,10 @@ fn parse_recurrent_mixer(
         Some("state_matrix_v1") if require_state_matrix => RunnableMixerKind::StateMatrix,
         Some("ttt_e2e_hidden_state") => RunnableMixerKind::TttE2eHiddenState,
         Some("rosa_recurrence") => RunnableMixerKind::Rosa,
+        Some("jepa_predictor") if require_jepa => RunnableMixerKind::JepaPredictor,
+        Some("jepa_predictor") => {
+            return Err("JEPA predictors require checkpoint schema v33 or newer.".into())
+        }
         Some(_) => return Err("Checkpoint recurrent mixer kind is unsupported.".into()),
         None if !require_mixer_kind => RunnableMixerKind::TanhRnn,
         None => return Err("Checkpoint recurrent mixer kind is missing.".into()),
@@ -11316,6 +11589,7 @@ fn parse_recurrent_mixer(
                     require_learned_ttt_rate,
                     require_state_matrix,
                     require_seeded_tanh_projection,
+                    require_jepa,
                 )
             })
             .collect::<Result<Vec<_>, _>>()?
@@ -11332,10 +11606,13 @@ fn parse_recurrent_mixer(
     let rosa = parse_rosa_component(value, mixer_kind, require_rosa_recurrence)?;
     let seeded_tanh_projection =
         parse_seeded_tanh_rnn_projection(value, require_seeded_tanh_projection)?;
+    let embedding_dim = dimension("embedding_dim")?;
+    let hidden_dim = dimension("hidden_dim")?;
+    let jepa = parse_jepa_component(value, mixer_kind, require_jepa, hidden_dim, embedding_dim)?;
     Ok(DifferentiableRecurrentMixer {
         mixer_kind,
-        embedding_dim: dimension("embedding_dim")?,
-        hidden_dim: dimension("hidden_dim")?,
+        embedding_dim,
+        hidden_dim,
         embeddings: parse_float_array(value.get("embeddings"), "recurrent embeddings")?,
         input_weights: parse_float_array(value.get("input_weights"), "recurrent input weights")?,
         recurrent_weights: parse_float_array(value.get("recurrent_weights"), "recurrent weights")?,
@@ -11346,6 +11623,7 @@ fn parse_recurrent_mixer(
         state_matrix,
         ttt_hidden_state,
         rosa,
+        jepa,
         additional_layers,
         adapter,
         moslora_adapter,
@@ -11381,7 +11659,9 @@ fn parse_seeded_tanh_rnn_projection(
             let seed = component
                 .get("seed")
                 .and_then(Value::as_u64)
-                .ok_or_else(|| "Checkpoint tanh-RNN projection seed is missing or invalid.".to_string())?;
+                .ok_or_else(|| {
+                    "Checkpoint tanh-RNN projection seed is missing or invalid.".to_string()
+                })?;
             let residual_rank = component
                 .get("residual_rank")
                 .and_then(Value::as_u64)
@@ -11514,6 +11794,60 @@ fn parse_ttt_component(
     }
 }
 
+fn parse_jepa_component(
+    value: &Value,
+    mixer_kind: RunnableMixerKind,
+    required: bool,
+    expected_state_dim: usize,
+    expected_input_dim: usize,
+) -> Result<Option<StatePredictor>, String> {
+    let component = value.get("jepa_predictor");
+    if required && component.is_none() {
+        return Err("Checkpoint JEPA predictor field is missing.".into());
+    }
+    if !required && component.is_some_and(|component| !component.is_null()) {
+        return Err("JEPA predictors require checkpoint schema v33 or newer.".into());
+    }
+    match (mixer_kind, component) {
+        (RunnableMixerKind::JepaPredictor, Some(component)) if !component.is_null() => {
+            let dimension = |name: &str| {
+                component
+                    .get(name)
+                    .and_then(Value::as_u64)
+                    .and_then(|value| usize::try_from(value).ok())
+                    .ok_or_else(|| format!("Checkpoint JEPA {name} is missing or invalid."))
+            };
+            let residual = component
+                .get("residual")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| {
+                    "Checkpoint JEPA residual flag is missing or invalid.".to_string()
+                })?;
+            let predictor = StatePredictor {
+                state_dim: dimension("state_dim")?,
+                input_dim: dimension("input_dim")?,
+                hid: dimension("hid")?,
+                residual,
+                w1: parse_float_array(component.get("w1"), "JEPA first projection")?,
+                b1: parse_float_array(component.get("b1"), "JEPA first bias")?,
+                w2: parse_float_array(component.get("w2"), "JEPA output projection")?,
+                b2: parse_float_array(component.get("b2"), "JEPA output bias")?,
+            };
+            if predictor.state_dim != expected_state_dim
+                || predictor.input_dim != expected_input_dim
+            {
+                return Err("Checkpoint JEPA dimensions do not match the recurrence layer.".into());
+            }
+            Ok(Some(predictor))
+        }
+        (RunnableMixerKind::JepaPredictor, _) => {
+            Err("Checkpoint JEPA predictor tensors are missing or malformed.".into())
+        }
+        (_, None | Some(Value::Null)) => Ok(None),
+        (_, Some(_)) => Err("Checkpoint contains JEPA tensors for a different mixer kind.".into()),
+    }
+}
+
 fn parse_rosa_component(
     value: &Value,
     mixer_kind: RunnableMixerKind,
@@ -11570,6 +11904,7 @@ fn parse_recurrent_layer(
     require_learned_ttt_rate: bool,
     require_state_matrix: bool,
     require_seeded_tanh_projection: bool,
+    require_jepa: bool,
 ) -> Result<RecurrentMixerLayer, String> {
     let dimension = |name: &str| {
         value
@@ -11585,6 +11920,10 @@ fn parse_recurrent_layer(
         Some("state_matrix_v1") if require_state_matrix => RunnableMixerKind::StateMatrix,
         Some("ttt_e2e_hidden_state") => RunnableMixerKind::TttE2eHiddenState,
         Some("rosa_recurrence") => RunnableMixerKind::Rosa,
+        Some("jepa_predictor") if require_jepa => RunnableMixerKind::JepaPredictor,
+        Some("jepa_predictor") => {
+            return Err("JEPA predictors require checkpoint schema v33 or newer.".into())
+        }
         _ => return Err("Checkpoint recurrence layer kind is unsupported.".into()),
     };
     let liv = match value.get("liv") {
@@ -11618,10 +11957,13 @@ fn parse_recurrent_layer(
     let rosa = parse_rosa_component(value, mixer_kind, require_rosa_recurrence)?;
     let seeded_tanh_projection =
         parse_seeded_tanh_rnn_projection(value, require_seeded_tanh_projection)?;
+    let input_dim = dimension("input_dim")?;
+    let hidden_dim = dimension("hidden_dim")?;
+    let jepa = parse_jepa_component(value, mixer_kind, require_jepa, hidden_dim, input_dim)?;
     Ok(RecurrentMixerLayer {
         mixer_kind,
-        input_dim: dimension("input_dim")?,
-        hidden_dim: dimension("hidden_dim")?,
+        input_dim,
+        hidden_dim,
         input_weights: parse_float_array(value.get("input_weights"), "layer input weights")?,
         recurrent_weights: parse_float_array(
             value.get("recurrent_weights"),
@@ -11634,6 +11976,7 @@ fn parse_recurrent_layer(
         state_matrix,
         ttt_hidden_state,
         rosa,
+        jepa,
     })
 }
 
@@ -11930,7 +12273,27 @@ fn recurrent_layer_shapes_valid(
     state_matrix: Option<&StateMatrixMixer>,
     ttt_hidden_state: Option<&TttHiddenStateMixer>,
     rosa: Option<&RosaInspiredAdapter>,
+    jepa: Option<&StatePredictor>,
 ) -> bool {
+    let jepa_valid = match jepa {
+        Some(predictor) if kind == RunnableMixerKind::JepaPredictor => {
+            predictor.state_dim == hidden_dim
+                && predictor.input_dim == input_dim
+                && (1..=MAX_RUNNABLE_HIDDEN_DIM * 2).contains(&predictor.hid)
+                && (1..=MAX_RUNNABLE_HIDDEN_DIM).contains(&input_dim)
+                && (1..=MAX_RUNNABLE_HIDDEN_DIM).contains(&hidden_dim)
+                && !predictor.residual
+                && predictor.w1.len() == predictor.hid * (hidden_dim + input_dim)
+                && predictor.b1.len() == predictor.hid
+                && predictor.w2.len() == hidden_dim * predictor.hid
+                && predictor.b2.len() == hidden_dim
+        }
+        None if kind != RunnableMixerKind::JepaPredictor => true,
+        _ => false,
+    };
+    if !jepa_valid {
+        return false;
+    }
     if !(1..=MAX_RUNNABLE_HIDDEN_DIM).contains(&input_dim)
         || !(1..=MAX_RUNNABLE_HIDDEN_DIM).contains(&hidden_dim)
     {
@@ -12030,6 +12393,17 @@ fn recurrent_layer_shapes_valid(
                 && ttt_hidden_state.is_none()
                 && rosa.is_some_and(|layer| layer.validate(hidden_dim).is_ok())
         }
+        RunnableMixerKind::JepaPredictor => {
+            input_weights.is_empty()
+                && recurrent_weights.is_empty()
+                && seeded_tanh_projection.is_none()
+                && hidden_bias.is_empty()
+                && liv.is_none()
+                && gated_delta.is_none()
+                && state_matrix.is_none()
+                && ttt_hidden_state.is_none()
+                && rosa.is_none()
+        }
     }
 }
 
@@ -12106,6 +12480,7 @@ fn validate_model(model: &SeededContextModel) -> Result<(), String> {
                 .rosa
                 .as_ref()
                 .map_or(0, RosaInspiredAdapter::parameter_count)
+            + mixer.jepa.as_ref().map_or(0, StatePredictor::params)
             + mixer
                 .additional_layers
                 .iter()
@@ -12140,6 +12515,7 @@ fn validate_model(model: &SeededContextModel) -> Result<(), String> {
             mixer.state_matrix.as_ref(),
             mixer.ttt_hidden_state.as_ref(),
             mixer.rosa.as_ref(),
+            mixer.jepa.as_ref(),
         );
         let additional_layers_valid = mixer.additional_layers.len()
             < crate::architecture::MAX_RUNNABLE_RECURRENCE_LAYERS
@@ -12159,6 +12535,7 @@ fn validate_model(model: &SeededContextModel) -> Result<(), String> {
                         layer.state_matrix.as_ref(),
                         layer.ttt_hidden_state.as_ref(),
                         layer.rosa.as_ref(),
+                        layer.jepa.as_ref(),
                     )
             });
         let tensors_are_finite =
@@ -12196,6 +12573,14 @@ fn validate_model(model: &SeededContextModel) -> Result<(), String> {
                         .iter()
                         .flat_map(|rosa| rosa.embedding_zero.iter().chain(&rosa.embedding_one)),
                 )
+                .chain(mixer.jepa.iter().flat_map(|predictor| {
+                    predictor
+                        .w1
+                        .iter()
+                        .chain(&predictor.b1)
+                        .chain(&predictor.w2)
+                        .chain(&predictor.b2)
+                }))
                 .chain(mixer.additional_layers.iter().flat_map(|layer| {
                     layer
                         .input_weights
@@ -12228,6 +12613,14 @@ fn validate_model(model: &SeededContextModel) -> Result<(), String> {
                                 .iter()
                                 .chain(&liv.convolution_weights)
                                 .chain(&liv.output_projection)
+                        }))
+                        .chain(layer.jepa.iter().flat_map(|predictor| {
+                            predictor
+                                .w1
+                                .iter()
+                                .chain(&predictor.b1)
+                                .chain(&predictor.w2)
+                                .chain(&predictor.b2)
                         }))
                 }))
                 .chain(mixer.rosa_adapter.iter().flat_map(|adapter| {
@@ -12360,10 +12753,206 @@ mod tests {
         }
     }
 
+    fn jepa_test_model() -> SeededContextModel {
+        let composition = RecurrentCompositionConfig {
+            embedding_dim: 2,
+            hidden_dim: 3,
+            readout_rank: 2,
+            mixer_kinds: vec![RunnableMixerKind::JepaPredictor],
+            liv_convolution_widths: Vec::new(),
+            ttt_hidden_state_configs: Vec::new(),
+            adapter: None,
+            moslora_adapter: None,
+            sulora_adapter: None,
+            sulora_stack_position: None,
+            rosa_adapter: false,
+            rosa_input_gradient_tau_micros: crate::rosa::DEFAULT_ROSA_INPUT_GRADIENT_TAU_MICROS,
+            adapter_order: Vec::new(),
+        };
+        let mut model = recurrent_test_model();
+        model.recurrent = Some(initialize_recurrent_mixer_with_composition(
+            0x4a45_5041,
+            model.vocabulary.len(),
+            &composition,
+        ));
+        model
+    }
+
+    fn jepa_additional_layer_test_model() -> SeededContextModel {
+        let composition = RecurrentCompositionConfig {
+            embedding_dim: 2,
+            hidden_dim: 3,
+            readout_rank: 2,
+            mixer_kinds: vec![RunnableMixerKind::TanhRnn, RunnableMixerKind::JepaPredictor],
+            liv_convolution_widths: vec![None, None],
+            ttt_hidden_state_configs: vec![None, None],
+            adapter: None,
+            moslora_adapter: None,
+            sulora_adapter: None,
+            sulora_stack_position: None,
+            rosa_adapter: false,
+            rosa_input_gradient_tau_micros: crate::rosa::DEFAULT_ROSA_INPUT_GRADIENT_TAU_MICROS,
+            adapter_order: Vec::new(),
+        };
+        let mut model = recurrent_test_model();
+        model.recurrent = Some(initialize_recurrent_mixer_with_composition(
+            0x4a45_5041_5354_414b,
+            model.vocabulary.len(),
+            &composition,
+        ));
+        model
+    }
+
+    #[test]
+    fn jepa_layer_runs_inference_and_updates_through_ordinary_bptt() {
+        let model = jepa_test_model();
+        validate_model(&model).unwrap();
+        let example = RecurrentExample {
+            context_ids: vec![1, 2, 1],
+            context_bucket: 0,
+            target: 2,
+        };
+        let before_forward = recurrent_forward(&model, &example);
+        assert_eq!(
+            model.recurrent.as_ref().unwrap().mixer_kind,
+            RunnableMixerKind::JepaPredictor
+        );
+        assert_eq!(before_forward.layer_caches.len(), 1);
+        assert!(before_forward
+            .readout_hidden
+            .iter()
+            .all(|value| value.is_finite()));
+
+        let mut changed = model.clone();
+        changed
+            .recurrent
+            .as_mut()
+            .unwrap()
+            .jepa
+            .as_mut()
+            .unwrap()
+            .b2[0] += 0.75;
+        let after_forward = recurrent_forward(&changed, &example);
+        assert_ne!(before_forward.readout_hidden, after_forward.readout_hidden);
+        assert_ne!(
+            predict_next_symbols(&model, "ab", 3).unwrap(),
+            predict_next_symbols(&changed, "ab", 3).unwrap(),
+            "the active JEPA tensors must influence recurrent inference"
+        );
+
+        let before_parameters = model
+            .recurrent
+            .as_ref()
+            .unwrap()
+            .jepa
+            .as_ref()
+            .unwrap()
+            .clone();
+        let mut trained = model;
+        train_recurrent_one_raw(&mut trained, &example, 0.03, None);
+        let after_parameters = trained.recurrent.as_ref().unwrap().jepa.as_ref().unwrap();
+        assert_ne!(
+            &before_parameters, after_parameters,
+            "ordinary CPU BPTT must update JEPA tensors"
+        );
+        assert!(after_parameters
+            .w1
+            .iter()
+            .chain(&after_parameters.b1)
+            .chain(&after_parameters.w2)
+            .chain(&after_parameters.b2)
+            .all(|value| value.is_finite()));
+    }
+
+    #[test]
+    fn jepa_support_query_trace_has_gradients_and_updates_the_active_layer() {
+        let mut model = jepa_test_model();
+        model.ttt_e2e = true;
+        let query = RecurrentExample {
+            context_ids: vec![1, 2, 1, 2],
+            context_bucket: 1,
+            target: 1,
+        };
+        let gradient = crate::ttt_e2e::recurrent_loss_gradient(&model, &query, None);
+        assert_eq!(gradient.len(), model.parameter_count());
+        assert!(gradient.iter().all(|value| value.is_finite()));
+        let mixer = model.recurrent.as_ref().unwrap();
+        let jepa_start = model.coefficients.len() + model.bias.len() + mixer.embeddings.len();
+        let jepa_end = jepa_start + mixer.jepa.as_ref().unwrap().params();
+        assert!(gradient[jepa_start..jepa_end]
+            .iter()
+            .any(|value| value.abs() > 1e-8));
+
+        let before = mixer.jepa.as_ref().unwrap().clone();
+        train_recurrent_ttt_episode(&mut model, &query, 0.02, None);
+        let after = model.recurrent.as_ref().unwrap().jepa.as_ref().unwrap();
+        assert_ne!(
+            &before, after,
+            "support/query outer update must reach JEPA parameters"
+        );
+    }
+
+    #[test]
+    fn jepa_checkpoint_v33_round_trips_and_v32_without_jepa_remains_loadable() {
+        let checkpoint = temporary_path("jepa-v33.seedcore.json");
+        let stacked_checkpoint = temporary_path("jepa-stacked-v33.seedcore.json");
+        let legacy_checkpoint = temporary_path("jepa-legacy-v32.seedcore.json");
+        let malformed_checkpoint = temporary_path("jepa-malformed.seedcore.json");
+        let model = jepa_test_model();
+        save_checkpoint(&checkpoint, &model).unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
+        assert_eq!(payload["version"], 33);
+        assert!(payload["recurrent"]["jepa_predictor"]["w1"].is_array());
+        assert_eq!(load_checkpoint(&checkpoint).unwrap(), model);
+
+        let stacked_model = jepa_additional_layer_test_model();
+        save_checkpoint(&stacked_checkpoint, &stacked_model).unwrap();
+        let stacked_payload: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&stacked_checkpoint).unwrap()).unwrap();
+        assert!(
+            stacked_payload["recurrent"]["additional_layers"][0]["jepa_predictor"]["w1"].is_array()
+        );
+        assert_eq!(load_checkpoint(&stacked_checkpoint).unwrap(), stacked_model);
+
+        let mut malformed = payload.clone();
+        malformed["recurrent"]["jepa_predictor"]["w1"] = json!([0.0]);
+        std::fs::write(
+            &malformed_checkpoint,
+            serde_json::to_vec(&malformed).unwrap(),
+        )
+        .unwrap();
+        assert!(load_checkpoint(&malformed_checkpoint)
+            .unwrap_err()
+            .contains("shape or values failed validation"));
+
+        let legacy_model = recurrent_test_model();
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&encode_checkpoint(&legacy_model).unwrap()).unwrap();
+        legacy["version"] = json!(32);
+        legacy["recurrent"]
+            .as_object_mut()
+            .unwrap()
+            .remove("jepa_predictor");
+        if let Some(layers) = legacy["recurrent"]["additional_layers"].as_array_mut() {
+            for layer in layers {
+                layer.as_object_mut().unwrap().remove("jepa_predictor");
+            }
+        }
+        std::fs::write(&legacy_checkpoint, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(load_checkpoint(&legacy_checkpoint).unwrap(), legacy_model);
+        let _ = std::fs::remove_file(checkpoint);
+        let _ = std::fs::remove_file(stacked_checkpoint);
+        let _ = std::fs::remove_file(legacy_checkpoint);
+        let _ = std::fs::remove_file(malformed_checkpoint);
+    }
+
     #[test]
     fn model_projection_basis_scheme_comparison_runs_on_recurrent_model_shape() {
         let model = recurrent_test_model();
-        let report = model.compare_projection_basis_approximation_schemes(8, 0x1234).unwrap();
+        let report = model
+            .compare_projection_basis_approximation_schemes(8, 0x1234)
+            .unwrap();
         let hidden_dim = model.recurrent.as_ref().unwrap().hidden_dim;
         assert_eq!(report.input_width, hidden_dim);
         assert_eq!(report.output_width, model.rank);
@@ -12381,11 +12970,18 @@ mod tests {
         assert!(plan.transient_projection_bytes <= bytes_per_row * 2);
 
         let generated = super::generate_text_with_projection_memory_budget(
-            &model, "a", 6, 1.0, 19, bytes_per_row,
-        ).unwrap();
+            &model,
+            "a",
+            6,
+            1.0,
+            19,
+            bytes_per_row,
+        )
+        .unwrap();
         assert_eq!(generated.plan.row_block, 1);
         assert_eq!(generated.plan.transient_projection_bytes, bytes_per_row);
-        let direct = super::generate_text_with_projection_row_block(&model, "a", 6, 1.0, 19, 1).unwrap();
+        let direct =
+            super::generate_text_with_projection_row_block(&model, "a", 6, 1.0, 19, 1).unwrap();
         assert_eq!(generated.text, direct);
 
         let undersized = super::plan_projection_row_block_for_budget(&model, 0).unwrap();
@@ -12397,11 +12993,15 @@ mod tests {
     fn recurrent_projection_row_block_prediction_matches_default() {
         let model = recurrent_test_model();
         let default = super::predict_next_symbols(&model, "ab", 3).unwrap();
-        let blocked = super::predict_next_symbols_with_projection_row_block(&model, "ab", 3, 2).unwrap();
+        let blocked =
+            super::predict_next_symbols_with_projection_row_block(&model, "ab", 3, 2).unwrap();
         assert_eq!(default.len(), blocked.len());
         for ((left_token, left_p), (right_token, right_p)) in default.iter().zip(&blocked) {
             assert_eq!(left_token, right_token);
-            assert!((left_p - right_p).abs() <= 1e-5, "prob mismatch: {left_p} vs {right_p}");
+            assert!(
+                (left_p - right_p).abs() <= 1e-5,
+                "prob mismatch: {left_p} vs {right_p}"
+            );
         }
     }
 
@@ -12409,11 +13009,12 @@ mod tests {
     fn recurrent_projection_row_block_generation_matches_default_and_reports_payload() {
         let model = recurrent_test_model();
         let default = super::generate_text(&model, "a", 12, 1.0, 42).unwrap();
-        let blocked = super::generate_text_with_projection_row_block(&model, "a", 12, 1.0, 42, 2).unwrap();
+        let blocked =
+            super::generate_text_with_projection_row_block(&model, "a", 12, 1.0, 42, 2).unwrap();
         assert_eq!(default, blocked);
-        let report = super::benchmark_recurrent_projection_row_block_generation(
-            &model, "a", 8, 1.0, 42, 2,
-        ).unwrap();
+        let report =
+            super::benchmark_recurrent_projection_row_block_generation(&model, "a", 8, 1.0, 42, 2)
+                .unwrap();
         assert!(report.output_matches);
         assert_eq!(report.row_block, 2);
         assert!(report.row_block_payload_bytes <= report.dense_projection_f32_payload_bytes);
@@ -12423,7 +13024,9 @@ mod tests {
     fn projection_basis_row_block_matches_on_the_fly() {
         let model = recurrent_test_model();
         let hidden_dim = model.recurrent.as_ref().unwrap().hidden_dim;
-        let hidden = (0..hidden_dim).map(|i| (i as f32 * 0.1) - 0.2).collect::<Vec<_>>();
+        let hidden = (0..hidden_dim)
+            .map(|i| (i as f32 * 0.1) - 0.2)
+            .collect::<Vec<_>>();
         let on_the_fly = super::projection_basis_features_on_the_fly(&model, &hidden).unwrap();
         let blocked = super::projection_basis_features_with_row_block(&model, &hidden, 3).unwrap();
         assert_eq!(on_the_fly.len(), model.rank);
@@ -12468,8 +13071,13 @@ mod tests {
             let mut logits = default.clone();
             let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let mut total = 0.0;
-            for l in &mut logits { *l = (*l - max).exp(); total += *l; }
-            for l in &mut logits { *l /= total; }
+            for l in &mut logits {
+                *l = (*l - max).exp();
+                total += *l;
+            }
+            for l in &mut logits {
+                *l /= total;
+            }
             logits
         };
         let probs_blocked = super::recurrent_probabilities_with_projection_row_block(
@@ -12516,7 +13124,10 @@ mod tests {
 
         assert_eq!(profile.seed_payload_bytes, std::mem::size_of::<u64>());
         assert_eq!(profile.generated_readout_trits, generated);
-        assert_eq!(profile.readout_packed_ternary_equivalent_bytes, generated.div_ceil(5));
+        assert_eq!(
+            profile.readout_packed_ternary_equivalent_bytes,
+            generated.div_ceil(5)
+        );
         assert_eq!(
             profile.readout_dense_f32_equivalent_bytes,
             generated * std::mem::size_of::<f32>()
@@ -12545,12 +13156,14 @@ mod tests {
     fn compact_tanh_test_model() -> SeededContextModel {
         let mut model = recurrent_test_model();
         let architecture = RecurrentCompositionConfig::from(RecurrentArchitectureConfig::default());
-        model.recurrent = Some(initialize_recurrent_mixer_with_composition_and_projection_mode(
-            0x5eed_c0de,
-            model.vocabulary.len(),
-            &architecture,
-            TanhRnnProjectionMode::SeededLowRankResidual { residual_rank: 1 },
-        ));
+        model.recurrent = Some(
+            initialize_recurrent_mixer_with_composition_and_projection_mode(
+                0x5eed_c0de,
+                model.vocabulary.len(),
+                &architecture,
+                TanhRnnProjectionMode::SeededLowRankResidual { residual_rank: 1 },
+            ),
+        );
         model
     }
 
@@ -12559,12 +13172,14 @@ mod tests {
         let mut architecture =
             RecurrentCompositionConfig::from(RecurrentArchitectureConfig::default());
         architecture.mixer_kinds.push(RunnableMixerKind::TanhRnn);
-        model.recurrent = Some(initialize_recurrent_mixer_with_composition_and_projection_mode(
-            model.seed,
-            model.vocabulary.len(),
-            &architecture,
-            projection_mode,
-        ));
+        model.recurrent = Some(
+            initialize_recurrent_mixer_with_composition_and_projection_mode(
+                model.seed,
+                model.vocabulary.len(),
+                &architecture,
+                projection_mode,
+            ),
+        );
         model
     }
 
@@ -12656,10 +13271,11 @@ mod tests {
 
         let mixer = compact.recurrent.as_ref().unwrap();
         let dense_mixer = dense.recurrent.as_ref().unwrap();
-        if let RecurrentLayerCache::TanhRnn(Some(cache)) =
-            &compact_forward.layer_caches[0].cache
-        {
-            assert_eq!(cache.input_weights.as_slice(), dense_mixer.input_weights.as_slice());
+        if let RecurrentLayerCache::TanhRnn(Some(cache)) = &compact_forward.layer_caches[0].cache {
+            assert_eq!(
+                cache.input_weights.as_slice(),
+                dense_mixer.input_weights.as_slice()
+            );
             assert_eq!(
                 cache.recurrent_weights.as_slice(),
                 dense_mixer.recurrent_weights.as_slice()
@@ -12671,9 +13287,18 @@ mod tests {
         assert!(mixer.recurrent_weights.is_empty());
         assert!(mixer.seeded_tanh_projection.is_some());
         let profile = compact.seed_weight_storage_profile();
-        assert_eq!(profile.generated_tanh_rnn_projection_weights, 16 * 8 + 16 * 16);
-        assert_eq!(profile.tanh_rnn_projection_seed_bytes, std::mem::size_of::<u64>());
-        assert_eq!(profile.tanh_rnn_projection_residual_f32_bytes, 56 * std::mem::size_of::<f32>());
+        assert_eq!(
+            profile.generated_tanh_rnn_projection_weights,
+            16 * 8 + 16 * 16
+        );
+        assert_eq!(
+            profile.tanh_rnn_projection_seed_bytes,
+            std::mem::size_of::<u64>()
+        );
+        assert_eq!(
+            profile.tanh_rnn_projection_residual_f32_bytes,
+            56 * std::mem::size_of::<f32>()
+        );
         assert_eq!(
             profile.tanh_rnn_projection_dense_f32_equivalent_bytes,
             (16 * 8 + 16 * 16) * std::mem::size_of::<f32>()
@@ -12703,7 +13328,9 @@ mod tests {
         assert_eq!(benchmark.contexts, 4);
         assert_eq!(benchmark.iterations, 4);
         assert!(benchmark.compact_projection_cache_reused_across_contexts);
-        assert!(benchmark.compact_projection_cache_build_milliseconds.is_finite());
+        assert!(benchmark
+            .compact_projection_cache_build_milliseconds
+            .is_finite());
         assert!(benchmark.compact_projection_cache_build_milliseconds >= 0.0);
         assert_eq!(
             benchmark.compact_transient_projection_cache_f32_bytes,
@@ -12719,7 +13346,10 @@ mod tests {
         assert_eq!(incremental.contexts, 4);
         assert_eq!(incremental.prompt_tokens, 1);
         assert_eq!(incremental.generated_tokens_per_context, 2);
-        assert_eq!(incremental.state_f32_bytes, 2 * 16 * std::mem::size_of::<f32>());
+        assert_eq!(
+            incremental.state_f32_bytes,
+            2 * 16 * std::mem::size_of::<f32>()
+        );
         assert_eq!(
             incremental.projection_cache_f32_bytes,
             profile.tanh_rnn_projection_dense_f32_equivalent_bytes
@@ -12739,7 +13369,10 @@ mod tests {
         assert_eq!(regeneration.contexts, 4);
         assert_eq!(regeneration.iterations, 4);
         assert_eq!(regeneration.transient_projection_cache_f32_bytes, 0);
-        assert_eq!(regeneration.recurrent_state_f32_bytes, incremental.state_f32_bytes);
+        assert_eq!(
+            regeneration.recurrent_state_f32_bytes,
+            incremental.state_f32_bytes
+        );
         assert!(regeneration.elapsed_milliseconds.is_finite());
         assert!(regeneration.contexts_per_second.is_finite());
         assert!(regeneration.maximum_probability_difference <= 1e-6);
@@ -12758,18 +13391,23 @@ mod tests {
         );
         let mut ttt_compact = residual_compact.clone();
         ttt_compact.ttt_e2e = true;
-        assert!(recurrent_base_probabilities_with_on_demand_projection_reconstruction(
-            &ttt_compact,
-            &[1, 2, 1]
-        )
-        .is_none());
-        assert!(recurrent_base_probabilities_with_on_demand_projection_reconstruction(
-            &moslora_test_model(),
-            &[1, 2, 1]
-        )
-        .is_none());
-        let dense_generation =
-            benchmark_incremental_tanh_rnn_generation(&dense, 1).unwrap().unwrap();
+        assert!(
+            recurrent_base_probabilities_with_on_demand_projection_reconstruction(
+                &ttt_compact,
+                &[1, 2, 1]
+            )
+            .is_none()
+        );
+        assert!(
+            recurrent_base_probabilities_with_on_demand_projection_reconstruction(
+                &moslora_test_model(),
+                &[1, 2, 1]
+            )
+            .is_none()
+        );
+        let dense_generation = benchmark_incremental_tanh_rnn_generation(&dense, 1)
+            .unwrap()
+            .unwrap();
         assert_eq!(dense_generation.generated_tokens_per_context, 2);
         assert_eq!(dense_generation.projection_cache_f32_bytes, 0);
         assert_eq!(dense_generation.projection_cache_build_milliseconds, 0.0);
@@ -12781,11 +13419,9 @@ mod tests {
         );
         let mut ttt_model = dense.clone();
         ttt_model.ttt_e2e = true;
-        assert!(
-            benchmark_incremental_tanh_rnn_generation(&ttt_model, 1)
-                .unwrap()
-                .is_none()
-        );
+        assert!(benchmark_incremental_tanh_rnn_generation(&ttt_model, 1)
+            .unwrap()
+            .is_none());
         let mut single_context_step = dense.clone();
         single_context_step.context_length = 1;
         assert!(
@@ -12851,7 +13487,8 @@ mod tests {
     }
 
     #[test]
-    fn seeded_tanh_rnn_residuals_train_trace_and_round_trip_without_breaking_v30_dense_checkpoints() {
+    fn seeded_tanh_rnn_residuals_train_trace_and_round_trip_without_breaking_v30_dense_checkpoints()
+    {
         let mut compact = compact_tanh_test_model();
         let before = compact.clone();
         let example = RecurrentExample {
@@ -12875,8 +13512,14 @@ mod tests {
             .as_ref()
             .unwrap();
         assert_eq!(trained_projection.seed, before_projection.seed);
-        assert_ne!(trained_projection.input_right, before_projection.input_right);
-        assert_ne!(trained_projection.recurrent_right, before_projection.recurrent_right);
+        assert_ne!(
+            trained_projection.input_right,
+            before_projection.input_right
+        );
+        assert_ne!(
+            trained_projection.recurrent_right,
+            before_projection.recurrent_right
+        );
 
         let parameters = trainable_parameter_vector(&compact);
         let gradients = crate::ttt_e2e::recurrent_loss_gradient(&compact, &example, None);
@@ -12893,7 +13536,7 @@ mod tests {
         let checkpoint = temporary_path("seeded-tanh-projection-v31.json");
         save_checkpoint(&checkpoint, &compact).unwrap();
         let payload: Value = serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(payload["version"], 32);
+        assert_eq!(payload["version"], 33);
         assert_eq!(
             payload["recurrent"]["seeded_tanh_projection"]["generator_version"],
             1
@@ -13167,10 +13810,8 @@ mod tests {
             sulora_test_model(),
         ] {
             let first = generate_text(&model, "", 12, 0.8, 0x1234).unwrap();
-            let reference = generate_text_internal(
-                &model, "", "", 12, 0.8, 0x1234, None, false,
-            )
-            .unwrap();
+            let reference =
+                generate_text_internal(&model, "", "", 12, 0.8, 0x1234, None, false).unwrap();
             assert_eq!(first, reference);
             assert_eq!(first.chars().count(), 12);
         }
@@ -13187,14 +13828,10 @@ mod tests {
             }),
         ] {
             assert!(supports_incremental_tanh_rnn_generation(&model));
-            let optimized = generate_text_internal(
-                &model, "ab", "ab", 18, 0.8, 0x1234, None, true,
-            )
-            .unwrap();
-            let reference = generate_text_internal(
-                &model, "ab", "ab", 18, 0.8, 0x1234, None, false,
-            )
-            .unwrap();
+            let optimized =
+                generate_text_internal(&model, "ab", "ab", 18, 0.8, 0x1234, None, true).unwrap();
+            let reference =
+                generate_text_internal(&model, "ab", "ab", 18, 0.8, 0x1234, None, false).unwrap();
             assert_eq!(
                 optimized, reference,
                 "incremental state and full-window inference must sample the same output"
@@ -13217,7 +13854,9 @@ mod tests {
         let mut ttt_model = recurrent_test_model();
         ttt_model.ttt_e2e = true;
         assert!(!supports_incremental_tanh_rnn_generation(&ttt_model));
-        assert!(!supports_incremental_tanh_rnn_generation(&moslora_test_model()));
+        assert!(!supports_incremental_tanh_rnn_generation(
+            &moslora_test_model()
+        ));
     }
 
     #[test]
@@ -13235,10 +13874,9 @@ mod tests {
         validate_model(&compact).unwrap();
 
         let cached = generate_text(&compact, "ab", 18, 0.8, 0x9876).unwrap();
-        let on_demand = generate_text_with_on_demand_tanh_rnn_projections(
-            &compact, "ab", 18, 0.8, 0x9876,
-        )
-        .unwrap();
+        let on_demand =
+            generate_text_with_on_demand_tanh_rnn_projections(&compact, "ab", 18, 0.8, 0x9876)
+                .unwrap();
         assert_eq!(cached, on_demand);
         assert_eq!(on_demand.chars().count(), 18);
 
@@ -13326,7 +13964,9 @@ mod tests {
         );
         assert_eq!(on_demand_by_budget.selected_projection_cache_f32_bytes, 0);
         assert_eq!(on_demand_by_budget.cached_projection_layers, 0);
-        assert!(on_demand_by_budget.cached_projection_layer_indices.is_empty());
+        assert!(on_demand_by_budget
+            .cached_projection_layer_indices
+            .is_empty());
         assert!(on_demand_by_budget.estimated_projection_reconstruction_work_units_per_step > 0);
         assert_eq!(
             on_demand_by_budget.estimated_projection_reconstruction_work_units_avoided_per_step,
@@ -13341,7 +13981,11 @@ mod tests {
         let first_layer_cache_bytes = stacked_mixer
             .hidden_dim
             .saturating_mul(stacked_mixer.embedding_dim)
-            .saturating_add(stacked_mixer.hidden_dim.saturating_mul(stacked_mixer.hidden_dim))
+            .saturating_add(
+                stacked_mixer
+                    .hidden_dim
+                    .saturating_mul(stacked_mixer.hidden_dim),
+            )
             .saturating_mul(std::mem::size_of::<f32>());
         let stacked_full_cache_bytes = stacked
             .seed_weight_storage_profile()
@@ -13510,19 +14154,22 @@ mod tests {
             .saturating_mul(mixer.hidden_dim)
             .saturating_mul(2)
             .saturating_mul(std::mem::size_of::<f32>());
-        let benchmark = benchmark_tanh_rnn_projection_cache_budget(
-            &model,
-            additional_layer_cache_bytes,
-            1,
-        )
-        .unwrap()
-        .expect("compact all-tanh-RNN stack should be eligible");
+        let benchmark =
+            benchmark_tanh_rnn_projection_cache_budget(&model, additional_layer_cache_bytes, 1)
+                .unwrap()
+                .expect("compact all-tanh-RNN stack should be eligible");
         assert_eq!(
             benchmark.strategy,
             TanhRnnProjectionGenerationStrategy::PartiallyCached
         );
-        assert_eq!(benchmark.projection_cache_budget_bytes, additional_layer_cache_bytes);
-        assert_eq!(benchmark.selected_projection_cache_f32_bytes, additional_layer_cache_bytes);
+        assert_eq!(
+            benchmark.projection_cache_budget_bytes,
+            additional_layer_cache_bytes
+        );
+        assert_eq!(
+            benchmark.selected_projection_cache_f32_bytes,
+            additional_layer_cache_bytes
+        );
         assert_eq!(benchmark.cached_projection_layer_indices, vec![1]);
         assert_eq!(benchmark.maximum_probability_difference, 0.0);
         assert_eq!(
@@ -13536,28 +14183,33 @@ mod tests {
         assert!(benchmark.full_cache_contexts_per_second.is_finite());
         assert!(benchmark.budgeted_contexts_per_second.is_finite());
         assert!(benchmark.recurrent_state_f32_bytes > 0);
-        let capped = benchmark_tanh_rnn_projection_cache_budget(
-            &model,
-            additional_layer_cache_bytes,
-            10,
-        )
-        .unwrap()
-        .unwrap();
+        let capped =
+            benchmark_tanh_rnn_projection_cache_budget(&model, additional_layer_cache_bytes, 10)
+                .unwrap()
+                .unwrap();
         assert_eq!(capped.iterations, 8);
 
         let on_demand = benchmark_tanh_rnn_projection_cache_budget(&model, 0, 1)
             .unwrap()
             .unwrap();
-        assert_eq!(on_demand.strategy, TanhRnnProjectionGenerationStrategy::OnDemand);
+        assert_eq!(
+            on_demand.strategy,
+            TanhRnnProjectionGenerationStrategy::OnDemand
+        );
         assert!(on_demand.cached_projection_layer_indices.is_empty());
         assert_eq!(on_demand.budgeted_cache_build_milliseconds, 0.0);
         assert!(on_demand.budget_plan_milliseconds.is_finite());
-        assert_eq!(on_demand.estimated_projection_reconstruction_work_units_avoided_per_step, 0);
+        assert_eq!(
+            on_demand.estimated_projection_reconstruction_work_units_avoided_per_step,
+            0
+        );
         assert_eq!(on_demand.maximum_probability_difference, 0.0);
         assert!(benchmark_tanh_rnn_projection_cache_budget(&model, 0, 0).is_err());
-        assert!(benchmark_tanh_rnn_projection_cache_budget(&recurrent_test_model(), 0, 1)
-            .unwrap()
-            .is_none());
+        assert!(
+            benchmark_tanh_rnn_projection_cache_budget(&recurrent_test_model(), 0, 1)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -13571,12 +14223,10 @@ mod tests {
             .saturating_mul(mixer.hidden_dim)
             .saturating_mul(2)
             .saturating_mul(std::mem::size_of::<f32>());
-        let estimate = estimate_tanh_rnn_projection_cache_budget(
-            &model,
-            additional_layer_cache_bytes,
-        )
-        .unwrap()
-        .expect("compact all-tanh-RNN stack should have a cache estimate");
+        let estimate =
+            estimate_tanh_rnn_projection_cache_budget(&model, additional_layer_cache_bytes)
+                .unwrap()
+                .expect("compact all-tanh-RNN stack should have a cache estimate");
         assert_eq!(
             estimate.strategy,
             TanhRnnProjectionGenerationStrategy::PartiallyCached
@@ -13617,7 +14267,10 @@ mod tests {
         let on_demand = estimate_tanh_rnn_projection_cache_budget(&model, 0)
             .unwrap()
             .unwrap();
-        assert_eq!(on_demand.strategy, TanhRnnProjectionGenerationStrategy::OnDemand);
+        assert_eq!(
+            on_demand.strategy,
+            TanhRnnProjectionGenerationStrategy::OnDemand
+        );
         assert!(on_demand.cached_projection_layer_indices.is_empty());
         let full_budget = model
             .seed_weight_storage_profile()
@@ -13628,9 +14281,11 @@ mod tests {
         assert_eq!(full.strategy, TanhRnnProjectionGenerationStrategy::Cached);
         assert_eq!(full.selected_projection_cache_f32_bytes, full_budget);
         assert_eq!(full.cached_projection_layers, 2);
-        assert!(estimate_tanh_rnn_projection_cache_budget(&recurrent_test_model(), 0)
-            .unwrap()
-            .is_none());
+        assert!(
+            estimate_tanh_rnn_projection_cache_budget(&recurrent_test_model(), 0)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -13645,12 +14300,14 @@ mod tests {
         let mut architecture =
             RecurrentCompositionConfig::from(RecurrentArchitectureConfig::default());
         architecture.mixer_kinds.push(RunnableMixerKind::TanhRnn);
-        model.recurrent = Some(initialize_recurrent_mixer_with_composition_and_projection_mode(
-            model.seed,
-            model.vocabulary.len(),
-            &architecture,
-            TanhRnnProjectionMode::SeededLowRankResidual { residual_rank: 1 },
-        ));
+        model.recurrent = Some(
+            initialize_recurrent_mixer_with_composition_and_projection_mode(
+                model.seed,
+                model.vocabulary.len(),
+                &architecture,
+                TanhRnnProjectionMode::SeededLowRankResidual { residual_rank: 1 },
+            ),
+        );
         validate_model(&model).unwrap();
         let contexts = ["abab", "xyab", "ba"];
         let mixer = model.recurrent.as_ref().unwrap();
@@ -13721,10 +14378,7 @@ mod tests {
         let mut ttt_model = model.clone();
         ttt_model.ttt_e2e = true;
         assert!(predict_next_tokens_with_tanh_rnn_projection_cache_budget(
-            &ttt_model,
-            &contexts,
-            5,
-            0,
+            &ttt_model, &contexts, 5, 0,
         )
         .unwrap_err()
         .contains("without TTT"));
@@ -13753,12 +14407,16 @@ mod tests {
                 benchmark.projection_cache_budget_bytes,
                 full_cache_bytes.saturating_mul(expected_percent) / 100
             );
-            assert!(benchmark.selected_projection_cache_f32_bytes
-                <= benchmark.projection_cache_budget_bytes);
+            assert!(
+                benchmark.selected_projection_cache_f32_bytes
+                    <= benchmark.projection_cache_budget_bytes
+            );
             assert!(benchmark.budget_plan_milliseconds.is_finite());
             assert!(benchmark.budget_plan_milliseconds >= 0.0);
-            assert!(benchmark.estimated_projection_reconstruction_work_units_avoided_per_step
-                >= previous_work_avoided);
+            assert!(
+                benchmark.estimated_projection_reconstruction_work_units_avoided_per_step
+                    >= previous_work_avoided
+            );
             assert_eq!(benchmark.maximum_probability_difference, 0.0);
             previous_work_avoided =
                 benchmark.estimated_projection_reconstruction_work_units_avoided_per_step;
@@ -13785,14 +14443,18 @@ mod tests {
             shared_full_cache_build
         );
         assert_eq!(
-            sweep.points[4].benchmark.selected_projection_cache_f32_bytes,
+            sweep.points[4]
+                .benchmark
+                .selected_projection_cache_f32_bytes,
             full_cache_bytes
         );
         assert!(benchmark_tanh_rnn_projection_cache_budget_sweep(&model, 0).is_err());
         assert!(benchmark_tanh_rnn_projection_cache_budget_sweep(&model, 9).is_err());
-        assert!(benchmark_tanh_rnn_projection_cache_budget_sweep(&recurrent_test_model(), 1)
-            .unwrap()
-            .is_none());
+        assert!(
+            benchmark_tanh_rnn_projection_cache_budget_sweep(&recurrent_test_model(), 1)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -13845,8 +14507,7 @@ mod tests {
         let additional_weight_count = additional_hidden_dim
             .saturating_mul(additional_input_dim)
             .saturating_add(additional_hidden_dim.saturating_mul(additional_hidden_dim));
-        let primary_payload_bytes = primary_weight_count
-            .saturating_mul(std::mem::size_of::<f32>());
+        let primary_payload_bytes = primary_weight_count.saturating_mul(std::mem::size_of::<f32>());
         let additional_payload_bytes =
             additional_weight_count.saturating_mul(std::mem::size_of::<f32>());
         assert_eq!(
@@ -13856,7 +14517,8 @@ mod tests {
         );
         assert!(primary_payload_bytes < additional_payload_bytes);
         assert!(
-            primary_payload_bytes.saturating_add(additional_payload_bytes) > additional_payload_bytes
+            primary_payload_bytes.saturating_add(additional_payload_bytes)
+                > additional_payload_bytes
         );
 
         let cache = RecurrentTanhRnnInferenceCache::from_model_with_payload_budget(
@@ -14482,7 +15144,7 @@ mod tests {
         assert_eq!(config.sulora_stack_position, Some(3));
         assert_eq!(
             config.liv_convolution_widths,
-            vec![None, Some(5), None, None, None]
+            vec![None, Some(5), None, None, None, None]
         );
         let mut model = recurrent_test_model();
         model.rank = config.readout_rank;
@@ -14521,7 +15183,7 @@ mod tests {
             "the starter episode uses two causal updates"
         );
         let mixer = model.recurrent.as_ref().unwrap();
-        assert_eq!(mixer.additional_layers.len(), 4);
+        assert_eq!(mixer.additional_layers.len(), 5);
         assert_eq!(mixer.adapter_order, config.adapter_order);
         assert!(
             mixer.additional_layers[3]
@@ -14556,6 +15218,7 @@ mod tests {
             state_matrix: mixer.state_matrix.clone(),
             ttt_hidden_state: mixer.ttt_hidden_state.clone(),
             rosa: mixer.rosa.clone(),
+            jepa: mixer.jepa.clone(),
         };
         let layers = std::iter::once(first_layer)
             .chain(mixer.additional_layers.iter().cloned())
@@ -14847,7 +15510,7 @@ mod tests {
         let checkpoint = temporary_path("chimera-ordered-sulora-v27.json");
         save_checkpoint(&checkpoint, &model).unwrap();
         let payload: Value = serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(payload["version"], 32);
+        assert_eq!(payload["version"], 33);
         assert_eq!(payload["recurrent"]["sulora_stack_position"], 3);
         assert_eq!(
             payload["recurrent"]["additional_layers"][2]["mixer_kind"],
@@ -15661,7 +16324,7 @@ mod tests {
         let malformed_v28 = temporary_path("chimera-malformed-current-rate.json");
         save_checkpoint(&checkpoint, &model).unwrap();
         let payload: Value = serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(payload["version"], 32);
+        assert_eq!(payload["version"], 33);
         assert!(
             payload["recurrent"]["additional_layers"][1]["ttt_hidden_state"]
                 ["learned_inner_learning_rate"]
@@ -15750,6 +16413,7 @@ mod tests {
                 RunnableMixerKind::TttE2eHiddenState,
                 RunnableMixerKind::Rosa,
                 RunnableMixerKind::GatedDeltaNet,
+                RunnableMixerKind::JepaPredictor,
             ]
         );
         assert_eq!(
@@ -15823,7 +16487,7 @@ mod tests {
             target: token_id('m'),
         };
         let forward = recurrent_forward(&trained, &example);
-        assert_eq!(forward.layer_caches.len(), 5);
+        assert_eq!(forward.layer_caches.len(), 6);
         assert!(matches!(
             forward.layer_caches[0].cache,
             RecurrentLayerCache::StateMatrix(_)
@@ -15843,6 +16507,10 @@ mod tests {
         assert!(matches!(
             forward.layer_caches[4].cache,
             RecurrentLayerCache::GatedDelta(_)
+        ));
+        assert!(matches!(
+            forward.layer_caches[5].cache,
+            RecurrentLayerCache::Jepa(_)
         ));
         assert!(forward.logits.iter().all(|logit| logit.is_finite()));
         assert!(forward.adapter_caches.is_empty());
@@ -16132,25 +16800,35 @@ mod tests {
         assert_eq!(report.warmup.epochs_completed, 1);
         assert_eq!(control.epochs_completed, 1);
         assert_eq!(control.training_examples, report.warmup.training_examples);
-        assert_eq!(control.validation_examples, report.warmup.validation_examples);
-        assert_eq!(control.independent_test_examples, report.independent_test_examples);
+        assert_eq!(
+            control.validation_examples,
+            report.warmup.validation_examples
+        );
+        assert_eq!(
+            control.independent_test_examples,
+            report.independent_test_examples
+        );
         assert_eq!(control.test.seed, report.warmup_test.seed);
         assert!(report.warmup_test.loss.is_finite());
         assert!(control.test.loss.is_finite());
         assert!(report.tanh_rnn_projection_benchmark.is_some());
-        assert!(report
-            .warmup
-            .model
-            .seed_weight_storage_profile()
-            .generated_tanh_rnn_projection_weights
-            > 0);
+        assert!(
+            report
+                .warmup
+                .model
+                .seed_weight_storage_profile()
+                .generated_tanh_rnn_projection_weights
+                > 0
+        );
         assert_eq!(control.storage.generated_tanh_rnn_projection_weights, 0);
-        assert!(report
-            .warmup
-            .model
-            .seed_weight_storage_profile()
-            .raw_stored_model_payload_bytes()
-            < control.storage.raw_stored_model_payload_bytes());
+        assert!(
+            report
+                .warmup
+                .model
+                .seed_weight_storage_profile()
+                .raw_stored_model_payload_bytes()
+                < control.storage.raw_stored_model_payload_bytes()
+        );
     }
 
     #[test]
@@ -16441,7 +17119,7 @@ mod tests {
         save_checkpoint(&checkpoint, &model).unwrap();
         let payload: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(payload["version"], 32);
+        assert_eq!(payload["version"], 33);
         assert_eq!(payload["recurrent"]["liv"]["convolution_width"], 5);
         assert_eq!(load_checkpoint(&checkpoint).unwrap(), model);
 
@@ -16521,7 +17199,7 @@ mod tests {
         save_checkpoint(&checkpoint, &trained).unwrap();
         let payload: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(payload["version"], 32);
+        assert_eq!(payload["version"], 33);
         assert_eq!(payload["recurrent"]["mixer_kind"], "liv_convolution");
         let loaded = load_checkpoint(&checkpoint).unwrap();
         assert_eq!(loaded, trained);
@@ -16609,7 +17287,7 @@ mod tests {
         save_checkpoint(&checkpoint, &trained).unwrap();
         let payload: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(payload["version"], 32);
+        assert_eq!(payload["version"], 33);
         assert_eq!(payload["recurrent"]["mixer_kind"], "gated_delta_net");
         assert_eq!(
             payload["recurrent"]["gated_delta"]["qk_l2_normalization"],
@@ -17153,7 +17831,7 @@ mod tests {
         assert!(mixer.state_matrix.is_some());
         save_checkpoint(&checkpoint, &model).unwrap();
         let payload: Value = serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(payload["version"], 32);
+        assert_eq!(payload["version"], 33);
         assert_eq!(payload["recurrent"]["mixer_kind"], "state_matrix_v1");
         assert!(payload["recurrent"]["state_matrix"].is_object());
         assert_eq!(load_checkpoint(&checkpoint).unwrap(), model);
@@ -17609,13 +18287,11 @@ mod tests {
             min_pair_frequency: 2,
         };
         let mut updates = Vec::new();
-        let report = train_tokenized_corpus_file_cancellable(
-            &path,
-            config,
-            &cancellation,
-            |update| updates.push(update),
-        )
-        .unwrap();
+        let report =
+            train_tokenized_corpus_file_cancellable(&path, config, &cancellation, |update| {
+                updates.push(update)
+            })
+            .unwrap();
         assert_eq!(
             report
                 .model
@@ -17629,7 +18305,10 @@ mod tests {
         let tokenizer = report.model.tokenizer.as_ref().expect("BPE tokenizer");
         assert_eq!(report.model.vocabulary.as_slice(), tokenizer.vocabulary());
         assert_eq!(report.model.context_length, 32);
-        assert!(report.model.architecture_label().contains("BPE token embedding"));
+        assert!(report
+            .model
+            .architecture_label()
+            .contains("BPE token embedding"));
         assert_eq!(tokenizer.decode(&tokenizer.encode(code)), code);
         assert_ne!(
             context_ids_from_text(&report.model, "parseValue"),
@@ -17693,12 +18372,17 @@ mod tests {
         assert!(invalid_projection.contains("residual rank"));
         let storage = trained.model.seed_weight_storage_profile();
         assert!(storage.generated_tanh_rnn_projection_weights > 0);
-        assert!(storage.tanh_rnn_projection_compact_payload_bytes
-            < storage.tanh_rnn_projection_dense_f32_equivalent_bytes);
+        assert!(
+            storage.tanh_rnn_projection_compact_payload_bytes
+                < storage.tanh_rnn_projection_dense_f32_equivalent_bytes
+        );
         save_checkpoint(&checkpoint, &trained.model).unwrap();
         let payload: Value = serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(payload["version"], 32);
-        assert_eq!(payload["recurrent"]["seeded_tanh_projection"]["residual_rank"], 1);
+        assert_eq!(payload["version"], 33);
+        assert_eq!(
+            payload["recurrent"]["seeded_tanh_projection"]["residual_rank"],
+            1
+        );
         assert!(payload["tokenizer"]["vocabulary"].is_array());
         assert!(payload["tokenizer"]["merges"].is_array());
         let loaded = load_checkpoint(&checkpoint).unwrap();
@@ -17780,16 +18464,19 @@ mod tests {
         );
         assert_eq!(on_demand_by_budget.selected_projection_cache_f32_bytes, 0);
         assert_eq!(on_demand_by_budget.cached_projection_layers, 0);
-        assert!(on_demand_by_budget.cached_projection_layer_indices.is_empty());
+        assert!(on_demand_by_budget
+            .cached_projection_layer_indices
+            .is_empty());
         assert!(on_demand_by_budget.estimated_projection_reconstruction_work_units_per_step > 0);
         assert_eq!(
             on_demand_by_budget.estimated_projection_reconstruction_work_units_avoided_per_step,
             0
         );
         let mut stacked_loaded = loaded.clone();
-        let stacked_template = stacked_tanh_test_model(TanhRnnProjectionMode::SeededLowRankResidual {
-            residual_rank: 1,
-        });
+        let stacked_template =
+            stacked_tanh_test_model(TanhRnnProjectionMode::SeededLowRankResidual {
+                residual_rank: 1,
+            });
         stacked_loaded
             .recurrent
             .as_mut()
@@ -17808,7 +18495,11 @@ mod tests {
         let first_layer_cache_bytes = stacked_mixer
             .hidden_dim
             .saturating_mul(stacked_mixer.embedding_dim)
-            .saturating_add(stacked_mixer.hidden_dim.saturating_mul(stacked_mixer.hidden_dim))
+            .saturating_add(
+                stacked_mixer
+                    .hidden_dim
+                    .saturating_mul(stacked_mixer.hidden_dim),
+            )
             .saturating_mul(std::mem::size_of::<f32>());
         let stacked_standard = predict_next_token(&stacked_loaded, "parseValue", 8).unwrap();
         let stacked_partial = predict_next_token_with_tanh_rnn_projection_cache_budget(
@@ -17835,14 +18526,13 @@ mod tests {
             .saturating_mul(2)
             .saturating_mul(std::mem::size_of::<f32>());
         assert!(first_layer_cache_bytes < second_layer_cache_bytes);
-        let stacked_prioritized_partial =
-            predict_next_token_with_tanh_rnn_projection_cache_budget(
-                &stacked_loaded,
-                "parseValue",
-                8,
-                second_layer_cache_bytes,
-            )
-            .unwrap();
+        let stacked_prioritized_partial = predict_next_token_with_tanh_rnn_projection_cache_budget(
+            &stacked_loaded,
+            "parseValue",
+            8,
+            second_layer_cache_bytes,
+        )
+        .unwrap();
         assert_eq!(stacked_prioritized_partial.predictions, stacked_standard);
         assert_eq!(
             stacked_prioritized_partial.strategy,
@@ -17858,7 +18548,8 @@ mod tests {
             vec![1]
         );
         assert_eq!(
-            stacked_prioritized_partial.estimated_projection_reconstruction_work_units_avoided_per_step,
+            stacked_prioritized_partial
+                .estimated_projection_reconstruction_work_units_avoided_per_step,
             second_layer_cache_bytes / std::mem::size_of::<f32>() * 2
         );
         let mut dense_only = loaded.clone();
@@ -17933,13 +18624,18 @@ mod tests {
             .as_ref()
             .unwrap();
         assert_eq!(continued_projection.seed, loaded_projection.seed);
-        assert_eq!(continued_projection.residual_rank, loaded_projection.residual_rank);
+        assert_eq!(
+            continued_projection.residual_rank,
+            loaded_projection.residual_rank
+        );
         assert_ne!(continued.model.recurrent, loaded.recurrent);
 
         let character_path = temporary_path("legacy-v31-character.json");
-        let character = train_corpus_file(&source, 1, 17, 0.05, 4, |_| {}).unwrap().model;
-        let mut legacy_v31: Value = serde_json::from_slice(&encode_checkpoint(&character).unwrap())
-            .unwrap();
+        let character = train_corpus_file(&source, 1, 17, 0.05, 4, |_| {})
+            .unwrap()
+            .model;
+        let mut legacy_v31: Value =
+            serde_json::from_slice(&encode_checkpoint(&character).unwrap()).unwrap();
         legacy_v31["version"] = json!(31);
         legacy_v31.as_object_mut().unwrap().remove("tokenizer");
         std::fs::write(&character_path, serde_json::to_vec(&legacy_v31).unwrap()).unwrap();
@@ -17977,7 +18673,10 @@ mod tests {
         assert_eq!(response_tokens, response_ids.len());
         assert_eq!(assistant_turns, 1);
         assert_eq!(
-            examples.iter().map(|example| example.target).collect::<Vec<_>>(),
+            examples
+                .iter()
+                .map(|example| example.target)
+                .collect::<Vec<_>>(),
             response_ids,
             "prompt tokens must condition the model but never become supervised targets"
         );
@@ -18048,7 +18747,10 @@ mod tests {
         assert_eq!(assistant_turns, 2);
         assert_eq!(response_tokens, expected_targets.len());
         assert_eq!(
-            examples.iter().map(|example| example.target).collect::<Vec<_>>(),
+            examples
+                .iter()
+                .map(|example| example.target)
+                .collect::<Vec<_>>(),
             expected_targets,
             "system and user text must remain context-only in role-message training"
         );
@@ -18076,13 +18778,8 @@ mod tests {
             vocabulary_size: 48,
             min_pair_frequency: 1,
         };
-        let dense_report = train_supervised_token_jsonl_cancellable(
-            &path,
-            config,
-            &cancellation,
-            |_| {},
-        )
-        .unwrap();
+        let dense_report =
+            train_supervised_token_jsonl_cancellable(&path, config, &cancellation, |_| {}).unwrap();
         assert_eq!(
             dense_report
                 .model
@@ -18118,7 +18815,9 @@ mod tests {
         assert!(!generation_evaluation.sampled_test_turns);
         assert_eq!(generation_evaluation.cases[0].conversation_index, 18);
         assert_eq!(generation_evaluation.cases[2].conversation_index, 20);
-        assert!(generation_evaluation.trimmed_exact_match_percent.is_finite());
+        assert!(generation_evaluation
+            .trimmed_exact_match_percent
+            .is_finite());
         assert!(generation_evaluation
             .cases
             .iter()
@@ -18126,17 +18825,15 @@ mod tests {
         for case in &generation_evaluation.cases {
             let conversation_index = case.conversation_index - 1;
             let assistant_turn_index = case.assistant_turn_index - 1;
-            let case_seed = 0x51eed
-                ^ mix64(((conversation_index as u64) << 32) | assistant_turn_index as u64);
+            let case_seed =
+                0x51eed ^ mix64(((conversation_index as u64) << 32) | assistant_turn_index as u64);
             assert_eq!(
                 case.generated_response,
                 generate_text(&report.model, &case.prompt, 16, 0.8, case_seed).unwrap(),
                 "shared-cache evaluation must preserve each standalone deterministic decode"
             );
         }
-        assert!(
-            (whitespace_token_overlap_f1_percent("a a b", "a b b") - 66.66667).abs() < 0.01
-        );
+        assert!((whitespace_token_overlap_f1_percent("a a b", "a b b") - 66.66667).abs() < 0.01);
         assert_eq!(
             generation_evaluation,
             evaluate_supervised_token_generation_on_test_tail(
@@ -18199,7 +18896,10 @@ mod tests {
             .as_ref()
             .unwrap();
         assert_eq!(continued_projection.seed, original_projection.seed);
-        assert_eq!(continued_projection.residual_rank, original_projection.residual_rank);
+        assert_eq!(
+            continued_projection.residual_rank,
+            original_projection.residual_rank
+        );
 
         let character_model = SeededContextModel {
             seed: 1,
@@ -18240,8 +18940,10 @@ mod tests {
         assert!(report.tokenizer_training_characters >= 80);
         let storage = report.model.seed_weight_storage_profile();
         assert!(storage.generated_tanh_rnn_projection_weights > 0);
-        assert!(storage.tanh_rnn_projection_compact_payload_bytes
-            < storage.tanh_rnn_projection_dense_f32_equivalent_bytes);
+        assert!(
+            storage.tanh_rnn_projection_compact_payload_bytes
+                < storage.tanh_rnn_projection_dense_f32_equivalent_bytes
+        );
         assert_eq!(tokenizer.encode("☃"), vec![0]);
         assert!(report.final_train_loss.is_finite());
         assert!(report.final_validation_loss.is_finite());
@@ -18348,7 +19050,7 @@ mod tests {
         model.ttt_e2e = true;
         save_checkpoint(&checkpoint, &model).unwrap();
         let payload: Value = serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(payload["version"], 32);
+        assert_eq!(payload["version"], 33);
         assert_eq!(payload["recurrent"]["moslora_adapter"]["rank"], 2);
         assert_eq!(payload["recurrent"]["moslora_adapter"]["alpha"], 4);
         assert_eq!(
@@ -18412,7 +19114,7 @@ mod tests {
         }
         save_checkpoint(&checkpoint, &model).unwrap();
         let payload: Value = serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(payload["version"], 32);
+        assert_eq!(payload["version"], 33);
         assert_eq!(payload["recurrent"]["sulora_adapter"]["rank"], 2);
         assert_eq!(payload["recurrent"]["sulora_adapter"]["expert_count"], 4);
         assert_eq!(payload["recurrent"]["sulora_adapter"]["alpha"], 4);
@@ -18459,7 +19161,7 @@ mod tests {
         let model = sulora_test_model();
         let mut payload: Value =
             serde_json::from_slice(&encode_checkpoint(&model).unwrap()).unwrap();
-        assert_eq!(payload["version"], 32);
+        assert_eq!(payload["version"], 33);
         payload["version"] = json!(26);
         payload["recurrent"]
             .as_object_mut()
@@ -18560,7 +19262,7 @@ mod tests {
 
         save_checkpoint(&checkpoint, &trained).unwrap();
         let payload: Value = serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(payload["version"], 32);
+        assert_eq!(payload["version"], 33);
         assert!(payload["recurrent"]["rosa_adapter"]["embedding_zero"].is_array());
         assert_eq!(
             payload["recurrent"]["rosa_adapter"]["input_gradient_tau_micros"],
@@ -18900,7 +19602,7 @@ mod tests {
 
         save_checkpoint(&checkpoint, &trained).unwrap();
         let payload: Value = serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(payload["version"], 32);
+        assert_eq!(payload["version"], 33);
         assert_eq!(
             payload["recurrent"]["adapter_order"],
             json!(["moslora", "rosa", "seeded_legacy"])
@@ -19480,7 +20182,7 @@ mod tests {
         let loaded = load_checkpoint(&checkpoint).unwrap();
         assert_eq!(loaded, red.model);
         let payload: Value = serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(payload["version"], json!(32));
+        assert_eq!(payload["version"], json!(33));
 
         let continued_from_memory = train_paired_media_text_cancellable(
             red.model,
@@ -19513,7 +20215,7 @@ mod tests {
         let checkpoint = temporary_path("legacy-v17-no-media-projectors.json");
         let mut payload: Value =
             serde_json::from_slice(&encode_checkpoint(&model).unwrap()).unwrap();
-        assert_eq!(payload["version"], 32);
+        assert_eq!(payload["version"], 33);
         payload["version"] = json!(17);
         payload.as_object_mut().unwrap().remove("media_projectors");
         std::fs::write(&checkpoint, serde_json::to_vec(&payload).unwrap()).unwrap();
@@ -19644,7 +20346,10 @@ mod auto_learn_regression_tests {
         assert!(report.contexts_evaluated > 0);
         assert!(report.max_probability_difference <= 1e-5);
         assert_eq!(report.seed_payload_bytes, 8);
-        assert_eq!(report.dense_basis_f32_payload_bytes, model.context_buckets * model.vocabulary.len() * model.rank * 4);
+        assert_eq!(
+            report.dense_basis_f32_payload_bytes,
+            model.context_buckets * model.vocabulary.len() * model.rank * 4
+        );
         assert!(report.row_block_payload_bytes <= report.dense_basis_f32_payload_bytes);
     }
 
@@ -19673,7 +20378,8 @@ mod auto_learn_regression_tests {
     fn procedural_genome_snapshot_json_round_trips() {
         let model = test_model();
         let json = model.procedural_genome_snapshot_json(Some(256)).unwrap();
-        let snapshot = crate::procedural::ProceduralGenomeSnapshot::from_json_compatible(&json).unwrap();
+        let snapshot =
+            crate::procedural::ProceduralGenomeSnapshot::from_json_compatible(&json).unwrap();
         assert_eq!(snapshot.manifest, model.procedural_manifest());
         assert_eq!(snapshot.budget_plan.unwrap().budget_bytes, 256);
     }
@@ -19682,18 +20388,23 @@ mod auto_learn_regression_tests {
     fn row_block_prediction_matches_default_for_non_recurrent_model() {
         let model = test_model();
         let default = super::predict_next_symbols(&model, "a", 3).unwrap();
-        let blocked = super::predict_next_symbols_with_readout_row_block(&model, "a", 3, 1).unwrap();
+        let blocked =
+            super::predict_next_symbols_with_readout_row_block(&model, "a", 3, 1).unwrap();
         assert_eq!(default.len(), blocked.len());
         for ((lhs_token, lhs_p), (rhs_token, rhs_p)) in default.iter().zip(&blocked) {
             assert_eq!(lhs_token, rhs_token);
-            assert!((lhs_p - rhs_p).abs() <= 1e-5, "prob mismatch: {lhs_p} vs {rhs_p}");
+            assert!(
+                (lhs_p - rhs_p).abs() <= 1e-5,
+                "prob mismatch: {lhs_p} vs {rhs_p}"
+            );
         }
     }
 
     #[test]
     fn row_block_character_token_wrappers_match_model_kind() {
         let model = test_model();
-        let chars = super::predict_next_character_with_readout_row_block(&model, "a", 2, 1).unwrap();
+        let chars =
+            super::predict_next_character_with_readout_row_block(&model, "a", 2, 1).unwrap();
         assert!(!chars.is_empty());
         let err = super::predict_next_token_with_readout_row_block(&model, "a", 2, 1).unwrap_err();
         assert!(err.contains("character-level"));
@@ -19703,14 +20414,16 @@ mod auto_learn_regression_tests {
     fn row_block_generation_matches_default_for_non_recurrent_model() {
         let model = test_model();
         let default = super::generate_text(&model, "a", 16, 1.0, 42).unwrap();
-        let blocked = super::generate_text_with_readout_row_block(&model, "a", 16, 1.0, 42, 1).unwrap();
+        let blocked =
+            super::generate_text_with_readout_row_block(&model, "a", 16, 1.0, 42, 1).unwrap();
         assert_eq!(default, blocked);
     }
 
     #[test]
     fn row_block_generation_benchmark_reports_match() {
         let model = test_model();
-        let report = super::benchmark_readout_row_block_generation(&model, "a", 8, 1.0, 42, 1).unwrap();
+        let report =
+            super::benchmark_readout_row_block_generation(&model, "a", 8, 1.0, 42, 1).unwrap();
         assert!(report.output_matches);
         assert_eq!(report.max_characters, 8);
         assert!(report.row_block_payload_bytes > 0);
@@ -19721,9 +20434,16 @@ mod auto_learn_regression_tests {
     fn model_readout_basis_seed_search_runs_on_actual_model_shape() {
         let model = test_model();
         let report = model
-            .approximate_readout_basis_with_seed_search(crate::procedural::WeightScheme::Quinary, 0x1234, 16)
+            .approximate_readout_basis_with_seed_search(
+                crate::procedural::WeightScheme::Quinary,
+                0x1234,
+                16,
+            )
             .unwrap();
-        assert_eq!(report.input_width, model.context_buckets * model.vocabulary.len());
+        assert_eq!(
+            report.input_width,
+            model.context_buckets * model.vocabulary.len()
+        );
         assert_eq!(report.output_width, model.rank);
         assert_eq!(report.candidates_evaluated, 16);
         assert!(report.best_mean_squared_error <= report.initial_mean_squared_error);
@@ -19735,13 +20455,19 @@ mod auto_learn_regression_tests {
         let report = model
             .compare_readout_basis_approximation_schemes(8, 0x1234)
             .unwrap();
-        assert_eq!(report.input_width, model.context_buckets * model.vocabulary.len());
+        assert_eq!(
+            report.input_width,
+            model.context_buckets * model.vocabulary.len()
+        );
         assert_eq!(report.output_width, model.rank);
         assert_eq!(report.reports.len(), 7);
         for candidate in &report.reports {
             assert_eq!(candidate.candidates_evaluated, 8);
             assert_eq!(candidate.seed_payload_bytes, 8);
-            assert_eq!(candidate.dense_f32_payload_bytes, report.input_width * report.output_width * 4);
+            assert_eq!(
+                candidate.dense_f32_payload_bytes,
+                report.input_width * report.output_width * 4
+            );
             assert!(candidate.best_mean_squared_error <= candidate.initial_mean_squared_error);
         }
     }

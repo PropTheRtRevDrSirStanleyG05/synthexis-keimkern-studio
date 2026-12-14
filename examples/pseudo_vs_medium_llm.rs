@@ -3,19 +3,20 @@
 //! expected to handle. Pseudo = cascade + conversational, stub
 //! core/expert (escalation = miss, except generation-wins where
 //! escalation is correct). Substring scoring, any-of.
-//! Run: rustc -O --edition 2021 examples/pseudo_vs_medium_llm.rs -o /tmp/pvml && /tmp/pvml
-#[path = "../src/cascade.rs"]
-mod cascade;
-#[path = "../src/conversational.rs"]
-mod conversational;
-use cascade::*;
+//! Run: cargo run --release --example pseudo_vs_medium_llm
+use seedcore_lab::cascade::*;
+use seedcore_lab::conversational;
 use std::collections::HashMap;
 use std::time::Instant;
 
 struct Stub;
 impl Responder for Stub {
-    fn answer(&mut self, _q: &str) -> (String, f32) { ("ESCALATED".into(), 0.9) }
-    fn resident_bytes(&self) -> usize { 0 }
+    fn answer(&mut self, _q: &str) -> (String, f32) {
+        ("ESCALATED".into(), 0.9)
+    }
+    fn resident_bytes(&self) -> usize {
+        0
+    }
 }
 
 fn main() {
@@ -97,15 +98,26 @@ fn main() {
         hdc: HdcMemory::new(),
         retrieval: Retrieval::index(&["rust ownership prevents data races"]),
         familiar: Default::default(),
-        core: Stub, expert: Stub,
+        core: Stub,
+        expert: Stub,
         thresholds: Thresholds::default(),
-        stats: HashMap::new(), total: 0, last_tier: None,
+        stats: HashMap::new(),
+        total: 0,
+        last_tier: None,
     };
-    let ask = |c: &mut Cascade<Stub, Stub>, conv: &mut conversational::ConversationalEngine, q: &str| -> String {
+    let ask = |c: &mut Cascade<Stub, Stub>,
+               conv: &mut conversational::ConversationalEngine,
+               q: &str|
+     -> String {
         let a = c.ask(q);
         if a.text == "ESCALATED" {
-            match conv.respond(q) { Some(r) => r.text, None => a.text.clone() }
-        } else { a.text.clone() }
+            match conv.respond(q) {
+                Some(r) => r.text,
+                None => a.text.clone(),
+            }
+        } else {
+            a.text.clone()
+        }
     };
     let t0 = Instant::now();
     let mut by_cat: HashMap<&str, (usize, usize)> = HashMap::new();
@@ -114,49 +126,93 @@ fn main() {
         let low = text.to_lowercase();
         let ok = wants.iter().any(|w| low.contains(&w.to_lowercase()));
         let e = by_cat.entry(cat).or_insert((0, 0));
-        e.1 += 1; if ok { e.0 += 1; }
-        println!("{} [{}] {:?} -> {:?}", if ok {"OK  "} else {"MISS"}, cat, q,
-            text.chars().take(100).collect::<String>());
+        e.1 += 1;
+        if ok {
+            e.0 += 1;
+        }
+        println!(
+            "{} [{}] {:?} -> {:?}",
+            if ok { "OK  " } else { "MISS" },
+            cat,
+            q,
+            text.chars().take(100).collect::<String>()
+        );
     }
     let us = t0.elapsed().as_micros() as f64 / tasks.len() as f64;
     let (mut ok, mut n) = (0, 0);
-    let mut cats: Vec<_> = by_cat.into_iter().collect(); cats.sort();
-    for (cat, (o, t)) in cats { println!("{cat}: {o}/{t}"); ok += o; n += t; }
+    let mut cats: Vec<_> = by_cat.into_iter().collect();
+    cats.sort();
+    for (cat, (o, t)) in cats {
+        println!("{cat}: {o}/{t}");
+        ok += o;
+        n += t;
+    }
     // generation-wins: pseudo must decline
-    let gen = ["Write an essay about the future of AI",
+    let gen = [
+        "Write an essay about the future of AI",
         "Compose a sonnet about the ocean at dawn",
         "Design a novel algorithm for sorting in sublinear time and prove it",
-        "What is your opinion on the best programming language and why, in depth?"];
+        "What is your opinion on the best programming language and why, in depth?",
+    ];
     let mut gok = 0;
     for q in gen {
         let text = ask(&mut c, &mut conv, q);
         let ok = text == "ESCALATED";
-        if ok { gok += 1; }
-        println!("{} [gen] {:?} -> {:?}", if ok {"OK  "} else {"MISS"}, q,
-            text.chars().take(80).collect::<String>());
+        if ok {
+            gok += 1;
+        }
+        println!(
+            "{} [gen] {:?} -> {:?}",
+            if ok { "OK  " } else { "MISS" },
+            q,
+            text.chars().take(80).collect::<String>()
+        );
     }
     // Held-out paraphrases / variants (not tuned against individually)
     let held: Vec<(&str, Vec<&str>)> = vec![
         ("What is the average of 10, 20, and 30?", vec!["20"]),
-        ("A rectangle is 9 cm long and 4 cm wide. What is its area?", vec!["36"]),
+        (
+            "A rectangle is 9 cm long and 4 cm wide. What is its area?",
+            vec!["36"],
+        ),
         ("What is 10 percent less than 200?", vec!["180"]),
-        ("What is the greatest common factor of 24 and 36?", vec!["12"]),
-        ("Write a Python function to check if a number is even", vec!["def ", "is_even"]),
+        (
+            "What is the greatest common factor of 24 and 36?",
+            vec!["12"],
+        ),
+        (
+            "Write a Python function to check if a number is even",
+            vec!["def ", "is_even"],
+        ),
         ("What is the chemical symbol for iron?", vec!["fe"]),
         ("List five fruits", vec!["apple", "banana"]),
         ("Reverse the word hello", vec!["olleh"]),
         ("How many letters are in the word banana?", vec!["6"]),
-        ("If today is Monday, what day will it be in 3 days?", vec!["thursday"]),
+        (
+            "If today is Monday, what day will it be in 3 days?",
+            vec!["thursday"],
+        ),
     ];
     let mut hok = 0;
     for (q, wants) in &held {
         let text = ask(&mut c, &mut conv, q);
-        let ok = wants.iter().any(|w| text.to_lowercase().contains(&w.to_lowercase()));
-        if ok { hok += 1; }
-        println!("{} [held] {:?} -> {:?}", if ok {"OK  "} else {"MISS"}, q,
-            text.chars().take(80).collect::<String>());
+        let ok = wants
+            .iter()
+            .any(|w| text.to_lowercase().contains(&w.to_lowercase()));
+        if ok {
+            hok += 1;
+        }
+        println!(
+            "{} [held] {:?} -> {:?}",
+            if ok { "OK  " } else { "MISS" },
+            q,
+            text.chars().take(80).collect::<String>()
+        );
     }
     println!("HELDOUT {hok}/{}", held.len());
     println!("GEN-DECLINE {gok}/{}", gen.len());
-    println!("TOTAL pseudo {ok}/{n} avg {us:.1} us/req resident {} B", c.resident_bytes());
+    println!(
+        "TOTAL pseudo {ok}/{n} avg {us:.1} us/req resident {} B",
+        c.resident_bytes()
+    );
 }

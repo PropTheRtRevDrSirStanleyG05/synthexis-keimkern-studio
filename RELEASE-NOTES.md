@@ -18,34 +18,39 @@ guards; parity is the exact-answer/template slice, not overall LLM parity.
 
 The State Matrix is a project-defined recurrence inspired at a high level by matrix/selective-state ideas from Mamba 1/2/3. It is not a Mamba model, has its own project-defined equations and implementation, and makes no parity claim. No third-party model weights, sources, or seeded-model licenses are included; optional seedification of user-supplied GGUF/Safetensors is supported (seedify-your-own). RWKV-7/8 and Gemma 4 12B are architectural inspirations only; no standalone RWKV layer or Gemma weights are included.
 
-The prototype does not claim canonical reproduction of its component inspiration papers. Its corpus index is exact phrase lookup, not semantic retrieval; Auto-Learn is a guarded, seed-only experiment. Optional wgpu GPU kernels (inference/training payloads, seedification screening) are included behind the default-on `gpu` feature with CPU fallback, but are not yet proven on a real GPU adapter (build host has none).
+The prototype does not claim canonical reproduction of its component inspiration papers. Its corpus index is exact phrase lookup, not semantic retrieval; Auto-Learn is a guarded, seed-only experiment. Optional wgpu GPU kernels are included behind the default-on `gpu` feature with CPU fallback. Adapter parity was exercised on llvmpipe (`PHYSICAL_DEVICE_TYPE_CPU`); no physical GPU or RTX 3070 validation is claimed. Active backpropagation and gradient production remain CPU-side; selected prepared-gradient operations can dispatch to wgpu. See `docs/gpu-vram.md`.
 
-## Platform artifacts — honest status at audit (2026-12-12)
+## Local package artifacts (2026-12-14)
 
-Release target artifacts: Linux .deb + AppImage, Windows .exe, Android
-APK, plus source. An artifact counts as shipped only when attached to
-the GitHub release with checksums; status below is what was verified locally; v0.1.0 was the first build, this release is v0.2.0.
+Four v0.2.0 package files currently exist locally under `dist/`. They are
+validation builds, not production-ready; none is attached to a GitHub Release
+or otherwise published. The files are excluded from the proposed source
+payload. An artifact counts as shipped only when attached to a GitHub Release
+with checksums.
 
 ### Linux x86_64
 
-- `Synthexis-KeimKern-Studio-0.2.0-linux-x86_64` — built and staged locally.
-- `Synthexis-KeimKern-Studio-0.2.0-x86_64.AppImage` — built and staged locally.
-- `synthexis-keimkern-studio_0.2.0_amd64.deb` — built and staged locally; No cross-distribution
-  runtime test has been performed.
+- `dist/synthexis-keimkern-studio_0.2.0_amd64.deb`
+- `dist/Synthexis-KeimKern-Studio-0.2.0-x86_64.AppImage`
+
+Both Linux artifacts require glibc 2.39; compatibility on earlier glibc
+systems has not been established.
 
 ### Windows x86_64
 
-- `Synthexis-KeimKern-Studio-0.2.0-windows-x86_64.exe` — built and staged locally (cross-compiled). Any shipped .exe will be unsigned
-  and untested on a Windows host unless stated otherwise on the release.
+- `dist/Synthexis-KeimKern-Studio-0.2.0-windows-x86_64.exe` — cross-built and
+  unsigned; it has not been run on a Windows host.
 
 ### Android arm64-v8a
 
-- `Synthexis-KeimKern-Studio-0.2.0-android-arm64.apk` — built and staged locally, debug-key signed.
-  Target metadata: `com.synthexis.keimkernstudio`, minimum SDK 23, target
-  SDK 34, debug-signed validation build, not production/store-ready.
-  No device/emulator runtime test has been performed.
+- `dist/Synthexis-KeimKern-Studio-0.2.0-android-arm64-debug.apk` — debug-signed,
+  not production/store-ready, and not run on a device or emulator. Target
+  metadata: `com.synthexis.keimkernstudio`, minimum SDK 23, target SDK 34.
 
-## Validation
+`ota-assets/assets.json` is empty, and release signing keys are unconfigured.
+This preparation has not published, pushed, or deployed a release.
+
+## Historical validation (2026-12-12)
 
 Integration pass (2026-12-12): `cargo check --all-targets` exit 0
 (GUI included) and `cargo test --lib` **628 passed / 0 failed**
@@ -56,6 +61,39 @@ coding 40/40, MCP routing 9/9 held-out, natural intent 41/41,
 IR-round tests 11/11 in-module (22/22 runs incl. cascade path-include).
 Eval harness real predictor: 0.333 exact-match on 60 held-out tasks
 (arithmetic 15/15 rules; recall/tool 0/15 core; code_patch 1/15 by
-execution). GPU kernels are mirror/gradient-checked only — no real
-adapter proof yet. Conductor mixing is paused research (checkpoint
+execution). GPU checks used a software adapter; physical-device parity,
+performance, training speedup, memory use, and RTX 3070 operation remain
+unvalidated. Conductor mixing is paused research (checkpoint
 preserved); combined flagship intelligence is not claimed.
+
+## Earlier preparation snapshot — superseded by latest status below (2026-12-14)
+
+At that earlier checkpoint, the full validation run and default build had not
+yet been recorded. API smoke evidence consisted of the 16-token and optimized
+256-token runs, neither of which reached EOG; the missing-path regression tested
+lazy-load routing, not successful inference. These are historical results, not
+the current release status. The API guide retains their details.
+
+## Latest release-preparation status (2026-12-14)
+
+- Offline validation passes: `cargo check --offline --examples`,
+  `cargo test --offline --no-fail-fast` (**1,099 passed, 0 failed, 1 ignored**),
+  and `cargo build --offline`.
+- The latest Qwen3.5-0.8B Q4_K_M API smoke used a 1,024-token cap and finished
+  naturally (`finish_reason=stop`): 700 completion tokens, one EOG token
+  stepped, and `inference_verified=true`. Startup health reported GGUF unloaded;
+  Pseudo-AI tried and declined; the router loaded GGUF on demand for inference.
+  Runtime was about 7 minutes 30 seconds. This meets the structural EOG gate for
+  this exact artifact only; it does not establish broader model-family support
+  or semantic alignment. The earlier 16-token and optimized 256-token smokes did
+  not reach EOG and remain historical results. See
+  [the API evidence](docs/orion-synthexis-api.md).
+- Four v0.2.0 packages exist locally under `dist/` as validation builds; they
+  are not production-ready or published. See the artifact matrix above.
+  `ota-assets/assets.json` is empty, and the Ed25519 release signing keys are
+  unconfigured. Remaining gates are to prepare release-ready packages, configure
+  the matching signing keys, and verify a signed OTA catalog end to end with a
+  knowledge pack installed and removed.
+- GPU work remains parked; there is no physical GPU or RTX 3070 validation.
+  This preparation has not published, pushed, or deployed a release. See
+  [the release workflow](docs/release-workflow.md).

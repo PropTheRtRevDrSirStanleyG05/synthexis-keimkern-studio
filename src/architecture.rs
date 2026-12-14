@@ -51,6 +51,7 @@ pub enum RunnableMixerKind {
     StateMatrix,
     TttE2eHiddenState,
     Rosa,
+    JepaPredictor,
 }
 
 /// Runnable residual adapters remain in the editable order; SuLoRA may be inserted at an
@@ -85,6 +86,7 @@ pub enum LayerKind {
     StateMatrix,
     LivConvolution,
     GatedDeltaNet,
+    Jepa,
     SubspaceLora,
     SuLora,
     MosLora,
@@ -92,7 +94,7 @@ pub enum LayerKind {
 }
 
 impl LayerKind {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::MultimodalInputProjection,
         Self::CharacterEmbedding,
         Self::VanillaTanhRnn,
@@ -101,6 +103,7 @@ impl LayerKind {
         Self::StateMatrix,
         Self::LivConvolution,
         Self::GatedDeltaNet,
+        Self::Jepa,
         Self::SubspaceLora,
         Self::SuLora,
         Self::MosLora,
@@ -117,6 +120,7 @@ impl LayerKind {
             Self::StateMatrix => "State Matrix",
             Self::LivConvolution => "LFM2/LIV-inspired causal convolution",
             Self::GatedDeltaNet => "Gated DeltaNet-style recurrence",
+            Self::Jepa => "JEPA-inspired latent predictor",
             Self::SubspaceLora => "Legacy seeded low-rank adapter",
             Self::SuLora => "SuLoRA · routed output-subspace adapter (experimental)",
             Self::MosLora => "MoSLoRA · A-W-B adapter",
@@ -152,6 +156,9 @@ impl LayerKind {
             Self::GatedDeltaNet => {
                 "A bounded clean-room single-head Gated DeltaNet-style recurrence with tanh q/k/v projections, sigmoid decay/write gates, and q/k L2 normalization for new layers. Normalization participates in manual BPTT and bounded support/query meta-gradients. It omits paper-block convolution, output normalization/gating/projection, and chunkwise kernels, so it is not a full Chimera design or optimized DeltaNet."
             }
+            Self::Jepa => {
+                "A causal latent predictor: each step predicts a hidden-width state from the previous predicted state and current layer input using a trainable tanh MLP. It runs in inference, trains through BPTT and bounded support/query meta-gradients, and uses the normal outer residual when dimensions match. This active mixer does not use EMA target encoders, stop-gradient future targets, or SIGReg, so it is not a full I-JEPA/LeJEPA objective."
+            }
             Self::SubspaceLora => {
                 "A legacy project-defined adapter whose independently initialized low-rank branches add an averaged B(Ah) residual; it is not canonical Subspace-LoRA."
             }
@@ -178,6 +185,7 @@ impl LayerKind {
                 | Self::StateMatrix
                 | Self::LivConvolution
                 | Self::GatedDeltaNet
+                | Self::Jepa
                 | Self::SubspaceLora
                 | Self::SuLora
                 | Self::MosLora
@@ -194,6 +202,7 @@ impl LayerKind {
             | Self::StateMatrix
             | Self::LivConvolution
             | Self::GatedDeltaNet
+            | Self::Jepa
             | Self::TttE2e => MAX_RUNNABLE_HIDDEN_DIM,
             Self::SeededTernaryReadout => 4,
             Self::SubspaceLora | Self::SuLora | Self::MosLora => 4,
@@ -296,6 +305,9 @@ impl ArchitectureDraft {
         let mut gated_delta = LayerSpec::new(LayerKind::GatedDeltaNet, true);
         gated_delta.width = 4;
 
+        let mut jepa = LayerSpec::new(LayerKind::Jepa, true);
+        jepa.width = 4;
+
         let mut rosa = LayerSpec::new(LayerKind::Rosa, true);
         rosa.width = 4;
 
@@ -316,6 +328,7 @@ impl ArchitectureDraft {
                 sulora,
                 rosa,
                 gated_delta,
+                jepa,
                 readout,
             ],
             new_layer_kind: LayerKind::StateMatrix,
@@ -411,6 +424,7 @@ impl ArchitectureDraft {
                 | LayerKind::LivConvolution
                 | LayerKind::TttE2e
                 | LayerKind::GatedDeltaNet
+                | LayerKind::Jepa
                 | LayerKind::Rosa
                     if !post_stack_started =>
                 {
@@ -496,6 +510,7 @@ impl ArchitectureDraft {
                             | LayerKind::LivConvolution
                             | LayerKind::TttE2e
                             | LayerKind::GatedDeltaNet
+                            | LayerKind::Jepa
                             | LayerKind::Rosa
                     )
             })
@@ -511,6 +526,7 @@ impl ArchitectureDraft {
                 LayerKind::GatedDeltaNet => Some(RunnableMixerKind::GatedDeltaNet),
                 LayerKind::TttE2e => Some(RunnableMixerKind::TttE2eHiddenState),
                 LayerKind::Rosa => Some(RunnableMixerKind::Rosa),
+                LayerKind::Jepa => Some(RunnableMixerKind::JepaPredictor),
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()?;
@@ -1047,11 +1063,12 @@ mod tests {
                 super::RunnableMixerKind::TttE2eHiddenState,
                 super::RunnableMixerKind::Rosa,
                 super::RunnableMixerKind::GatedDeltaNet,
+                super::RunnableMixerKind::JepaPredictor,
             ]
         );
         assert_eq!(
             runnable.liv_convolution_widths,
-            vec![None, Some(3), None, None, None]
+            vec![None, Some(3), None, None, None, None]
         );
         assert_eq!(
             runnable.ttt_hidden_state_configs[2],
@@ -1064,6 +1081,9 @@ mod tests {
         assert!(draft
             .included_layers()
             .any(|layer| layer.kind == LayerKind::TttE2e));
+        assert!(draft
+            .included_layers()
+            .any(|layer| layer.kind == LayerKind::Jepa));
 
         let training = crate::training::RecurrentCompositionConfig::from(&runnable);
         assert_eq!(training.mixer_kinds, runnable.mixer_kinds);

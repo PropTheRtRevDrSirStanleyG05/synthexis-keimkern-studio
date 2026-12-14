@@ -1,3 +1,4 @@
+use crate::corpus_semantics::{SemanticIndexBuilder, SemanticLexicon};
 use serde::{Deserialize, Serialize};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
@@ -6,7 +7,9 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 3;
+const SEMANTIC_FORMAT_VERSION: u32 = 2;
+const LEGACY_FORMAT_VERSION: u32 = 1;
 const MAX_SOURCE_FILES: usize = 256;
 const MAX_SOURCE_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_CORPUS_BYTES: u64 = 128 * 1024 * 1024;
@@ -14,12 +17,13 @@ const MAX_INDEX_RECORDS: usize = 500_000;
 const MAX_INDEX_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SPARSE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SEMANTIC_BYTES: u64 = crate::corpus_semantics::MAX_FILE_BYTES;
 const MAX_DIRECTORY_COUNT: usize = 2_048;
 const MAX_DIRECTORY_DEPTH: usize = 10;
 const MAX_ENTRIES_PER_DIRECTORY: usize = 8_192;
 const MAX_DISCOVERED_SOURCE_FILES: usize = 1_024;
 const MAX_TOKEN_BYTES: usize = 64;
-const NGRAM_MIN: usize = 2;
+const NGRAM_MIN: usize = 1;
 const NGRAM_MAX: usize = 4;
 const RUN_RECORDS: usize = 8_192;
 const MERGE_FAN_IN: usize = 32;
@@ -88,6 +92,12 @@ struct Manifest {
     index_checksum: String,
     sparse_bytes: u64,
     sparse_checksum: String,
+    #[serde(default)]
+    semantic_bytes: u64,
+    #[serde(default)]
+    semantic_checksum: String,
+    #[serde(default)]
+    semantic_vocabulary_size: u64,
     truncated: bool,
 }
 
@@ -98,22 +108,34 @@ pub struct BuildReport {
     pub token_count: u64,
     pub record_count: u64,
     pub index_bytes: u64,
+    pub semantic_bytes: u64,
+    pub semantic_vocabulary_size: usize,
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SearchHit {
     pub source_path: String,
     pub byte_offset: u64,
     pub matched_ngram: String,
     pub snippet: String,
+    pub semantic_match: bool,
+    /// Explainable retrieval components in [0, 1].
+    pub exact_score: f32,
+    pub lexical_score: f32,
+    pub semantic_score: f32,
+    pub metadata_score: f32,
+    pub fused_score: f32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SearchReport {
     pub query: String,
     pub hits: Vec<SearchHit>,
     pub distinct_ngrams_checked: usize,
+    pub semantic_expansions_checked: usize,
+    pub exact_hit_count: usize,
+    pub semantic_hit_count: usize,
     pub index_bytes: u64,
 }
 
@@ -129,6 +151,7 @@ pub struct DiskCorpusIndex {
     directory: PathBuf,
     manifest: Manifest,
     sparse: Vec<SparseEntry>,
+    semantic: SemanticLexicon,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -198,18 +221,28 @@ impl DiskCorpusIndex {
             .map_err(|error| format!("Could not read corpus-index manifest: {error}"))?;
         let manifest: Manifest = serde_json::from_slice(&manifest_bytes)
             .map_err(|error| format!("Corpus-index manifest is corrupt: {error}"))?;
-        if manifest.format_version != FORMAT_VERSION {
+        if !(LEGACY_FORMAT_VERSION..=FORMAT_VERSION).contains(&manifest.format_version) {
             return Err(format!(
-                "Unsupported corpus-index format version {} (expected {}).",
-                manifest.format_version, FORMAT_VERSION
+                "Unsupported corpus-index format version {} (supported versions are {} through {}).",
+                manifest.format_version, LEGACY_FORMAT_VERSION, FORMAT_VERSION
             ));
         }
         if manifest.sources.len() > MAX_SOURCE_FILES
             || manifest.record_count > MAX_INDEX_RECORDS as u64
             || manifest.index_bytes > MAX_INDEX_BYTES
             || manifest.sparse_bytes > MAX_SPARSE_BYTES
+            || manifest.semantic_bytes > MAX_SEMANTIC_BYTES
+            || manifest.semantic_vocabulary_size > crate::corpus_semantics::MAX_VOCABULARY as u64
         {
             return Err("Corpus-index manifest exceeds a supported safety bound.".into());
+        }
+        let has_semantic_index = manifest.format_version >= SEMANTIC_FORMAT_VERSION;
+        if !has_semantic_index
+            && (manifest.semantic_bytes != 0
+                || manifest.semantic_vocabulary_size != 0
+                || !manifest.semantic_checksum.is_empty())
+        {
+            return Err("Legacy corpus-index manifest contains unexpected semantic data.".into());
         }
         let root_candidate = PathBuf::from(&manifest.corpus_root);
         let root = fs::canonicalize(&root_candidate)
@@ -244,14 +277,39 @@ impl DiskCorpusIndex {
                 "Corpus-index checksum mismatch; rebuild the index from its source corpus.".into(),
             );
         }
+        let semantic = if has_semantic_index {
+            let semantic_file = directory.join("semantic.tsv");
+            reject_symlink_file(&semantic_file)?;
+            let semantic_meta = fs::metadata(&semantic_file)
+                .map_err(|error| format!("Could not inspect semantic index file: {error}"))?;
+            if semantic_meta.len() != manifest.semantic_bytes
+                || semantic_meta.len() > MAX_SEMANTIC_BYTES
+            {
+                return Err("Semantic-index data size does not match its bounded manifest.".into());
+            }
+            if checksum_file(&semantic_file)? != manifest.semantic_checksum {
+                return Err(
+                    "Semantic-index checksum mismatch; rebuild the index from its source corpus."
+                        .into(),
+                );
+            }
+            SemanticLexicon::load(
+                File::open(&semantic_file)
+                    .map_err(|error| format!("Could not open semantic index file: {error}"))?,
+                manifest.semantic_vocabulary_size,
+            )?
+        } else {
+            SemanticLexicon::default()
+        };
         let sparse = read_sparse_table(&sparse_file, manifest.record_count, manifest.index_bytes)?;
-        validate_index_directory_contents(&directory)?;
+        validate_index_directory_contents(&directory, has_semantic_index)?;
 
         Ok(Self {
             root,
             directory,
             manifest,
             sparse,
+            semantic,
         })
     }
 
@@ -262,6 +320,7 @@ impl DiskCorpusIndex {
     pub fn search(&self, query: &str, limit: usize) -> Result<SearchReport, String> {
         let tokens = tokenize_query(query);
         let terms = query_ngrams(&tokens);
+        let limit = limit.clamp(1, DEFAULT_SEARCH_HITS);
         let index_path = self.directory.join("ngrams.tsv");
         let mut found = BTreeMap::<(String, u64), SearchHit>::new();
         for key in &terms {
@@ -270,24 +329,73 @@ impl DiskCorpusIndex {
                     let hit = self.read_hit(source, offset, key)?;
                     found
                         .entry((hit.source_path.clone(), hit.byte_offset))
+                        .and_modify(|old| {
+                            if key.split_whitespace().count()
+                                > old.matched_ngram.split_whitespace().count()
+                            {
+                                old.matched_ngram = hit.matched_ngram.clone();
+                            }
+                        })
                         .or_insert(hit);
-                    if found.len() >= limit.clamp(1, DEFAULT_SEARCH_HITS) * 4 {
+                    if found.len() >= 512 {
                         break;
                     }
                 }
             }
-            if found.len() >= limit.clamp(1, DEFAULT_SEARCH_HITS) * 4 {
+            if found.len() >= 512 {
                 break;
             }
         }
-        let hits = found
-            .into_values()
-            .take(limit.clamp(1, DEFAULT_SEARCH_HITS))
-            .collect();
+        let expansions = self.semantic.expand_ngrams(&terms);
+        let semantic_expansions_checked = expansions.len();
+        for key in expansions {
+            for (source_id, offset) in self.lookup_postings(&index_path, &key)? {
+                if let Some(source) = self.manifest.sources.get(source_id as usize) {
+                    let mut hit = self.read_hit(source, offset, &key)?;
+                    hit.semantic_match = true;
+                    found
+                        .entry((hit.source_path.clone(), hit.byte_offset))
+                        .and_modify(|old| {
+                            if !old.semantic_match {
+                                return;
+                            }
+                            if key.split_whitespace().count()
+                                > old.matched_ngram.split_whitespace().count()
+                            {
+                                old.matched_ngram = hit.matched_ngram.clone();
+                            }
+                        })
+                        .or_insert(hit);
+                    if found.len() >= 512 {
+                        break;
+                    }
+                }
+            }
+            if found.len() >= 512 {
+                break;
+            }
+        }
+        let mut hits = found.into_values().collect::<Vec<_>>();
+        for hit in &mut hits {
+            score_retrieval_hit(hit, &tokens);
+        }
+        hits.sort_by(|left, right| {
+            right
+                .fused_score
+                .total_cmp(&left.fused_score)
+                .then_with(|| left.source_path.cmp(&right.source_path))
+                .then_with(|| left.byte_offset.cmp(&right.byte_offset))
+        });
+        hits.truncate(limit);
+        let exact_hit_count = hits.iter().filter(|hit| !hit.semantic_match).count();
+        let semantic_hit_count = hits.len().saturating_sub(exact_hit_count);
         Ok(SearchReport {
             query: query.to_string(),
             hits,
             distinct_ngrams_checked: terms.len(),
+            semantic_expansions_checked,
+            exact_hit_count,
+            semantic_hit_count,
             index_bytes: self.manifest.index_bytes,
         })
     }
@@ -374,8 +482,71 @@ impl DiskCorpusIndex {
             byte_offset: offset,
             matched_ngram: key.to_string(),
             snippet: String::from_utf8_lossy(&bytes).trim().to_string(),
+            semantic_match: false,
+            exact_score: 0.0,
+            lexical_score: 0.0,
+            semantic_score: 0.0,
+            metadata_score: 0.0,
+            fused_score: 0.0,
         })
     }
+}
+
+fn score_retrieval_hit(hit: &mut SearchHit, query_tokens: &[String]) {
+    let unique_query = query_tokens
+        .iter()
+        .map(String::as_str)
+        .collect::<std::collections::BTreeSet<_>>();
+    if unique_query.is_empty() {
+        return;
+    }
+    let passage_tokens = tokenize_query(&hit.snippet);
+    let query_len = unique_query.len() as f32;
+    let passage_len = passage_tokens.len().max(1) as f32;
+
+    // BM25-style term-frequency saturation with bounded passage-length
+    // normalization. Collection-wide IDF is intentionally absent because
+    // the current on-disk format stores postings, not document frequencies.
+    let k1 = 1.2_f32;
+    let b = 0.75_f32;
+    let length_norm = 1.0 - b + b * passage_len / 80.0;
+    let mut bm25_sum = 0.0_f32;
+    for term in &unique_query {
+        let tf = passage_tokens
+            .iter()
+            .filter(|word| word.as_str() == *term)
+            .count() as f32;
+        if tf > 0.0 {
+            bm25_sum += tf * (k1 + 1.0) / (tf + k1 * length_norm);
+        }
+    }
+    hit.lexical_score = (bm25_sum / query_len / 1.6).clamp(0.0, 1.0);
+
+    let path = hit.source_path.to_ascii_lowercase();
+    let path_matches = unique_query
+        .iter()
+        .filter(|term| path.contains(*term))
+        .count();
+    hit.metadata_score = (path_matches as f32 / query_len).clamp(0.0, 1.0);
+
+    let passage_lower = hit.snippet.to_ascii_lowercase();
+    let phrase = query_tokens.join(" ");
+    let snippet_start = hit.byte_offset.saturating_sub(120);
+    let phrase_matches_offset = passage_lower
+        .find(&phrase)
+        .is_some_and(|position| snippet_start + position as u64 == hit.byte_offset);
+    let phrase_score: f32 = if phrase_matches_offset { 1.0 } else { 0.0 };
+    let ngram_score =
+        hit.matched_ngram.split_whitespace().count() as f32 / query_tokens.len().max(1) as f32;
+    hit.exact_score = phrase_score
+        .max(if hit.semantic_match { 0.0 } else { ngram_score })
+        .clamp(0.0, 1.0);
+    hit.semantic_score = if hit.semantic_match { 0.6 } else { 0.0 };
+    hit.fused_score = (0.45 * hit.exact_score
+        + 0.25 * hit.lexical_score
+        + 0.20 * hit.semantic_score
+        + 0.10 * hit.metadata_score)
+        .clamp(0.0, 1.0);
 }
 
 pub fn build_index(corpus_path: &Path, index_path: &Path) -> Result<BuildReport, String> {
@@ -422,6 +593,7 @@ fn build_index_with_limits(
     let mut record_count = 0_usize;
     let mut token_count = 0_u64;
     let mut truncated = sources.2;
+    let mut semantic_builder = SemanticIndexBuilder::default();
     for (source_id, relative) in source_files.iter().enumerate() {
         let candidate = corpus_root.join(relative);
         let link_meta = fs::symlink_metadata(&candidate).map_err(|error| {
@@ -472,6 +644,7 @@ fn build_index_with_limits(
         let mut recent = VecDeque::<(String, u64)>::with_capacity(NGRAM_MAX);
         let mut should_stop = false;
         stream_ascii_tokens(&mut reader, |token, offset| {
+            semantic_builder.observe(token, &recent);
             token_count = token_count.saturating_add(1);
             recent.push_back((token.to_string(), offset));
             while recent.len() > NGRAM_MAX {
@@ -531,6 +704,7 @@ fn build_index_with_limits(
     }
     let index_file = stage_path.join("ngrams.tsv");
     let sparse_file = stage_path.join("sparse.tsv");
+    let semantic_file = stage_path.join("semantic.tsv");
     reduce_run_count(&stage_path, &mut runs)?;
     if runs.is_empty() {
         drop(create_private_file(&index_file)?);
@@ -557,6 +731,20 @@ fn build_index_with_limits(
     if sparse_bytes > MAX_SPARSE_BYTES {
         return Err("Built sparse table exceeds its storage limit.".into());
     }
+    let mut semantic_output = create_private_file(&semantic_file)?;
+    semantic_builder.write_to(&mut semantic_output)?;
+    semantic_output
+        .flush()
+        .and_then(|_| semantic_output.sync_all())
+        .map_err(|error| format!("Could not persist semantic index: {error}"))?;
+    drop(semantic_output);
+    let semantic_bytes = fs::metadata(&semantic_file)
+        .map_err(|error| format!("Could not inspect semantic index: {error}"))?
+        .len();
+    if semantic_bytes > MAX_SEMANTIC_BYTES {
+        return Err("Built semantic index exceeds its storage limit.".into());
+    }
+    let semantic_vocabulary_size = semantic_builder.vocabulary_size();
     let manifest = Manifest {
         format_version: FORMAT_VERSION,
         corpus_root: corpus_root.to_string_lossy().into_owned(),
@@ -567,6 +755,9 @@ fn build_index_with_limits(
         index_checksum: checksum_file(&index_file)?,
         sparse_bytes,
         sparse_checksum: checksum_file(&sparse_file)?,
+        semantic_bytes,
+        semantic_checksum: checksum_file(&semantic_file)?,
+        semantic_vocabulary_size: semantic_vocabulary_size as u64,
         truncated,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
@@ -592,6 +783,8 @@ fn build_index_with_limits(
         token_count,
         record_count: record_count as u64,
         index_bytes,
+        semantic_bytes,
+        semantic_vocabulary_size,
         truncated,
     };
     Ok(report)
@@ -1179,12 +1372,21 @@ pub fn context_for_query(
         return Ok(String::new());
     }
     let mut output = String::from(
-        "## Exact local corpus matches (disk-backed n-gram lookup; results may be incomplete)\n",
+        "## Ranked local corpus passages (hybrid exact, lexical, semantic, and path signals)\n",
     );
     for hit in report.hits {
         let entry = format!(
-            "\n### {} @ byte {} · matched `{}`\n{}\n",
-            hit.source_path, hit.byte_offset, hit.matched_ngram, hit.snippet
+            "\n### {} @ byte {} · {} `{}` · rank {:.3}\n{}\n",
+            hit.source_path,
+            hit.byte_offset,
+            if hit.semantic_match {
+                "corpus-derived semantic expansion"
+            } else {
+                "exact phrase"
+            },
+            hit.matched_ngram,
+            hit.fused_score,
+            hit.snippet
         );
         if output.len().saturating_add(entry.len()) > max_bytes {
             break;
@@ -1248,14 +1450,31 @@ fn reject_symlink_file(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_index_directory_contents(directory: &Path) -> Result<(), String> {
+fn validate_index_directory_contents(
+    directory: &Path,
+    has_semantic_index: bool,
+) -> Result<(), String> {
     let mut names = fs::read_dir(directory)
         .map_err(|error| format!("Could not inspect corpus-index directory: {error}"))?
         .filter_map(Result::ok)
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect::<Vec<_>>();
     names.sort();
-    if names != ["manifest.json", "ngrams.tsv", "sparse.tsv"] {
+    let expected = if has_semantic_index {
+        vec![
+            "manifest.json".to_string(),
+            "ngrams.tsv".to_string(),
+            "semantic.tsv".to_string(),
+            "sparse.tsv".to_string(),
+        ]
+    } else {
+        vec![
+            "manifest.json".to_string(),
+            "ngrams.tsv".to_string(),
+            "sparse.tsv".to_string(),
+        ]
+    };
+    if names != expected {
         return Err("Corpus-index directory contains unexpected files or is incomplete.".into());
     }
     Ok(())
@@ -1278,8 +1497,9 @@ fn replace_index_directory(
             let old_index = DiskCorpusIndex::open(destination).map_err(|error| {
                 format!("Refusing to replace an invalid existing index: {error}")
             })?;
+            let has_semantic_index = old_index.manifest.format_version >= SEMANTIC_FORMAT_VERSION;
             drop(old_index);
-            validate_index_directory_contents(destination)?;
+            validate_index_directory_contents(destination, has_semantic_index)?;
             let backup_path = parent.join(format!(
                 ".keimkern-index-backup-{}-{nonce}",
                 std::process::id()
@@ -1489,6 +1709,10 @@ mod tests {
             fs::read(index_b.join("sparse.tsv")).unwrap()
         );
         assert_eq!(
+            fs::read(index_a.join("semantic.tsv")).unwrap(),
+            fs::read(index_b.join("semantic.tsv")).unwrap()
+        );
+        assert_eq!(
             fs::read(index_a.join("manifest.json")).unwrap(),
             fs::read(index_b.join("manifest.json")).unwrap()
         );
@@ -1501,7 +1725,102 @@ mod tests {
             "Other words first. ".len() as u64
         );
         assert_eq!(results.hits[0].matched_ngram, "alpha beta gamma");
+        assert!(!results.hits[0].semantic_match);
+        assert!(results.hits[0].exact_score > 0.9);
+        assert_eq!(
+            results.semantic_hit_count,
+            results.hits.iter().filter(|hit| hit.semantic_match).count()
+        );
         assert!(results.hits[0].snippet.contains("Alpha beta gamma"));
+    }
+
+    #[test]
+    fn semantic_expansion_finds_a_corpus_context_neighbor_after_exact_hits() {
+        let project = TempDir::new("semantic-search");
+        let corpus = project.0.join("corpus");
+        fs::create_dir_all(&corpus).unwrap();
+        fs::write(
+            corpus.join("a.md"),
+            "the cat journeys through shared garden paths",
+        )
+        .unwrap();
+        fs::write(
+            corpus.join("b.md"),
+            "the feline rests through shared garden paths",
+        )
+        .unwrap();
+        let index_path = project.0.join("index");
+        let build = build_index(&corpus, &index_path).unwrap();
+        assert!(build.semantic_vocabulary_size > 0);
+        assert!(build.semantic_bytes > 0);
+        let report = DiskCorpusIndex::open(&index_path)
+            .unwrap()
+            .search("feline journeys", 4)
+            .unwrap();
+        assert!(report.exact_hit_count > 0);
+        assert!(report.semantic_expansions_checked > 0);
+        assert!(report
+            .hits
+            .iter()
+            .any(|hit| hit.semantic_match && hit.matched_ngram == "cat journeys"));
+    }
+
+    #[test]
+    fn unigram_lookup_and_hybrid_rank_preserve_phrase_matches_first() {
+        let project = TempDir::new("hybrid-rank");
+        let corpus = project.0.join("corpus");
+        fs::create_dir_all(&corpus).unwrap();
+        fs::write(
+            corpus.join("docs.md"),
+            "alpha beta occurs as an exact phrase. Alpha is also mentioned elsewhere; beta appears later.",
+        )
+        .unwrap();
+        fs::write(
+            corpus.join("other.txt"),
+            "alpha is here and beta is separated by many words in a different passage.",
+        )
+        .unwrap();
+        let index_path = project.0.join("index");
+        build_index(&corpus, &index_path).unwrap();
+        let opened = DiskCorpusIndex::open(&index_path).unwrap();
+
+        let unigram = opened.search("separated", 4).unwrap();
+        assert!(!unigram.hits.is_empty());
+        assert!(unigram.hits[0].snippet.contains("separated"));
+
+        let ranked = opened.search("alpha beta", 8).unwrap();
+        assert!(ranked.hits.len() >= 2, "{ranked:?}");
+        assert_eq!(ranked.hits[0].source_path, "docs.md");
+        assert!(ranked.hits[0].exact_score > 0.9);
+        assert!(ranked.hits[0].fused_score > ranked.hits[1].fused_score);
+    }
+
+    #[test]
+    fn opens_legacy_version_one_indexes_without_semantic_data() {
+        let project = TempDir::new("legacy-index");
+        fs::write(
+            project.0.join("notes.md"),
+            "legacy phrase remains searchable",
+        )
+        .unwrap();
+        let index_path = project.0.join("index");
+        build_index(&project.0, &index_path).unwrap();
+        fs::remove_file(index_path.join("semantic.tsv")).unwrap();
+        let manifest_path = index_path.join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        let fields = manifest.as_object_mut().unwrap();
+        fields.insert("format_version".into(), serde_json::Value::from(1));
+        fields.remove("semantic_bytes");
+        fields.remove("semantic_checksum");
+        fields.remove("semantic_vocabulary_size");
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let report = DiskCorpusIndex::open(&index_path)
+            .unwrap()
+            .search("legacy phrase remains", 4)
+            .unwrap();
+        assert_eq!(report.exact_hit_count, report.hits.len());
+        assert_eq!(report.semantic_hit_count, 0);
     }
 
     #[test]
@@ -1596,7 +1915,7 @@ mod tests {
             .unwrap()
             .search("exact phrase starts", 3)
             .unwrap();
-        assert_eq!(report.hits.len(), 2);
+        assert!(report.hits.len() >= 2);
         assert_eq!(report.hits[0].matched_ngram, "exact phrase starts");
         assert_eq!(report.hits[0].source_path, "single.md");
         assert_eq!(report.hits[0].byte_offset, "prefix words; ".len() as u64);

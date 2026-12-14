@@ -2,18 +2,19 @@
 //! excluded per Stanley 2026-12-12), expert-wake ablation pseudo
 //! on vs off through the real cascade. Synthetic queries, stub
 //! core/expert — mechanics, not model quality.
-//! Run: rustc -O --edition 2021 examples/pseudo_more_bench.rs -o /tmp/pmb && /tmp/pmb
-#[path = "../src/cascade.rs"]
-mod cascade;
-use cascade::*;
+//! Run: cargo run --release --example pseudo_more_bench
+use seedcore_lab::cascade::*;
 use std::collections::HashMap;
 use std::time::Instant;
 
 struct Stub(f32, usize);
 impl Responder for Stub {
     fn answer(&mut self, q: &str) -> (String, f32) {
-        (format!("stub:{}", normalize(q)), self.0) }
-    fn resident_bytes(&self) -> usize { self.1 }
+        (format!("stub:{}", normalize(q)), self.0)
+    }
+    fn resident_bytes(&self) -> usize {
+        self.1
+    }
 }
 
 fn build(pseudo_on: bool) -> Cascade<Stub, Stub> {
@@ -22,11 +23,16 @@ fn build(pseudo_on: bool) -> Cascade<Stub, Stub> {
         suffix: SuffixModel::train(&["the capital of france is paris"]),
         hdc: HdcMemory::new(),
         retrieval: Retrieval::index(&["rust ownership prevents data races"]),
-        familiar: ["the", "rust", "water", "cell"].iter()
-            .map(|s| s.to_string()).collect(),
-        core: Stub(0.7, 582_436), expert: Stub(0.95, 1 << 30),
+        familiar: ["the", "rust", "water", "cell"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        core: Stub(0.7, 582_436),
+        expert: Stub(0.95, 1 << 30),
         thresholds: Thresholds::default(),
-        stats: HashMap::new(), total: 0, last_tier: None,
+        stats: HashMap::new(),
+        total: 0,
+        last_tier: None,
     };
     c.thresholds.pseudo_enabled = pseudo_on;
     c
@@ -71,18 +77,35 @@ fn main() {
         let (mut pseudo, mut wakes) = (0usize, 0usize);
         for q in queries {
             let a = c.ask(q);
-            if a.tier == Tier::Pseudo { pseudo += 1; }
-            if matches!(a.tier, Tier::Core | Tier::Expert) { wakes += 1; }
+            if a.tier == Tier::Pseudo {
+                pseudo += 1;
+            }
+            if matches!(a.tier, Tier::Core | Tier::Expert) {
+                wakes += 1;
+            }
             if on {
-                println!("{:?} conf={:.2} {} => {}",
-                    a.tier, a.confidence, q,
-                    a.text.chars().take(90).collect::<String>()
-                        .replace('\n', " | "));
+                println!(
+                    "{:?} conf={:.2} {} => {}",
+                    a.tier,
+                    a.confidence,
+                    q,
+                    a.text
+                        .chars()
+                        .take(90)
+                        .collect::<String>()
+                        .replace('\n', " | ")
+                );
             }
         }
-        println!("pseudo {}: resolved {}/{} expert-wakes {} \
+        println!(
+            "pseudo {}: resolved {}/{} expert-wakes {} \
                   resident-pseudo {} B in {:?}",
-            if on { "ON " } else { "OFF" }, pseudo, queries.len(),
-            wakes, c.tier_bytes(Tier::Pseudo), t0.elapsed());
+            if on { "ON " } else { "OFF" },
+            pseudo,
+            queries.len(),
+            wakes,
+            c.tier_bytes(Tier::Pseudo),
+            t0.elapsed()
+        );
     }
 }

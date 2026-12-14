@@ -53,16 +53,26 @@ pub struct MixSignals {
 }
 impl Default for MixSignals {
     fn default() -> Self {
-        MixSignals { single_confidence: 0.8, jepa_energy: 0.2,
-                     cross_domain: 0.0, domain_bucket: 0 }
+        MixSignals {
+            single_confidence: 0.8,
+            jepa_energy: 0.2,
+            cross_domain: 0.0,
+            domain_bucket: 0,
+        }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum MixMode { Single, Blend }
+pub enum MixMode {
+    Single,
+    Blend,
+}
 impl MixMode {
     pub fn name(self) -> &'static str {
-        match self { MixMode::Single => "single", MixMode::Blend => "blend" }
+        match self {
+            MixMode::Single => "single",
+            MixMode::Blend => "blend",
+        }
     }
 }
 
@@ -141,18 +151,29 @@ pub struct MixStats {
     pub verifier_checked: usize,
 }
 impl MixStats {
-    pub fn total(&self) -> usize { self.single_served + self.blend_served }
+    pub fn total(&self) -> usize {
+        self.single_served + self.blend_served
+    }
     pub fn blend_share(&self) -> f32 {
-        if self.total() == 0 { 0.0 }
-        else { self.blend_served as f32 / self.total() as f32 }
+        if self.total() == 0 {
+            0.0
+        } else {
+            self.blend_served as f32 / self.total() as f32
+        }
     }
     pub fn panel_line(&self) -> String {
-        format!("mixing: {} served, single {} / blend {} ({:.1}% blend; \
+        format!(
+            "mixing: {} served, single {} / blend {} ({:.1}% blend; \
                  direct {}, rescue {}, rejected-worse {}, budget-blocked {})",
-            self.total(), self.single_served, self.blend_served,
-            100.0 * self.blend_share(), self.blend_direct,
-            self.blend_rescue, self.blend_rejected_worse,
-            self.budget_blocked)
+            self.total(),
+            self.single_served,
+            self.blend_served,
+            100.0 * self.blend_share(),
+            self.blend_direct,
+            self.blend_rescue,
+            self.blend_rejected_worse,
+            self.budget_blocked
+        )
     }
 }
 
@@ -173,18 +194,25 @@ impl Default for MixingPolicy {
     }
 }
 
-fn clamp01(x: f32) -> f32 { x.clamp(0.0, 1.0) }
+fn clamp01(x: f32) -> f32 {
+    x.clamp(0.0, 1.0)
+}
 
 impl MixingPolicy {
     pub fn suppression(&self, bucket: u32) -> f32 {
-        self.suppression.iter().find(|(b, _)| *b == bucket)
-            .map(|(_, v)| *v).unwrap_or(0.0)
+        self.suppression
+            .iter()
+            .find(|(b, _)| *b == bucket)
+            .map(|(_, v)| *v)
+            .unwrap_or(0.0)
     }
     fn set_suppression(&mut self, bucket: u32, v: f32) {
         let v = clamp01(v);
         if let Some(e) = self.suppression.iter_mut().find(|(b, _)| *b == bucket) {
             e.1 = v;
-        } else { self.suppression.push((bucket, v)); }
+        } else {
+            self.suppression.push((bucket, v));
+        }
     }
     /// Resident bytes of policy state (suppression table + stats).
     pub fn resident_bytes(&self) -> usize {
@@ -201,35 +229,46 @@ impl MixingPolicy {
         // cross-domain task (cross-domain term is added back at half
         // strength after discount).
         let discounted = raw * (1.0 - 0.6 * self.suppression(s.domain_bucket));
-        clamp01(discounted
-            + 0.5 * self.w_cross_domain * clamp01(s.cross_domain)
-                * self.suppression(s.domain_bucket))
+        clamp01(
+            discounted
+                + 0.5
+                    * self.w_cross_domain
+                    * clamp01(s.cross_domain)
+                    * self.suppression(s.domain_bucket),
+        )
     }
 
     fn alpha_for(&self, need: f32) -> f32 {
         // Scale from threshold..1 onto 0..alpha_max: marginal need
         // whispers, extreme need gets the cap. Never alpha_max by
         // default at the threshold edge.
-        if need < self.blend_threshold { return 0.0; }
-        let t = (need - self.blend_threshold)
-            / (1.0 - self.blend_threshold).max(1e-6);
+        if need < self.blend_threshold {
+            return 0.0;
+        }
+        let t = (need - self.blend_threshold) / (1.0 - self.blend_threshold).max(1e-6);
         self.alpha_max * (0.25 + 0.75 * clamp01(t))
     }
 
     /// Pre-generation decision. `blend_active_bytes` is the active
     /// working set blending would touch (single + expert share);
     /// pass 0 when unknown/uncapped.
-    pub fn decide(&self, s: &MixSignals, blend_active_bytes: u64)
-        -> MixDecision
-    {
+    pub fn decide(&self, s: &MixSignals, blend_active_bytes: u64) -> MixDecision {
         let need = self.need(s);
         if need < self.blend_threshold {
-            return MixDecision { mode: MixMode::Single,
-                reason: MixReason::SingleCapable, need, alpha: 0.0 };
+            return MixDecision {
+                mode: MixMode::Single,
+                reason: MixReason::SingleCapable,
+                need,
+                alpha: 0.0,
+            };
         }
         if self.active_byte_cap > 0 && blend_active_bytes > self.active_byte_cap {
-            return MixDecision { mode: MixMode::Single,
-                reason: MixReason::BudgetBlocked, need, alpha: 0.0 };
+            return MixDecision {
+                mode: MixMode::Single,
+                reason: MixReason::BudgetBlocked,
+                need,
+                alpha: 0.0,
+            };
         }
         // Dominant contributor names the reason (for logs/panel).
         let c_conf = self.w_confidence * (1.0 - clamp01(s.single_confidence));
@@ -239,23 +278,31 @@ impl MixingPolicy {
             MixReason::CrossDomain
         } else if c_energy >= c_conf {
             MixReason::HighEnergy
-        } else { MixReason::LowConfidence };
-        MixDecision { mode: MixMode::Blend, reason, need,
-                      alpha: self.alpha_for(need) }
+        } else {
+            MixReason::LowConfidence
+        };
+        MixDecision {
+            mode: MixMode::Blend,
+            reason,
+            need,
+            alpha: self.alpha_for(need),
+        }
     }
 
     /// Record an outcome and update the suppression prior.
     /// `single_verified`: verifier accepted the single answer.
     /// `blend_won`: blend served and verified better than single
     /// (or single never ran and blend verified).
-    pub fn observe(&mut self, bucket: u32, single_verified: bool,
-                   blend_won: bool) {
+    pub fn observe(&mut self, bucket: u32, single_verified: bool, blend_won: bool) {
         let cur = self.suppression(bucket);
-        let target = if single_verified && !blend_won { 1.0 }
-                     else if blend_won { 0.0 }
-                     else { cur }; // both failed: no signal either way
-        self.set_suppression(bucket,
-            cur + self.learn_rate * (target - cur));
+        let target = if single_verified && !blend_won {
+            1.0
+        } else if blend_won {
+            0.0
+        } else {
+            cur
+        }; // both failed: no signal either way
+        self.set_suppression(bucket, cur + self.learn_rate * (target - cur));
     }
 }
 
@@ -271,20 +318,26 @@ pub struct ConductorMixPlan {
     pub mix_layer_fraction: f32,
 }
 impl MixingPolicy {
-    pub fn conductor_plan(&self, s: &MixSignals, blend_active_bytes: u64)
-        -> ConductorMixPlan
-    {
+    pub fn conductor_plan(&self, s: &MixSignals, blend_active_bytes: u64) -> ConductorMixPlan {
         let d = self.decide(s, blend_active_bytes);
         let frac = match d.mode {
             MixMode::Single => 0.0,
             // Marginal need mixes a minority of layers (JEPA layer
             // gate picks which); extreme need may mix all.
-            MixMode::Blend => 0.25 + 0.75 * clamp01(
-                (d.need - self.blend_threshold)
-                / (1.0 - self.blend_threshold).max(1e-6)),
+            MixMode::Blend => {
+                0.25 + 0.75
+                    * clamp01(
+                        (d.need - self.blend_threshold) / (1.0 - self.blend_threshold).max(1e-6),
+                    )
+            }
         };
-        ConductorMixPlan { mode: d.mode, reason: d.reason, need: d.need,
-                           alpha: d.alpha, mix_layer_fraction: frac }
+        ConductorMixPlan {
+            mode: d.mode,
+            reason: d.reason,
+            need: d.need,
+            alpha: d.alpha,
+            mix_layer_fraction: frac,
+        }
     }
 }
 
@@ -311,10 +364,19 @@ impl MixingPolicy {
     /// value 0..1 (return None from the closure wrapper by passing a
     /// verifier that yields 1.0 when no verifier exists — then single
     /// always passes and blending happens only on pre-need).
-    pub fn run<T, S, B, V>(&mut self, signals: &MixSignals,
-        blend_active_bytes: u64, mut single: S, mut blend: B,
-        mut verify: V) -> MixOutcome<T>
-    where S: FnMut() -> T, B: FnMut(f32) -> T, V: FnMut(&T) -> f32 {
+    pub fn run<T, S, B, V>(
+        &mut self,
+        signals: &MixSignals,
+        blend_active_bytes: u64,
+        mut single: S,
+        mut blend: B,
+        mut verify: V,
+    ) -> MixOutcome<T>
+    where
+        S: FnMut() -> T,
+        B: FnMut(f32) -> T,
+        V: FnMut(&T) -> f32,
+    {
         let d = self.decide(signals, blend_active_bytes);
         if d.reason == MixReason::BudgetBlocked {
             self.stats.budget_blocked += 1;
@@ -325,12 +387,57 @@ impl MixingPolicy {
                 let score = verify(&v);
                 self.stats.verifier_checked += 1;
                 self.stats.blend_direct += 1;
-                self.stats.blend_served += 1;
-                self.observe(signals.domain_bucket, false,
-                             score >= self.verifier_bar);
-                MixOutcome { value: v, mode: MixMode::Blend,
-                    reason: d.reason, need: d.need, alpha: d.alpha,
-                    verifier_score: Some(score), runs: 1 }
+                if score >= self.verifier_bar {
+                    self.stats.blend_served += 1;
+                    self.observe(signals.domain_bucket, false, true);
+                    return MixOutcome {
+                        value: v,
+                        mode: MixMode::Blend,
+                        reason: d.reason,
+                        need: d.need,
+                        alpha: d.alpha,
+                        verifier_score: Some(score),
+                        runs: 1,
+                    };
+                }
+                // A low-scoring direct blend gets a single-model fallback;
+                // compare both scores so the attempted blend cannot degrade
+                // the answer that the single route could have supplied.
+                let single_value = single();
+                let single_score = verify(&single_value);
+                self.stats.verifier_checked += 1;
+                if score > single_score {
+                    self.stats.blend_served += 1;
+                    self.observe(signals.domain_bucket, false, true);
+                    MixOutcome {
+                        value: v,
+                        mode: MixMode::Blend,
+                        reason: d.reason,
+                        need: d.need,
+                        alpha: d.alpha,
+                        verifier_score: Some(score),
+                        runs: 2,
+                    }
+                } else {
+                    if score < single_score {
+                        self.stats.blend_rejected_worse += 1;
+                    }
+                    self.stats.single_served += 1;
+                    self.observe(
+                        signals.domain_bucket,
+                        single_score >= self.verifier_bar,
+                        false,
+                    );
+                    MixOutcome {
+                        value: single_value,
+                        mode: MixMode::Single,
+                        reason: d.reason,
+                        need: d.need,
+                        alpha: 0.0,
+                        verifier_score: Some(single_score),
+                        runs: 2,
+                    }
+                }
             }
             MixMode::Single => {
                 let v = single();
@@ -342,20 +449,31 @@ impl MixingPolicy {
                     // design.
                     self.stats.single_served += 1;
                     self.observe(signals.domain_bucket, true, false);
-                    return MixOutcome { value: v, mode: MixMode::Single,
-                        reason: d.reason, need: d.need, alpha: 0.0,
-                        verifier_score: Some(score), runs: 1 };
+                    return MixOutcome {
+                        value: v,
+                        mode: MixMode::Single,
+                        reason: d.reason,
+                        need: d.need,
+                        alpha: 0.0,
+                        verifier_score: Some(score),
+                        runs: 1,
+                    };
                 }
                 // Verifier rescue: need is now demonstrated, not
                 // predicted. Blend at rescue alpha (at least the
                 // threshold-edge strength).
-                if self.active_byte_cap > 0
-                    && blend_active_bytes > self.active_byte_cap {
+                if self.active_byte_cap > 0 && blend_active_bytes > self.active_byte_cap {
                     self.stats.budget_blocked += 1;
                     self.stats.single_served += 1;
-                    return MixOutcome { value: v, mode: MixMode::Single,
-                        reason: MixReason::BudgetBlocked, need: d.need,
-                        alpha: 0.0, verifier_score: Some(score), runs: 1 };
+                    return MixOutcome {
+                        value: v,
+                        mode: MixMode::Single,
+                        reason: MixReason::BudgetBlocked,
+                        need: d.need,
+                        alpha: 0.0,
+                        verifier_score: Some(score),
+                        runs: 1,
+                    };
                 }
                 let alpha = self.alpha_max * 0.5;
                 let bv = blend(alpha);
@@ -365,16 +483,28 @@ impl MixingPolicy {
                     self.stats.blend_rescue += 1;
                     self.stats.blend_served += 1;
                     self.observe(signals.domain_bucket, false, true);
-                    MixOutcome { value: bv, mode: MixMode::Blend,
-                        reason: MixReason::VerifierRescue, need: d.need,
-                        alpha, verifier_score: Some(bscore), runs: 2 }
+                    MixOutcome {
+                        value: bv,
+                        mode: MixMode::Blend,
+                        reason: MixReason::VerifierRescue,
+                        need: d.need,
+                        alpha,
+                        verifier_score: Some(bscore),
+                        runs: 2,
+                    }
                 } else {
                     // Blend did not help: serve single, never degrade.
                     self.stats.blend_rejected_worse += 1;
                     self.stats.single_served += 1;
-                    MixOutcome { value: v, mode: MixMode::Single,
-                        reason: MixReason::VerifierRescue, need: d.need,
-                        alpha: 0.0, verifier_score: Some(score), runs: 2 }
+                    MixOutcome {
+                        value: v,
+                        mode: MixMode::Single,
+                        reason: MixReason::VerifierRescue,
+                        need: d.need,
+                        alpha: 0.0,
+                        verifier_score: Some(score),
+                        runs: 2,
+                    }
                 }
             }
         }
@@ -386,18 +516,50 @@ impl MixingPolicy {
 /// for cascade wiring; a learned router replaces it at integration.
 pub fn cross_domain_score(text: &str) -> f32 {
     const DOMAINS: &[&[&str]] = &[
-        &["code", "rust", "python", "function", "compile", "bug", "api"],
-        &["patient", "diagnosis", "dose", "clinical", "symptom", "drug"],
-        &["proof", "theorem", "integral", "equation", "probability", "matrix"],
-        &["contract", "liability", "statute", "court", "clause", "legal"],
+        &[
+            "code", "rust", "python", "function", "compile", "bug", "api",
+        ],
+        &[
+            "patient",
+            "diagnosis",
+            "dose",
+            "clinical",
+            "symptom",
+            "drug",
+        ],
+        &[
+            "proof",
+            "theorem",
+            "integral",
+            "equation",
+            "probability",
+            "matrix",
+        ],
+        &[
+            "contract",
+            "liability",
+            "statute",
+            "court",
+            "clause",
+            "legal",
+        ],
         &["revenue", "market", "portfolio", "tax", "invoice", "budget"],
         &["poem", "story", "character", "narrative", "verse", "novel"],
     ];
     let lower = text.to_lowercase();
-    let hits = DOMAINS.iter()
-        .filter(|group| group.iter().any(|k| lower.contains(k)))
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .collect();
+    let hits = DOMAINS
+        .iter()
+        .filter(|group| group.iter().any(|k| tokens.contains(k)))
         .count();
-    match hits { 0 | 1 => 0.0, 2 => 0.6, _ => 1.0 }
+    match hits {
+        0 | 1 => 0.0,
+        2 => 0.6,
+        _ => 1.0,
+    }
 }
 
 #[cfg(test)]
@@ -405,8 +567,12 @@ mod tests {
     use super::*;
 
     fn sig(conf: f32, energy: f32, cross: f32) -> MixSignals {
-        MixSignals { single_confidence: conf, jepa_energy: energy,
-                     cross_domain: cross, domain_bucket: 0 }
+        MixSignals {
+            single_confidence: conf,
+            jepa_energy: energy,
+            cross_domain: cross,
+            domain_bucket: 0,
+        }
     }
 
     #[test]
@@ -458,10 +624,16 @@ mod tests {
     fn run_single_passes_verifier_no_blend() {
         let mut p = MixingPolicy::default();
         let mut blend_runs = 0;
-        let out = p.run(&sig(0.9, 0.1, 0.0), 0,
+        let out = p.run(
+            &sig(0.9, 0.1, 0.0),
+            0,
             || "single-answer",
-            |_| { blend_runs += 1; "blend-answer" },
-            |_| 0.95);
+            |_| {
+                blend_runs += 1;
+                "blend-answer"
+            },
+            |_| 0.95,
+        );
         assert_eq!(out.value, "single-answer");
         assert_eq!(out.mode, MixMode::Single);
         assert_eq!(out.runs, 1);
@@ -473,9 +645,13 @@ mod tests {
     #[test]
     fn run_verifier_failure_rescues_with_blend() {
         let mut p = MixingPolicy::default();
-        let out = p.run(&sig(0.9, 0.1, 0.0), 0,
-            || "weak", |_| "strong",
-            |v| if *v == "strong" { 0.9 } else { 0.3 });
+        let out = p.run(
+            &sig(0.9, 0.1, 0.0),
+            0,
+            || "weak",
+            |_| "strong",
+            |v| if *v == "strong" { 0.9 } else { 0.3 },
+        );
         assert_eq!(out.value, "strong");
         assert_eq!(out.mode, MixMode::Blend);
         assert_eq!(out.reason, MixReason::VerifierRescue);
@@ -486,9 +662,13 @@ mod tests {
     #[test]
     fn run_blend_never_degrades() {
         let mut p = MixingPolicy::default();
-        let out = p.run(&sig(0.9, 0.1, 0.0), 0,
-            || "mediocre", |_| "worse",
-            |v| if *v == "worse" { 0.1 } else { 0.5 });
+        let out = p.run(
+            &sig(0.9, 0.1, 0.0),
+            0,
+            || "mediocre",
+            |_| "worse",
+            |v| if *v == "worse" { 0.1 } else { 0.5 },
+        );
         assert_eq!(out.value, "mediocre");
         assert_eq!(out.mode, MixMode::Single);
         assert_eq!(p.stats.blend_rejected_worse, 1);
@@ -498,13 +678,42 @@ mod tests {
     fn run_direct_blend_skips_single() {
         let mut p = MixingPolicy::default();
         let mut single_runs = 0;
-        let out = p.run(&sig(0.2, 0.8, 1.0), 0,
-            || { single_runs += 1; "single" },
-            |alpha| { assert!(alpha > 0.0); "blend" },
-            |_| 0.9);
+        let out = p.run(
+            &sig(0.2, 0.8, 1.0),
+            0,
+            || {
+                single_runs += 1;
+                "single"
+            },
+            |alpha| {
+                assert!(alpha > 0.0);
+                "blend"
+            },
+            |_| 0.9,
+        );
         assert_eq!(out.value, "blend");
         assert_eq!(single_runs, 0);
         assert_eq!(p.stats.blend_direct, 1);
+    }
+
+    #[test]
+    fn run_low_verifier_direct_blend_falls_back_to_single() {
+        let mut p = MixingPolicy::default();
+        let out = p.run(
+            &sig(0.2, 0.8, 1.0),
+            0,
+            || "single",
+            |_| "blend",
+            |value| if *value == "blend" { 0.3 } else { 0.9 },
+        );
+        assert_eq!(out.value, "single");
+        assert_eq!(out.mode, MixMode::Single);
+        assert_eq!(out.verifier_score, Some(0.9));
+        assert_eq!(out.runs, 2);
+        assert_eq!(p.stats.blend_direct, 1);
+        assert_eq!(p.stats.blend_served, 0);
+        assert_eq!(p.stats.blend_rejected_worse, 1);
+        assert_eq!(p.stats.single_served, 1);
     }
 
     #[test]
@@ -514,7 +723,9 @@ mod tests {
         let s = sig(0.35, 0.55, 0.0);
         let before = p.decide(&s, 0);
         // Repeated single successes in this bucket suppress blending.
-        for _ in 0..60 { p.observe(0, true, false); }
+        for _ in 0..60 {
+            p.observe(0, true, false);
+        }
         assert!(p.suppression(0) > 0.9);
         let after = p.decide(&s, 0);
         assert!(after.need < before.need);
@@ -523,7 +734,9 @@ mod tests {
         let cross = p.decide(&sig(0.35, 0.55, 1.0), 0);
         assert_eq!(cross.mode, MixMode::Blend);
         // Blend wins erode suppression.
-        for _ in 0..60 { p.observe(0, false, true); }
+        for _ in 0..60 {
+            p.observe(0, false, true);
+        }
         assert!(p.suppression(0) < 0.1);
     }
 
@@ -543,9 +756,17 @@ mod tests {
     #[test]
     fn cross_domain_heuristic() {
         assert_eq!(cross_domain_score("write rust code for a function"), 0.0);
-        assert!(cross_domain_score(
-            "write rust code to compute patient dose from the equation") >= 0.6);
+        assert!(
+            cross_domain_score("write rust code to compute patient dose from the equation") >= 0.6
+        );
         assert_eq!(cross_domain_score("hello there"), 0.0);
+    }
+
+    #[test]
+    fn cross_domain_keywords_match_whole_tokens() {
+        assert_eq!(cross_domain_score("rapid poem"), 0.0);
+        assert_eq!(cross_domain_score("syntax dose"), 0.0);
+        assert!(cross_domain_score("code patient dose") >= 0.6);
     }
 
     #[test]

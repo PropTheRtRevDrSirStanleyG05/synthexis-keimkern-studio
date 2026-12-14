@@ -1,153 +1,120 @@
 # Procedural eval — Synthexis KeimKern Studio
 
-Evaluation design for the Procedurally Generated Seed AI core (Chimera
-recurrence layers inside it) and its own harness: retrieval/context
-injection, constrained patch format, compiler/test feedback.
+Evaluation design for the Procedurally Generated Seed AI core (with Chimera recurrence layers inside it) and its harness: retrieval/context injection, constrained patch format, and compiler/test feedback.
 
-**All data here is procedural** (deterministic template generation, stdlib
-Python only). Every record carries `"source": "procedural"` and
-`"procedural": true`. Nothing here is human-authored benchmark data, and
-scores on it are evidence about learning these procedural task families —
-not about general coding or conversation ability.
+**All task data here is procedural** (deterministic template generation, stdlib Python only). Every record carries `"source": "procedural"` and `"procedural": true`. These scores measure performance on generated task families, not general conversation or coding ability.
 
 ## Files
 
 | File | What |
 |---|---|
 | `gen_tasks.py` | Deterministic generator: `--split train\|heldout --count N [--seed 0..8] [--families ...] --out PATH` |
-| `run_patch_harness.py` | Applies model patch outputs, compiles+runs each with `rustc`, reports exact pass/fail per task |
-| `heldout_tasks.jsonl` | Sample held-out set: 60 tasks, 15 per family (seed offset 0) |
+| `test_gen_tasks.py` | Generator determinism, family balance, and task-label checks |
+| `compare_outputs.py` | Paired scoring of two model output files on the same held-out task IDs |
+| `test_compare_outputs.py` | Paired-score, missing-output, JSON-call, and ID-validation tests |
+| `run_patch_harness.py` | Applies model patch outputs, compiles and runs each with `rustc`, reports exact pass/fail per task |
+| `heldout_tasks.jsonl` | Sample held-out set: 160 tasks, 20 per family (seed offset 0) |
 
 ## Task families
 
-Families are interleaved round-robin, so any count is balanced across
-families, and sub-kinds/templates rotate deterministically for coverage.
+Families are interleaved round-robin, so generated counts are balanced, and sub-kinds/templates rotate deterministically.
 
-1. **recall** — in-context recall Q&A. 4–6 facts of one attribute
-   (`code` / `favorite color` / `home city` / `item`), one name asked.
-   Tests binding a value to the right name among same-attribute
-   distractors — the retrieval/context-injection behaviour in miniature.
-   Answer: the bare value.
-2. **arithmetic** — `add`, `sub`, `mul`, and two-step `(a+b)*c` /
-   `a*b+c`, rotating. Answer: the bare integer.
-3. **code_patch** — a small Rust function with exactly one buggy line
-   (numbered in the prompt), the failing assertions, and a constrained
-   patch format: **exactly one replacement line** for the named line
-   number, nothing else. 16 templates (off-by-one loop bound, swapped
-   branch, wrong operator/constant, `>=` vs `>`, `len()` vs `len()-1`,
-   parity/remainder, clamp direction, string ops, …). Record carries
-   `buggy_code`, `test_code`, `buggy_line`, `line_number`, `gold_patch`.
-4. **tool_call** — one tool schema in the prompt (`read` / `search` /
-   `test` / `list` kinds, rotating), a request, and the constrained
-   reply format: exactly one JSON line `{"tool": "...", "args": {...}}`.
-   Record carries `answer` (JSON string) and `answer_json` (object).
+1. **recall** — Q&A over 4–6 short facts of one attribute (`code`, favorite color, home city, or item). A name is queried among same-attribute distractors.
+2. **multi_hop** — three explicit links connect a project lead to a project, a reporting person, and that person's office city. The answer is the city supported by the chain.
+3. **contradiction** — two same-date records either assert incompatible values or agree. The expected answer is exactly `conflict` or `consistent`.
+4. **temporal** — three dated status changes and an as-of question. The expected answer is the latest status on or before the query date.
+5. **abstain** — a requested person-attribute is absent while nearby facts are present. The expected answer is exactly `INSUFFICIENT_EVIDENCE`.
+6. **arithmetic** — `add`, `sub`, `mul`, and two-step `(a+b)*c` / `a*b+c`, rotating. The expected answer is the bare integer.
+7. **code_patch** — a small Rust function with one buggy line, failing assertions, and a constrained format: exactly one replacement line for the given line number. There are 16 template shapes; each record includes `buggy_code`, `test_code`, `buggy_line`, `line_number`, and `gold_patch`.
+8. **tool_call** — a single tool schema (`read`, `search`, `test`, or `list`), a request, and a required one-line JSON call. The record includes both serialized `answer` and structured `answer_json`.
 
 ## Train / held-out split discipline
 
-Held-out means **unseen names, values, and combinations** — never the
-same surface items with a different seed alone:
+Held-out uses unseen surface names, values, and combinations, not just a new seed over the same pools:
 
-- **Disjoint seed ranges.** Train seeds start at `1_000`, heldout at
-  `1_000_000`. `--seed` is an offset `0..8` multiplied by `100_000`
-  inside the split's own range, so no train seed can collide with a
-  heldout seed at any offset. Generation is a pure function of
-  (split, count, seed offset): regenerating reproduces the file
-  byte-for-byte (verified with `diff`).
-- **Disjoint name/value pools** (verified programmatically over
-  400 train + 400 heldout records):
-  - recall: names, colors, cities, items disjoint; numeric codes
-    100–499 (train) vs 500–899 (heldout);
-  - arithmetic: even operands (train) vs odd operands (heldout) —
-    disjoint values at the same magnitude, so heldout tests unseen
-    combinations, not extrapolation to larger numbers;
-  - code_patch: function names disjoint per template; constants even
-    (train) vs odd (heldout); `starts_with` letters a–h vs p–w;
-  - tool_call: tool names are unseen synonyms in heldout
-    (`read_file`→`open_document`, `search_text`→`grep_workspace`,
-    `run_tests`→`execute_checks`, `list_dir`→`enumerate_folder`) and
-    must be copied from the schema in the prompt; file names, query
-    words, and directories are disjoint pools.
-- **What is shared on purpose:** the task *formats*, prompt scaffolding,
-  template structures, and operation kinds. That is the point — the
-  model may learn the format and the operation from train; heldout
-  checks whether it applies them to surface forms it has never seen.
-  A heldout score therefore does not measure learning a new format.
-- **Leakage rule:** train on `--split train` output (plus repo text)
-  only. Never train on `heldout_tasks.jsonl` or any `--split heldout`
-  output, and do not tune prompts/hyperparameters against heldout
-  beyond reporting the score; generate a fresh heldout set with a
-  different `--seed` offset if a clean re-measure is needed.
+- **Disjoint seed ranges:** train starts at `1_000`, held-out at `1_000_000`; `--seed` offsets `0..8` are multiplied by `100_000` inside each range. Generation is deterministic for `(split, count, seed offset)`.
+- **Disjoint pools:** recall names/colors/cities/items and numeric codes are split-specific; arithmetic operands are even for train and odd for held-out; code-patch function names are split-specific, constants use even/odd pools, and `starts_with` letters use `a–h` versus `p–w`; tool names, file names, query words, and directories are split-specific.
+- **Date ranges:** temporal and contradiction tasks use separate train and held-out year bands. Dates are explicit synthetic values, not extracted from real timelines.
+- **Shared by design:** task formats, prompt scaffolding, template structures, and operation kinds. Held-out checks transfer across new surface forms within known task shapes; it does not measure learning a new format.
+- **Leakage rule:** train only on `--split train` output and permitted repository text. Never train or tune against `heldout_tasks.jsonl`; use a fresh seed offset for a clean re-measure.
 
 ## Scoring
 
-Report per family, never only an aggregate (families test different
-things and a mean hides a zero):
+Report results per family, not only as an aggregate.
 
-- **recall / arithmetic:** exact match after stripping surrounding
-  whitespace. No partial credit.
-- **tool_call:** parse the reply as JSON; correct iff it equals
-  `answer_json` exactly (same tool, same args). Unparseable or
-  multi-line output is wrong — format compliance is part of the task.
-- **code_patch:** execution, not string match. `run_patch_harness.py`
-  replaces `line_number` with the model's one line, compiles the
-  function plus the task's assertions as a single file with
-  `rustc --edition=2021`, and runs it (per-task timeout, default 10 s
-  for compile and 10 s for run; 8 parallel workers). Any patch that
-  makes the assertions pass counts, gold or not. Empty/multi-line
-  patches are `format_error`, absent outputs `missing`, compile or
-  assertion failures `fail`, overruns `timeout` — all reported
-  separately, plus unknown output ids are listed rather than dropped.
-  Exit code 0 iff every patch task passed.
+- `recall`, `multi_hop`, `contradiction`, `temporal`, `abstain`, and `arithmetic` use exact match after trimming surrounding whitespace. Abstention is tested only on generated missing-fact cases; this is not a calibration metric.
+- `tool_call` parses the output as JSON and compares the object to `answer_json`; wrong arguments, invalid JSON, and extra non-JSON text fail.
+- `code_patch` requires execution. `run_patch_harness.py` substitutes the model's single line, compiles the function plus assertions using `rustc --edition=2021`, and runs it. Any patch passing the assertions counts, whether gold or not. Empty/multi-line patches, missing outputs, compile/assertion failures, and timeouts are reported separately. Exit code is zero only if every patch task passes.
 
-  Why `rustc` single-file instead of a disposable cargo project: each
-  task is one dependency-free function, so cargo would add scaffolding
-  and lockfile work per task for zero extra checking power. Same
-  compiler, same code, ~1.3 s for 15 tasks, one temp dir per run,
-  deleted afterwards.
+The patch harness compiles dependency-free one-function fixtures directly instead of creating a Cargo project per task. The timeout bounds each compile and run; this is not a security sandbox.
 
-Model-output format for the patch harness (JSONL, one per line):
+Patch output format (JSONL, one item per line):
 
 ```json
-{"id": "heldout-code_patch-0002", "patch": "    if x < 0 { -x } else { x }"}
+{"id": "heldout-code_patch-0006", "patch": "    if x < 0 { -x } else { x }"}
 ```
 
-(`replacement_line` or `output` are accepted instead of `patch`.)
+`replacement_line` or `output` are accepted aliases for `patch`.
 
-## Verified receipts (2026-12-11)
+## Practical comparator, ultimate target, and IBM Watson hypothesis
+
+**Use Google's instruction-tuned checkpoint [`google/gemma-4-E2B-it`](https://huggingface.co/google/gemma-4-E2B-it)
+for practical matched-task comparisons now.** Label every result and output file
+explicitly as an E2B measurement; it is a placeholder, not a proxy measurement
+of the larger model. **Gemma 4 31B remains the
+ultimate target comparator** and must be measured separately when a 31B run is
+available. For either model, run both systems on the exact same held-out
+manifest and prompts, then score their JSONL outputs with `compare_outputs.py`:
 
 ```bash
-export PATH="$HOME/.cargo/bin:$PATH"
-python3 eval/gen_tasks.py --split heldout --count 60 --out eval/heldout_tasks.jsonl
-# gold patches (from gold_patch) and no-op patches (buggy_line) as outputs:
-python3 eval/run_patch_harness.py --tasks eval/heldout_tasks.jsonl --outputs /tmp/gold.jsonl
-python3 eval/run_patch_harness.py --tasks eval/heldout_tasks.jsonl --outputs /tmp/noop.jsonl
+python3 eval/compare_outputs.py \
+  --tasks eval/heldout_tasks.jsonl \
+  --local /path/to/synthexis-outputs.jsonl \
+  --target /path/to/google-gemma-4-E2B-it-outputs.jsonl \
+  --local-label "Synthexis KeimKern" \
+  --target-label "Gemma 4 E2B (google/gemma-4-E2B-it; practical placeholder)" \
+  --out eval/gemma-4-e2b-comparison.md
 ```
 
-- Heldout set: 60 tasks = 15 recall / 15 arithmetic / 15 code_patch /
-  15 tool_call; patch templates 15 distinct of 16 (rotation),
-  arithmetic kinds 3 each, recall attributes 4/4/4/3, tool kinds 4/4/4/3.
-- **Gold patches: 15/15 passed** (exit 0, ~1.3 s). **No-op (buggy-line)
-  patches: 0/15 passed**, all assertion failures (exit 1, ~1.2 s) —
-  every heldout patch test actually discriminates the bug.
-- All-template check on train split (256 tasks, 64 patch = 4 per each
-  of 16 templates): **gold 64/64, no-op 0/64** (~5.3 s per run).
-- Determinism: regenerating the heldout set is byte-identical.
-- Format handling: a two-line patch → `format_error`, missing outputs
-  counted, unknown ids listed (0/15, exit 1).
+Each output file uses one JSONL row per response: `{"id":"...","output":"..."}`.
+The report includes per-family exact match, missing outputs, paired wins/ties/
+losses, Wilson intervals, and an exact two-sided sign test on discordant pairs.
+For coding, run each model's patch responses separately through the Rust
+execution harness; string matches are not a substitute for passing tests.
+Pin checkpoint/model revision, prompt, decoding, context budget, and available
+tools, and state these settings beside any published comparison.
 
-## Limitations
+The statement that this architecture should outperform the **original IBM
+Watson** is a hypothesis, not a measured result. It needs an explicitly named
+historical Watson system and a reproducible task set appropriate to its
+capabilities; this synthetic coding/conversation suite alone cannot establish
+that claim. No Gemma E2B, Gemma 4 31B, or Watson baseline has been run in the
+current receipts. E2B results must never be presented as 31B results.
 
-- Procedural templates are narrow by design: 16 patch shapes, 5
-  arithmetic kinds, 4 recall attributes, 4 tool kinds. Passing heldout
-  shows generalization across names/values/combinations *within* these
-  shapes, not open-ended coding or chat ability.
-- Patch tasks are single-function, single-line fixes with the failing
-  test shown. They do not test multi-file edits, finding the bug
-  location unaided (the line number is given), or writing new code.
-- Recall facts are short (4–6) and single-attribute; this does not
-  stress long-context retrieval.
-- Arithmetic operands stay ≤ 99 (two-step factors ≤ 19); no division,
-  fractions, or negatives in operands.
-- The harness trusts the task file: it compiles model-supplied lines
-  as Rust. Run it only on outputs you are willing to execute locally;
-  the timeout bounds runtime but this is not a security sandbox.
+## Verified receipts
+
+The checked-in held-out manifest was regenerated with seed offset 0. The generator/comparator Python suite passes (9 tests); generation was also checked at 400 train tasks and 160 held-out tasks with all eight families balanced. The held-out manifest has 20 items per family.
+
+- **Gold patch control:** 20/20 passed compile-and-run assertions.
+- **No-op control** (the original buggy line): 0/20 passed; all 20 failed assertions.
+- Existing broader patch-template check: 64/64 gold patches passed and 0/64 no-op patches passed across all 16 templates.
+
+Commands to reproduce the held-out patch controls:
+
+```bash
+python3 eval/gen_tasks.py --split heldout --count 160 --out eval/heldout_tasks.jsonl
+python3 - <<'PY' > /tmp/gold.jsonl
+import json
+for line in open("eval/heldout_tasks.jsonl", encoding="utf-8"):
+    row = json.loads(line)
+    if row["family"] == "code_patch":
+        print(json.dumps({"id": row["id"], "patch": row["gold_patch"]}))
+PY
+python3 eval/run_patch_harness.py --tasks eval/heldout_tasks.jsonl --outputs /tmp/gold.jsonl
+```
+
+## Limits and next measurements
+
+These tasks are short, synthetic, and template-based. They do not test general conversation, open-domain facts, real document extraction, real-world entity resolution, multimodal understanding, or calibration curves. Multi-hop tasks provide all three links directly; temporal and contradiction cases use clean dates and values. Patch tasks are single-function, single-line fixes with the failing test shown; they do not test locating a bug unaided, multi-file edits, or creating a feature from a natural-language request. The current in-app harness checks exact-answer rates and optional answer NLL, but not claim-level evidence quality or calibration. A Gemma comparison is a planned, matched-task measurement; the IBM Watson statement remains unverified until its system and benchmark are operationalized.
+
+Useful next additions are source-backed document QA and evidence citation checks; noisy temporal and conflicting-source cases; schema-valid tool execution with measured completion; multi-file coding tasks scored by compilation and tests; multimodal inputs with source-grounded OCR/layout/audio/video answers; and calibration measures (Brier score, expected calibration error, risk-coverage curves) with explicit abstain/clarify thresholds. Run the first matched comparison against Gemma 4 E2B, then repeat against Gemma 4 31B as the ultimate target when available. These additions should retain the procedural-only standalone architecture.

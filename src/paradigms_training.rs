@@ -23,7 +23,10 @@ pub struct Rng {
 
 impl Rng {
     pub fn new(seed: u64) -> Self {
-        Rng { state: seed.wrapping_add(0x9E37_79B9_7F4A_7C15), spare: None }
+        Rng {
+            state: seed.wrapping_add(0x9E37_79B9_7F4A_7C15),
+            spare: None,
+        }
     }
     pub fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -209,7 +212,11 @@ pub struct Adam {
 }
 impl Adam {
     pub fn new(dim: usize) -> Self {
-        Adam { m: vec![0.0; dim], v: vec![0.0; dim], t: 0 }
+        Adam {
+            m: vec![0.0; dim],
+            v: vec![0.0; dim],
+            t: 0,
+        }
     }
     pub fn step(&mut self, theta: &mut [f32], grad: &[f32], lr: f32) {
         self.t += 1;
@@ -253,8 +260,16 @@ pub fn es_optimize<F: Fn(&[f32]) -> f32>(
             .collect();
         let mut fit = Vec::with_capacity(cfg.pop);
         for e in &eps {
-            let plus: Vec<f32> = theta.iter().zip(e).map(|(t, d)| t + cfg.sigma * d).collect();
-            let minus: Vec<f32> = theta.iter().zip(e).map(|(t, d)| t - cfg.sigma * d).collect();
+            let plus: Vec<f32> = theta
+                .iter()
+                .zip(e)
+                .map(|(t, d)| t + cfg.sigma * d)
+                .collect();
+            let minus: Vec<f32> = theta
+                .iter()
+                .zip(e)
+                .map(|(t, d)| t - cfg.sigma * d)
+                .collect();
             fit.push(loss(&plus));
             fit.push(loss(&minus));
         }
@@ -344,7 +359,14 @@ impl RoutingProblem {
             xs.push(x);
             ys.push(y);
         }
-        RoutingProblem { k, dim, xs, ys, cap_frac: 1.0, quant_step: 0.25 }
+        RoutingProblem {
+            k,
+            dim,
+            xs,
+            ys,
+            cap_frac: 1.0,
+            quant_step: 0.25,
+        }
     }
     pub fn teacher(k: usize, dim: usize, seed: u64) -> Vec<Vec<f32>> {
         let mut r = Rng::new(seed);
@@ -380,7 +402,9 @@ impl RoutingProblem {
                     .map(|(p, w)| p * w)
                     .sum();
             }
-            let best = (0..self.k).max_by(|&a, &b| scores[a].partial_cmp(&scores[b]).unwrap()).unwrap();
+            let best = (0..self.k)
+                .max_by(|&a, &b| scores[a].partial_cmp(&scores[b]).unwrap())
+                .unwrap();
             let second = (0..self.k)
                 .filter(|&e| e != best)
                 .map(|e| scores[e])
@@ -389,8 +413,7 @@ impl RoutingProblem {
         }
         let mut errors = 0usize;
         for e in 0..self.k {
-            let mut mine: Vec<&(usize, f32, bool)> =
-                assign.iter().filter(|a| a.0 == e).collect();
+            let mut mine: Vec<&(usize, f32, bool)> = assign.iter().filter(|a| a.0 == e).collect();
             // Lowest-margin tokens overflow first.
             mine.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
             for (rank, a) in mine.iter().enumerate() {
@@ -468,7 +491,11 @@ pub fn run_es_ablation(seed: u64) -> EsAblation {
 
     let (es_theta, es_evals) = es_optimize(
         &init,
-        &EsConfig { pop: 32, sigma: 0.2, lr: 0.03 },
+        &EsConfig {
+            pop: 32,
+            sigma: 0.2,
+            lr: 0.03,
+        },
         budget,
         seed + 11,
         |t| train.deployed_loss(t),
@@ -491,7 +518,11 @@ pub fn run_es_ablation(seed: u64) -> EsAblation {
     }
     let (hyb_theta, _) = es_optimize(
         &hyb_theta,
-        &EsConfig { pop: 32, sigma: 0.05, lr: 0.01 },
+        &EsConfig {
+            pop: 32,
+            sigma: 0.05,
+            lr: 0.01,
+        },
         budget / 2,
         seed + 13,
         |t| train.deployed_loss(t),
@@ -499,7 +530,11 @@ pub fn run_es_ablation(seed: u64) -> EsAblation {
 
     let (extra_theta, _) = es_optimize(
         &ce_theta,
-        &EsConfig { pop: 32, sigma: 0.05, lr: 0.01 },
+        &EsConfig {
+            pop: 32,
+            sigma: 0.05,
+            lr: 0.01,
+        },
         budget / 2,
         seed + 17,
         |t| train.deployed_loss(t),
@@ -527,7 +562,11 @@ pub fn run_es_ablation(seed: u64) -> EsAblation {
     let qinit = vec![0.0f32; qdim];
     let (q_es, _) = es_optimize(
         &qinit,
-        &EsConfig { pop: 32, sigma: 0.1, lr: 0.03 },
+        &EsConfig {
+            pop: 32,
+            sigma: 0.1,
+            lr: 0.03,
+        },
         budget,
         seed + 31,
         &quad_loss,
@@ -584,7 +623,12 @@ impl TeacherTask {
             let mut r = Rng::new(s);
             (0..din).map(|_| r.normal()).collect::<Vec<f32>>()
         };
-        TeacherTask { din, w: mk(99), u: mk(98), v: mk(97) }
+        TeacherTask {
+            din,
+            w: mk(99),
+            u: mk(98),
+            v: mk(97),
+        }
     }
     pub fn label(&self, x: &[f32]) -> f32 {
         let dot = |a: &[f32]| x.iter().zip(a).map(|(p, q)| p * q).sum::<f32>();
@@ -765,12 +809,19 @@ pub fn run_mod_ablation(seed: u64, heterogeneous: bool, router_noise: f32) -> Mo
     if heterogeneous {
         for i in 0..n {
             let u = r.uniform();
-            group[i] = if u < 0.5 { 0 } else if u < 0.8 { 1 } else { 2 };
+            group[i] = if u < 0.5 {
+                0
+            } else if u < 0.8 {
+                1
+            } else {
+                2
+            };
             alpha[i] = alphas_easy_med_hard[group[i]];
         }
     }
-    let target: Vec<Vec<f32>> =
-        (0..n).map(|_| (0..dim).map(|_| r.normal()).collect()).collect();
+    let target: Vec<Vec<f32>> = (0..n)
+        .map(|_| (0..dim).map(|_| r.normal()).collect())
+        .collect();
     // Pre-generated per-token, per-step drift noise: identical noise
     // realisation for every arm (paired comparison).
     let max_depth = 8usize;
@@ -1008,13 +1059,22 @@ mod tests {
         let init = vec![2.4f32; 8];
         let (theta, evals) = es_optimize(
             &init,
-            &EsConfig { pop: 32, sigma: 0.5, lr: 0.05 },
+            &EsConfig {
+                pop: 32,
+                sigma: 0.5,
+                lr: 0.05,
+            },
             4096,
             1,
             loss,
         );
         assert!(evals <= 4096);
-        assert!(loss(&theta) < loss(&init), "{} !< {}", loss(&theta), loss(&init));
+        assert!(
+            loss(&theta) < loss(&init),
+            "{} !< {}",
+            loss(&theta),
+            loss(&init)
+        );
     }
 
     #[test]

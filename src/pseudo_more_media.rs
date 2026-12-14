@@ -42,15 +42,24 @@ pub fn resident_bytes() -> usize {
 }
 
 fn ans(text: String, confidence: f32, mechanism: &'static str) -> Option<MoreAnswer> {
-    Some(MoreAnswer { text, confidence, mechanism })
+    Some(MoreAnswer {
+        text,
+        confidence,
+        mechanism,
+    })
 }
 
 fn fmt_num(v: f64) -> String {
-    if !v.is_finite() { return format!("{}", v); }
+    if !v.is_finite() {
+        return format!("{}", v);
+    }
     if (v - v.round()).abs() < 1e-9 && v.abs() < 1e15 {
         format!("{}", v.round() as i64)
     } else {
-        format!("{:.6}", v).trim_end_matches('0').trim_end_matches('.').to_string()
+        format!("{:.6}", v)
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
     }
 }
 
@@ -68,29 +77,49 @@ fn strip_prefix<'a>(q: &'a str, prefixes: &[&str]) -> Option<&'a str> {
 fn parse_nums(s: &str, cap: usize) -> Option<Vec<f64>> {
     let mut out = Vec::new();
     for tok in s.split(|c: char| c == ',' || c.is_whitespace()) {
-        if tok.is_empty() { continue; }
+        if tok.is_empty() {
+            continue;
+        }
         let v: f64 = tok.parse().ok()?;
-        if !v.is_finite() { return None; }
+        if !v.is_finite() {
+            return None;
+        }
         out.push(v);
-        if out.len() > cap { return None; }
+        if out.len() > cap {
+            return None;
+        }
     }
-    if out.is_empty() { None } else { Some(out) }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 /// key=value pairs, e.g. "v=20 angle=45". Keys lowercased.
 fn parse_kv(s: &str) -> Option<Vec<(String, f64)>> {
     let mut out = Vec::new();
     for tok in s.split(|c: char| c == ',' || c.is_whitespace()) {
-        if tok.is_empty() { continue; }
+        if tok.is_empty() {
+            continue;
+        }
         let (k, v) = tok.split_once('=')?;
         let v: f64 = v.parse().ok()?;
-        if !v.is_finite() { return None; }
+        if !v.is_finite() {
+            return None;
+        }
         out.push((k.trim().to_lowercase(), v));
     }
-    if out.is_empty() { None } else { Some(out) }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
 }
 fn kv_get(kv: &[(String, f64)], keys: &[&str]) -> Option<f64> {
-    kv.iter().find(|(k, _)| keys.contains(&k.as_str())).map(|(_, v)| *v)
+    kv.iter()
+        .find(|(k, _)| keys.contains(&k.as_str()))
+        .map(|(_, v)| *v)
 }
 
 // ================= 1. classical CV =================
@@ -101,13 +130,21 @@ const MAX_MATRIX_DIM: usize = 64;
 pub fn parse_matrix(s: &str) -> Option<Vec<Vec<f64>>> {
     let mut rows = Vec::new();
     for row in s.split(';') {
-        if row.trim().is_empty() { continue; }
+        if row.trim().is_empty() {
+            continue;
+        }
         rows.push(parse_nums(row, MAX_MATRIX_DIM)?);
-        if rows.len() > MAX_MATRIX_DIM { return None; }
+        if rows.len() > MAX_MATRIX_DIM {
+            return None;
+        }
     }
-    if rows.is_empty() { return None; }
+    if rows.is_empty() {
+        return None;
+    }
     let w = rows[0].len();
-    if w == 0 || rows.iter().any(|r| r.len() != w) { return None; }
+    if w == 0 || rows.iter().any(|r| r.len() != w) {
+        return None;
+    }
     Some(rows)
 }
 
@@ -117,7 +154,9 @@ pub fn sobel_magnitudes(img: &[Vec<f64>]) -> Vec<Vec<f64>> {
     let h = img.len();
     let w = if h == 0 { 0 } else { img[0].len() };
     let mut out = vec![vec![0.0; w]; h];
-    if h < 3 || w < 3 { return out; }
+    if h < 3 || w < 3 {
+        return out;
+    }
     for y in 1..h - 1 {
         for x in 1..w - 1 {
             let gx = (img[y - 1][x + 1] + 2.0 * img[y][x + 1] + img[y + 1][x + 1])
@@ -157,13 +196,19 @@ pub fn edge_stats(img: &[Vec<f64>]) -> EdgeStats {
     if max > 0.0 {
         for y in 1..h.saturating_sub(1) {
             for x in 1..w.saturating_sub(1) {
-                if mags[y][x] > threshold { strong_count += 1; }
+                if mags[y][x] > threshold {
+                    strong_count += 1;
+                }
             }
         }
     }
     EdgeStats {
         max,
-        mean: if interior > 0 { sum / interior as f64 } else { 0.0 },
+        mean: if interior > 0 {
+            sum / interior as f64
+        } else {
+            0.0
+        },
         strong_count,
         threshold,
         interior,
@@ -177,21 +222,26 @@ pub fn edge_stats(img: &[Vec<f64>]) -> EdgeStats {
 pub fn template_match(img: &[Vec<f64>], tpl: &[Vec<f64>]) -> Option<(usize, usize, f64)> {
     let (ih, iw) = (img.len(), img.first().map_or(0, |r| r.len()));
     let (th, tw) = (tpl.len(), tpl.first().map_or(0, |r| r.len()));
-    if th == 0 || tw == 0 || th > ih || tw > iw { return None; }
+    if th == 0 || tw == 0 || th > ih || tw > iw {
+        return None;
+    }
     if img.iter().any(|r| r.len() != iw) || tpl.iter().any(|r| r.len() != tw) {
         return None;
     }
     let n = (th * tw) as f64;
     let t_mean = tpl.iter().flatten().sum::<f64>() / n;
-    let t_dev: Vec<Vec<f64>> =
-        tpl.iter().map(|r| r.iter().map(|v| v - t_mean).collect()).collect();
+    let t_dev: Vec<Vec<f64>> = tpl
+        .iter()
+        .map(|r| r.iter().map(|v| v - t_mean).collect())
+        .collect();
     let t_norm = t_dev.iter().flatten().map(|v| v * v).sum::<f64>().sqrt();
     let mut best: Option<(usize, usize, f64)> = None;
     for y in 0..=ih - th {
         for x in 0..=iw - tw {
             let p_mean = (0..th)
                 .map(|dy| img[y + dy][x..x + tw].iter().sum::<f64>())
-                .sum::<f64>() / n;
+                .sum::<f64>()
+                / n;
             let (mut dot, mut p_sq) = (0.0, 0.0);
             for dy in 0..th {
                 for dx in 0..tw {
@@ -202,10 +252,12 @@ pub fn template_match(img: &[Vec<f64>], tpl: &[Vec<f64>]) -> Option<(usize, usiz
             }
             let p_norm = p_sq.sqrt();
             let score = if t_norm == 0.0 || p_norm == 0.0 {
-                let exact = (0..th).all(|dy| {
-                    (0..tw).all(|dx| img[y + dy][x + dx] == tpl[dy][dx])
-                });
-                if exact { 1.0 } else { 0.0 }
+                let exact = (0..th).all(|dy| (0..tw).all(|dx| img[y + dy][x + dx] == tpl[dy][dx]));
+                if exact {
+                    1.0
+                } else {
+                    0.0
+                }
             } else {
                 (dot / (p_norm * t_norm)).clamp(-1.0, 1.0)
             };
@@ -220,15 +272,22 @@ pub fn template_match(img: &[Vec<f64>], tpl: &[Vec<f64>]) -> Option<(usize, usiz
 fn cv_answer(q: &str) -> Option<MoreAnswer> {
     if let Some(payload) = strip_prefix(q, &["edges:", "sobel:", "edge detect:"]) {
         let img = parse_matrix(payload)?;
-        if img.len() < 3 || img[0].len() < 3 { return None; }
+        if img.len() < 3 || img[0].len() < 3 {
+            return None;
+        }
         let st = edge_stats(&img);
         return ans(
             format!(
                 "Sobel edges on {}x{} image: max magnitude {}, mean magnitude {} \
                  over {} interior pixels, {} strong edge(s) above threshold {} \
                  (half of max)",
-                img.len(), img[0].len(), fmt_num(st.max), fmt_num(st.mean),
-                st.interior, st.strong_count, fmt_num(st.threshold)
+                img.len(),
+                img[0].len(),
+                fmt_num(st.max),
+                fmt_num(st.mean),
+                st.interior,
+                st.strong_count,
+                fmt_num(st.threshold)
             ),
             1.0,
             "classical-cv",
@@ -247,7 +306,9 @@ fn cv_answer(q: &str) -> Option<MoreAnswer> {
             format!(
                 "template match: best location row {}, col {} (0-based top-left), \
                  normalized cross-correlation score {}",
-                row, col, fmt_num(score)
+                row,
+                col,
+                fmt_num(score)
             ),
             score.clamp(0.0, 1.0) as f32,
             "classical-cv",
@@ -264,7 +325,9 @@ const MAX_BINS: usize = 128;
 /// algorithm per bin: O(N * bins), no FFT tables needed.
 pub fn spectral_magnitudes(samples: &[f64]) -> Vec<f64> {
     let n = samples.len();
-    if n == 0 { return Vec::new(); }
+    if n == 0 {
+        return Vec::new();
+    }
     let bins = (n / 2).min(MAX_BINS);
     let mean = samples.iter().sum::<f64>() / n as f64;
     let mut out = Vec::with_capacity(bins + 1);
@@ -286,7 +349,9 @@ pub fn spectral_magnitudes(samples: &[f64]) -> Vec<f64> {
 /// Strongest non-DC bin, if any bin has energy.
 pub fn dominant_bin(samples: &[f64]) -> Option<usize> {
     let mags = spectral_magnitudes(samples);
-    mags.iter().enumerate().skip(1)
+    mags.iter()
+        .enumerate()
+        .skip(1)
         .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
         .filter(|(_, m)| **m > 0.0)
         .map(|(k, _)| k)
@@ -295,10 +360,17 @@ pub fn dominant_bin(samples: &[f64]) -> Option<usize> {
 /// Top `count` non-DC spectral peaks as (bin, magnitude), strongest first.
 pub fn spectral_peaks(samples: &[f64], count: usize) -> Vec<(usize, f64)> {
     let mags = spectral_magnitudes(samples);
-    let mut peaks: Vec<(usize, f64)> = mags.into_iter().enumerate()
-        .skip(1).filter(|(_, m)| *m > 0.0).collect();
-    peaks.sort_by(|a, b| b.1.partial_cmp(&a.1)
-        .unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+    let mut peaks: Vec<(usize, f64)> = mags
+        .into_iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, m)| *m > 0.0)
+        .collect();
+    peaks.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.cmp(&b.0))
+    });
     peaks.truncate(count);
     peaks
 }
@@ -310,24 +382,33 @@ pub fn spectral_peaks(samples: &[f64], count: usize) -> Vec<(usize, f64)> {
 /// moves band peaks and changes the hash.
 pub fn fingerprint(samples: &[f64]) -> u64 {
     let mags = spectral_magnitudes(samples);
-    if mags.len() < 2 { return 0; }
+    if mags.len() < 2 {
+        return 0;
+    }
     let spectrum = &mags[1..]; // drop DC
-    // Bands below 1% of the strongest bin are silence: their "peak" is
-    // floating-point noise and would break shift invariance, so they
-    // contribute a fixed 0 nibble.
+                               // Bands below 1% of the strongest bin are silence: their "peak" is
+                               // floating-point noise and would break shift invariance, so they
+                               // contribute a fixed 0 nibble.
     let global_max = spectrum.iter().cloned().fold(0.0f64, f64::max);
     let mut hash: u64 = 0;
     for band in 0..16 {
         let lo = band * spectrum.len() / 16;
-        let hi = ((band + 1) * spectrum.len() / 16).max(lo + 1).min(spectrum.len());
+        let hi = ((band + 1) * spectrum.len() / 16)
+            .max(lo + 1)
+            .min(spectrum.len());
         let (mut peak_at, mut peak) = (lo, f64::MIN);
         for (i, &m) in spectrum.iter().enumerate().take(hi).skip(lo) {
-            if m > peak { peak = m; peak_at = i; }
+            if m > peak {
+                peak = m;
+                peak_at = i;
+            }
         }
         let width = (hi - lo).max(1);
         let nibble = if peak > 0.01 * global_max {
             ((peak_at - lo) * 16 / width).min(15) as u64
-        } else { 0 };
+        } else {
+            0
+        };
         hash |= nibble << (band * 4);
     }
     hash
@@ -340,18 +421,20 @@ pub fn fingerprint_match_score(a: &[f64], b: &[f64]) -> f64 {
 }
 
 fn fingerprint_answer(q: &str) -> Option<MoreAnswer> {
-    if let Some(payload) =
-        strip_prefix(q, &["fingerprint match:", "audio match:"])
-    {
+    if let Some(payload) = strip_prefix(q, &["fingerprint match:", "audio match:"]) {
         let (a, b) = payload.split_once('|')?;
         let a = parse_nums(a, MAX_SAMPLES)?;
         let b = parse_nums(b, MAX_SAMPLES)?;
-        if a.len() < 4 || b.len() < 4 { return None; }
+        if a.len() < 4 || b.len() < 4 {
+            return None;
+        }
         let score = fingerprint_match_score(&a, &b);
         return ans(
             format!(
                 "fingerprint match: score {} (hashes {:016x} vs {:016x})",
-                fmt_num(score), fingerprint(&a), fingerprint(&b)
+                fmt_num(score),
+                fingerprint(&a),
+                fingerprint(&b)
             ),
             1.0,
             "audio-fingerprint",
@@ -359,17 +442,24 @@ fn fingerprint_answer(q: &str) -> Option<MoreAnswer> {
     }
     let payload = strip_prefix(q, &["fingerprint:", "audio fingerprint:"])?;
     let samples = parse_nums(payload, MAX_SAMPLES)?;
-    if samples.len() < 4 { return None; }
+    if samples.len() < 4 {
+        return None;
+    }
     let dom = dominant_bin(&samples)?;
     let peaks = spectral_peaks(&samples, 3);
-    let peak_str = peaks.iter()
+    let peak_str = peaks
+        .iter()
         .map(|(k, m)| format!("bin {} ({})", k, fmt_num(*m)))
-        .collect::<Vec<_>>().join(", ");
+        .collect::<Vec<_>>()
+        .join(", ");
     ans(
         format!(
             "fingerprint: {:016x}, dominant frequency bin {} of {} samples, \
              top spectral peaks: {}",
-            fingerprint(&samples), dom, samples.len(), peak_str
+            fingerprint(&samples),
+            dom,
+            samples.len(),
+            peak_str
         ),
         1.0,
         "audio-fingerprint",
@@ -419,12 +509,22 @@ fn csv_escape(cell: &str) -> String {
 }
 
 fn infer_type(values: &[&str]) -> &'static str {
-    if values.is_empty() { return "unknown"; }
-    if values.iter().all(|v| v.parse::<i64>().is_ok()) { return "integer"; }
-    if values.iter().all(|v| v.parse::<f64>().map_or(false, |x| x.is_finite())) {
+    if values.is_empty() {
+        return "unknown";
+    }
+    if values.iter().all(|v| v.parse::<i64>().is_ok()) {
+        return "integer";
+    }
+    if values
+        .iter()
+        .all(|v| v.parse::<f64>().map_or(false, |x| x.is_finite()))
+    {
         return "float";
     }
-    if values.iter().all(|v| matches!(v.to_lowercase().as_str(), "true" | "false")) {
+    if values
+        .iter()
+        .all(|v| matches!(v.to_lowercase().as_str(), "true" | "false"))
+    {
         return "boolean";
     }
     "string"
@@ -438,10 +538,11 @@ fn infer_type(values: &[&str]) -> &'static str {
 pub fn clean_csv(input: &str) -> Option<CleanedCsv> {
     let text = input.replace("\\n", "\n");
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-    let header: Vec<String> =
-        split_csv_line(lines.next()?).iter().map(|c| c.trim().to_string()).collect();
-    if header.is_empty() || header.len() > MAX_CSV_COLS
-        || header.iter().any(|h| h.is_empty()) {
+    let header: Vec<String> = split_csv_line(lines.next()?)
+        .iter()
+        .map(|c| c.trim().to_string())
+        .collect();
+    if header.is_empty() || header.len() > MAX_CSV_COLS || header.iter().any(|h| h.is_empty()) {
         return None;
     }
     let cols = header.len();
@@ -449,13 +550,20 @@ pub fn clean_csv(input: &str) -> Option<CleanedCsv> {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let (mut trimmed, mut resized) = (0usize, 0usize);
     for line in lines {
-        if rows.len() >= MAX_CSV_ROWS { return None; }
+        if rows.len() >= MAX_CSV_ROWS {
+            return None;
+        }
         let raw = split_csv_line(line);
-        let mut row: Vec<String> = raw.iter().map(|c| {
-            let t = c.trim();
-            if t != c.as_str() { trimmed += 1; }
-            t.to_string()
-        }).collect();
+        let mut row: Vec<String> = raw
+            .iter()
+            .map(|c| {
+                let t = c.trim();
+                if t != c.as_str() {
+                    trimmed += 1;
+                }
+                t.to_string()
+            })
+            .collect();
         if row.len() != cols {
             resized += 1;
             row.resize(cols, String::new());
@@ -467,14 +575,26 @@ pub fn clean_csv(input: &str) -> Option<CleanedCsv> {
     let mut seen = std::collections::HashSet::new();
     rows.retain(|r| seen.insert(r.clone()));
     let dupes = rows_in - rows.len();
-    if trimmed > 0 { actions.push(format!("trimmed whitespace in {} cell(s)", trimmed)); }
-    if resized > 0 { actions.push(format!("padded/truncated {} row(s) to {} columns", resized, cols)); }
-    if dupes > 0 { actions.push(format!("removed {} duplicate row(s)", dupes)); }
+    if trimmed > 0 {
+        actions.push(format!("trimmed whitespace in {} cell(s)", trimmed));
+    }
+    if resized > 0 {
+        actions.push(format!(
+            "padded/truncated {} row(s) to {} columns",
+            resized, cols
+        ));
+    }
+    if dupes > 0 {
+        actions.push(format!("removed {} duplicate row(s)", dupes));
+    }
 
     let mut column_types = Vec::new();
     for c in 0..cols {
-        let present: Vec<&str> = rows.iter().map(|r| r[c].as_str())
-            .filter(|v| !v.is_empty()).collect();
+        let present: Vec<&str> = rows
+            .iter()
+            .map(|r| r[c].as_str())
+            .filter(|v| !v.is_empty())
+            .collect();
         let ty = infer_type(&present);
         column_types.push(ty.to_string());
         let missing = rows.iter().filter(|r| r[c].is_empty()).count();
@@ -482,13 +602,13 @@ pub fn clean_csv(input: &str) -> Option<CleanedCsv> {
             if missing > 0 {
                 actions.push(format!(
                     "column '{}': {} missing cell(s) left empty (no values to fill from)",
-                    header[c], missing));
+                    header[c], missing
+                ));
             }
             continue;
         }
         let fill = if ty == "integer" || ty == "float" {
-            let mut nums: Vec<f64> =
-                present.iter().filter_map(|v| v.parse().ok()).collect();
+            let mut nums: Vec<f64> = present.iter().filter_map(|v| v.parse().ok()).collect();
             nums.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             let mid = nums.len() / 2;
             let median = if nums.len() % 2 == 1 {
@@ -498,31 +618,55 @@ pub fn clean_csv(input: &str) -> Option<CleanedCsv> {
             };
             actions.push(format!(
                 "column '{}' ({}): filled {} missing cell(s) with median {}",
-                header[c], ty, missing, fmt_num(median)));
+                header[c],
+                ty,
+                missing,
+                fmt_num(median)
+            ));
             fmt_num(median)
         } else {
             // Mode; ties go to the earliest-occurring value.
             let mut best: (&str, usize) = (present[0], 0);
             for v in &present {
                 let count = present.iter().filter(|x| x == &v).count();
-                if count > best.1 { best = (v, count); }
+                if count > best.1 {
+                    best = (v, count);
+                }
             }
             actions.push(format!(
                 "column '{}' ({}): filled {} missing cell(s) with mode '{}'",
-                header[c], ty, missing, best.0));
+                header[c], ty, missing, best.0
+            ));
             best.0.to_string()
         };
         for row in rows.iter_mut() {
-            if row[c].is_empty() { row[c] = fill.clone(); }
+            if row[c].is_empty() {
+                row[c] = fill.clone();
+            }
         }
     }
-    if actions.is_empty() { actions.push("no changes needed".to_string()); }
-    let mut csv = header.iter().map(|h| csv_escape(h)).collect::<Vec<_>>().join(",");
+    if actions.is_empty() {
+        actions.push("no changes needed".to_string());
+    }
+    let mut csv = header
+        .iter()
+        .map(|h| csv_escape(h))
+        .collect::<Vec<_>>()
+        .join(",");
     for row in &rows {
         csv.push('\n');
-        csv.push_str(&row.iter().map(|c| csv_escape(c)).collect::<Vec<_>>().join(","));
+        csv.push_str(
+            &row.iter()
+                .map(|c| csv_escape(c))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
     }
-    Some(CleanedCsv { csv, actions, column_types })
+    Some(CleanedCsv {
+        csv,
+        actions,
+        column_types,
+    })
 }
 
 fn clean_answer(q: &str) -> Option<MoreAnswer> {
@@ -548,39 +692,65 @@ const BAR_WIDTH: usize = 40;
 /// ASCII horizontal bar chart, scaled so the largest magnitude spans
 /// BAR_WIDTH cells; negative values extend left of a '|' axis.
 pub fn ascii_bar_chart(items: &[(String, f64)]) -> String {
-    if items.is_empty() { return String::new(); }
-    let label_w = items.iter().map(|(l, _)| l.chars().count()).max().unwrap_or(0);
+    if items.is_empty() {
+        return String::new();
+    }
+    let label_w = items
+        .iter()
+        .map(|(l, _)| l.chars().count())
+        .max()
+        .unwrap_or(0);
     let max_pos = items.iter().map(|(_, v)| *v).fold(0.0f64, f64::max);
     let max_neg = items.iter().map(|(_, v)| -*v).fold(0.0f64, f64::max);
     let span = (max_pos + max_neg).max(f64::EPSILON);
     let neg_w = (max_neg / span * BAR_WIDTH as f64).round() as usize;
-    items.iter().map(|(label, v)| {
-        let len = (v.abs() / span * BAR_WIDTH as f64).round() as usize;
-        let bar = if *v >= 0.0 {
-            format!("{}|{}", " ".repeat(neg_w), "█".repeat(len))
-        } else {
-            format!("{}{}|", " ".repeat(neg_w - len), "█".repeat(len))
-        };
-        format!("{:>label_w$} {} {}", label, bar, fmt_num(*v), label_w = label_w)
-    }).collect::<Vec<_>>().join("\n")
+    items
+        .iter()
+        .map(|(label, v)| {
+            let len = (v.abs() / span * BAR_WIDTH as f64).round() as usize;
+            let bar = if *v >= 0.0 {
+                format!("{}|{}", " ".repeat(neg_w), "█".repeat(len))
+            } else {
+                format!("{}{}|", " ".repeat(neg_w - len), "█".repeat(len))
+            };
+            format!(
+                "{:>label_w$} {} {}",
+                label,
+                bar,
+                fmt_num(*v),
+                label_w = label_w
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// One-line sparkline with 8 block levels, min..max scaled.
 pub fn sparkline(values: &[f64]) -> String {
     const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    if values.is_empty() { return String::new(); }
+    if values.is_empty() {
+        return String::new();
+    }
     let lo = values.iter().cloned().fold(f64::INFINITY, f64::min);
     let hi = values.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    values.iter().map(|v| {
-        if hi <= lo { BLOCKS[3] }
-        else { BLOCKS[(((v - lo) / (hi - lo)) * 7.0).round() as usize] }
-    }).collect()
+    values
+        .iter()
+        .map(|v| {
+            if hi <= lo {
+                BLOCKS[3]
+            } else {
+                BLOCKS[(((v - lo) / (hi - lo)) * 7.0).round() as usize]
+            }
+        })
+        .collect()
 }
 
 /// ASCII line chart: 8-row grid, '*' at each point (points are not
 /// interpolated between samples), with a min/max axis note.
 pub fn ascii_line_chart(values: &[f64]) -> String {
-    if values.is_empty() { return String::new(); }
+    if values.is_empty() {
+        return String::new();
+    }
     let lo = values.iter().cloned().fold(f64::INFINITY, f64::min);
     let hi = values.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     let rows = 8usize;
@@ -590,15 +760,19 @@ pub fn ascii_line_chart(values: &[f64]) -> String {
         let y = ((1.0 - frac) * (rows - 1) as f64).round() as usize;
         grid[y][x] = '*';
     }
-    let mut out = grid.iter()
+    let mut out = grid
+        .iter()
         .map(|r| r.iter().collect::<String>().trim_end().to_string())
-        .collect::<Vec<_>>().join("\n");
+        .collect::<Vec<_>>()
+        .join("\n");
     out.push_str(&format!("\nmin {} max {}", fmt_num(lo), fmt_num(hi)));
     out
 }
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
         .replace('"', "&quot;")
 }
 
@@ -626,15 +800,26 @@ pub fn svg_bar(items: &[(String, f64)]) -> String {
              font-size=\"13\">{}</text>\
              <rect x=\"{:.1}\" y=\"{}\" width=\"{:.1}\" height=\"18\" fill=\"#4a7ebb\"/>\
              <text x=\"{:.1}\" y=\"{}\" font-family=\"sans-serif\" font-size=\"13\">{}</text>",
-            label_w - 8.0, y + 14, xml_escape(label),
-            x, y, w,
-            if *v >= 0.0 { axis_x + w + 6.0 } else { axis_x - w - 6.0 },
-            y + 14, fmt_num(*v)
+            label_w - 8.0,
+            y + 14,
+            xml_escape(label),
+            x,
+            y,
+            w,
+            if *v >= 0.0 {
+                axis_x + w + 6.0
+            } else {
+                axis_x - w - 6.0
+            },
+            y + 14,
+            fmt_num(*v)
         ));
     }
     svg.push_str(&format!(
         "<line x1=\"{:.1}\" y1=\"4\" x2=\"{:.1}\" y2=\"{}\" stroke=\"#888\"/></svg>",
-        axis_x, axis_x, height - 4
+        axis_x,
+        axis_x,
+        height - 4
     ));
     svg
 }
@@ -643,20 +828,28 @@ fn parse_bar_items(payload: &str) -> Option<Vec<(String, f64)>> {
     let mut items = Vec::new();
     for part in payload.split(',') {
         let part = part.trim();
-        if part.is_empty() { continue; }
+        if part.is_empty() {
+            continue;
+        }
         let (label, value) = part.split_once('=')?;
         let value: f64 = value.trim().parse().ok()?;
-        if !value.is_finite() || label.trim().is_empty() { return None; }
+        if !value.is_finite() || label.trim().is_empty() {
+            return None;
+        }
         items.push((label.trim().to_string(), value));
-        if items.len() > MAX_CHART_ITEMS { return None; }
+        if items.len() > MAX_CHART_ITEMS {
+            return None;
+        }
     }
-    if items.is_empty() { None } else { Some(items) }
+    if items.is_empty() {
+        None
+    } else {
+        Some(items)
+    }
 }
 
 fn chart_answer(q: &str) -> Option<MoreAnswer> {
-    if let Some(payload) =
-        strip_prefix(q, &["chart svg bar:", "svg bar chart:", "chart svg:"])
-    {
+    if let Some(payload) = strip_prefix(q, &["chart svg bar:", "svg bar chart:", "chart svg:"]) {
         let items = parse_bar_items(payload)?;
         return ans(svg_bar(&items), 1.0, "chart-gen");
     }
@@ -666,7 +859,9 @@ fn chart_answer(q: &str) -> Option<MoreAnswer> {
     }
     if let Some(payload) = strip_prefix(q, &["chart line:", "line chart:"]) {
         let values = parse_nums(payload, MAX_CHART_ITEMS)?;
-        if values.len() < 2 { return None; }
+        if values.len() < 2 {
+            return None;
+        }
         return ans(
             format!("{}\n{}", sparkline(&values), ascii_line_chart(&values)),
             1.0,
@@ -693,7 +888,9 @@ pub struct Projectile {
 /// Closed-form projectile motion (flat ground, no drag) plus a numeric
 /// integration cross-check. Angle in degrees above horizontal.
 pub fn projectile(v: f64, angle_deg: f64, g: f64) -> Option<Projectile> {
-    if v <= 0.0 || g <= 0.0 || !(0.0..=90.0).contains(&angle_deg) { return None; }
+    if v <= 0.0 || g <= 0.0 || !(0.0..=90.0).contains(&angle_deg) {
+        return None;
+    }
     let th = angle_deg.to_radians();
     let (vx, vy) = (v * th.cos(), v * th.sin());
     let flight_s = 2.0 * vy / g;
@@ -701,11 +898,17 @@ pub fn projectile(v: f64, angle_deg: f64, g: f64) -> Option<Projectile> {
     let apex_m = vy * vy / (2.0 * g);
     // Semi-implicit Euler, 10k steps over the flight, linear landing fix.
     let steps = 10_000usize;
-    let dt = if flight_s > 0.0 { flight_s / steps as f64 } else { 0.0 };
+    let dt = if flight_s > 0.0 {
+        flight_s / steps as f64
+    } else {
+        0.0
+    };
     let (mut x, mut y, mut vy_now) = (0.0, 0.0, vy);
     let mut numeric_range_m = 0.0;
     for _ in 0..steps * 2 {
-        if dt == 0.0 { break; }
+        if dt == 0.0 {
+            break;
+        }
         vy_now -= g * dt;
         let (nx, ny) = (x + vx * dt, y + vy_now * dt);
         if ny < 0.0 && y >= 0.0 {
@@ -717,18 +920,27 @@ pub fn projectile(v: f64, angle_deg: f64, g: f64) -> Option<Projectile> {
         y = ny;
         numeric_range_m = x;
     }
-    Some(Projectile { range_m, apex_m, flight_s, numeric_range_m })
+    Some(Projectile {
+        range_m,
+        apex_m,
+        flight_s,
+        numeric_range_m,
+    })
 }
 
 /// Small-angle pendulum period (seconds) for length in metres.
 pub fn pendulum_period(length_m: f64, g: f64) -> Option<f64> {
-    if length_m <= 0.0 || g <= 0.0 { return None; }
+    if length_m <= 0.0 || g <= 0.0 {
+        return None;
+    }
     Some(2.0 * std::f64::consts::PI * (length_m / g).sqrt())
 }
 
 /// Free fall from rest: (time s, impact velocity m/s).
 pub fn free_fall(height_m: f64, g: f64) -> Option<(f64, f64)> {
-    if height_m < 0.0 || g <= 0.0 { return None; }
+    if height_m < 0.0 || g <= 0.0 {
+        return None;
+    }
     let t = (2.0 * height_m / g).sqrt();
     Some((t, g * t))
 }
@@ -736,7 +948,9 @@ pub fn free_fall(height_m: f64, g: f64) -> Option<(f64, f64)> {
 /// Circular Earth orbit at radius_km from Earth's centre:
 /// (velocity km/s, period s).
 pub fn circular_orbit(radius_km: f64) -> Option<(f64, f64)> {
-    if radius_km <= 0.0 { return None; }
+    if radius_km <= 0.0 {
+        return None;
+    }
     let v = (MU_EARTH_KM / radius_km).sqrt();
     let period = 2.0 * std::f64::consts::PI * (radius_km.powi(3) / MU_EARTH_KM).sqrt();
     Some((v, period))
@@ -753,8 +967,13 @@ fn physics_answer(q: &str) -> Option<MoreAnswer> {
             format!(
                 "projectile v={} m/s angle={} deg g={}: range {} m, apex {} m, \
                  flight time {} s (numeric integration range {} m)",
-                fmt_num(v), fmt_num(angle), fmt_num(g), fmt_num(p.range_m),
-                fmt_num(p.apex_m), fmt_num(p.flight_s), fmt_num(p.numeric_range_m)
+                fmt_num(v),
+                fmt_num(angle),
+                fmt_num(g),
+                fmt_num(p.range_m),
+                fmt_num(p.apex_m),
+                fmt_num(p.flight_s),
+                fmt_num(p.numeric_range_m)
             ),
             1.0,
             "physics-sim",
@@ -768,7 +987,10 @@ fn physics_answer(q: &str) -> Option<MoreAnswer> {
         return ans(
             format!(
                 "pendulum length={} m g={}: period {} s, frequency {} Hz",
-                fmt_num(length), fmt_num(g), fmt_num(period), fmt_num(1.0 / period)
+                fmt_num(length),
+                fmt_num(g),
+                fmt_num(period),
+                fmt_num(1.0 / period)
             ),
             1.0,
             "physics-sim",
@@ -782,7 +1004,10 @@ fn physics_answer(q: &str) -> Option<MoreAnswer> {
         return ans(
             format!(
                 "free fall height={} m g={}: fall time {} s, impact velocity {} m/s",
-                fmt_num(height), fmt_num(g), fmt_num(t), fmt_num(v)
+                fmt_num(height),
+                fmt_num(g),
+                fmt_num(t),
+                fmt_num(v)
             ),
             1.0,
             "physics-sim",
@@ -797,12 +1022,17 @@ fn physics_answer(q: &str) -> Option<MoreAnswer> {
         let (v, period_s) = circular_orbit(radius)?;
         let note = if radius < EARTH_RADIUS_KM {
             " (note: radius is below Earth's surface)"
-        } else { "" };
+        } else {
+            ""
+        };
         return ans(
             format!(
                 "circular orbit radius={} km from Earth's centre{}: velocity {} km/s, \
                  period {} s ({} min)",
-                fmt_num(radius), note, fmt_num(v), fmt_num(period_s),
+                fmt_num(radius),
+                note,
+                fmt_num(v),
+                fmt_num(period_s),
                 fmt_num(period_s / 60.0)
             ),
             1.0,
@@ -818,7 +1048,9 @@ fn physics_answer(q: &str) -> Option<MoreAnswer> {
 /// matters for readability. None = decline / escalate to generated AI.
 pub fn answer(q: &str) -> Option<MoreAnswer> {
     let q = q.trim();
-    if q.is_empty() { return None; }
+    if q.is_empty() {
+        return None;
+    }
     cv_answer(q)
         .or_else(|| fingerprint_answer(q))
         .or_else(|| clean_answer(q))
@@ -868,9 +1100,8 @@ mod tests {
 
     #[test]
     fn template_matching() {
-        let a = answer(
-            "template match: img 0 0 0 0; 0 9 9 0; 0 9 9 0; 0 0 0 0 tpl 9 9; 9 9",
-        ).unwrap();
+        let a =
+            answer("template match: img 0 0 0 0; 0 9 9 0; 0 9 9 0; 0 0 0 0 tpl 9 9; 9 9").unwrap();
         assert!(a.text.contains("row 1, col 1"), "{}", a.text);
         assert!(a.text.contains("score 1"), "{}", a.text);
         assert_eq!(a.confidence, 1.0);
@@ -907,8 +1138,7 @@ mod tests {
         assert_eq!(a.mechanism, "audio-fingerprint");
         assert_eq!(a.confidence, 1.0);
         assert!(a.text.contains("dominant frequency bin 1"), "{}", a.text);
-        let m = answer("fingerprint match: 0,1,0,-1,0,1,0,-1 | 0,1,0,-1,0,1,0,-1")
-            .unwrap();
+        let m = answer("fingerprint match: 0,1,0,-1,0,1,0,-1 | 0,1,0,-1,0,1,0,-1").unwrap();
         assert!(m.text.contains("score 1"), "{}", m.text);
         assert!(answer("fingerprint: 1,2").is_none());
         assert!(answer("fingerprint: a,b,c,d").is_none());
@@ -916,9 +1146,7 @@ mod tests {
 
     #[test]
     fn data_cleaning() {
-        let a = answer(
-            "clean csv: name,age\\n Alice ,30\\nBob,\\n Alice ,30\\nCAROL,25",
-        ).unwrap();
+        let a = answer("clean csv: name,age\\n Alice ,30\\nBob,\\n Alice ,30\\nCAROL,25").unwrap();
         assert_eq!(a.mechanism, "data-cleaning");
         assert_eq!(a.confidence, 1.0);
         assert!(a.text.contains("removed 1 duplicate row"), "{}", a.text);
@@ -928,8 +1156,7 @@ mod tests {
         assert!(a.text.contains("Bob,27.5"), "{}", a.text);
         assert!(a.text.contains("CAROL,25"), "{}", a.text);
         // String mode fill + float/boolean inference, real newlines too.
-        let c = clean_csv("city,score,ok\nOslo,1.5,true\n,2.5,false\nOslo,,true")
-            .unwrap();
+        let c = clean_csv("city,score,ok\nOslo,1.5,true\n,2.5,false\nOslo,,true").unwrap();
         assert_eq!(c.column_types, vec!["string", "float", "boolean"]);
         assert!(c.csv.contains("Oslo,2.5,false"), "{}", c.csv); // mode Oslo
         assert!(c.csv.contains("Oslo,2,true"), "{}", c.csv); // median of 1.5,2.5
@@ -973,8 +1200,12 @@ mod tests {
         assert!((p.range_m - 40.7747).abs() < 1e-3);
         assert!((p.apex_m - 10.1937).abs() < 1e-3);
         assert!((p.flight_s - 2.8832).abs() < 1e-3);
-        assert!((p.numeric_range_m - p.range_m).abs() < 0.05,
-            "{} vs {}", p.numeric_range_m, p.range_m);
+        assert!(
+            (p.numeric_range_m - p.range_m).abs() < 0.05,
+            "{} vs {}",
+            p.numeric_range_m,
+            p.range_m
+        );
         let a = answer("pendulum: length=1").unwrap();
         assert!(a.text.contains("period 2.006"), "{}", a.text);
         assert!((pendulum_period(1.0, G_EARTH).unwrap() - 2.0061).abs() < 1e-3);

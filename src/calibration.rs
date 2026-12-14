@@ -57,10 +57,14 @@
 /// bell-shaped codes; measured 4-bit symbol entropy 3.18 symmetric-style
 /// vs 3.73 asymmetric (docs/calibration-recovery-pruning.md), so
 /// symmetric wins on effective bpw after entropy coding.
-pub fn group_params(w: &[f32], out: usize, inn: usize, bits: u32, group: usize,
-                    symmetric: bool)
-    -> (Vec<f32>, Vec<f32>)
-{
+pub fn group_params(
+    w: &[f32],
+    out: usize,
+    inn: usize,
+    bits: u32,
+    group: usize,
+    symmetric: bool,
+) -> (Vec<f32>, Vec<f32>) {
     let ng = inn / group;
     let mut scale = vec![0.0f32; out * ng];
     let mut mn = vec![0.0f32; out * ng];
@@ -86,7 +90,11 @@ pub fn group_params(w: &[f32], out: usize, inn: usize, bits: u32, group: usize,
 
 /// Highest code value for the scheme (codes are 0..=code_max).
 pub fn code_max(bits: u32, symmetric: bool) -> f32 {
-    if symmetric { ((1u32 << bits) - 2) as f32 } else { ((1u32 << bits) - 1) as f32 }
+    if symmetric {
+        ((1u32 << bits) - 2) as f32
+    } else {
+        ((1u32 << bits) - 1) as f32
+    }
 }
 
 fn quant_code(v: f32, scale: f32, mn: f32, qmax: f32) -> (u8, f32) {
@@ -95,10 +103,14 @@ fn quant_code(v: f32, scale: f32, mn: f32, qmax: f32) -> (u8, f32) {
 }
 
 /// Round-to-nearest group quantization. Returns (dequantized, codes).
-pub fn rtn_quantize(w: &[f32], out: usize, inn: usize, bits: u32, group: usize,
-                    symmetric: bool)
-    -> (Vec<f32>, Vec<u8>)
-{
+pub fn rtn_quantize(
+    w: &[f32],
+    out: usize,
+    inn: usize,
+    bits: u32,
+    group: usize,
+    symmetric: bool,
+) -> (Vec<f32>, Vec<u8>) {
     let ng = inn / group;
     let qmax = code_max(bits, symmetric);
     let (scale, mn) = group_params(w, out, inn, bits, group, symmetric);
@@ -107,8 +119,7 @@ pub fn rtn_quantize(w: &[f32], out: usize, inn: usize, bits: u32, group: usize,
     for r in 0..out {
         for c in 0..inn {
             let g = c / group;
-            let (code, v) = quant_code(w[r * inn + c], scale[r * ng + g],
-                                       mn[r * ng + g], qmax);
+            let (code, v) = quant_code(w[r * inn + c], scale[r * ng + g], mn[r * ng + g], qmax);
             codes[r * inn + c] = code;
             dq[r * inn + c] = v;
         }
@@ -119,10 +130,18 @@ pub fn rtn_quantize(w: &[f32], out: usize, inn: usize, bits: u32, group: usize,
 /// Order-0 symbol entropy in bits (the entropy-coding floor for codes).
 pub fn symbol_entropy(codes: &[u8], bits: u32) -> f64 {
     let mut counts = vec![0u64; 1usize << bits];
-    for &c in codes { counts[c as usize] += 1; }
+    for &c in codes {
+        counts[c as usize] += 1;
+    }
     let n = codes.len() as f64;
-    counts.iter().filter(|&&c| c > 0)
-        .map(|&c| { let p = c as f64 / n; -p * p.log2() }).sum()
+    counts
+        .iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| {
+            let p = c as f64 / n;
+            -p * p.log2()
+        })
+        .sum()
 }
 
 // ------------------------------------------------------------ linear algebra
@@ -133,7 +152,9 @@ pub fn hessian(x: &[f32], tokens: usize, inn: usize) -> Vec<f64> {
         let row = &x[t * inn..(t + 1) * inn];
         for i in 0..inn {
             let xi = row[i] as f64;
-            if xi == 0.0 { continue; }
+            if xi == 0.0 {
+                continue;
+            }
             for j in i..inn {
                 h[i * inn + j] += xi * row[j] as f64;
             }
@@ -153,9 +174,13 @@ pub fn cholesky(a: &[f64], n: usize) -> Option<Vec<f64>> {
     for i in 0..n {
         for j in 0..=i {
             let mut s = a[i * n + j];
-            for k in 0..j { s -= l[i * n + k] * l[j * n + k]; }
+            for k in 0..j {
+                s -= l[i * n + k] * l[j * n + k];
+            }
             if i == j {
-                if s <= 0.0 { return None; }
+                if s <= 0.0 {
+                    return None;
+                }
                 l[i * n + i] = s.sqrt();
             } else {
                 l[i * n + j] = s / l[j * n + j];
@@ -170,11 +195,18 @@ pub fn cholesky(a: &[f64], n: usize) -> Option<Vec<f64>> {
 fn invert(a: &[f64], n: usize) -> Option<Vec<f64>> {
     let mut m = a.to_vec();
     let mut inv: Vec<f64> = (0..n * n)
-        .map(|i| if i % (n + 1) == 0 { 1.0 } else { 0.0 }).collect();
+        .map(|i| if i % (n + 1) == 0 { 1.0 } else { 0.0 })
+        .collect();
     for col in 0..n {
-        let piv = (col..n).max_by(|&r1, &r2|
-            m[r1 * n + col].abs().partial_cmp(&m[r2 * n + col].abs()).unwrap())?;
-        if m[piv * n + col].abs() < 1e-300 { return None; }
+        let piv = (col..n).max_by(|&r1, &r2| {
+            m[r1 * n + col]
+                .abs()
+                .partial_cmp(&m[r2 * n + col].abs())
+                .unwrap()
+        })?;
+        if m[piv * n + col].abs() < 1e-300 {
+            return None;
+        }
         if piv != col {
             for c in 0..n {
                 m.swap(col * n + c, piv * n + c);
@@ -182,7 +214,10 @@ fn invert(a: &[f64], n: usize) -> Option<Vec<f64>> {
             }
         }
         let d = m[col * n + col];
-        for c in 0..n { m[col * n + c] /= d; inv[col * n + c] /= d; }
+        for c in 0..n {
+            m[col * n + c] /= d;
+            inv[col * n + c] /= d;
+        }
         for r in 0..n {
             if r != col {
                 let f = m[r * n + col];
@@ -202,24 +237,33 @@ fn invert(a: &[f64], n: usize) -> Option<Vec<f64>> {
 /// GPTQ quantization of W (out x inn) given calibration inputs X
 /// (tokens x inn). Static groups, rank-deficiency-aware damping
 /// (see below), lazy block updates. Returns (dequantized, codes).
-pub fn gptq_quantize(w: &[f32], out: usize, inn: usize,
-                     x: &[f32], tokens: usize, bits: u32, group: usize,
-                     symmetric: bool)
-    -> (Vec<f32>, Vec<u8>)
-{
+pub fn gptq_quantize(
+    w: &[f32],
+    out: usize,
+    inn: usize,
+    x: &[f32],
+    tokens: usize,
+    bits: u32,
+    group: usize,
+    symmetric: bool,
+) -> (Vec<f32>, Vec<u8>) {
     let ng = inn / group;
     let qmax = code_max(bits, symmetric);
     let (scale, mn) = group_params(w, out, inn, bits, group, symmetric);
     let mut h = hessian(x, tokens, inn);
     for i in 0..inn {
-        if h[i * inn + i] == 0.0 { h[i * inn + i] = 1.0; }
+        if h[i * inn + i] == 0.0 {
+            h[i * inn + i] = 1.0;
+        }
     }
     // Damping must scale with Hessian rank deficiency: textbook 1% damp
     // explodes in the null space when tokens < inn (measured 16x RTN
     // held-out layer error at 128 tokens / inn 576; see doc).
     let damp_frac = (inn as f64 / tokens as f64 * 0.25).clamp(0.01, 2.0);
     let damp = damp_frac * (0..inn).map(|i| h[i * inn + i]).sum::<f64>() / inn as f64;
-    for i in 0..inn { h[i * inn + i] += damp; }
+    for i in 0..inn {
+        h[i * inn + i] += damp;
+    }
     // Upper Cholesky factor of H^{-1}: Hinv = U^T U with U upper.
     let hinv = invert(&h, inn).expect("damped Hessian invertible");
     let l = cholesky(&hinv, inn).expect("Hinv positive definite");
@@ -237,12 +281,15 @@ pub fn gptq_quantize(w: &[f32], out: usize, inn: usize,
         for i in b0..b1 {
             let g = i / group;
             for r in 0..out {
-                let (code, qv) = quant_code(w64[r * inn + i] as f32,
-                    scale[r * ng + g], mn[r * ng + g], qmax);
+                let (code, qv) = quant_code(
+                    w64[r * inn + i] as f32,
+                    scale[r * ng + g],
+                    mn[r * ng + g],
+                    qmax,
+                );
                 codes[r * inn + i] = code;
                 q[r * inn + i] = qv;
-                err[r * (b1 - b0) + (i - b0)] =
-                    (w64[r * inn + i] - qv as f64) / u(i, i);
+                err[r * (b1 - b0) + (i - b0)] = (w64[r * inn + i] - qv as f64) / u(i, i);
             }
             for j in i + 1..b1 {
                 let f = u(i, j);
@@ -274,46 +321,72 @@ pub fn gptq_quantize(w: &[f32], out: usize, inn: usize,
 /// error. Returns (dequantized W, codes of scaled weights, alpha,
 /// per-input-channel scales s). Deployment folds s into the preceding
 /// norm; here Wq already includes the 1/s division.
-pub fn awq_quantize(w: &[f32], out: usize, inn: usize,
-                    x: &[f32], tokens: usize, bits: u32, group: usize,
-                    symmetric: bool)
-    -> (Vec<f32>, Vec<u8>, f32, Vec<f32>)
-{
+pub fn awq_quantize(
+    w: &[f32],
+    out: usize,
+    inn: usize,
+    x: &[f32],
+    tokens: usize,
+    bits: u32,
+    group: usize,
+    symmetric: bool,
+) -> (Vec<f32>, Vec<u8>, f32, Vec<f32>) {
     let mut act = vec![0.0f64; inn];
     for t in 0..tokens {
-        for j in 0..inn { act[j] += (x[t * inn + j] as f64).abs(); }
+        for j in 0..inn {
+            act[j] += (x[t * inn + j] as f64).abs();
+        }
     }
-    for a in &mut act { *a = *a / tokens as f64 + 1e-8; }
+    for a in &mut act {
+        *a = *a / tokens as f64 + 1e-8;
+    }
     // Subsample calibration rows for the objective.
     let step = (tokens / 512).max(1);
     let rows: Vec<usize> = (0..tokens).step_by(step).take(512).collect();
-    let wx: Vec<f64> = (0..out).flat_map(|r| rows.iter().map(move |&t| {
-        (0..inn).map(|j| w[r * inn + j] as f64 * x[t * inn + j] as f64).sum::<f64>()
-    })).collect();
+    let wx: Vec<f64> = (0..out)
+        .flat_map(|r| {
+            rows.iter().map(move |&t| {
+                (0..inn)
+                    .map(|j| w[r * inn + j] as f64 * x[t * inn + j] as f64)
+                    .sum::<f64>()
+            })
+        })
+        .collect();
     let mut best: Option<(f64, Vec<f32>, Vec<u8>, f32, Vec<f32>)> = None;
     for ai in 0..=10 {
         let alpha = ai as f64 / 10.0;
         let mut s: Vec<f64> = act.iter().map(|a| a.powf(alpha)).collect();
         let norm = (s.iter().cloned().fold(f64::MIN, f64::max)
-            * s.iter().cloned().fold(f64::MAX, f64::min)).sqrt();
-        for v in &mut s { *v /= norm; }
+            * s.iter().cloned().fold(f64::MAX, f64::min))
+        .sqrt();
+        for v in &mut s {
+            *v /= norm;
+        }
         let ws: Vec<f32> = (0..out * inn)
-            .map(|i| (w[i] as f64 * s[i % inn]) as f32).collect();
+            .map(|i| (w[i] as f64 * s[i % inn]) as f32)
+            .collect();
         let (dq, codes) = rtn_quantize(&ws, out, inn, bits, group, symmetric);
         let wq: Vec<f32> = (0..out * inn)
-            .map(|i| (dq[i] as f64 / s[i % inn]) as f32).collect();
+            .map(|i| (dq[i] as f64 / s[i % inn]) as f32)
+            .collect();
         let mut err = 0.0f64;
         for r in 0..out {
             for (ci, &t) in rows.iter().enumerate() {
                 let pred: f64 = (0..inn)
-                    .map(|j| wq[r * inn + j] as f64 * x[t * inn + j] as f64).sum();
+                    .map(|j| wq[r * inn + j] as f64 * x[t * inn + j] as f64)
+                    .sum();
                 let d = pred - wx[r * rows.len() + ci];
                 err += d * d;
             }
         }
         if best.as_ref().map_or(true, |(be, ..)| err < *be) {
-            best = Some((err, wq, codes, alpha as f32,
-                         s.iter().map(|&v| v as f32).collect()));
+            best = Some((
+                err,
+                wq,
+                codes,
+                alpha as f32,
+                s.iter().map(|&v| v as f32).collect(),
+            ));
         }
     }
     let (_, wq, codes, alpha, s) = best.unwrap();
@@ -321,15 +394,15 @@ pub fn awq_quantize(w: &[f32], out: usize, inn: usize,
 }
 
 /// Stored AWQ scale params if not folded (one fp16 per input channel).
-pub fn awq_scale_params(inn: usize) -> usize { inn }
+pub fn awq_scale_params(inn: usize) -> usize {
+    inn
+}
 
 // ------------------------------------------------------------ recovery LoRA
 /// Top-r SVD by power iteration with deflation on M (rows x cols) f64.
 /// Returns (U rows x r, singular values, V cols x r), column-major factors
 /// stored row-major as [row][comp].
-fn top_r_svd(m: &[f64], rows: usize, cols: usize, r: usize)
-    -> (Vec<f64>, Vec<f64>, Vec<f64>)
-{
+fn top_r_svd(m: &[f64], rows: usize, cols: usize, r: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let mut resid = m.to_vec();
     let mut u = vec![0.0f64; rows * r];
     let mut v = vec![0.0f64; cols * r];
@@ -340,34 +413,53 @@ fn top_r_svd(m: &[f64], rows: usize, cols: usize, r: usize)
         let mut best_norm = -1.0f64;
         for c in 0..cols {
             let n: f64 = (0..rows).map(|i| resid[i * cols + c].powi(2)).sum();
-            if n > best_norm { best_norm = n; best_col = c; }
+            if n > best_norm {
+                best_norm = n;
+                best_col = c;
+            }
         }
-        let mut vc: Vec<f64> = (0..cols).map(|c| if c == best_col { 1.0 } else { 0.0 }).collect();
+        let mut vc: Vec<f64> = (0..cols)
+            .map(|c| if c == best_col { 1.0 } else { 0.0 })
+            .collect();
         let mut uc = vec![0.0f64; rows];
         for _ in 0..200 {
             for i in 0..rows {
                 uc[i] = (0..cols).map(|c| resid[i * cols + c] * vc[c]).sum();
             }
             let un = uc.iter().map(|a| a * a).sum::<f64>().sqrt();
-            if un == 0.0 { break; }
-            for a in &mut uc { *a /= un; }
+            if un == 0.0 {
+                break;
+            }
+            for a in &mut uc {
+                *a /= un;
+            }
             let mut nv = vec![0.0f64; cols];
             for c in 0..cols {
                 nv[c] = (0..rows).map(|i| resid[i * cols + c] * uc[i]).sum();
             }
             let vn = nv.iter().map(|a| a * a).sum::<f64>().sqrt();
-            if vn == 0.0 { break; }
-            for a in &mut nv { *a /= vn; }
+            if vn == 0.0 {
+                break;
+            }
+            for a in &mut nv {
+                *a /= vn;
+            }
             let delta: f64 = nv.iter().zip(&vc).map(|(a, b)| (a - b).abs()).sum();
             vc = nv;
-            if delta < 1e-12 { break; }
+            if delta < 1e-12 {
+                break;
+            }
         }
-        let sigma: f64 = (0..rows).map(|i| {
-            uc[i] * (0..cols).map(|c| resid[i * cols + c] * vc[c]).sum::<f64>()
-        }).sum();
+        let sigma: f64 = (0..rows)
+            .map(|i| uc[i] * (0..cols).map(|c| resid[i * cols + c] * vc[c]).sum::<f64>())
+            .sum();
         sv[comp] = sigma;
-        for i in 0..rows { u[i * r + comp] = uc[i]; }
-        for c in 0..cols { v[c * r + comp] = vc[c]; }
+        for i in 0..rows {
+            u[i * r + comp] = uc[i];
+        }
+        for c in 0..cols {
+            v[c * r + comp] = vc[c];
+        }
         for i in 0..rows {
             for c in 0..cols {
                 resid[i * cols + c] -= sigma * uc[i] * vc[c];
@@ -383,21 +475,29 @@ fn top_r_svd(m: &[f64], rows: usize, cols: usize, r: usize)
 /// A = sqrt(S_r) V_r^T L^{-1}. If `factor_bits > 0`, B and A are
 /// RTN-quantized to that width before forming the product (storage
 /// honesty). Returns (B A flattened out x inn, stored param count).
-pub fn lora_residual(e: &[f32], out: usize, inn: usize,
-                     x: &[f32], tokens: usize, rank: usize, factor_bits: u32)
-    -> (Vec<f32>, usize)
-{
+pub fn lora_residual(
+    e: &[f32],
+    out: usize,
+    inn: usize,
+    x: &[f32],
+    tokens: usize,
+    rank: usize,
+    factor_bits: u32,
+) -> (Vec<f32>, usize) {
     let mut h = hessian(x, tokens, inn);
     let damp_frac = (inn as f64 / tokens as f64 * 0.25).clamp(0.01, 2.0);
     let damp = damp_frac * (0..inn).map(|i| h[i * inn + i]).sum::<f64>() / inn as f64;
-    for i in 0..inn { h[i * inn + i] += damp + 1e-12; }
+    for i in 0..inn {
+        h[i * inn + i] += damp + 1e-12;
+    }
     let l = cholesky(&h, inn).expect("damped Hessian PD");
     // M = E L  (out x inn)
     let mut m = vec![0.0f64; out * inn];
     for i in 0..out {
         for c in 0..inn {
             m[i * inn + c] = (0..inn)
-                .map(|j| e[i * inn + j] as f64 * l[j * inn + c]).sum();
+                .map(|j| e[i * inn + j] as f64 * l[j * inn + c])
+                .sum();
         }
     }
     let r = rank.min(out).min(inn);
@@ -405,7 +505,9 @@ pub fn lora_residual(e: &[f32], out: usize, inn: usize,
     // B (out x r), A_white (r x inn) = sqrt(S) V^T
     let mut b = vec![0.0f64; out * r];
     for i in 0..out {
-        for c in 0..r { b[i * r + c] = u[i * r + c] * sv[c].max(0.0).sqrt(); }
+        for c in 0..r {
+            b[i * r + c] = u[i * r + c] * sv[c].max(0.0).sqrt();
+        }
     }
     let mut a_white_t = vec![0.0f64; inn * r]; // (inn x r), columns = V_c sqrt(s_c)
     for c in 0..inn {
@@ -419,16 +521,22 @@ pub fn lora_residual(e: &[f32], out: usize, inn: usize,
         for j in i + 1..inn {
             let f = l[j * inn + i]; // L^T[i][j]
             if f != 0.0 {
-                for c in 0..r { at[i * r + c] -= f * at[j * r + c]; }
+                for c in 0..r {
+                    at[i * r + c] -= f * at[j * r + c];
+                }
             }
         }
         let d = l[i * inn + i];
-        for c in 0..r { at[i * r + c] /= d; }
+        for c in 0..r {
+            at[i * r + c] /= d;
+        }
     }
     // A (r x inn) = at^T
     let mut a = vec![0.0f64; r * inn];
     for i in 0..inn {
-        for c in 0..r { a[c * inn + i] = at[i * r + c]; }
+        for c in 0..r {
+            a[c * inn + i] = at[i * r + c];
+        }
     }
     if factor_bits > 0 {
         let bf: Vec<f32> = b.iter().map(|&v| v as f32).collect();
@@ -455,24 +563,36 @@ pub fn lora_params(out: usize, inn: usize, rank: usize) -> usize {
 // ------------------------------------------------------------ pruning
 /// MLP neuron importance: mean|act_j| * ||down[:, j]|| over calibration
 /// tokens. act (tokens x inter), down (hidden x inter).
-pub fn mlp_neuron_scores(act: &[f32], tokens: usize, inter: usize,
-                         down: &[f32], hidden: usize) -> Vec<f64> {
-    (0..inter).map(|j| {
-        let mean_act: f64 = (0..tokens)
-            .map(|t| (act[t * inter + j] as f64).abs()).sum::<f64>() / tokens as f64;
-        let col_norm: f64 = (0..hidden)
-            .map(|i| (down[i * inter + j] as f64).powi(2)).sum::<f64>().sqrt();
-        mean_act * col_norm
-    }).collect()
+pub fn mlp_neuron_scores(
+    act: &[f32],
+    tokens: usize,
+    inter: usize,
+    down: &[f32],
+    hidden: usize,
+) -> Vec<f64> {
+    (0..inter)
+        .map(|j| {
+            let mean_act: f64 = (0..tokens)
+                .map(|t| (act[t * inter + j] as f64).abs())
+                .sum::<f64>()
+                / tokens as f64;
+            let col_norm: f64 = (0..hidden)
+                .map(|i| (down[i * inter + j] as f64).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            mean_act * col_norm
+        })
+        .collect()
 }
 
 /// Boolean keep-mask for the top-`keep` scores (ties: lower index wins).
 pub fn top_k_mask(scores: &[f64], keep: usize) -> Vec<bool> {
     let mut idx: Vec<usize> = (0..scores.len()).collect();
-    idx.sort_by(|&a, &b| scores[b].partial_cmp(&scores[a]).unwrap()
-        .then(a.cmp(&b)));
+    idx.sort_by(|&a, &b| scores[b].partial_cmp(&scores[a]).unwrap().then(a.cmp(&b)));
     let mut mask = vec![false; scores.len()];
-    for &i in idx.iter().take(keep.min(scores.len())) { mask[i] = true; }
+    for &i in idx.iter().take(keep.min(scores.len())) {
+        mask[i] = true;
+    }
     mask
 }
 
@@ -507,7 +627,9 @@ mod tests {
 
     // Deterministic pseudo-random in [-1, 1).
     fn rng(seed: &mut u64) -> f32 {
-        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         ((*seed >> 33) as f32 / (1u64 << 31) as f32) - 1.0
     }
 
@@ -518,7 +640,9 @@ mod tests {
         let w: Vec<f32> = (0..out * inn).map(|_| rng(&mut s) * 0.05).collect();
         let mut x: Vec<f32> = (0..tokens * inn).map(|_| rng(&mut s)).collect();
         for t in 0..tokens {
-            for j in 0..8 { x[t * inn + j] *= 8.0; }
+            for j in 0..8 {
+                x[t * inn + j] *= 8.0;
+            }
         }
         (w, x, out, inn, tokens)
     }
@@ -527,8 +651,9 @@ mod tests {
         let mut err = 0.0f64;
         for r in 0..out {
             for t in 0..tokens {
-                let d: f64 = (0..inn).map(|j|
-                    (w[r * inn + j] - wq[r * inn + j]) as f64 * x[t * inn + j] as f64).sum();
+                let d: f64 = (0..inn)
+                    .map(|j| (w[r * inn + j] - wq[r * inn + j]) as f64 * x[t * inn + j] as f64)
+                    .sum();
                 err += d * d;
             }
         }
@@ -540,8 +665,9 @@ mod tests {
         let (w, x, out, inn, tokens) = fixture();
         let (rtn, _) = rtn_quantize(&w, out, inn, 3, 64, true);
         let (gptq, codes) = gptq_quantize(&w, out, inn, &x, tokens, 3, 64, true);
-        assert!(layer_err(&w, &gptq, &x, out, inn, tokens)
-              < layer_err(&w, &rtn, &x, out, inn, tokens));
+        assert!(
+            layer_err(&w, &gptq, &x, out, inn, tokens) < layer_err(&w, &rtn, &x, out, inn, tokens)
+        );
         assert!(symbol_entropy(&codes, 3) <= 3.0);
     }
 
@@ -550,9 +676,13 @@ mod tests {
         let (w, x, out, inn, tokens) = fixture();
         let (rtn, _) = rtn_quantize(&w, out, inn, 3, 64, true);
         let (awq, _, alpha, s) = awq_quantize(&w, out, inn, &x, tokens, 3, 64, true);
-        assert!(layer_err(&w, &awq, &x, out, inn, tokens)
-              < layer_err(&w, &rtn, &x, out, inn, tokens));
-        assert!(alpha > 0.0, "salient channels should pick alpha>0, got {alpha}");
+        assert!(
+            layer_err(&w, &awq, &x, out, inn, tokens) < layer_err(&w, &rtn, &x, out, inn, tokens)
+        );
+        assert!(
+            alpha > 0.0,
+            "salient channels should pick alpha>0, got {alpha}"
+        );
         assert_eq!(s.len(), inn);
     }
 
@@ -565,7 +695,10 @@ mod tests {
         let (ba, npar) = lora_residual(&e, out, inn, &x, tokens, 8, 4);
         let recovered: Vec<f32> = gptq.iter().zip(&ba).map(|(a, b)| a + b).collect();
         let after = layer_err(&w, &recovered, &x, out, inn, tokens);
-        assert!(after < before * 0.6, "lora8 should cut layer err: {before} -> {after}");
+        assert!(
+            after < before * 0.6,
+            "lora8 should cut layer err: {before} -> {after}"
+        );
         assert_eq!(npar, lora_params(out, inn, 8));
     }
 
@@ -574,9 +707,12 @@ mod tests {
         // Neuron 1 has huge activations, neuron 2 huge down column.
         let (tokens, inter, hidden) = (4, 4, 2);
         let mut act = vec![0.1f32; tokens * inter];
-        for t in 0..tokens { act[t * inter + 1] = 10.0; }
+        for t in 0..tokens {
+            act[t * inter + 1] = 10.0;
+        }
         let mut down = vec![0.1f32; hidden * inter];
-        down[2] = 5.0; down[inter + 2] = 5.0;
+        down[2] = 5.0;
+        down[inter + 2] = 5.0;
         let scores = mlp_neuron_scores(&act, tokens, inter, &down, hidden);
         let mask = top_k_mask(&scores, 2);
         assert!(mask[1] && mask[2] && !mask[0] && !mask[3]);

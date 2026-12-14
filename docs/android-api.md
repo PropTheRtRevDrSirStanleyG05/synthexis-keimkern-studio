@@ -4,38 +4,47 @@
 
 Serve the KeimKern core over HTTP for any OpenAI-compatible client:
 
-- GUI: Procedural core tab → "Local API" section → set bind address/token → **Start API**.
+- GUI: Procedural core tab → "Local API" section → set bind address/optional token → **Start API**.
 - Headless: `seedcore-lab --serve [addr] [--checkpoint PATH] [--token TOKEN]`
-  (defaults: `127.0.0.1:8765`, checkpoint `keimkern-scaled.ckpt`).
+  (defaults: `0.0.0.0:8765`, no token, checkpoint `keimkern-scaled.ckpt`).
 
 Endpoints:
 
 | Route | Notes |
 |---|---|
 | `GET /health` | status, checkpoint, learned bytes, state bytes/agent |
-| `GET /v1/models` | `keimkern`, `keimkern-chat`, `keimkern-code`, `keimkern-tool`, `keimkern-text` |
+| `GET /v1/models` | exactly one model ID: `orion-synthexis` |
 | `POST /v1/chat/completions` | OpenAI chat shape; `"stream": true` for SSE chunks ending `data: [DONE]` |
 | `POST /v1/completions` | OpenAI completions shape; streaming supported |
 
-Role selection: model id suffix (`keimkern-code` etc.) or an explicit
-`"role": "chat"|"code"|"tool"|"text"` field. Sampling fields honored:
+Both completion routes accept `orion-synthexis` (or omit `model` to use it);
+legacy and pseudo-only model IDs are rejected. Role selection uses the
+explicit `"role": "chat"|"code"|"tool"|"text"` field, not model-ID suffixes. Sampling fields honored:
 `temperature`, `top_p`, `max_tokens` / `max_completion_tokens`, `stop`,
-`seed`. Responses include `usage` plus a `keimkern` extension object
-(`tok_per_sec`, `state_bytes`). Each request gets a fresh constant-size
-Chimera state; generation is serialized so states never interleave.
+`seed`. Responses include `usage` plus a `generation` extension object
+(`tok_per_sec`, `state_bytes`). Chat sessions can persist a bounded Chimera
+recurrence across turns unless `"session_state": false`; generation is
+serialized so state updates do not interleave.
 
-Security: localhost bind has no auth by default. LAN bind (`0.0.0.0`, the
-phone-as-client case) is refused unless a bearer token is set (`--token` /
-GUI field); clients send `Authorization: Bearer <token>`. CORS headers and
-OPTIONS preflight are included for browser/WebView clients. There is no TLS;
-do not expose this to the internet.
+Security: the default `0.0.0.0` bind is LAN-reachable and unauthenticated.
+Add `--token` / a GUI token to require `Authorization: Bearer <token>`, or
+choose `127.0.0.1` for loopback-only access. CORS headers and OPTIONS preflight
+are included for browser/WebView clients. There is no TLS; do not expose the
+normal API directly to the internet. The optional desktop Cloudflare Tunnel
+API is a separate unauthenticated listener restricted to Pseudo-AI + Chimera;
+see [the API guide](orion-synthexis-api.md#optional-cloudflare-tunnel-api).
+
+For the phone-as-client case, connect the phone to the host's network and use
+the computer's LAN IP address in the client URL, for example
+`http://192.168.1.20:8765/v1/chat/completions` (replace the address with the
+host's actual LAN IP).
 
 Example:
 
 ```sh
 curl http://127.0.0.1:8765/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"keimkern-chat","messages":[{"role":"user","content":"Hi, I am Stanley from Tacoma. What is my name?"}],"max_tokens":32,"temperature":0}'
+  -d '{"model":"orion-synthexis","messages":[{"role":"user","content":"Hi, I am Stanley from Tacoma. What is my name?"}],"max_tokens":32,"temperature":0}'
 ```
 
 ## Android app (PAUSED 2026-12-12 — too early; API-first, phone as client)

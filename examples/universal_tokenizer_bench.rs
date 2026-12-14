@@ -1,13 +1,8 @@
 //! Universal tokenizer bench: core BPE vs universal byte-BPE sequence
 //! overhead, expert mapping cost (real SmolLM2 vocab), adapter bytes.
-//! Run: rustc --edition 2021 -O examples/universal_tokenizer_bench.rs -o /tmp/utb && /tmp/utb
-#[path = "../src/universal_tokenizer.rs"]
-mod universal_tokenizer;
-#[path = "../src/tokenizer.rs"]
-mod tokenizer;
-
-use tokenizer::BpeTokenizer;
-use universal_tokenizer::*;
+//! Run: cargo run --release --example universal_tokenizer_bench
+use seedcore_lab::tokenizer::BpeTokenizer;
+use seedcore_lab::universal_tokenizer::*;
 
 fn corpus() -> Vec<u8> {
     let mut out = Vec::new();
@@ -87,7 +82,10 @@ fn main() {
     // Arbitrary bytes losslessness.
     let uni = UniversalTokenizer::train(&corpus[..400_000], 4096, 2);
     let raw: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
-    println!("arbitrary-bytes lossless: {}", uni.decode(&uni.encode(&raw)) == raw);
+    println!(
+        "arbitrary-bytes lossless: {}",
+        uni.decode(&uni.encode(&raw)) == raw
+    );
 
     if let Some(expert) = smollm2_expert() {
         println!(

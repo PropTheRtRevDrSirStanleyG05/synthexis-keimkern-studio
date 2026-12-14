@@ -62,7 +62,10 @@ impl NativeKind {
         })
     }
     pub fn is_lowbit(self) -> bool {
-        matches!(self, NativeKind::Binary | NativeKind::TernaryDense | NativeKind::Ternary2Bit)
+        matches!(
+            self,
+            NativeKind::Binary | NativeKind::TernaryDense | NativeKind::Ternary2Bit
+        )
     }
 }
 
@@ -71,7 +74,9 @@ pub enum WeightTransform {
     None,
     /// Weights stored after blockwise Walsh-Hadamard rotation of this
     /// width; activations need the matching transform (Bonsai 2).
-    Hadamard { block_width: u32 },
+    Hadamard {
+        block_width: u32,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -127,11 +132,19 @@ pub fn f16_to_f32(bits: u16) -> f32 {
     let v = if exp == 0 {
         (frac as f32) * (2.0f32).powi(-24)
     } else if exp == 31 {
-        if frac == 0 { f32::INFINITY } else { f32::NAN }
+        if frac == 0 {
+            f32::INFINITY
+        } else {
+            f32::NAN
+        }
     } else {
         (1.0 + frac as f32 / 1024.0) * (2.0f32).powi(exp - 15)
     };
-    if sign == 1 { -v } else { v }
+    if sign == 1 {
+        -v
+    } else {
+        v
+    }
 }
 pub fn f32_to_f16(v: f32) -> u16 {
     if v.is_nan() {
@@ -261,7 +274,11 @@ pub fn decode_lowbit(
     match kind {
         NativeKind::Binary => {
             for i in 0..numel {
-                codes.push(if codes_bytes[i / 8] >> (i % 8) & 1 == 1 { 1 } else { -1 });
+                codes.push(if codes_bytes[i / 8] >> (i % 8) & 1 == 1 {
+                    1
+                } else {
+                    -1
+                });
             }
         }
         NativeKind::TernaryDense => {
@@ -357,7 +374,11 @@ pub fn verify_against(values: &[f32], rec: &[f32]) -> (f64, f64, f32) {
         nr += r as f64 * r as f64;
         max_e = max_e.max((r - v).abs());
     }
-    let mse = if values.is_empty() { 0.0 } else { err / values.len() as f64 };
+    let mse = if values.is_empty() {
+        0.0
+    } else {
+        err / values.len() as f64
+    };
     let cos = if ns > 0.0 && nr > 0.0 {
         dot / (ns.sqrt() * nr.sqrt())
     } else if ns == 0.0 && nr == 0.0 {
@@ -509,7 +530,10 @@ impl NativeFile {
         // Offsets are recomputed on parse; store payloads in table order.
         for (t, p) in self.tensors.iter().zip(self.payloads.iter()) {
             if p.len() as u64 != t.byte_len {
-                return Err(format!("native_lowbit: tensor {} payload len mismatch", t.name));
+                return Err(format!(
+                    "native_lowbit: tensor {} payload len mismatch",
+                    t.name
+                ));
             }
             let _ = offset;
             offset += t.byte_len;
@@ -632,7 +656,10 @@ pub fn import_unpacked(
     for (name, shape, values) in tensors {
         let numel: usize = shape.iter().product();
         if values.len() != numel {
-            return Err(format!("native_lowbit: {name} values {} != numel {numel}", values.len()));
+            return Err(format!(
+                "native_lowbit: {name} values {} != numel {numel}",
+                values.len()
+            ));
         }
         let row = shape.last().copied().unwrap_or(0);
         let mut chosen: Option<(NativeKind, usize, Vec<u8>)> = None;
@@ -671,7 +698,11 @@ pub fn import_unpacked(
         report.push((
             name.clone(),
             kind,
-            if numel > 0 { byte_len as f64 * 8.0 / numel as f64 } else { 0.0 },
+            if numel > 0 {
+                byte_len as f64 * 8.0 / numel as f64
+            } else {
+                0.0
+            },
         ));
         out_tensors.push(NativeTensor {
             name: name.clone(),
@@ -687,7 +718,13 @@ pub fn import_unpacked(
         });
         payloads.push(payload);
     }
-    Ok((NativeFile { tensors: out_tensors, payloads }, report))
+    Ok((
+        NativeFile {
+            tensors: out_tensors,
+            payloads,
+        },
+        report,
+    ))
 }
 
 // ------------------------------------------------ GGUF native decoders
@@ -695,158 +732,319 @@ pub fn import_unpacked(
 /// (Q1_0/TQ1_0/TQ2_0), PrismML fork (PQ2_0/PTQ1_0), Microsoft BitNet
 /// (I2_S: 2-bit codes in 128-blocks, one f32 scale after all codes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GgufNativeType { Q1_0, Tq1_0, Tq2_0, I2S, Pq2_0, Ptq1_0 }
+pub enum GgufNativeType {
+    Q1_0,
+    Tq1_0,
+    Tq2_0,
+    I2S,
+    Pq2_0,
+    Ptq1_0,
+}
 impl GgufNativeType {
     pub fn from_id(id: u32) -> Option<Self> {
-        Some(match id { 41=>Self::Q1_0, 34=>Self::Tq1_0, 35=>Self::Tq2_0,
-            36=>Self::I2S, 142=>Self::Pq2_0, 143=>Self::Ptq1_0, _=>return None })
+        Some(match id {
+            41 => Self::Q1_0,
+            34 => Self::Tq1_0,
+            35 => Self::Tq2_0,
+            36 => Self::I2S,
+            142 => Self::Pq2_0,
+            143 => Self::Ptq1_0,
+            _ => return None,
+        })
     }
-    pub fn id(self) -> u32 { match self { Self::Q1_0=>41, Self::Tq1_0=>34,
-        Self::Tq2_0=>35, Self::I2S=>36, Self::Pq2_0=>142, Self::Ptq1_0=>143 } }
-    pub fn name(self) -> &'static str { match self { Self::Q1_0=>"Q1_0",
-        Self::Tq1_0=>"TQ1_0", Self::Tq2_0=>"TQ2_0", Self::I2S=>"I2_S",
-        Self::Pq2_0=>"PQ2_0", Self::Ptq1_0=>"PTQ1_0" } }
-    pub fn group(self) -> usize { match self { Self::Q1_0|Self::Pq2_0|Self::Ptq1_0=>128,
-        Self::Tq1_0|Self::Tq2_0=>256, Self::I2S=>0 } } // I2_S: one scale/tensor
-    pub fn kind(self) -> NativeKind { match self { Self::Q1_0=>NativeKind::Binary,
-        Self::Tq1_0|Self::Ptq1_0=>NativeKind::TernaryDense,
-        _=>NativeKind::Ternary2Bit } }
-    pub fn byte_len(self, numel: usize) -> Result<u64,String> {
-        let (blk,bytes) = match self { Self::Q1_0=>(128,18), Self::Tq1_0=>(256,54),
-            Self::Tq2_0=>(256,66), Self::Pq2_0=>(128,34), Self::Ptq1_0=>(128,28),
-            Self::I2S=>{ if numel%128!=0 { return Err(format!("I2_S numel {numel} not multiple of 128")); }
-                return Ok((numel/4+4) as u64); } };
-        if numel%blk!=0 { return Err(format!("{} numel {numel} not multiple of {blk}",self.name())); }
-        Ok((numel/blk*bytes) as u64)
+    pub fn id(self) -> u32 {
+        match self {
+            Self::Q1_0 => 41,
+            Self::Tq1_0 => 34,
+            Self::Tq2_0 => 35,
+            Self::I2S => 36,
+            Self::Pq2_0 => 142,
+            Self::Ptq1_0 => 143,
+        }
     }
-    pub fn nominal_bpw(self) -> f64 { match self { Self::Q1_0=>1.125,
-        Self::Tq1_0=>1.6875, Self::Tq2_0=>2.0625, Self::I2S=>2.0,
-        Self::Pq2_0=>2.125, Self::Ptq1_0=>1.75 } }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Q1_0 => "Q1_0",
+            Self::Tq1_0 => "TQ1_0",
+            Self::Tq2_0 => "TQ2_0",
+            Self::I2S => "I2_S",
+            Self::Pq2_0 => "PQ2_0",
+            Self::Ptq1_0 => "PTQ1_0",
+        }
+    }
+    pub fn group(self) -> usize {
+        match self {
+            Self::Q1_0 | Self::Pq2_0 | Self::Ptq1_0 => 128,
+            Self::Tq1_0 | Self::Tq2_0 => 256,
+            Self::I2S => 0,
+        }
+    } // I2_S: one scale/tensor
+    pub fn kind(self) -> NativeKind {
+        match self {
+            Self::Q1_0 => NativeKind::Binary,
+            Self::Tq1_0 | Self::Ptq1_0 => NativeKind::TernaryDense,
+            _ => NativeKind::Ternary2Bit,
+        }
+    }
+    pub fn byte_len(self, numel: usize) -> Result<u64, String> {
+        let (blk, bytes) = match self {
+            Self::Q1_0 => (128, 18),
+            Self::Tq1_0 => (256, 54),
+            Self::Tq2_0 => (256, 66),
+            Self::Pq2_0 => (128, 34),
+            Self::Ptq1_0 => (128, 28),
+            Self::I2S => {
+                if numel % 128 != 0 {
+                    return Err(format!("I2_S numel {numel} not multiple of 128"));
+                }
+                return Ok((numel / 4 + 4) as u64);
+            }
+        };
+        if numel % blk != 0 {
+            return Err(format!(
+                "{} numel {numel} not multiple of {blk}",
+                self.name()
+            ));
+        }
+        Ok((numel / blk * bytes) as u64)
+    }
+    pub fn nominal_bpw(self) -> f64 {
+        match self {
+            Self::Q1_0 => 1.125,
+            Self::Tq1_0 => 1.6875,
+            Self::Tq2_0 => 2.0625,
+            Self::I2S => 2.0,
+            Self::Pq2_0 => 2.125,
+            Self::Ptq1_0 => 1.75,
+        }
+    }
 }
-fn trit_byte(b: u8, n: usize) -> i8 { // ggml trick: digit n of base-3 packed byte
-    let pow3=[1u16,3,9,27,81];
-    (((b.wrapping_mul(pow3[n] as u8) as u16)*3)>>8) as i8 - 1 // ggml uint8 overflow is load-bearing
+fn trit_byte(b: u8, n: usize) -> i8 {
+    // ggml trick: digit n of base-3 packed byte
+    let pow3 = [1u16, 3, 9, 27, 81];
+    (((b.wrapping_mul(pow3[n] as u8) as u16) * 3) >> 8) as i8 - 1 // ggml uint8 overflow is load-bearing
 }
 /// Decode one GGUF native tensor to (codes, f16 scale bits per group).
 /// I2_S scale is f32/tensor: returned separately via decode_gguf_native_ex.
-pub fn decode_gguf_native(ty: GgufNativeType, bytes: &[u8], numel: usize)
-    -> Result<(Vec<i8>,Vec<u16>),String> {
-    let (codes,scales,_) = decode_gguf_native_ex(ty,bytes,numel)?;
-    Ok((codes,scales))
+pub fn decode_gguf_native(
+    ty: GgufNativeType,
+    bytes: &[u8],
+    numel: usize,
+) -> Result<(Vec<i8>, Vec<u16>), String> {
+    let (codes, scales, _) = decode_gguf_native_ex(ty, bytes, numel)?;
+    Ok((codes, scales))
 }
-pub fn decode_gguf_native_ex(ty: GgufNativeType, bytes: &[u8], numel: usize)
-    -> Result<(Vec<i8>,Vec<u16>,Option<f32>),String> {
+pub fn decode_gguf_native_ex(
+    ty: GgufNativeType,
+    bytes: &[u8],
+    numel: usize,
+) -> Result<(Vec<i8>, Vec<u16>, Option<f32>), String> {
     let expect = ty.byte_len(numel)? as usize;
-    if bytes.len()!=expect { return Err(format!("{} bytes {} != expected {expect}",ty.name(),bytes.len())); }
-    let mut codes=Vec::with_capacity(numel); let mut scales=Vec::new();
+    if bytes.len() != expect {
+        return Err(format!(
+            "{} bytes {} != expected {expect}",
+            ty.name(),
+            bytes.len()
+        ));
+    }
+    let mut codes = Vec::with_capacity(numel);
+    let mut scales = Vec::new();
     match ty {
-        GgufNativeType::Q1_0 => for blk in bytes.chunks_exact(18) {
-            scales.push(u16::from_le_bytes(blk[0..2].try_into().unwrap()));
-            for j in 0..128 { codes.push(if blk[2+j/8]>>(j%8)&1==1 {1} else {-1}); }
-        },
-        GgufNativeType::Pq2_0 => for blk in bytes.chunks_exact(34) {
-            scales.push(u16::from_le_bytes(blk[0..2].try_into().unwrap()));
-            for j in 0..128 { codes.push(((blk[2+j/4]>>((j%4)*2))&3) as i8-1); }
-        },
-        GgufNativeType::Tq2_0 => for blk in bytes.chunks_exact(66) {
-            scales.push(u16::from_le_bytes(blk[64..66].try_into().unwrap()));
-            // exact ggml loop: j in {0,32}, l 0..4, m 0..32
-            let start=codes.len(); codes.resize(start+256,0);
-            let mut idx=start;
-            for j in [0usize,32] { for l in 0..4 { for m in 0..32 {
-                codes[idx]=((blk[j+m]>>(l*2))&3) as i8-1; idx+=1; } } }
-        },
-        GgufNativeType::Tq1_0|GgufNativeType::Ptq1_0 => {
-            let (blk_len,qs_len,qh_len,stages):(usize,usize,usize,&[usize]) =
-                if ty==GgufNativeType::Tq1_0 {(54,48,4,&[32,16])} else {(28,24,2,&[32,16,8])};
-            for blk in bytes.chunks_exact(blk_len) {
-                scales.push(u16::from_le_bytes(blk[qs_len+qh_len..qs_len+qh_len+2].try_into().unwrap()));
-                let mut j=0usize;
-                for &c in stages { while j+c<=qs_len {
-                    for n in 0..5 { for m in 0..c { codes.push(trit_byte(blk[j+m],n)); } }
-                    j+=c; } }
-                for n in 0..4 { for h in 0..qh_len { codes.push(trit_byte(blk[qs_len+h],n)); } }
+        GgufNativeType::Q1_0 => {
+            for blk in bytes.chunks_exact(18) {
+                scales.push(u16::from_le_bytes(blk[0..2].try_into().unwrap()));
+                for j in 0..128 {
+                    codes.push(if blk[2 + j / 8] >> (j % 8) & 1 == 1 {
+                        1
+                    } else {
+                        -1
+                    });
+                }
             }
-        },
+        }
+        GgufNativeType::Pq2_0 => {
+            for blk in bytes.chunks_exact(34) {
+                scales.push(u16::from_le_bytes(blk[0..2].try_into().unwrap()));
+                for j in 0..128 {
+                    codes.push(((blk[2 + j / 4] >> ((j % 4) * 2)) & 3) as i8 - 1);
+                }
+            }
+        }
+        GgufNativeType::Tq2_0 => {
+            for blk in bytes.chunks_exact(66) {
+                scales.push(u16::from_le_bytes(blk[64..66].try_into().unwrap()));
+                // exact ggml loop: j in {0,32}, l 0..4, m 0..32
+                let start = codes.len();
+                codes.resize(start + 256, 0);
+                let mut idx = start;
+                for j in [0usize, 32] {
+                    for l in 0..4 {
+                        for m in 0..32 {
+                            codes[idx] = ((blk[j + m] >> (l * 2)) & 3) as i8 - 1;
+                            idx += 1;
+                        }
+                    }
+                }
+            }
+        }
+        GgufNativeType::Tq1_0 | GgufNativeType::Ptq1_0 => {
+            let (blk_len, qs_len, qh_len, stages): (usize, usize, usize, &[usize]) =
+                if ty == GgufNativeType::Tq1_0 {
+                    (54, 48, 4, &[32, 16])
+                } else {
+                    (28, 24, 2, &[32, 16, 8])
+                };
+            for blk in bytes.chunks_exact(blk_len) {
+                scales.push(u16::from_le_bytes(
+                    blk[qs_len + qh_len..qs_len + qh_len + 2]
+                        .try_into()
+                        .unwrap(),
+                ));
+                let mut j = 0usize;
+                for &c in stages {
+                    while j + c <= qs_len {
+                        for n in 0..5 {
+                            for m in 0..c {
+                                codes.push(trit_byte(blk[j + m], n));
+                            }
+                        }
+                        j += c;
+                    }
+                }
+                for n in 0..4 {
+                    for h in 0..qh_len {
+                        codes.push(trit_byte(blk[qs_len + h], n));
+                    }
+                }
+            }
+        }
         GgufNativeType::I2S => {
-            let scale=f32::from_le_bytes(bytes[numel/4..numel/4+4].try_into().unwrap());
-            codes.resize(numel,0);
-            for i in 0..numel/128 { for j in 0..128 {
-                let g=j/32; let pos=j%32;
-                let q=(bytes[i*32+pos]>>(6-2*g))&3;
-                if q==3 { return Err("I2_S code 3 invalid".into()); }
-                codes[i*128+j]=q as i8-1;
-            } }
-            return Ok((codes,scales,Some(scale)));
+            let scale = f32::from_le_bytes(bytes[numel / 4..numel / 4 + 4].try_into().unwrap());
+            codes.resize(numel, 0);
+            for i in 0..numel / 128 {
+                for j in 0..128 {
+                    let g = j / 32;
+                    let pos = j % 32;
+                    let q = (bytes[i * 32 + pos] >> (6 - 2 * g)) & 3;
+                    if q == 3 {
+                        return Err("I2_S code 3 invalid".into());
+                    }
+                    codes[i * 128 + j] = q as i8 - 1;
+                }
+            }
+            return Ok((codes, scales, Some(scale)));
         }
     }
-    if codes.len()!=numel { return Err(format!("{} decoded {} != {numel}",ty.name(),codes.len())); }
-    Ok((codes,scales,None))
+    if codes.len() != numel {
+        return Err(format!("{} decoded {} != {numel}", ty.name(), codes.len()));
+    }
+    Ok((codes, scales, None))
 }
 
 // ------------------------------------------------ Hadamard (Bonsai)
 /// Normalized Sylvester Walsh-Hadamard transform, blockwise, in place.
 /// Self-inverse. Bonsai folded weights: y = W' * (H * (s * x)).
-pub fn fwht_normalized(x: &mut [f32], block_width: usize) -> Result<(),String> {
-    if block_width==0 || !block_width.is_power_of_two() || x.len()%block_width!=0 {
-        return Err(format!("hadamard: width {block_width} does not divide len {}",x.len()));
+pub fn fwht_normalized(x: &mut [f32], block_width: usize) -> Result<(), String> {
+    if block_width == 0 || !block_width.is_power_of_two() || x.len() % block_width != 0 {
+        return Err(format!(
+            "hadamard: width {block_width} does not divide len {}",
+            x.len()
+        ));
     }
     for chunk in x.chunks_exact_mut(block_width) {
-        let mut h=1;
-        while h<block_width {
-            for i in (0..block_width).step_by(h*2) {
-                for j in i..i+h { let (a,b)=(chunk[j],chunk[j+h]);
-                    chunk[j]=a+b; chunk[j+h]=a-b; }
+        let mut h = 1;
+        while h < block_width {
+            for i in (0..block_width).step_by(h * 2) {
+                for j in i..i + h {
+                    let (a, b) = (chunk[j], chunk[j + h]);
+                    chunk[j] = a + b;
+                    chunk[j + h] = a - b;
+                }
             }
-            h*=2;
+            h *= 2;
         }
-        let s=1.0/(block_width as f32).sqrt();
-        for v in chunk.iter_mut() { *v*=s; }
+        let s = 1.0 / (block_width as f32).sqrt();
+        for v in chunk.iter_mut() {
+            *v *= s;
+        }
     }
     Ok(())
 }
 /// Activation-side transform for folded Bonsai weights: H*(s*x).
 /// `signs` must match x.len() (per input width) or be empty (all +1).
-pub fn hadamard_activate(x: &[f32], signs: &[f32], block_width: usize)
-    -> Result<Vec<f32>,String> {
-    if !signs.is_empty() && signs.len()!=x.len() {
-        return Err(format!("hadamard: {} signs for width {}",signs.len(),x.len()));
+pub fn hadamard_activate(x: &[f32], signs: &[f32], block_width: usize) -> Result<Vec<f32>, String> {
+    if !signs.is_empty() && signs.len() != x.len() {
+        return Err(format!(
+            "hadamard: {} signs for width {}",
+            signs.len(),
+            x.len()
+        ));
     }
-    let mut y:Vec<f32>=x.iter().enumerate()
-        .map(|(i,&v)| if signs.is_empty() {v} else {v*signs[i]}).collect();
-    fwht_normalized(&mut y,block_width)?;
+    let mut y: Vec<f32> = x
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| if signs.is_empty() { v } else { v * signs[i] })
+        .collect();
+    fwht_normalized(&mut y, block_width)?;
     Ok(y)
 }
 /// Inverse for embedding lookup rows: s*(H*z) (H self-inverse).
-pub fn hadamard_inverse_row(z: &[f32], signs: &[f32], block_width: usize)
-    -> Result<Vec<f32>,String> {
-    if !signs.is_empty() && signs.len()!=z.len() {
-        return Err(format!("hadamard: {} signs for width {}",signs.len(),z.len()));
+pub fn hadamard_inverse_row(
+    z: &[f32],
+    signs: &[f32],
+    block_width: usize,
+) -> Result<Vec<f32>, String> {
+    if !signs.is_empty() && signs.len() != z.len() {
+        return Err(format!(
+            "hadamard: {} signs for width {}",
+            signs.len(),
+            z.len()
+        ));
     }
-    let mut y=z.to_vec(); fwht_normalized(&mut y,block_width)?;
-    if !signs.is_empty() { for i in 0..y.len() { y[i]*=signs[i]; } }
+    let mut y = z.to_vec();
+    fwht_normalized(&mut y, block_width)?;
+    if !signs.is_empty() {
+        for i in 0..y.len() {
+            y[i] *= signs[i];
+        }
+    }
     Ok(y)
 }
 /// Matvec with a Hadamard-folded native tensor; refuses if transform
 /// metadata is missing/mismatched instead of silently producing garbage.
-pub fn native_matvec_folded(codes:&[i8],scale_bits:&[u16],group:usize,
-    rows:usize,cols:usize,x:&[f32],transform:WeightTransform,signs:&[f32])
-    -> Result<Vec<f32>,String> {
-    if codes.len()!=rows*cols || x.len()!=cols {
+pub fn native_matvec_folded(
+    codes: &[i8],
+    scale_bits: &[u16],
+    group: usize,
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    transform: WeightTransform,
+    signs: &[f32],
+) -> Result<Vec<f32>, String> {
+    if codes.len() != rows * cols || x.len() != cols {
         return Err("native_matvec: shape mismatch".into());
     }
-    let input=match transform {
-        WeightTransform::None=>x.to_vec(),
-        WeightTransform::Hadamard{block_width}=>{
-            if signs.is_empty() { return Err(
-                "hadamard-folded tensor: sign vector required, refusing plain matvec".into()); }
-            hadamard_activate(x,signs,block_width as usize)? }
+    let input = match transform {
+        WeightTransform::None => x.to_vec(),
+        WeightTransform::Hadamard { block_width } => {
+            if signs.is_empty() {
+                return Err(
+                    "hadamard-folded tensor: sign vector required, refusing plain matvec".into(),
+                );
+            }
+            hadamard_activate(x, signs, block_width as usize)?
+        }
     };
-    let mut y=vec![0f32;rows];
-    for r in 0..rows { let mut acc=0f32;
-        for c in 0..cols { let i=r*cols+c;
-            acc+=codes[i] as f32*f16_to_f32(scale_bits[i/group])*input[c]; }
-        y[r]=acc; }
+    let mut y = vec![0f32; rows];
+    for r in 0..rows {
+        let mut acc = 0f32;
+        for c in 0..cols {
+            let i = r * cols + c;
+            acc += codes[i] as f32 * f16_to_f32(scale_bits[i / group]) * input[c];
+        }
+        y[r] = acc;
+    }
     Ok(y)
 }
 
@@ -879,7 +1077,9 @@ mod tests {
             for n in [128usize, 129, 1000, 4097] {
                 let codes = codes_fixture(n, ternary);
                 let groups = (n + 127) / 128;
-                let scales: Vec<u16> = (0..groups).map(|g| f32_to_f16(0.01 + g as f32 * 0.003)).collect();
+                let scales: Vec<u16> = (0..groups)
+                    .map(|g| f32_to_f16(0.01 + g as f32 * 0.003))
+                    .collect();
                 let payload = encode_lowbit(kind, 128, &codes, &scales).unwrap();
                 assert_eq!(payload.len() as u64, payload_bytes(kind, 128, n).unwrap());
                 let (codes2, scales2) = decode_lowbit(kind, 128, n, &payload).unwrap();
@@ -908,7 +1108,11 @@ mod tests {
                 let scales: Vec<u16> = (0..256).map(|_| f32_to_f16(0.015)).collect();
                 reconstruct_values(&codes, &scales, 128)
             }),
-            ("blk.0.attn_norm.weight".to_string(), vec![128], vec![0.5f32; 128]),
+            (
+                "blk.0.attn_norm.weight".to_string(),
+                vec![128],
+                vec![0.5f32; 128],
+            ),
             ("output.weight".to_string(), vec![64, 128], {
                 let codes = codes_fixture(64 * 128, false);
                 let scales: Vec<u16> = (0..64).map(|_| f32_to_f16(0.03)).collect();
@@ -929,13 +1133,19 @@ mod tests {
         for i in 0..3 {
             let rec = parsed.reconstruct(i).unwrap();
             let (mse, cos, _) = verify_against(&tensors[i].2, &rec);
-            assert!(mse < 1e-12 && cos > 0.999999, "tensor {i} mse {mse} cos {cos}");
+            assert!(
+                mse < 1e-12 && cos > 0.999999,
+                "tensor {i} mse {mse} cos {cos}"
+            );
         }
         // Selector accounting matches payload bytes.
         let table = parsed.selector_table();
         assert_eq!(table.iter().map(|t| t.2).sum::<u64>(), parsed.total_bytes());
         for cut in [0usize, 8, 20, bytes.len() / 2, bytes.len() - 1] {
-            assert!(NativeFile::parse(&bytes[..cut]).is_err(), "truncated {cut} accepted");
+            assert!(
+                NativeFile::parse(&bytes[..cut]).is_err(),
+                "truncated {cut} accepted"
+            );
         }
         let mut bad = bytes.clone();
         *bad.last_mut().unwrap() ^= 0xff;
@@ -970,8 +1180,14 @@ mod tests {
         // Non-native: below 3bpw refused, 3+ allowed.
         assert!(bpw_policy(None, 1.0).is_err());
         assert!(bpw_policy(None, 2.99).is_err());
-        assert_eq!(bpw_policy(None, 3.0).unwrap(), BpwDecision::Seedify { bpw: 3.0 });
-        assert_eq!(bpw_policy(None, 6.0).unwrap(), BpwDecision::Seedify { bpw: 6.0 });
+        assert_eq!(
+            bpw_policy(None, 3.0).unwrap(),
+            BpwDecision::Seedify { bpw: 3.0 }
+        );
+        assert_eq!(
+            bpw_policy(None, 6.0).unwrap(),
+            BpwDecision::Seedify { bpw: 6.0 }
+        );
         // Native binary/ternary: stored losslessly at native bpw,
         // whatever seedify preset was requested.
         assert_eq!(

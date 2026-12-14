@@ -210,8 +210,7 @@ pub fn select_capped(
         .iter()
         .filter(|m| !m.layers.is_empty())
         .filter(|m| {
-            m.embed_head_seed_bytes + CONDUCTOR_STATE_BYTES + m.layers[0].seed_bytes
-                <= budget_bytes
+            m.embed_head_seed_bytes + CONDUCTOR_STATE_BYTES + m.layers[0].seed_bytes <= budget_bytes
                 && m.embed_head_weights + m.layers[0].weights <= active_cap_params
         })
         .collect();
@@ -316,13 +315,12 @@ pub fn fit_adapter_ridge(
         }
     }
     for col in 0..din {
-        let piv = (col..din)
-            .max_by(|&r1, &r2| {
-                aug[r1 * (din + dout) + col]
-                    .abs()
-                    .partial_cmp(&aug[r2 * (din + dout) + col].abs())
-                    .unwrap()
-            })?;
+        let piv = (col..din).max_by(|&r1, &r2| {
+            aug[r1 * (din + dout) + col]
+                .abs()
+                .partial_cmp(&aug[r2 * (din + dout) + col].abs())
+                .unwrap()
+        })?;
         if aug[piv * (din + dout) + col].abs() < 1e-12 {
             return None;
         }
@@ -615,7 +613,11 @@ pub fn estimate_speed(
         io_ms,
         compute_ms,
         total_ms,
-        tok_per_s: if total_ms > 0.0 { 1000.0 / total_ms } else { 0.0 },
+        tok_per_s: if total_ms > 0.0 {
+            1000.0 / total_ms
+        } else {
+            0.0
+        },
         bound: if io_ms > compute_ms { "IO" } else { "compute" },
     }
 }
@@ -644,7 +646,10 @@ pub struct HotCache {
 
 impl HotCache {
     pub fn new(capacity_bytes: u64) -> Self {
-        Self { capacity_bytes, ..Default::default() }
+        Self {
+            capacity_bytes,
+            ..Default::default()
+        }
     }
     /// Access blob; returns true on hit. On miss, inserts (evicting
     /// LRU) if it fits capacity at all.
@@ -671,7 +676,11 @@ impl HotCache {
     }
     pub fn hit_rate(&self) -> f64 {
         let total = self.hits + self.misses;
-        if total == 0 { 0.0 } else { self.hits as f64 / total as f64 }
+        if total == 0 {
+            0.0
+        } else {
+            self.hits as f64 / total as f64
+        }
     }
 }
 
@@ -744,7 +753,8 @@ pub fn combined_panel(
                 q4_working_set_bytes(sel.active_params) as f64 / 1e6
             ));
             for tier in [TIER_CPU_NVME, TIER_GPU_3070, TIER_PHONE] {
-                let seeded = estimate_speed(&tier, StreamMethod::SeededResident, sel.active_params, 1.0);
+                let seeded =
+                    estimate_speed(&tier, StreamMethod::SeededResident, sel.active_params, 1.0);
                 let dio = estimate_speed(&tier, StreamMethod::DirectIoQ4, sel.active_params, 0.0);
                 ui.small(format!(
                     "{}: seeded-resident ~{:.1} tok/s ({}) vs Direct-IO Q4 ~{:.1} tok/s ({}) [estimate]",
@@ -792,7 +802,10 @@ mod tests {
     #[test]
     fn layer_index_conventions() {
         assert_eq!(layer_index_of("blk.12.attn_q.weight"), Some(12));
-        assert_eq!(layer_index_of("model.layers.3.self_attn.q_proj.weight"), Some(3));
+        assert_eq!(
+            layer_index_of("model.layers.3.self_attn.q_proj.weight"),
+            Some(3)
+        );
         assert_eq!(layer_index_of("model.text_model.layers.7.mlp"), Some(7));
         assert_eq!(layer_index_of("token_embd.weight"), None);
     }
@@ -841,11 +854,26 @@ mod tests {
     fn speed_model_ordering() {
         // 2B active, CPU+NVMe: seeded resident beats Direct-IO Q4
         // (IO-bound); seeded streamed also moves fewer bytes.
-        let seeded = estimate_speed(&TIER_CPU_NVME, StreamMethod::SeededResident, 2_000_000_000, 1.0);
-        let streamed = estimate_speed(&TIER_CPU_NVME, StreamMethod::SeededStreamed, 2_000_000_000, 0.0);
+        let seeded = estimate_speed(
+            &TIER_CPU_NVME,
+            StreamMethod::SeededResident,
+            2_000_000_000,
+            1.0,
+        );
+        let streamed = estimate_speed(
+            &TIER_CPU_NVME,
+            StreamMethod::SeededStreamed,
+            2_000_000_000,
+            0.0,
+        );
         let q4 = estimate_speed(&TIER_CPU_NVME, StreamMethod::DirectIoQ4, 2_000_000_000, 0.0);
         let q8 = estimate_speed(&TIER_CPU_NVME, StreamMethod::DirectIoQ8, 2_000_000_000, 0.0);
-        assert!(seeded.tok_per_s > q4.tok_per_s, "{} vs {}", seeded.tok_per_s, q4.tok_per_s);
+        assert!(
+            seeded.tok_per_s > q4.tok_per_s,
+            "{} vs {}",
+            seeded.tok_per_s,
+            q4.tok_per_s
+        );
         assert!(streamed.io_bytes_per_token < q4.io_bytes_per_token);
         assert!(q4.tok_per_s > q8.tok_per_s);
         assert_eq!(q4.bound, "IO");
@@ -853,7 +881,12 @@ mod tests {
         assert_eq!(seed_working_set_bytes(2_000_000_000), 750_000_000);
         assert!(seed_working_set_bytes(2_000_000_000) < q4_working_set_bytes(2_000_000_000));
         // Cache hit rate monotonically helps streamed.
-        let cached = estimate_speed(&TIER_CPU_NVME, StreamMethod::SeededStreamed, 2_000_000_000, 0.9);
+        let cached = estimate_speed(
+            &TIER_CPU_NVME,
+            StreamMethod::SeededStreamed,
+            2_000_000_000,
+            0.9,
+        );
         assert!(cached.tok_per_s >= streamed.tok_per_s);
     }
 
@@ -891,9 +924,16 @@ mod tests {
         }
         let rep = agent_budget_report(&reg, &agents, 8_000_000_000);
         assert!(rep.fits);
-        assert_eq!(rep.per_agent_total_bytes, 100 * (AGENT_STATE_BYTES + AGENT_LATENT_BYTES));
+        assert_eq!(
+            rep.per_agent_total_bytes,
+            100 * (AGENT_STATE_BYTES + AGENT_LATENT_BYTES)
+        );
         // Marginal agent ~127KB: thousands more fit in 8GB.
-        assert!(rep.additional_agents_fit > 10_000, "{}", rep.additional_agents_fit);
+        assert!(
+            rep.additional_agents_fit > 10_000,
+            "{}",
+            rep.additional_agents_fit
+        );
         // Delegation scope enforced fail-closed.
         assert!(delegate(&root, "x", "tool", 3_000_000_000).is_err());
     }
