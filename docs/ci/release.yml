@@ -1,7 +1,7 @@
 # Build and publish Synthexis KeimKern Studio release artifacts.
 #
-# Trigger either by pushing a version tag (v0.2.0) or manually via
-# Actions -> Release -> Run workflow (tag input, default v0.2.0).
+# Trigger either by pushing a version tag (v0.3.0) or manually via
+# Actions -> Release -> Run workflow (tag input, default v0.3.0).
 # The release job creates/updates the GitHub release for that tag and
 # attaches: Linux binary, .deb, AppImage, Windows .exe, Android APK,
 # and SHA256SUMS.txt.
@@ -19,7 +19,7 @@ on:
       tag:
         description: "Release tag to create/update"
         required: true
-        default: "v0.2.0"
+        default: "v0.3.0"
   push:
     tags:
       - "v*"
@@ -29,7 +29,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  VERSION: "0.2.0"
+  VERSION: "0.3.0"
 
 jobs:
   linux:

@@ -52,6 +52,10 @@ curl http://127.0.0.1:8765/v1/chat/completions \
 Stanley paused APK work; the API above is the phone path for now (future
 Android app as a client to this API). Scaffolding below is preserved.
 
+The v0.3.0 debug APK is prepared locally at
+`dist/Synthexis-KeimKern-Studio-0.3.0-android-arm64-debug.apk`. It is debug-
+signed, not store-ready, and has not been tested on a device or emulator.
+
 The same egui app builds for Android (eframe `android-native-activity`,
 SAF document picker in `src/android_picker.rs`, `SafActivity` Java bridge
 in `android/`). Core inference runs on-device CPU; the wgpu GPU path is
@@ -75,7 +79,7 @@ Install: tap-install of dev/unsigned APKs is blocked on Stanley's Pixel by
 developer verification. Use adb instead:
 
 ```sh
-adb install -r path/to/Synthexis-KeimKern-Studio-0.2.0.apk
+adb install -r path/to/Synthexis-KeimKern-Studio-0.3.0-android-arm64-debug.apk
 ```
 
 This is a development build, not Play-store ready (no release signing

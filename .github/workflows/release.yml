@@ -4,8 +4,8 @@
 # Release workflow for Synthexis KeimKern Studio (seedcore-lab).
 #
 # Triggers:
-# - Manual run (workflow_dispatch) with a tag input (default v0.2.0)
-# - Pushing a tag like v0.2.0
+# - Manual run (workflow_dispatch) with a tag input (default v0.3.0)
+# - Pushing a tag like v0.3.0
 #
 # Artifacts:
 # - Linux: seedcore-lab binary (.tar.gz), .deb, AppImage
@@ -19,7 +19,7 @@ on:
       tag:
         description: "Release tag to create/update"
         required: true
-        default: "v0.2.0"
+        default: "v0.3.0"
   push:
     tags:
       - "v*"
@@ -29,7 +29,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  VERSION: "0.2.0"
+  VERSION: "0.3.0"
   KEIMKERN_UPDATE_PUBLIC_KEY_HEX: ${{ vars.KEIMKERN_UPDATE_PUBLIC_KEY_HEX }}
 
 jobs:

@@ -4,9 +4,13 @@
 
 The release workflow runs on a `v*` tag or from **Actions → Release → Run workflow**. Its existing `contents: write` permission is needed to attach release files.
 
+The public v0.3.0 release is a validation release approved while production-
+readiness gates remain incomplete. Its packages must not be described as
+production-ready. The public v0.2.0 release remains unchanged.
+
 ## Pre-release gates
 
-Do not treat a passing package build as release readiness. Before creating or pushing a release tag, run the focused OTA/store, router, API, and GGUF-lazy-load regression tests plus the full project validation suite and default-feature build. Also run a successful GGUF inference smoke that satisfies the API's structural gate; a loader-attempt test using a missing model path is not enough. Verify a signed catalog end to end with an explicitly installed and then removed local knowledge pack, and confirm the release signing key configuration below. Catalog downloads are user-triggered, each asset is individually opted into, and pack installation is a second explicit action. Curated Chimera checkpoint downloads are staged for separate user handling; they do not silently replace the active checkpoint. No raw chat, private memory snapshot, local checkpoint, or review-queue data is part of the uploader.
+Do not treat a passing package build as production readiness. The gates below remain required before a release is represented as production-ready: run the focused OTA/store, router, API, and GGUF-lazy-load regression tests plus the full project validation suite and default-feature build. Also run a successful GGUF inference smoke that satisfies the API's structural gate; a loader-attempt test using a missing model path is not enough. Verify a signed catalog end to end with an explicitly installed and then removed local knowledge pack, and confirm the release signing key configuration below. Catalog downloads are user-triggered, each asset is individually opted into, and pack installation is a second explicit action. Curated Chimera checkpoint downloads are staged for separate user handling; they do not silently replace the active checkpoint. No raw chat, private memory snapshot, local checkpoint, or review-queue data is part of the uploader.
 
 ## Current preparation status (2026-12-14)
 
@@ -22,19 +26,22 @@ Do not treat a passing package build as release readiness. Before creating or pu
   The earlier 16-token and optimized 256-token runs did not reach EOG and remain
   historical results. The missing-path regression still tests lazy-load
   routing only; it does not establish successful model inference.
-- Four v0.2.0 package artifacts currently exist locally under `dist/`, but none
-  is attached to a GitHub Release or otherwise published; these are validation
-  builds, not production-ready packages. The Linux `.deb` and AppImage require
+- Four v0.3.0 package artifacts are attached to the public validation release;
+  they are not production-ready packages. The Linux `.deb` and AppImage require
   glibc 2.39; the Windows `.exe` is cross-built, unsigned, and not run on Windows;
-  the Android APK is debug-signed, not store-ready, and not tested on a device
-  or emulator. See the [artifact inventory](../RELEASE-NOTES.md).
+  it also omits the optional llama.cpp GGUF inference backend because the host
+  MinGW headers lack `THREAD_POWER_THROTTLING_STATE`. The Android APK is
+  debug-signed, not store-ready, and not tested on a device or emulator. See the
+  [artifact inventory](../RELEASE-NOTES.md).
+- Package hashes are attached as `SHA256SUMS-v0.3.0.txt`; the local manifest is
+  `dist/SHA256SUMS-v0.3.0.txt`.
 - `ota-assets/assets.json` is empty, and release signing keys are unconfigured.
   End-to-end verification of a signed OTA catalog with an installed and removed
   knowledge pack remains outstanding.
-- GPU work remains parked. No physical GPU or RTX 3070 validation was run. This
-  preparation has not published, pushed, or deployed a release.
+- GPU work remains parked. No physical GPU or RTX 3070 validation was run. The
+  public v0.2.0 release remains unchanged.
 
-The bounded shared byte/event `CommonEventCache` is implemented (256 entries and an approximately 256 KiB accounted limit); it caches event mappings, not inference KV state. GPU parity evidence remains limited to the llvmpipe software adapter, not physical-GPU or RTX 3070 validation. Selected active-trainer backward components now have GPU dispatch, but TTT hidden-state BPTT and much of gradient production/assembly remain CPU-side; do not claim end-to-end GPU training or hardware validation. A local code change or package build does not publish a release or upload community data; publication requires the explicit release workflow and curated signed assets.
+The bounded shared byte/event `CommonEventCache` is implemented (256 entries and an approximately 256 KiB accounted limit); it caches event mappings, not inference KV state. GPU parity evidence remains limited to the llvmpipe software adapter, not physical-GPU or RTX 3070 validation. Selected active-trainer backward components now have GPU dispatch, but TTT hidden-state BPTT and much of gradient production/assembly remain CPU-side; do not claim end-to-end GPU training or hardware validation. A local code change or package build does not publish a release or upload community data; publication requires explicit owner authorization and a release action.
 
 ## Required GitHub configuration
 

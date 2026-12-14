@@ -1,7 +1,7 @@
 # Synthexis KeimKern Studio
 
 **Repository slug:** `synthexis-keimkern-studio`  
-**Current package version:** `0.2.0`
+**Current package version:** `0.3.0` (published validation release; not production-ready)
 
 Synthexis KeimKern Studio is a GUI-first research project for a **standalone Procedurally Generated Seed AI** and the development harness it is intended to power. This repository contains an early, bounded prototype (CPU, with optional wgpu GPU kernels)—not a completed general-purpose language model, semantic coding agent, or finished harness. Pseudo-AI carries this release; seeded flagship AI is held back (below).
 
@@ -259,7 +259,7 @@ cargo test --locked --no-fail-fast
 cargo fmt --all -- --check
 ```
 
-These commands are for building and validating the application, not for the intended GUI-first training workflow. See [`RELEASE-NOTES.md`](RELEASE-NOTES.md) for the exact locally prepared v0.2.0 package matrix and known platform limits.
+These commands are for building and validating the application, not for the intended GUI-first training workflow. See [`RELEASE-NOTES.md`](RELEASE-NOTES.md) for the exact v0.3.0 validation-release package matrix and known platform limits.
 
 ## Community knowledge contributions
 
@@ -269,23 +269,28 @@ Signed, maintainer-curated Pseudo-AI knowledge packs can also be checked through
 
 No raw chats, private memory snapshots, local checkpoints, or review-queue data are uploaded by this workflow. Signed OTA downloads are maintainer-published release assets, not uploads of user data.
 
-## Release artifacts and validation (v0.2.0)
+## Release artifacts and validation (v0.3.0)
 
 Seeded AI files, sources, and seeded-model licenses are held back (project MIT
-only) — [seedify your own](docs/seedify-your-own.md). Four v0.2.0 package
-artifacts currently exist locally under `dist/`; they are not attached to a
-GitHub Release or otherwise published, and none is production-ready:
+only) — [seedify your own](docs/seedify-your-own.md). Four v0.3.0 package
+artifacts are published as validation builds, not production-ready packages.
+The public v0.2.0 release remains unchanged:
 
-- Linux: `synthexis-keimkern-studio_0.2.0_amd64.deb` and
-  `Synthexis-KeimKern-Studio-0.2.0-x86_64.AppImage`; both require glibc 2.39.
-- Windows: `Synthexis-KeimKern-Studio-0.2.0-windows-x86_64.exe`; cross-built,
-  unsigned, and not run on a Windows host.
-- Android: `Synthexis-KeimKern-Studio-0.2.0-android-arm64-debug.apk`; debug-
+- Linux: `synthexis-keimkern-studio_0.3.0_amd64.deb` and
+  `Synthexis-KeimKern-Studio-0.3.0-x86_64.AppImage`; both require glibc 2.39.
+- Windows: `Synthexis-KeimKern-Studio-0.3.0-windows-x86_64.exe`; cross-built,
+  unsigned, and not run on a Windows host. This local build disables the
+  optional llama.cpp GGUF inference backend because the MinGW headers on the
+  build host lack a required Windows thread-power type.
+- Android: `Synthexis-KeimKern-Studio-0.3.0-android-arm64-debug.apk`; debug-
   signed, not store-ready, and not tested on a device or emulator.
+
+Package hashes are recorded in `SHA256SUMS-v0.3.0.txt` and attached to the
+v0.3.0 release; the local copy is `dist/SHA256SUMS-v0.3.0.txt`.
 
 The artifacts are excluded from the proposed source payload. See the
 [release notes](RELEASE-NOTES.md) for details and the [release workflow](docs/release-workflow.md)
-for remaining publication gates.
+for remaining release-readiness gates.
 
 Latest offline validation passes: `cargo check --offline --examples`,
 `cargo test --offline --no-fail-fast` (**1,099 passed, 0 failed, 1 ignored**),
@@ -298,11 +303,13 @@ only; it does not establish broader family support or semantic alignment. The
 earlier 16-token and 256-token smokes did not reach EOG and remain historical
 results. See the [API smoke record](docs/orion-synthexis-api.md).
 
-Still needed for release preparation: produce release-ready packages, configure
-the Ed25519 update signing keys, and verify a signed OTA catalog end to end.
+Still needed for release readiness: complete Windows and Android platform checks,
+prepare production-ready package builds, configure the Ed25519 update signing
+keys, and verify a signed OTA catalog end to end.
 `ota-assets/assets.json` is empty. GPU work remains parked; there is no physical
-GPU or RTX 3070 validation. This preparation has not published, pushed, or
-deployed a release. See the [release workflow](docs/release-workflow.md).
+GPU or RTX 3070 validation. The published v0.3.0 release is validation-only and
+does not clear these remaining production-readiness gates. See the
+[release workflow](docs/release-workflow.md).
 
 ## Craft Anything (planned)
 

@@ -1,4 +1,4 @@
-# Synthexis KeimKern Studio v0.2.0
+# Synthexis KeimKern Studio v0.3.0
 
 **Pseudo-AI pulls the weight in this release.** Orion-Synthexis is a hybrid
 Pseudo-AI/Real-AI engine: deterministic pseudo-AI tiers (symbolic,
@@ -20,35 +20,41 @@ The State Matrix is a project-defined recurrence inspired at a high level by mat
 
 The prototype does not claim canonical reproduction of its component inspiration papers. Its corpus index is exact phrase lookup, not semantic retrieval; Auto-Learn is a guarded, seed-only experiment. Optional wgpu GPU kernels are included behind the default-on `gpu` feature with CPU fallback. Adapter parity was exercised on llvmpipe (`PHYSICAL_DEVICE_TYPE_CPU`); no physical GPU or RTX 3070 validation is claimed. Active backpropagation and gradient production remain CPU-side; selected prepared-gradient operations can dispatch to wgpu. See `docs/gpu-vram.md`.
 
-## Local package artifacts (2026-12-14)
+## Package artifacts (2026-12-14)
 
-Four v0.2.0 package files currently exist locally under `dist/`. They are
-validation builds, not production-ready; none is attached to a GitHub Release
-or otherwise published. The files are excluded from the proposed source
-payload. An artifact counts as shipped only when attached to a GitHub Release
-with checksums.
+Four v0.3.0 package files are published as validation builds, not
+production-ready packages. The existing public v0.2.0 release remains
+unchanged. The files are release assets and are excluded from the source
+payload.
+
+The verified package hashes are attached to the public release as
+`SHA256SUMS-v0.3.0.txt`; the local manifest is
+`dist/SHA256SUMS-v0.3.0.txt`.
 
 ### Linux x86_64
 
-- `dist/synthexis-keimkern-studio_0.2.0_amd64.deb`
-- `dist/Synthexis-KeimKern-Studio-0.2.0-x86_64.AppImage`
+- `dist/synthexis-keimkern-studio_0.3.0_amd64.deb`
+- `dist/Synthexis-KeimKern-Studio-0.3.0-x86_64.AppImage`
 
 Both Linux artifacts require glibc 2.39; compatibility on earlier glibc
 systems has not been established.
 
 ### Windows x86_64
 
-- `dist/Synthexis-KeimKern-Studio-0.2.0-windows-x86_64.exe` — cross-built and
-  unsigned; it has not been run on a Windows host.
+- `dist/Synthexis-KeimKern-Studio-0.3.0-windows-x86_64.exe` — cross-built and
+  unsigned; it has not been run on a Windows host. This local build disables
+  the optional llama.cpp GGUF inference backend because the MinGW headers on
+  the build host lack `THREAD_POWER_THROTTLING_STATE`.
 
 ### Android arm64-v8a
 
-- `dist/Synthexis-KeimKern-Studio-0.2.0-android-arm64-debug.apk` — debug-signed,
+- `dist/Synthexis-KeimKern-Studio-0.3.0-android-arm64-debug.apk` — debug-signed,
   not production/store-ready, and not run on a device or emulator. Target
   metadata: `com.synthexis.keimkernstudio`, minimum SDK 23, target SDK 34.
 
 `ota-assets/assets.json` is empty, and release signing keys are unconfigured.
-This preparation has not published, pushed, or deployed a release.
+The v0.3.0 release is validation-only; the signed OTA catalog end-to-end gate
+remains incomplete. The public v0.2.0 release is unchanged.
 
 ## Historical validation (2026-12-12)
 
@@ -88,12 +94,13 @@ the current release status. The API guide retains their details.
   or semantic alignment. The earlier 16-token and optimized 256-token smokes did
   not reach EOG and remain historical results. See
   [the API evidence](docs/orion-synthexis-api.md).
-- Four v0.2.0 packages exist locally under `dist/` as validation builds; they
-  are not production-ready or published. See the artifact matrix above.
+- Four v0.3.0 packages exist locally under `dist/` as validation builds; they
+  are published but not production-ready. See the artifact matrix above.
   `ota-assets/assets.json` is empty, and the Ed25519 release signing keys are
   unconfigured. Remaining gates are to prepare release-ready packages, configure
   the matching signing keys, and verify a signed OTA catalog end to end with a
   knowledge pack installed and removed.
 - GPU work remains parked; there is no physical GPU or RTX 3070 validation.
-  This preparation has not published, pushed, or deployed a release. See
+  The v0.3.0 validation release is public; the v0.2.0 release remains
+  unchanged. See
   [the release workflow](docs/release-workflow.md).
