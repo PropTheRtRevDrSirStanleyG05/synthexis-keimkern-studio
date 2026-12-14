@@ -266,9 +266,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          apk="$(find target/aarch64-linux-android -type f -path '*/apk/*.apk' -print -quit)"
-          if [[ -z "$apk" ]]; then
-            echo "::error::cargo-apk completed without producing an APK."
+          apk="target/debug/apk/Synthexis-KeimKern-Studio-${VERSION}.apk"
+          if [[ ! -s "$apk" ]]; then
+            echo "::error::cargo-apk did not produce the expected APK at $apk."
             exit 1
           fi
           mkdir -p dist
