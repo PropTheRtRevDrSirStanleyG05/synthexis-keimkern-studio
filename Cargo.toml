@@ -1,6 +1,6 @@
 [package]
 name = "seedcore-lab"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 license = "MIT"
 description = "Standalone procedural seed AI research prototype with a GUI-first development harness"
@@ -29,6 +29,9 @@ syn = { version = "2.0.119", features = ["full", "visit"] }
 rfd = { version = "0.15.4", default-features = false, features = ["async-std", "xdg-portal"] }
 llama-cpp-2 = { version = "=0.1.161", default-features = false, optional = true }
 
+[target.'cfg(all(target_os = "windows", target_env = "gnu"))'.dependencies]
+llama-cpp-sys-2 = { version = "=0.1.161", default-features = false, optional = true }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.31.1", default-features = false, features = ["wayland", "x11"] }
 
@@ -39,7 +42,7 @@ jni = "0.22.4"
 
 [package.metadata.android]
 package = "com.synthexis.keimkernstudio"
-apk_name = "Synthexis-KeimKern-Studio-0.3.2"
+apk_name = "Synthexis-KeimKern-Studio-0.3.3"
 
 [package.metadata.android.sdk]
 min_sdk_version = 23
@@ -71,7 +74,7 @@ tree-sitter-symbols = ["dep:tree-sitter", "dep:tree-sitter-python",
     "dep:tree-sitter-java"]
 # llama.cpp CPU inference is enabled by default; GPU backends remain opt-in.
 # The CUDA path is inference-only and never enables GPU training.
-gguf-llama-cpu = ["dep:llama-cpp-2", "llama-cpp-2/sampler", "llama-cpp-2/jinja"]
+gguf-llama-cpu = ["dep:llama-cpp-2", "dep:llama-cpp-sys-2", "llama-cpp-2/sampler", "llama-cpp-2/jinja"]
 gguf-llama-cuda = ["gguf-llama-cpu", "llama-cpp-2/cuda"]
 gguf-llama-vulkan = ["gguf-llama-cpu", "llama-cpp-2/vulkan"]
 gguf-llama-metal = ["gguf-llama-cpu", "llama-cpp-2/metal"]

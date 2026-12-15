@@ -1,4 +1,5 @@
-//! Locally installed, release-curated Pseudo-AI knowledge.
+//! Locally installed Pseudo-AI community knowledge from signed release packs
+//! and maintainer-approved merged repository packs.
 //!
 //! This store is separate from private generation memory and the user's
 //! contribution review/export queue. Records are retrieved only by an exact
@@ -31,7 +32,9 @@ pub struct InstalledCommunityPack {
     pub license: String,
     pub notes: String,
     pub source_url: String,
-    pub signing_key_id: String,
+    /// Trust source identifier. The serialized field name remains for compatibility.
+    #[serde(rename = "signing_key_id")]
+    pub trust_source: String,
     pub channel: String,
     pub installed_at_unix: u64,
     pub records: Vec<KnowledgePackRecord>,
@@ -194,20 +197,104 @@ impl CommunityKnowledgeStore {
             license: asset.license.clone(),
             notes: asset.notes.clone(),
             source_url: asset.url.clone(),
-            signing_key_id: catalog.key_id.clone(),
+            trust_source: catalog.key_id.clone(),
             channel: catalog.catalog.channel.clone(),
             installed_at_unix: now_unix,
             records: pack.records,
         };
+        self.store_validated_pack(installed)
+    }
+
+    /// Install a knowledge pack whose approval source is a merge to the
+    /// repository's main branch. The source content is still schema-checked,
+    /// size-bounded and independently hash-recorded; this does not use the
+    /// signed desktop update catalog. The declared verifier id and score are
+    /// validated as an attestation; the original answer verifier is not rerun.
+    pub(crate) fn install_merged_main_pack(
+        &mut self,
+        id: &str,
+        version: &str,
+        source_url: &str,
+        bytes: &[u8],
+        now_unix: u64,
+    ) -> Result<InstallSummary, String> {
+        if bytes.is_empty() || bytes.len() as u64 > update_security::MAX_KNOWLEDGE_PACK_BYTES {
+            return Err("merged Pseudo-AI knowledge packs must be 1 byte–2 MiB".into());
+        }
+        let source = reqwest::Url::parse(source_url)
+            .map_err(|error| format!("merged community source URL is invalid: {error}"))?;
+        let pinned_path = source
+            .path()
+            .strip_prefix("/PropTheRtRevDrSirStanleyG05/synthexis-keimkern-studio/blob/")
+            .and_then(|path| path.split_once('/'));
+        if source.scheme() != "https"
+            || source.host_str() != Some("github.com")
+            || !source.username().is_empty()
+            || source.password().is_some()
+            || !pinned_path.is_some_and(|(commit, path)| {
+                commit.len() == 40
+                    && commit
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    && path
+                        .strip_prefix("community-contributions/packs/")
+                        .is_some_and(|filename| {
+                            filename.ends_with(".json")
+                                && !filename.is_empty()
+                                && !filename.contains('/')
+                                && filename.bytes().all(|byte| {
+                                    byte.is_ascii_alphanumeric()
+                                        || matches!(byte, b'.' | b'_' | b'-')
+                                })
+                        })
+            })
+        {
+            return Err("merged community source must be a pinned repository GitHub URL".into());
+        }
+        let json =
+            std::str::from_utf8(bytes).map_err(|_| "merged community pack is not valid UTF-8")?;
+        let pack = KnowledgeContributionPack::parse(json)?;
+        if pack
+            .records
+            .iter()
+            .any(|record| !has_valid_verifier_attestation(record))
+        {
+            return Err(
+                "merged public packs must contain only records with valid local-verifier-pass attestations".into(),
+            );
+        }
+        let installed = InstalledCommunityPack {
+            id: id.to_string(),
+            version: version.to_string(),
+            sha256: sha256_hex(bytes),
+            license: "MIT".into(),
+            notes: "Accepted by merge to main; public Pseudo-AI retrieval data only.".into(),
+            source_url: source_url.to_string(),
+            trust_source: "github-main-merge".into(),
+            channel: "stable".into(),
+            installed_at_unix: now_unix,
+            records: pack.records,
+        };
+        self.store_validated_pack(installed)
+    }
+
+    fn store_validated_pack(
+        &mut self,
+        installed: InstalledCommunityPack,
+    ) -> Result<InstallSummary, String> {
         validate_pack_metadata(&installed)?;
 
         let old = self.packs.get(&installed.id);
         if old.is_some_and(|existing| {
+            let source_matches = existing.source_url == installed.source_url
+                || (installed.trust_source == "github-main-merge"
+                    && existing.trust_source == installed.trust_source
+                    && existing.sha256 == installed.sha256);
             existing.version == installed.version
                 && existing.sha256 == installed.sha256
                 && existing.license == installed.license
-                && existing.source_url == installed.source_url
-                && existing.signing_key_id == installed.signing_key_id
+                && source_matches
+                && existing.trust_source == installed.trust_source
                 && existing.channel == installed.channel
                 && existing.notes == installed.notes
         }) {
@@ -250,6 +337,25 @@ impl CommunityKnowledgeStore {
         self.packs.remove(id).is_some()
     }
 
+    /// Retract merged-main packs that were removed from the accepted source tree.
+    pub(crate) fn remove_merged_main_packs_not_in(
+        &mut self,
+        current_ids: &BTreeSet<String>,
+    ) -> usize {
+        let removed = self
+            .packs
+            .iter()
+            .filter(|(id, pack)| {
+                pack.trust_source == "github-main-merge" && !current_ids.contains(*id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        for id in &removed {
+            self.packs.remove(id);
+        }
+        removed.len()
+    }
+
     pub fn installed_pack(&self, id: &str) -> Option<&InstalledCommunityPack> {
         self.packs.get(id)
     }
@@ -266,7 +372,7 @@ impl CommunityKnowledgeStore {
         self.packs
             .values()
             .flat_map(|pack| &pack.records)
-            .filter(|record| is_verifier_approved(record))
+            .filter(|record| has_valid_verifier_attestation(record))
             .count()
     }
 
@@ -274,7 +380,7 @@ impl CommunityKnowledgeStore {
         self.packs
             .values()
             .flat_map(|pack| &pack.records)
-            .filter(|record| !is_verifier_approved(record))
+            .filter(|record| !has_valid_verifier_attestation(record))
             .count()
     }
 
@@ -287,7 +393,9 @@ impl CommunityKnowledgeStore {
         }
         for pack in self.packs.values() {
             for record in &pack.records {
-                if is_verifier_approved(record) && normalize_question(&record.question) == key {
+                if has_valid_verifier_attestation(record)
+                    && normalize_question(&record.question) == key
+                {
                     let score = record.verification.score?;
                     return Some(CommunityKnowledgeAnswer {
                         text: record.answer.clone(),
@@ -410,11 +518,11 @@ fn validate_pack_metadata(pack: &InstalledCommunityPack) -> Result<(), String> {
             "stored community source URL must be HTTPS without embedded credentials".into(),
         );
     }
-    if pack.signing_key_id.trim().is_empty()
-        || pack.signing_key_id.len() > 128
+    if pack.trust_source.trim().is_empty()
+        || pack.trust_source.len() > 128
         || !matches!(pack.channel.as_str(), "stable" | "preview")
     {
-        return Err("community pack signature provenance is invalid".into());
+        return Err("community pack trust provenance is invalid".into());
     }
     let schema = KnowledgeContributionPack {
         format: crate::community_contributions::KNOWLEDGE_PACK_FORMAT.into(),
@@ -424,7 +532,9 @@ fn validate_pack_metadata(pack: &InstalledCommunityPack) -> Result<(), String> {
     schema.validate()
 }
 
-fn is_verifier_approved(record: &KnowledgePackRecord) -> bool {
+/// Validate the pack's declared local-verifier attestation fields. This does
+/// not execute the original verifier against the question and answer.
+fn has_valid_verifier_attestation(record: &KnowledgePackRecord) -> bool {
     record.verification.status == "local_verifier_passed"
         && record.verification.verifier_id.as_deref()
             == Some(crate::community_contributions::KNOWLEDGE_VERIFIER_ID)
@@ -437,7 +547,7 @@ fn summary_for(pack: &InstalledCommunityPack, action: InstallAction) -> InstallS
     let active_records = pack
         .records
         .iter()
-        .filter(|record| is_verifier_approved(record))
+        .filter(|record| has_valid_verifier_attestation(record))
         .count();
     let held_unverified_records = pack.records.len().saturating_sub(active_records);
     let mut questions = BTreeSet::new();
@@ -605,7 +715,7 @@ mod tests {
         assert_eq!(store.answer("what is 6 times 7").unwrap().text, "42");
         assert!(store.answer("what is 6 times 8").is_none());
         let installed = store.installed_pack("public-math").unwrap();
-        assert_eq!(installed.signing_key_id, catalog.key_id);
+        assert_eq!(installed.trust_source, catalog.key_id);
         assert_eq!(
             installed.records[0].provenance,
             "Reviewed public fixture; release pack fixture."
@@ -619,6 +729,37 @@ mod tests {
         assert!(store
             .install_catalog_pack(&catalog, &asset, &corrupt, now)
             .is_err());
+    }
+
+    #[test]
+    fn merged_main_pack_removal_retracts_only_repository_managed_content() {
+        let now = 1_800_000_000;
+        let bytes = package_bytes(&make_pack(
+            "What is 6 times 7?",
+            "42",
+            "local_verifier_passed",
+        ));
+        let mut store = CommunityKnowledgeStore::default();
+        store
+            .install_merged_main_pack(
+                "community-math",
+                "sha256-0123456789abcdef",
+                "https://github.com/PropTheRtRevDrSirStanleyG05/synthexis-keimkern-studio/blob/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/community-contributions/packs/math.json",
+                &bytes,
+                now,
+            )
+            .unwrap();
+        let signed_asset = make_asset("signed-math", "1.0.0", &bytes);
+        let signed_catalog = test_catalog(signed_asset.clone(), now);
+        store
+            .install_catalog_pack(&signed_catalog, &signed_asset, &bytes, now)
+            .unwrap();
+
+        let removed = store.remove_merged_main_packs_not_in(&BTreeSet::new());
+
+        assert_eq!(removed, 1);
+        assert!(store.installed_pack("community-math").is_none());
+        assert!(store.installed_pack("signed-math").is_some());
     }
 
     #[test]

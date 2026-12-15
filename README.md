@@ -1,7 +1,7 @@
 # Synthexis KeimKern Studio
 
 **Repository slug:** `synthexis-keimkern-studio`  
-**Current package version:** `0.3.1` (workflow maintenance release; still validation-only, not production-ready)
+**Current package version:** `0.3.3` (review candidate; validation-only, not production-ready)
 
 Synthexis KeimKern Studio is a GUI-first research project for a **standalone Procedurally Generated Seed AI** and the development harness it is intended to power. This repository contains an early, bounded prototype (CPU, with optional wgpu GPU kernels)—not a completed general-purpose language model, semantic coding agent, or finished harness. Pseudo-AI carries this release; seeded flagship AI is held back (below).
 
@@ -57,6 +57,18 @@ The normal API defaults to an unauthenticated LAN bind; an optional Cloudflare
 Tunnel API is separately opt-in and restricted to Pseudo-AI + Chimera. See
 [the API guide](docs/orion-synthexis-api.md#local-api-binding-and-auth) for
 security details and tunnel setup.
+
+## Merged community knowledge
+
+Reviewed knowledge packs merged to the public repository can be synced by the
+desktop client from **Library updates**. Automatic sync is on by default and
+can be switched off on the device. The client validates pack schemas and
+declared verifier-attestation fields, but does not rerun the original answer
+verifier; maintainer review and merge approve the content. It adds only
+exact-question retrieval records to Pseudo-AI; this does not train shared model
+weights and sends no chats, local models, or private checkpoints. The signed
+catalog remains required for release and checkpoint assets. See the
+[contribution and sync policy](docs/community-contribution-prs.md).
 
 **Seeded AI files, sources, and seeded-model licenses are not
 shipped** (they do not fit; project MIT license only). Seedify
@@ -264,22 +276,25 @@ cargo test --locked --no-fail-fast
 cargo fmt --all -- --check
 ```
 
-These commands are for building and validating the application, not for the intended GUI-first training workflow. See [`RELEASE-NOTES.md`](RELEASE-NOTES.md) for the exact v0.3.0 validation-release package matrix and known platform limits.
+These commands are for building and validating the application, not for the intended GUI-first training workflow. See [`RELEASE-NOTES.md`](RELEASE-NOTES.md) for the v0.3.3 local review candidate and [`docs/release-workflow.md`](docs/release-workflow.md) for release details; the v0.3.0 package notes below are historical.
 
 ## Community knowledge contributions
 
 Aggregate contribution diagnostics are on by default and stay local unless explicitly exported. Knowledge sharing is a separate, opt-in-per-record path: inspect exact verified-memory entries, add provenance/evidence/caveats, select records, and export a local pack before any manual user-submitted pull request. Nothing is uploaded by the app. See [`docs/community-contribution-prs.md`](docs/community-contribution-prs.md) for the workflow and coding-agent guidance.
 
-Signed, maintainer-curated Pseudo-AI knowledge packs can also be checked through the OTA updater, individually opted into, downloaded to a separate staging folder, and installed only after a separate user action. The installed records live in a community-knowledge store distinct from private generation memory and the contribution review/export queue; provenance is retained, unverified entries stay inactive, and installed packs can be removed locally. Merging a contribution PR does not publish or install it automatically: maintainers must curate it into a signed release catalog. This is pack distribution, not an app upload or model-training pipeline. The updater also stages curated Chimera checkpoints separately; it does not silently replace an active checkpoint.
+Accepted community-pack PRs use a separate merged-main feed: clients poll a pinned repository `main` commit by default and automatically import packs that pass schema, bounds, and declared verifier-attestation checks. This feed needs no signed release catalog or per-pack install action; sync can be disabled in the app, and the documented environment opt-out is available for unattended setups. Maintainer review and merge are the semantic approval boundary—the importer validates the pack's declared attestation but does not rerun the original answer verifier. Records are retrieved locally by exact question; this does not train model weights.
 
-No raw chats, private memory snapshots, local checkpoints, or review-queue data are uploaded by this workflow. Signed OTA downloads are maintainer-published release assets, not uploads of user data.
+Separately, signed, maintainer-curated Pseudo-AI knowledge packs can be checked through the OTA updater, individually opted into, downloaded to a staging folder, and installed only after a separate user action. The installed records live in a community-knowledge store distinct from private generation memory and the contribution review/export queue; provenance is retained, inactive entries stay inactive, and installed packs can be removed locally. This signed OTA flow is pack distribution, not an app upload or model-training pipeline. The updater also stages curated Chimera checkpoints separately; it does not silently replace an active checkpoint.
 
-## Release artifacts and validation (v0.3.0)
+Neither merged-main polling nor signed OTA downloads upload raw chats, private memory snapshots, local checkpoints, or review-queue data. Signed OTA downloads are maintainer-published release assets, not uploads of user data.
+
+## Historical package notes (v0.3.0)
 
 Seeded AI files, sources, and seeded-model licenses are held back (project MIT
 only) — [seedify your own](docs/seedify-your-own.md). Four v0.3.0 package
-artifacts are published as validation builds, not production-ready packages.
-The public v0.2.0 release remains unchanged:
+artifacts were published as validation builds, not production-ready packages.
+These are historical details; the latest public release is v0.3.2, including the
+Windows GNU llama.cpp fix:
 
 - Linux: `synthexis-keimkern-studio_0.3.0_amd64.deb` and
   `Synthexis-KeimKern-Studio-0.3.0-x86_64.AppImage`; both require glibc 2.39.

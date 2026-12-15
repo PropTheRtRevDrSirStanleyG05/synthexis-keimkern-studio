@@ -2511,8 +2511,8 @@ pub struct PseudoEngine {
     /// Bounded exact-query recall from verifier-approved generations.
     /// Shared across API sessions and separate from Chimera recurrence/TTT.
     generation_memory: GenerationMemory,
-    /// Separately installed, signed community packs; never mixed with private
-    /// generation memory or the contribution review/export queue.
+    /// Separately installed, verifier-approved community packs; never mixed
+    /// with private generation memory or the contribution review/export queue.
     community_knowledge: CommunityKnowledgeStore,
 }
 impl PseudoEngine {
@@ -4313,5 +4313,64 @@ mod tests {
             "curated community answer",
             "community lookup must not merge into or overwrite private memory"
         );
+    }
+
+    #[test]
+    fn merged_main_pack_is_retrievable_by_local_pseudo_ai_without_signed_catalog() {
+        use crate::community_contributions::{
+            KnowledgeContributionPack, KnowledgePackRecord, KnowledgeVerification,
+        };
+        use crate::community_knowledge::CommunityKnowledgeStore;
+
+        let now = 1_800_000_000;
+        let question = "What is the merged-main local retrieval marker 731904?";
+        let pack = KnowledgeContributionPack {
+            format: crate::community_contributions::KNOWLEDGE_PACK_FORMAT.into(),
+            version: 1,
+            records: vec![KnowledgePackRecord {
+                question: question.into(),
+                answer: "This answer arrived from a validated merged-main pack.".into(),
+                source: "human_authored".into(),
+                provenance: "Merged into the reviewed public repository fixture.".into(),
+                evidence: vec!["pseudo_ai::tests::merged_main_local_retrieval".into()],
+                caveats: "Exact-question retrieval; no model-weight training.".into(),
+                verification: KnowledgeVerification {
+                    status: "local_verifier_passed".into(),
+                    verifier_id: Some(crate::community_contributions::KNOWLEDGE_VERIFIER_ID.into()),
+                    score: Some(0.96),
+                },
+            }],
+        };
+        let bytes = pack.to_json().unwrap().into_bytes();
+        let commit = "a".repeat(40);
+        let source_url = format!(
+            "https://github.com/PropTheRtRevDrSirStanleyG05/synthexis-keimkern-studio/blob/{commit}/community-contributions/packs/local-retrieval.json"
+        );
+        let mut community = CommunityKnowledgeStore::default();
+        let summary = community
+            .install_merged_main_pack(
+                "merged-main-local-retrieval",
+                &format!(
+                    "sha256-{}",
+                    &crate::update_channel::sha256_hex(&bytes)[..16]
+                ),
+                &source_url,
+                &bytes,
+                now,
+            )
+            .unwrap();
+        assert_eq!(summary.active_records, 1);
+
+        let mut engine = PseudoEngine::with_builtins();
+        engine.community_knowledge = community;
+        let answer = engine.answer_with_community_knowledge(question).unwrap();
+        assert_eq!(
+            answer.text,
+            "This answer arrived from a validated merged-main pack."
+        );
+        assert_eq!(answer.mechanism, "community-knowledge");
+        assert!(engine
+            .answer_with_generation_memory(question)
+            .is_some_and(|answer| answer.mechanism == "community-knowledge"));
     }
 }

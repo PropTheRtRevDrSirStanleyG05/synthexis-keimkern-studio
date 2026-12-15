@@ -1,12 +1,14 @@
-//! Networked signed OTA catalog and verified-download UI.
+//! Signed OTA catalog UI plus repository-merged community-pack sync.
 //!
-//! Catalog checks and downloads happen only after an explicit user action.
+//! Signed catalog checks and downloads happen only after an explicit user action;
+//! merged knowledge sync has its own disclosed, default-on device preference.
 //! Every asset defaults to opted out. Accepted files live in an OTA-specific
 //! data directory; they are never merged into private memory or checkpoints.
 use crate::community_contributions::{
     ContributionStore, KnowledgeContributionPack, KnowledgePackImportSummary,
 };
 use crate::community_knowledge::{CommunityKnowledgeStore, InstallAction, InstallSummary};
+use crate::public_ota;
 use crate::update_channel::{self, DownloadProgress};
 use crate::update_security::{
     self, UpdateAsset, UpdateAssetKind, VerifiedCatalog, MAX_CATALOG_BYTES,
@@ -19,20 +21,28 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_CATALOG_URL: &str = "https://github.com/PropTheRtRevDrSirStanleyG05/synthexis-keimkern-studio/releases/latest/download/update-catalog.json";
 const DOWNLOAD_CHUNK_BYTES: usize = 256 * 1024;
 const MAX_PREFERENCE_BYTES: u64 = 64 * 1024;
+const MERGED_MAIN_SYNC_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+
+fn default_merged_main_sync_enabled() -> bool {
+    true
+}
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UpdatePreferences {
     opted_in_asset_ids: BTreeSet<String>,
+    #[serde(default = "default_merged_main_sync_enabled")]
+    merged_main_sync_enabled: bool,
 }
 
 enum UpdateEvent {
     Catalog(Result<VerifiedCatalog, String>),
+    MergedMainSync(Result<usize, String>),
     DownloadProgress {
         id: String,
         progress: DownloadProgress,
@@ -50,6 +60,10 @@ pub struct UpdateUiState {
     verified_catalog: Option<VerifiedCatalog>,
     opted_in_asset_ids: BTreeSet<String>,
     status: String,
+    merged_main_sync_enabled: bool,
+    merged_main_sync_busy: bool,
+    merged_main_sync_status: String,
+    last_merged_main_sync_attempt: Option<Instant>,
     busy: bool,
     active_download_id: Option<String>,
     progress: Option<DownloadProgress>,
@@ -63,16 +77,20 @@ pub struct UpdateUiState {
 impl Default for UpdateUiState {
     fn default() -> Self {
         let (sender, receiver) = mpsc::channel();
-        let (opted_in_asset_ids, status) = load_preferences();
+        let (opted_in_asset_ids, merged_main_sync_enabled, status) = load_preferences();
         let (community_store, community_store_error) = match CommunityKnowledgeStore::load_default()
         {
             Ok(store) => (Some(store), None),
             Err(error) => (None, Some(error)),
         };
-        Self {
+        let state = Self {
             catalog_url: DEFAULT_CATALOG_URL.to_string(),
             verified_catalog: None,
             opted_in_asset_ids,
+            merged_main_sync_enabled,
+            merged_main_sync_busy: false,
+            merged_main_sync_status: String::new(),
+            last_merged_main_sync_attempt: None,
             status,
             busy: false,
             active_download_id: None,
@@ -82,7 +100,8 @@ impl Default for UpdateUiState {
             community_store_error,
             sender,
             receiver,
-        }
+        };
+        state
     }
 }
 
@@ -95,6 +114,60 @@ impl UpdateUiState {
         contribution_status: &mut String,
     ) {
         self.poll_events();
+        ui.heading("Merged community-pack sync");
+        ui.label("With automatic sync on, this device checks the public repository when this panel is first opened and then every six hours while the panel is open. Merged repository packs are imported without a signed release catalog. The app validates pack schemas and declared local-verifier attestation fields, but does not rerun the original answer verifier; maintainer review and merge approve the content. Active records provide exact-question retrieval, not shared model-weight training. Sync downloads public pack files only and never uploads chats, local models, or private checkpoints.");
+        let mut sync_enabled = self.merged_main_sync_enabled;
+        if ui
+            .checkbox(
+                &mut sync_enabled,
+                "Automatically sync merged community packs on this device (default on)",
+            )
+            .changed()
+        {
+            self.merged_main_sync_enabled = sync_enabled;
+            match save_preferences(&self.opted_in_asset_ids, self.merged_main_sync_enabled) {
+                Ok(()) if sync_enabled => {
+                    self.merged_main_sync_status =
+                        "Automatic merged-pack sync enabled on this device.".into();
+                    self.start_merged_main_sync();
+                }
+                Ok(()) => {
+                    self.merged_main_sync_status =
+                        "Automatic merged-pack sync disabled; installed packs remain until removed or retracted by a manual sync.".into();
+                }
+                Err(error) => {
+                    self.merged_main_sync_status = format!(
+                        "Preference applies for this session but could not be saved: {error}"
+                    );
+                    if sync_enabled {
+                        self.start_merged_main_sync();
+                    }
+                }
+            }
+        }
+        if self.merged_main_sync_enabled
+            && !self.busy
+            && self
+                .last_merged_main_sync_attempt
+                .map_or(true, |last| last.elapsed() >= MERGED_MAIN_SYNC_INTERVAL)
+        {
+            self.start_merged_main_sync();
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("Sync merged packs now"))
+                .clicked()
+            {
+                self.start_merged_main_sync();
+            }
+            if self.merged_main_sync_busy {
+                ui.label("Fetching and validating merged packs…");
+            }
+        });
+        if !self.merged_main_sync_status.is_empty() {
+            ui.label(&self.merged_main_sync_status);
+        }
+        ui.separator();
         ui.heading("Signed library updates");
         ui.label("Check for a signed release catalog when you choose. Each checkpoint or Pseudo-AI pack stays opted out until you enable it.");
         ui.label("Verified files stay separate from private memory and checkpoints. You can install a signed pack into local exact-question Pseudo-AI knowledge (not model weights), or separately stage verifier-passed records in the unchecked contribution review queue.");
@@ -185,7 +258,10 @@ impl UpdateUiState {
                                     } else {
                                         self.opted_in_asset_ids.remove(&asset.id);
                                     }
-                                    match save_preferences(&self.opted_in_asset_ids) {
+                                    match save_preferences(
+                                        &self.opted_in_asset_ids,
+                                        self.merged_main_sync_enabled,
+                                    ) {
                                         Ok(()) => {
                                             self.status = if opted_in {
                                                 format!(
@@ -242,7 +318,7 @@ impl UpdateUiState {
                 asset.version,
                 path.display()
             ));
-            ui.label("Install explicitly to make verifier-approved records available to local Pseudo-AI. The separate review-queue import remains unchecked and does not install or upload anything.");
+            ui.label("Install explicitly to make records with valid verifier-pass attestations available to local Pseudo-AI. The importer checks these fields but does not rerun the original answer verifier; review the content before installing. The separate review-queue import remains unchecked and does not install or upload anything.");
             ui.horizontal(|ui| {
                 if ui
                     .add_enabled(
@@ -358,6 +434,23 @@ impl UpdateUiState {
         });
     }
 
+    fn start_merged_main_sync(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.merged_main_sync_busy = true;
+        self.last_merged_main_sync_attempt = Some(Instant::now());
+        self.merged_main_sync_status =
+            "Syncing merged repository packs into local Pseudo-AI retrieval…".into();
+        let sender = self.sender.clone();
+        thread::spawn(move || {
+            let _ = sender.send(UpdateEvent::MergedMainSync(
+                public_ota::sync_merged_main_knowledge_once(),
+            ));
+        });
+    }
+
     fn start_download(&mut self, catalog: VerifiedCatalog, asset: UpdateAsset) {
         if self.busy || !self.opted_in_asset_ids.contains(&asset.id) {
             return;
@@ -417,6 +510,31 @@ impl UpdateUiState {
                         Err(error) => self.status = format!("Catalog check failed: {error}"),
                     }
                 }
+                Ok(UpdateEvent::MergedMainSync(result)) => {
+                    self.busy = false;
+                    self.merged_main_sync_busy = false;
+                    match result {
+                        Ok(changed) => {
+                            match CommunityKnowledgeStore::load_default() {
+                                Ok(store) => {
+                                    self.community_store = Some(store);
+                                    self.community_store_error = None;
+                                }
+                                Err(error) => {
+                                    self.community_store = None;
+                                    self.community_store_error = Some(error.clone());
+                                }
+                            }
+                            self.merged_main_sync_status = format!(
+                                "Merged-pack sync complete: {changed} pack install, update, or retraction change(s). Active knowledge is exact-question retrieval only."
+                            );
+                        }
+                        Err(error) => {
+                            self.merged_main_sync_status =
+                                format!("Merged-pack sync failed; existing local packs were retained: {error}");
+                        }
+                    }
+                }
                 Ok(UpdateEvent::DownloadProgress { id, progress }) => {
                     self.active_download_id = Some(id);
                     self.progress = Some(progress);
@@ -469,7 +587,7 @@ impl UpdateUiState {
                         InstallAction::AlreadyInstalled => "Already installed",
                     };
                     self.status = format!(
-                        "{action} {} v{} into local Pseudo-AI: {} verifier-approved record(s) active; {} unverified record(s) retained but inactive.",
+                        "{action} {} v{} into local Pseudo-AI: {} attested record(s) active; {} unverified record(s) retained but inactive.",
                         asset.id,
                         asset.version,
                         summary.active_records,
@@ -494,6 +612,7 @@ impl UpdateUiState {
     fn render_installed_community_packs(&mut self, ui: &mut egui::Ui) {
         ui.separator();
         ui.heading("Installed community knowledge");
+        ui.small("Merged-main packs can be reimported on the next automatic sync while sync is enabled; turn sync off before removing one to keep the local removal.");
         if let Some(error) = &self.community_store_error {
             ui.colored_label(
                 egui::Color32::LIGHT_RED,
@@ -613,12 +732,13 @@ fn preferences_path() -> Result<PathBuf, String> {
     Ok(storage_root()?.join("preferences.json"))
 }
 
-fn load_preferences() -> (BTreeSet<String>, String) {
+fn load_preferences() -> (BTreeSet<String>, bool, String) {
     let path = match preferences_path() {
         Ok(path) => path,
         Err(error) => {
             return (
                 BTreeSet::new(),
+                default_merged_main_sync_enabled(),
                 format!("Update opt-ins default off: {error}"),
             )
         }
@@ -626,12 +746,14 @@ fn load_preferences() -> (BTreeSet<String>, String) {
     let Ok(metadata) = fs::metadata(&path) else {
         return (
             BTreeSet::new(),
+            default_merged_main_sync_enabled(),
             "Per-asset update opt-ins default off on this device.".into(),
         );
     };
     if metadata.len() > MAX_PREFERENCE_BYTES {
         return (
             BTreeSet::new(),
+            default_merged_main_sync_enabled(),
             "Saved update opt-ins exceed the size limit; all assets default to opted out.".into(),
         );
     }
@@ -648,17 +770,19 @@ fn load_preferences() -> (BTreeSet<String>, String) {
         {
             (
                 preferences.opted_in_asset_ids,
+                preferences.merged_main_sync_enabled,
                 "Per-asset update opt-ins loaded; assets not selected remain opted out.".into(),
             )
         }
         _ => (
             BTreeSet::new(),
+            default_merged_main_sync_enabled(),
             "Saved update opt-ins are invalid; all assets default to opted out.".into(),
         ),
     }
 }
 
-fn save_preferences(ids: &BTreeSet<String>) -> Result<(), String> {
+fn save_preferences(ids: &BTreeSet<String>, merged_main_sync_enabled: bool) -> Result<(), String> {
     if ids.len() > update_security::MAX_CATALOG_ASSETS || ids.iter().any(|id| !safe_asset_id(id)) {
         return Err("asset selection is invalid".into());
     }
@@ -667,6 +791,7 @@ fn save_preferences(ids: &BTreeSet<String>) -> Result<(), String> {
     fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     let json = serde_json::to_vec_pretty(&UpdatePreferences {
         opted_in_asset_ids: ids.clone(),
+        merged_main_sync_enabled,
     })
     .map_err(|error| error.to_string())?;
     let temp = path.with_extension("json.tmp");
