@@ -1,4 +1,11 @@
-# Synthexis KeimKern Studio v0.3.1
+# Synthexis KeimKern Studio v0.3.2
+
+This patch release fixes the Windows GNU/MinGW llama.cpp build. CPU GGUF
+inference remains enabled; only the optional thread power-throttling
+optimization is omitted from the affected C translation unit, while C++
+dependencies retain the Windows 10 API level.
+
+## v0.3.1 release notes
 
 This maintenance release corrects release packaging and OTA signing behavior.
 Package versions are derived from and checked against the release tag. The
