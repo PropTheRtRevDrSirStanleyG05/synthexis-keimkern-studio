@@ -8,7 +8,7 @@ on:
       tag:
         description: "Release tag to validate or publish (vMAJOR.MINOR.PATCH)"
         required: true
-        default: "v0.3.2"
+        default: "v0.3.3"
       publish:
         description: "Publish after validation; leave false for a build-only preflight"
         required: true
@@ -49,7 +49,7 @@ jobs:
           if [[ "$RELEASE_TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
             version="${BASH_REMATCH[1]}"
           else
-            echo "::error::Release tag must use vMAJOR.MINOR.PATCH (for example v0.3.2)."
+            echo "::error::Release tag must use vMAJOR.MINOR.PATCH (for example v0.3.3)."
             exit 1
           fi
           package_version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
@@ -196,7 +196,7 @@ jobs:
         uses: swatinem/rust-cache@v2
       - name: Build (release)
         run: cargo build --release --locked -p seedcore-lab
-      - name: Package standalone Windows .exe and .zip
+      - name: Package Windows .exe and .zip
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -252,6 +252,18 @@ jobs:
           set -euo pipefail
           sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
           echo "ANDROID_NDK_ROOT=$ANDROID_SDK_ROOT/ndk/26.3.11579264" >> "$GITHUB_ENV"
+      - name: Add NDK compiler and archiver aliases for native build scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          ndk_bin="$ANDROID_SDK_ROOT/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          alias_dir="$RUNNER_TEMP/android-cc-alias"
+          mkdir -p "$alias_dir"
+          printf '#!/usr/bin/env bash\nexec "%s/aarch64-linux-android23-clang" "$@"\n' "$ndk_bin" > "$alias_dir/aarch64-linux-android-clang"
+          printf '#!/usr/bin/env bash\nexec "%s/aarch64-linux-android23-clang++" "$@"\n' "$ndk_bin" > "$alias_dir/aarch64-linux-android-clang++"
+          chmod +x "$alias_dir/aarch64-linux-android-clang" "$alias_dir/aarch64-linux-android-clang++"
+          ln -sf "$ndk_bin/llvm-ar" "$alias_dir/aarch64-linux-android-ar"
+          echo "$alias_dir" >> "$GITHUB_PATH"
       - name: Set up Rust Android target
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -488,7 +500,7 @@ jobs:
 
             Downloads:
             - Linux: .tar.gz + .deb + AppImage (amd64/x86_64)
-            - Windows: unsigned standalone .exe + .zip (x86_64)
+            - Windows: unsigned .exe + .zip (x86_64)
             - Android: arm64 debug-signed .apk (not store-ready)
             - OTA: signed catalog and curated assets only when listed in ota-assets/assets.json; omitted when the manifest is empty
             - SHA256SUMS.txt: checksums for the verified release files

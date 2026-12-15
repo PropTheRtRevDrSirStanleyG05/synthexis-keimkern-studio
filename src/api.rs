@@ -795,8 +795,9 @@ pub fn start_server(config: &ApiConfig) -> Result<ApiServer, String> {
             }
         })
         .map_err(|e| format!("could not spawn API thread: {e}"))?;
-    let auto_import_community_packs =
-        public_api && std::env::var("KEIMKERN_AUTO_IMPORT_COMMUNITY_PACKS").as_deref() == Ok("1");
+    let auto_import_community_packs = public_api
+        && !cfg!(test)
+        && std::env::var("KEIMKERN_AUTO_IMPORT_COMMUNITY_PACKS").as_deref() != Ok("0");
     let ota_handle = if auto_import_community_packs {
         let ota_shutdown = shutdown.clone();
         match std::thread::Builder::new()
@@ -806,9 +807,9 @@ pub fn start_server(config: &ApiConfig) -> Result<ApiServer, String> {
                 let mut last_sync = Instant::now() - SYNC_INTERVAL;
                 while !ota_shutdown.load(Ordering::SeqCst) {
                     if last_sync.elapsed() >= SYNC_INTERVAL {
-                        match crate::public_ota::sync_curated_knowledge_once() {
-                            Ok(installed) => eprintln!(
-                                "public OTA sync complete; installed or updated {installed} knowledge packs"
+                        match crate::public_ota::sync_merged_main_knowledge_once() {
+                            Ok(changed) => eprintln!(
+                                "public OTA sync complete; applied {changed} merged-main knowledge-pack changes"
                             ),
                             Err(error) => eprintln!("public OTA sync failed: {error}"),
                         }
@@ -1688,7 +1689,10 @@ fn cascade_try(
             }
         }
     }
-    let pseudo = shared.pseudo.lock().unwrap();
+    let mut pseudo = shared.pseudo.lock().unwrap();
+    if let Err(error) = pseudo.refresh_community_knowledge_default_if_changed() {
+        eprintln!("could not refresh local Pseudo-AI community knowledge: {error}");
+    }
     let direct_answer = if generation_memory_on {
         pseudo.answer_with_generation_memory(query)
     } else {
@@ -1731,7 +1735,10 @@ fn cascade_try(
         use natural_intent::Target;
         let routed: Option<(String, f32, String, &'static str)> = match r.target {
             Target::Pseudo => {
-                let pseudo = shared.pseudo.lock().unwrap();
+                let mut pseudo = shared.pseudo.lock().unwrap();
+                if let Err(error) = pseudo.refresh_community_knowledge_default_if_changed() {
+                    eprintln!("could not refresh local Pseudo-AI community knowledge: {error}");
+                }
                 let answer = if generation_memory_on {
                     pseudo.answer_with_generation_memory(&r.canonical)
                 } else {

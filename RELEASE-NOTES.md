@@ -1,4 +1,28 @@
-# Synthexis KeimKern Studio v0.3.2
+# Synthexis KeimKern Studio — release notes
+
+## v0.3.3 candidate — merged-PR community knowledge
+The public service and desktop client can import community packs directly from
+the repository's merged `main` tree without a separately signed OTA catalog.
+The public service polls every six hours by default (`KEIMKERN_AUTO_IMPORT_COMMUNITY_PACKS=0`
+disables it). The client offers automatic sync by default in **Library updates**, with a clear
+device-level opt-out and individual pack removal. It checks when the panel is
+first opened and every six hours while that panel remains open. Both paths pin each poll
+to one GitHub commit, enforce bounded pack/schema checks, and activate only
+records with a valid `local_verifier_passed` attestation. Importers validate
+the attestation fields but do not rerun the original verifier; maintainers
+approve content by reviewing and merging the PR. Removing a merged pack retracts it on the
+next successful sync. The desktop app writes the separate local community store,
+and a running local Pseudo-AI API refreshes that store before answering. This is
+exact-question retrieval, not model-weight training; no chats, local models, or
+private checkpoints are uploaded. Pack paths that escape the selected data root
+are rejected. The unsigned Windows GNU EXE imports `libstdc++-6.dll`; its ZIP
+bundles that runtime, `libgcc_s_seh-1.dll`, and their license notices. The EXE
+asset alone is not self-contained. Android setup now wraps the NDK clang scripts
+by their real paths and provides target-prefixed `llvm-ar` for native builds.
+Signed catalogs remain required for release assets and checkpoint downloads. See
+[`docs/community-contribution-prs.md`](docs/community-contribution-prs.md).
+
+## v0.3.2 release notes
 
 This patch release fixes the Windows GNU/MinGW llama.cpp build. CPU GGUF
 inference remains enabled; only the optional thread power-throttling
@@ -51,10 +75,10 @@ The prototype does not claim canonical reproduction of its component inspiration
 
 ## v0.3.0 package artifacts (historical; 2026-12-14)
 
-Four v0.3.0 package files are published as validation builds, not
-production-ready packages. The existing public v0.2.0 release remains
-unchanged. The files are release assets and are excluded from the source
-payload.
+Four v0.3.0 package files were published as validation builds, not
+production-ready packages. At that checkpoint the public v0.2.0 release
+remained unchanged. The files are release assets and are excluded from the
+source payload.
 
 The verified package hashes are attached to the public release as
 `SHA256SUMS-v0.3.0.txt`; the local manifest is
@@ -81,9 +105,9 @@ systems has not been established.
   not production/store-ready, and not run on a device or emulator. Target
   metadata: `com.synthexis.keimkernstudio`, minimum SDK 23, target SDK 34.
 
-`ota-assets/assets.json` is empty, and release signing keys are unconfigured.
-The v0.3.0 release is validation-only; the signed OTA catalog end-to-end gate
-remains incomplete. The public v0.2.0 release is unchanged.
+At the v0.3.0 checkpoint, `ota-assets/assets.json` was empty and release
+signing keys were unconfigured. That release was validation-only, and its
+signed OTA catalog end-to-end gate remained incomplete.
 
 ## Historical validation (2026-12-12)
 
@@ -101,7 +125,7 @@ performance, training speedup, memory use, and RTX 3070 operation remain
 unvalidated. Conductor mixing is paused research (checkpoint
 preserved); combined flagship intelligence is not claimed.
 
-## Earlier preparation snapshot — superseded by latest status below (2026-12-14)
+## Earlier v0.3.0 preparation snapshot (2026-12-12; historical)
 
 At that earlier checkpoint, the full validation run and default build had not
 yet been recorded. API smoke evidence consisted of the 16-token and optimized
@@ -109,7 +133,7 @@ yet been recorded. API smoke evidence consisted of the 16-token and optimized
 lazy-load routing, not successful inference. These are historical results, not
 the current release status. The API guide retains their details.
 
-## Latest release-preparation status (2026-12-14)
+## v0.3.0 release-preparation snapshot (2026-12-14; historical)
 
 - Offline validation passes: `cargo check --offline --examples`,
   `cargo test --offline --no-fail-fast` (**1,099 passed, 0 failed, 1 ignored**),
@@ -123,13 +147,14 @@ the current release status. The API guide retains their details.
   or semantic alignment. The earlier 16-token and optimized 256-token smokes did
   not reach EOG and remain historical results. See
   [the API evidence](docs/orion-synthexis-api.md).
-- Four v0.3.0 packages exist locally under `dist/` as validation builds; they
-  are published but not production-ready. See the artifact matrix above.
-  `ota-assets/assets.json` is empty, and the Ed25519 release signing keys are
-  unconfigured. Remaining gates are to prepare release-ready packages, configure
-  the matching signing keys, and verify a signed OTA catalog end to end with a
-  knowledge pack installed and removed.
-- GPU work remains parked; there is no physical GPU or RTX 3070 validation.
-  The v0.3.0 validation release is public; the v0.2.0 release remains
-  unchanged. See
-  [the release workflow](docs/release-workflow.md).
+- At that checkpoint, four v0.3.0 packages existed locally under `dist/` as
+  validation builds; they were published but not production-ready. See the
+  artifact matrix above. `ota-assets/assets.json` was empty, and the Ed25519
+  release signing keys were unconfigured. The remaining gates at that time were
+  to prepare release-ready packages, configure the matching signing keys, and
+  verify a signed OTA catalog end to end with a knowledge pack installed and
+  removed.
+- GPU work remained parked; there was no physical GPU or RTX 3070 validation.
+  The latest public release is v0.3.2, including the Windows GNU llama.cpp fix;
+  the v0.3.3 source and artifacts are a local review candidate, not published.
+  See [the release workflow](docs/release-workflow.md).
