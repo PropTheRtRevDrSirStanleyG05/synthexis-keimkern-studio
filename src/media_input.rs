@@ -212,8 +212,7 @@ fn probe_media(path: &Path) -> Result<MediaInfo, String> {
         .fold(None, |current: Option<f64>, duration| {
             Some(current.map_or(duration, |value| value.max(duration)))
         });
-    let duration_seconds = format_duration
-        .or(stream_duration)
+    let duration_seconds = longest_known_duration(format_duration, stream_duration)
         .ok_or_else(|| "Could not determine the local media duration.".to_string())?;
     ensure_bounded_duration(duration_seconds)?;
 
@@ -274,6 +273,16 @@ fn parse_frame_rate(value: &Value) -> Option<f64> {
         text.parse::<f64>().ok()
     }
     .filter(|rate| rate.is_finite() && *rate > 0.0)
+}
+
+fn longest_known_duration(
+    format_duration: Option<f64>,
+    stream_duration: Option<f64>,
+) -> Option<f64> {
+    format_duration
+        .into_iter()
+        .chain(stream_duration)
+        .reduce(f64::max)
 }
 
 fn ensure_bounded_duration(duration_seconds: f64) -> Result<(), String> {
@@ -713,6 +722,15 @@ mod tests {
         .is_err());
         assert!(
             MAX_AUDIO_SAMPLES as f64 / AUDIO_SAMPLE_RATE_HZ as f64 <= MAX_MEDIA_DURATION_SECONDS
+        );
+    }
+
+    #[test]
+    fn media_duration_uses_longest_reported_stream_or_container_duration() {
+        assert_eq!(longest_known_duration(Some(1.0), Some(40.0)), Some(40.0));
+        assert!(
+            ensure_bounded_duration(longest_known_duration(Some(1.0), Some(40.0)).unwrap())
+                .is_err()
         );
     }
 }

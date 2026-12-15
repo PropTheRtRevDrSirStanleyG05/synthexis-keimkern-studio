@@ -2720,7 +2720,9 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
     let path = path.split('?').next().unwrap_or("/").to_string();
 
     let mut content_length = 0usize;
+    let mut content_length_seen = false;
     let mut authorization: Option<String> = None;
+    let mut authorization_seen = false;
     let mut header_bytes = 0usize;
     loop {
         let mut line = String::new();
@@ -2733,8 +2735,28 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
         }
         if let Some((name, value)) = line.split_once(':') {
             match name.trim().to_ascii_lowercase().as_str() {
-                "content-length" => content_length = value.trim().parse().unwrap_or(usize::MAX),
-                "authorization" => authorization = Some(value.trim().to_string()),
+                "content-length" => {
+                    if content_length_seen {
+                        return error_json(&mut stream, 400, "duplicate Content-Length header");
+                    }
+                    content_length_seen = true;
+                    content_length = match value.trim().parse() {
+                        Ok(length) => length,
+                        Err(_) => {
+                            return error_json(&mut stream, 400, "invalid Content-Length header")
+                        }
+                    };
+                }
+                "transfer-encoding" => {
+                    return error_json(&mut stream, 400, "Transfer-Encoding is not supported");
+                }
+                "authorization" => {
+                    if authorization_seen {
+                        return error_json(&mut stream, 400, "duplicate Authorization header");
+                    }
+                    authorization_seen = true;
+                    authorization = Some(value.trim().to_string());
+                }
                 _ => {}
             }
         }
@@ -5008,6 +5030,32 @@ mod tests {
                 "{public_backend}"
             );
         }
+    }
+
+    #[test]
+    fn api_rejects_ambiguous_http_framing_headers() {
+        let ckpt = tiny_checkpoint();
+        let server = start_server(&ApiConfig {
+            addr: "127.0.0.1:0".into(),
+            checkpoint: ckpt.clone(),
+            ..Default::default()
+        })
+        .expect("start server");
+
+        for headers in [
+            "Content-Length: 0\r\nContent-Length: 0\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "Content-Length: invalid\r\n",
+        ] {
+            let response = http(
+                server.addr,
+                &format!("GET /health HTTP/1.1\r\nHost: x\r\n{headers}\r\n"),
+            );
+            assert!(response.contains("400 Bad Request"), "{response}");
+        }
+
+        server.stop();
+        let _ = std::fs::remove_file(ckpt);
     }
 
     #[test]

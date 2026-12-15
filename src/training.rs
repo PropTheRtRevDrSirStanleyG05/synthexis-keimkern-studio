@@ -33,6 +33,7 @@ const MAX_CORPUS_BYTES: usize = 1024 * 1024;
 const MAX_CORPUS_FILES: usize = 128;
 const MAX_CORPUS_DIRECTORIES: usize = 64;
 const MAX_CORPUS_ENTRIES_PER_DIRECTORY: usize = 256;
+const MAX_CORPUS_DIRECTORY_SCAN_ENTRIES: usize = 4096;
 const MAX_CORPUS_DEPTH: usize = 8;
 const MAX_VOCAB: usize = 32;
 pub(crate) const MAX_TOKEN_VOCABULARY_SIZE: usize = 128;
@@ -5059,6 +5060,7 @@ pub fn read_corpus_source(path: &Path) -> Result<CorpusSource, String> {
     let mut files = Vec::<PathBuf>::new();
     let mut directories_scanned = 0_usize;
     let mut truncated = false;
+    let mut file_limit_reached = false;
 
     while let Some((directory, depth)) = pending.pop() {
         if directories_scanned >= MAX_CORPUS_DIRECTORIES {
@@ -5073,18 +5075,11 @@ pub fn read_corpus_source(path: &Path) -> Result<CorpusSource, String> {
                 continue;
             }
         };
-        let mut entries = Vec::new();
-        for entry in directory_entries {
-            if entries.len() >= MAX_CORPUS_ENTRIES_PER_DIRECTORY {
-                truncated = true;
-                break;
-            }
-            match entry {
-                Ok(entry) => entries.push(entry),
-                Err(_) => truncated = true,
-            }
+        let (entries, entries_truncated) = bounded_sorted_directory_entries(directory_entries);
+        truncated |= entries_truncated;
+        if entries.is_empty() && entries_truncated {
+            continue;
         }
-        entries.sort_by_key(|entry| entry.file_name());
 
         for entry in entries {
             let file_type = match entry.file_type() {
@@ -5116,13 +5111,15 @@ pub fn read_corpus_source(path: &Path) -> Result<CorpusSource, String> {
             }
             if file_type.is_file() && is_corpus_text_candidate(&entry.path()) {
                 files.push(entry.path());
-                if files.len() >= MAX_CORPUS_FILES {
+                if files.len() > MAX_CORPUS_FILES {
+                    files.pop();
                     truncated = true;
+                    file_limit_reached = true;
                     break;
                 }
             }
         }
-        if files.len() >= MAX_CORPUS_FILES {
+        if file_limit_reached {
             break;
         }
     }
@@ -5178,6 +5175,30 @@ pub fn read_corpus_source(path: &Path) -> Result<CorpusSource, String> {
         directories_scanned,
         truncated,
     })
+}
+
+fn bounded_sorted_directory_entries(
+    directory_entries: impl IntoIterator<Item = std::io::Result<fs::DirEntry>>,
+) -> (Vec<fs::DirEntry>, bool) {
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    let mut scanned = 0_usize;
+    for entry in directory_entries {
+        scanned += 1;
+        if scanned > MAX_CORPUS_DIRECTORY_SCAN_ENTRIES {
+            return (Vec::new(), true);
+        }
+        match entry {
+            Ok(entry) => entries.push(entry),
+            Err(_) => truncated = true,
+        }
+    }
+    entries.sort_by_key(|entry| entry.file_name());
+    if entries.len() > MAX_CORPUS_ENTRIES_PER_DIRECTORY {
+        entries.truncate(MAX_CORPUS_ENTRIES_PER_DIRECTORY);
+        truncated = true;
+    }
+    (entries, truncated)
 }
 
 /// Validate editor or manifest examples against the same bounded text and pair-count limits.
@@ -18134,6 +18155,16 @@ mod tests {
 
     #[test]
     fn corpus_folder_ingestion_reports_file_and_byte_caps() {
+        let exactly_at_limit = temporary_path("exactly-corpus-files");
+        std::fs::create_dir_all(&exactly_at_limit).unwrap();
+        for index in 0..MAX_CORPUS_FILES {
+            std::fs::write(exactly_at_limit.join(format!("doc-{index:03}.md")), "text").unwrap();
+        }
+        let exact_limit = read_corpus_source(&exactly_at_limit).unwrap();
+        assert_eq!(exact_limit.files_read, MAX_CORPUS_FILES);
+        assert!(!exact_limit.truncated);
+        std::fs::remove_dir_all(&exactly_at_limit).unwrap();
+
         let too_many = temporary_path("many-corpus-files");
         std::fs::create_dir_all(&too_many).unwrap();
         for index in 0..=MAX_CORPUS_FILES {
@@ -18153,6 +18184,34 @@ mod tests {
         assert_eq!(byte_limited.files_read, 2);
         assert!(byte_limited.truncated);
         std::fs::remove_dir_all(&too_large).unwrap();
+    }
+
+    #[test]
+    fn corpus_directory_entry_selection_is_independent_of_enumeration_order() {
+        let root = temporary_path("directory-entry-order");
+        std::fs::create_dir_all(&root).unwrap();
+        for index in (0..MAX_CORPUS_ENTRIES_PER_DIRECTORY + 8).rev() {
+            std::fs::write(root.join(format!("doc-{index:03}.md")), index.to_string()).unwrap();
+        }
+        let read_entries = || {
+            std::fs::read_dir(&root)
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .collect::<Vec<_>>()
+        };
+        let (forward, forward_truncated) =
+            bounded_sorted_directory_entries(read_entries().into_iter().map(Ok));
+        let (reverse, reverse_truncated) =
+            bounded_sorted_directory_entries(read_entries().into_iter().rev().map(Ok));
+        let names = |entries: Vec<fs::DirEntry>| {
+            entries
+                .into_iter()
+                .map(|entry| entry.file_name())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(forward), names(reverse));
+        assert!(forward_truncated && reverse_truncated);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

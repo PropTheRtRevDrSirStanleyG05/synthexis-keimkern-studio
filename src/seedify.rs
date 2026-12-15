@@ -24,6 +24,32 @@ impl Tensor {
     }
 }
 
+fn checked_tensor_numel(shape: &[usize], format: &str, name: &str) -> Result<usize, String> {
+    shape.iter().try_fold(1usize, |numel, dimension| {
+        numel
+            .checked_mul(*dimension)
+            .ok_or_else(|| format!("{format}: tensor {name} shape element count overflows"))
+    })
+}
+
+fn checked_tensor_bytes<'a>(
+    bytes: &'a [u8],
+    start: usize,
+    numel: usize,
+    bytes_per_element: usize,
+    format: &str,
+) -> Result<&'a [u8], String> {
+    let length = numel
+        .checked_mul(bytes_per_element)
+        .ok_or_else(|| format!("{format}: tensor byte length overflows"))?;
+    let end = start
+        .checked_add(length)
+        .ok_or_else(|| format!("{format}: tensor data range overflows"))?;
+    bytes
+        .get(start..end)
+        .ok_or_else(|| format!("{format}: tensor data out of range"))
+}
+
 pub fn f16_to_f32(bits: u16) -> f32 {
     // 64K-entry table: powi-based decode was a serial bottleneck when
     // streaming F16 sources (one call per weight).
@@ -90,16 +116,17 @@ pub fn parse_safetensors(bytes: &[u8]) -> Result<Vec<Tensor>, String> {
     if bytes.len() < 8 {
         return Err("safetensors: file too small".into());
     }
-    let header_len = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
-    if 8 + header_len > bytes.len() {
-        return Err("safetensors: header overruns file".into());
-    }
-    let header: serde_json::Value = serde_json::from_slice(&bytes[8..8 + header_len])
+    let header_len = usize::try_from(u64::from_le_bytes(bytes[0..8].try_into().unwrap()))
+        .map_err(|_| "safetensors: header length overflows this platform")?;
+    let data_start = 8usize
+        .checked_add(header_len)
+        .filter(|end| *end <= bytes.len())
+        .ok_or("safetensors: header overruns file")?;
+    let header: serde_json::Value = serde_json::from_slice(&bytes[8..data_start])
         .map_err(|e| format!("safetensors header JSON: {e}"))?;
     let obj = header
         .as_object()
         .ok_or("safetensors: header not an object")?;
-    let data_start = 8 + header_len;
     let mut tensors = Vec::new();
     let mut names: Vec<&String> = obj.keys().filter(|k| *k != "__metadata__").collect();
     names.sort();
@@ -111,7 +138,10 @@ pub fn parse_safetensors(bytes: &[u8]) -> Result<Vec<Tensor>, String> {
             .as_array()
             .ok_or("safetensors: missing shape")?
         {
-            shape.push(v.as_u64().ok_or("safetensors: bad shape value")? as usize);
+            shape.push(
+                usize::try_from(v.as_u64().ok_or("safetensors: bad shape value")?)
+                    .map_err(|_| "safetensors: shape dimension overflows this platform")?,
+            );
         }
         let offsets = info["data_offsets"]
             .as_array()
@@ -119,19 +149,20 @@ pub fn parse_safetensors(bytes: &[u8]) -> Result<Vec<Tensor>, String> {
         if offsets.len() != 2 {
             return Err("safetensors: data_offsets len != 2".into());
         }
-        let (start, end) = (
-            offsets[0].as_u64().ok_or("safetensors: bad offset")? as usize,
-            offsets[1].as_u64().ok_or("safetensors: bad offset")? as usize,
-        );
-        if data_start
-            .checked_add(end)
-            .map_or(true, |e| e > bytes.len())
-            || end < start
-        {
+        let start = usize::try_from(offsets[0].as_u64().ok_or("safetensors: bad offset")?)
+            .map_err(|_| format!("safetensors: tensor {name} offset overflows this platform"))?;
+        let end = usize::try_from(offsets[1].as_u64().ok_or("safetensors: bad offset")?)
+            .map_err(|_| format!("safetensors: tensor {name} offset overflows this platform"))?;
+        let absolute_start = data_start.checked_add(start);
+        let absolute_end = data_start.checked_add(end);
+        let (Some(absolute_start), Some(absolute_end)) = (absolute_start, absolute_end) else {
+            return Err(format!("safetensors: tensor {name} offsets out of range"));
+        };
+        if end < start || absolute_end > bytes.len() {
             return Err(format!("safetensors: tensor {name} offsets out of range"));
         }
-        let raw = &bytes[data_start + start..data_start + end];
-        let numel: usize = shape.iter().product();
+        let raw = &bytes[absolute_start..absolute_end];
+        let numel = checked_tensor_numel(&shape, "safetensors", name)?;
         let data: Vec<f32> = match dtype {
             "F32" => raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
             "F16" => raw.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes(c.try_into().unwrap()))).collect(),
@@ -256,8 +287,10 @@ pub fn parse_gguf(bytes: &[u8]) -> Result<Vec<Tensor>, String> {
     if !(2..=3).contains(&version) {
         return Err(format!("gguf: unsupported version {version}"));
     }
-    let tensor_count = r.u64()? as usize;
-    let kv_count = r.u64()? as usize;
+    let tensor_count =
+        usize::try_from(r.u64()?).map_err(|_| "gguf: tensor count overflows this platform")?;
+    let kv_count =
+        usize::try_from(r.u64()?).map_err(|_| "gguf: metadata count overflows this platform")?;
     let mut alignment = 32usize;
     for _ in 0..kv_count {
         let key = r.string()?;
@@ -265,7 +298,8 @@ pub fn parse_gguf(bytes: &[u8]) -> Result<Vec<Tensor>, String> {
         let val = r.skip_metadata_value(ty)?;
         if key == "general.alignment" {
             if let Some(v) = val {
-                alignment = v as usize;
+                alignment =
+                    usize::try_from(v).map_err(|_| "gguf: alignment overflows this platform")?;
             }
         }
     }
@@ -278,15 +312,20 @@ pub fn parse_gguf(bytes: &[u8]) -> Result<Vec<Tensor>, String> {
     let mut infos = Vec::new();
     for _ in 0..tensor_count {
         let name = r.string()?;
-        let n_dims = r.u32()? as usize;
+        let n_dims = usize::try_from(r.u32()?)
+            .map_err(|_| "gguf: dimension count overflows this platform")?;
         let mut dims = Vec::new();
         for _ in 0..n_dims {
-            dims.push(r.u64()? as usize);
+            dims.push(
+                usize::try_from(r.u64()?)
+                    .map_err(|_| "gguf: tensor dimension overflows this platform")?,
+            );
         }
         // GGUF dims are innermost-first; reverse to row-major shape.
         dims.reverse();
         let ty = r.u32()?;
-        let offset = r.u64()? as usize;
+        let offset =
+            usize::try_from(r.u64()?).map_err(|_| "gguf: tensor offset overflows this platform")?;
         infos.push(Info {
             name,
             shape: dims,
@@ -297,25 +336,31 @@ pub fn parse_gguf(bytes: &[u8]) -> Result<Vec<Tensor>, String> {
     if alignment == 0 || !alignment.is_power_of_two() || alignment > 4096 {
         return Err(format!("gguf: bad alignment {alignment}"));
     }
-    let data_start = (r.pos + alignment - 1) / alignment * alignment;
+    let data_start = r
+        .pos
+        .checked_add(alignment - 1)
+        .map(|position| position / alignment * alignment)
+        .ok_or("gguf: tensor data offset overflows")?;
     let mut tensors = Vec::new();
     for info in infos {
-        let numel: usize = info.shape.iter().product();
-        let start = data_start + info.offset;
+        let numel = checked_tensor_numel(&info.shape, "gguf", &info.name)?;
+        let start = data_start
+            .checked_add(info.offset)
+            .ok_or("gguf: tensor data offset overflows")?;
         let data: Vec<f32> = match info.ty {
             0 => {
                 // F32
-                let raw = bytes.get(start..start + numel * 4).ok_or("gguf: tensor data out of range")?;
+                let raw = checked_tensor_bytes(bytes, start, numel, 4, "gguf")?;
                 raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
             }
             1 => {
                 // F16
-                let raw = bytes.get(start..start + numel * 2).ok_or("gguf: tensor data out of range")?;
+                let raw = checked_tensor_bytes(bytes, start, numel, 2, "gguf")?;
                 raw.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes(c.try_into().unwrap()))).collect()
             }
             30 => {
                 // BF16
-                let raw = bytes.get(start..start + numel * 2).ok_or("gguf: tensor data out of range")?;
+                let raw = checked_tensor_bytes(bytes, start, numel, 2, "gguf")?;
                 raw.chunks_exact(2).map(|c| bf16_to_f32(u16::from_le_bytes(c.try_into().unwrap()))).collect()
             }
             8 => {
@@ -324,7 +369,7 @@ pub fn parse_gguf(bytes: &[u8]) -> Result<Vec<Tensor>, String> {
                     return Err(format!("gguf: Q8_0 tensor {} numel {numel} not multiple of 32", info.name));
                 }
                 let blocks = numel / 32;
-                let raw = bytes.get(start..start + blocks * 34).ok_or("gguf: tensor data out of range")?;
+                let raw = checked_tensor_bytes(bytes, start, blocks, 34, "gguf")?;
                 let mut out = Vec::with_capacity(numel);
                 for b in 0..blocks {
                     let scale = f16_to_f32(u16::from_le_bytes(raw[b * 34..b * 34 + 2].try_into().unwrap()));
@@ -335,8 +380,13 @@ pub fn parse_gguf(bytes: &[u8]) -> Result<Vec<Tensor>, String> {
                 out
             }
             ty if crate::gguf_dequant::is_supported_quant(ty) => {
-                let nbytes = crate::gguf_dequant::byte_len(ty, numel)? as usize;
-                let raw = bytes.get(start..start + nbytes)
+                let nbytes = usize::try_from(crate::gguf_dequant::byte_len(ty, numel)?)
+                    .map_err(|_| "gguf: tensor byte length overflows this platform")?;
+                let end = start
+                    .checked_add(nbytes)
+                    .ok_or("gguf: tensor data range overflows")?;
+                let raw = bytes
+                    .get(start..end)
                     .ok_or("gguf: tensor data out of range")?;
                 let mut out = vec![0.0f32; numel];
                 crate::gguf_dequant::dequant(ty, raw, &mut out)?;
@@ -976,6 +1026,45 @@ mod tests {
             .sum::<f64>()
             / rec.data.len() as f64;
         assert!((mse - report.per_tensor[0].1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn safetensors_rejects_shape_product_overflow() {
+        let header = serde_json::json!({
+            "tensor": {
+                "dtype": "F32",
+                "shape": [4_294_967_296u64, 4_294_967_296u64],
+                "data_offsets": [0, 0]
+            }
+        })
+        .to_string();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(header.as_bytes());
+
+        assert!(parse_safetensors(&bytes)
+            .unwrap_err()
+            .contains("element count overflows"));
+    }
+
+    #[test]
+    fn gguf_rejects_shape_product_overflow() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GGUF");
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        bytes.extend_from_slice(b"t");
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&4_294_967_296u64.to_le_bytes());
+        bytes.extend_from_slice(&4_294_967_296u64.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+
+        assert!(parse_gguf(&bytes)
+            .unwrap_err()
+            .contains("element count overflows"));
     }
     #[test]
     fn gguf_fixture_types_and_fail_closed() {

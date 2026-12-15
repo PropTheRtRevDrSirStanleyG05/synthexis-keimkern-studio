@@ -7,6 +7,7 @@ mod alternatives;
 mod android_picker;
 pub mod api;
 mod architecture;
+mod atomic_file;
 mod auto_learn;
 pub mod calibration;
 pub mod cascade;

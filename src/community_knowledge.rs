@@ -572,6 +572,7 @@ pub fn normalize_question(question: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .trim_end_matches(['?', '.', '!'])
+        .trim_end()
         .to_string()
 }
 
@@ -694,6 +695,12 @@ mod tests {
 
     fn package_bytes(pack: &KnowledgeContributionPack) -> Vec<u8> {
         pack.to_json().unwrap().into_bytes()
+    }
+
+    #[test]
+    fn question_normalization_removes_spaces_before_trailing_punctuation() {
+        assert_eq!(normalize_question("  Hello   ?  "), "hello");
+        assert_eq!(normalize_question("hello"), "hello");
     }
 
     #[test]

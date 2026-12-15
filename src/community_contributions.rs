@@ -772,18 +772,8 @@ impl ContributionStore {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("could not create contribution directory: {error}"))?;
-    }
-    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
-    fs::write(&temp, bytes)
-        .map_err(|error| format!("could not write contribution file: {error}"))?;
-    if let Err(error) = fs::rename(&temp, path) {
-        let _ = fs::remove_file(&temp);
-        return Err(format!("could not replace contribution file: {error}"));
-    }
-    Ok(())
+    crate::atomic_file::write_atomic(path, bytes)
+        .map_err(|error| format!("could not replace contribution file: {error}"))
 }
 
 fn app_config_dir() -> Option<PathBuf> {

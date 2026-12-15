@@ -17,7 +17,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
@@ -721,8 +721,7 @@ fn storage_root() -> Result<PathBuf, String> {
         .map(PathBuf::from)
         .map(|home| home.join("Library").join("Application Support"));
     #[cfg(all(unix, not(target_os = "macos")))]
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
+    let base = absolute_xdg_data_home(std::env::var_os("XDG_DATA_HOME").map(PathBuf::from))
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
     base.map(|base| base.join("synthexis-keimkern-studio").join("ota"))
         .ok_or_else(|| "could not determine this user's application data directory".into())
@@ -730,6 +729,11 @@ fn storage_root() -> Result<PathBuf, String> {
 
 fn preferences_path() -> Result<PathBuf, String> {
     Ok(storage_root()?.join("preferences.json"))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn absolute_xdg_data_home(path: Option<PathBuf>) -> Option<PathBuf> {
+    path.filter(|path| path.is_absolute())
 }
 
 fn load_preferences() -> (BTreeSet<String>, bool, String) {
@@ -787,22 +791,12 @@ fn save_preferences(ids: &BTreeSet<String>, merged_main_sync_enabled: bool) -> R
         return Err("asset selection is invalid".into());
     }
     let path = preferences_path()?;
-    let parent = path.parent().ok_or("preference path has no parent")?;
-    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     let json = serde_json::to_vec_pretty(&UpdatePreferences {
         opted_in_asset_ids: ids.clone(),
         merged_main_sync_enabled,
     })
     .map_err(|error| error.to_string())?;
-    let temp = path.with_extension("json.tmp");
-    let mut file = fs::File::create(&temp).map_err(|error| error.to_string())?;
-    file.write_all(&json).map_err(|error| error.to_string())?;
-    file.sync_all().map_err(|error| error.to_string())?;
-    #[cfg(windows)]
-    if path.exists() {
-        fs::remove_file(&path).map_err(|error| error.to_string())?;
-    }
-    fs::rename(temp, path).map_err(|error| error.to_string())
+    crate::atomic_file::write_atomic(&path, &json).map_err(|error| error.to_string())
 }
 
 fn safe_asset_id(id: &str) -> bool {
@@ -938,6 +932,19 @@ fn install_downloaded_community_pack(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn relative_xdg_data_home_is_ignored() {
+        assert_eq!(
+            absolute_xdg_data_home(Some(PathBuf::from("relative-data"))),
+            None
+        );
+        assert_eq!(
+            absolute_xdg_data_home(Some(PathBuf::from("/tmp/xdg-data"))),
+            Some(PathBuf::from("/tmp/xdg-data"))
+        );
+    }
 
     fn temp_asset_file(bytes: &[u8]) -> PathBuf {
         let nonce = SystemTime::now()

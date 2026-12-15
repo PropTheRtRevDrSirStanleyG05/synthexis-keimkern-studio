@@ -473,12 +473,10 @@ impl AgentMemory {
         Ok(mem)
     }
 
-    /// Atomic save: write `path.tmp`, fsync-free rename over `path`.
+    /// Atomically replace the saved memory file.
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<usize> {
         let bytes = self.to_bytes();
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, path)?;
+        crate::atomic_file::write_atomic(path, &bytes)?;
         Ok(bytes.len())
     }
     pub fn load(path: &std::path::Path) -> Result<Self, String> {

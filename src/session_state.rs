@@ -630,6 +630,17 @@ impl SessionStore {
 
     fn path_for(&self, model_id: &str, session_id: &str) -> Option<std::path::PathBuf> {
         let dir = self.dir.as_ref()?;
+        let mut identity = Vec::with_capacity(model_id.len() + session_id.len() + 16);
+        identity.extend_from_slice(&(model_id.len() as u64).to_le_bytes());
+        identity.extend_from_slice(model_id.as_bytes());
+        identity.extend_from_slice(&(session_id.len() as u64).to_le_bytes());
+        identity.extend_from_slice(session_id.as_bytes());
+        let digest = crate::update_channel::sha256_hex(&identity);
+        Some(dir.join(format!("session-{digest}.keimses")))
+    }
+
+    fn legacy_path_for(&self, model_id: &str, session_id: &str) -> Option<std::path::PathBuf> {
+        let dir = self.dir.as_ref()?;
         let sanitize = |s: &str| -> String {
             s.chars()
                 .map(|c| {
@@ -656,6 +667,10 @@ impl SessionStore {
             let loaded = self
                 .path_for(model_id, session_id)
                 .and_then(|p| std::fs::read(p).ok())
+                .or_else(|| {
+                    self.legacy_path_for(model_id, session_id)
+                        .and_then(|p| std::fs::read(p).ok())
+                })
                 .and_then(|b| UnifiedSession::from_bytes(&b).ok())
                 .filter(|s| s.id == session_id && s.model_id == model_id);
             let session = loaded.unwrap_or_else(|| UnifiedSession::new(session_id, model_id));
@@ -686,13 +701,7 @@ impl SessionStore {
 
     pub fn persist(&self, session: &UnifiedSession) {
         if let Some(path) = self.path_for(&session.model_id, &session.id) {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let tmp = path.with_extension("keimses.tmp");
-            if std::fs::write(&tmp, session.to_bytes()).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
+            let _ = crate::atomic_file::write_atomic(&path, &session.to_bytes());
         }
     }
 
@@ -819,6 +828,42 @@ mod tests {
         // a, b, code-a inserted third -> a evicted.
         assert!(store.get("orion-synthexis", "a").is_none());
         assert_eq!(store.len(), 2);
+    }
+
+    #[test]
+    fn persisted_session_paths_distinguish_sanitized_id_collisions() {
+        let directory = std::env::temp_dir().join(format!(
+            "keimses-path-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut store = SessionStore::new(4, Some(directory.clone()));
+        store.get_or_insert("orion/synthexis", "a/b").pseudo_turns = 1;
+        store.persist(store.get("orion/synthexis", "a/b").unwrap());
+        store.get_or_insert("orion_synthexis", "a_b").pseudo_turns = 2;
+        store.persist(store.get("orion_synthexis", "a_b").unwrap());
+
+        assert_ne!(
+            store.path_for("orion/synthexis", "a/b"),
+            store.path_for("orion_synthexis", "a_b")
+        );
+        let mut restored = SessionStore::new(4, Some(directory.clone()));
+        assert_eq!(
+            restored
+                .get_or_insert("orion/synthexis", "a/b")
+                .pseudo_turns,
+            1
+        );
+        assert_eq!(
+            restored
+                .get_or_insert("orion_synthexis", "a_b")
+                .pseudo_turns,
+            2
+        );
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

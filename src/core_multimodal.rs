@@ -17,6 +17,8 @@
 use crate::keimkern::{
     basis_trit, generate_streaming, KeimModel, KeimState, SamplingParams, StreamReport,
 };
+use std::io::Read;
+use std::path::Path;
 
 pub const IMAGE_PATCH: usize = 48; // Gemma 4 12B patch size
 pub const MAX_IMAGE_PATCHES: usize = 64; // 8x8 grid cap
@@ -87,9 +89,8 @@ pub fn project_image_bytes(
     if bytes.len() > MAX_MEDIA_BYTES {
         return Err(format!("image exceeds {MAX_MEDIA_BYTES} byte cap"));
     }
-    let img = image::load_from_memory(bytes)
-        .map_err(|e| format!("image decode failed: {e}"))?
-        .to_rgb8();
+    let img = crate::image_input::decode_image_bytes(bytes)
+        .map_err(|error| format!("image decode failed: {error}"))?;
     let (w, h) = (img.width() as usize, img.height() as usize);
     if w == 0 || h == 0 {
         return Err("empty image".into());
@@ -211,7 +212,11 @@ pub fn decode_wav_mono(bytes: &[u8]) -> Result<(Vec<f32>, u32), String> {
             for frame in data.chunks_exact(4 * ch) {
                 let mut acc = 0.0;
                 for c in 0..ch {
-                    acc += f32::from_le_bytes(frame[c * 4..c * 4 + 4].try_into().unwrap());
+                    let sample = f32::from_le_bytes(frame[c * 4..c * 4 + 4].try_into().unwrap());
+                    if !sample.is_finite() {
+                        return Err("WAV contains a non-finite float32 sample".into());
+                    }
+                    acc += sample;
                 }
                 mono.push((acc / ch as f32).clamp(-1.0, 1.0));
             }
@@ -240,20 +245,27 @@ pub fn project_audio_pcm(
     if samples.is_empty() || sample_rate_hz == 0 {
         return Err("empty audio".into());
     }
+    if samples.iter().any(|sample| !sample.is_finite()) {
+        return Err("audio contains a non-finite sample".into());
+    }
+    let max_samples = AUDIO_SAMPLE_RATE_HZ as usize * MAX_AUDIO_SECONDS;
+    let resampled_len = (samples.len() as u64)
+        .checked_mul(AUDIO_SAMPLE_RATE_HZ as u64)
+        .ok_or_else(|| format!("audio exceeds {MAX_AUDIO_SECONDS}s cap"))?
+        / sample_rate_hz as u64;
+    if resampled_len > max_samples as u64 {
+        return Err(format!("audio exceeds {MAX_AUDIO_SECONDS}s cap"));
+    }
     let resampled: Vec<f32> = if sample_rate_hz == AUDIO_SAMPLE_RATE_HZ {
         samples.to_vec()
     } else {
-        let n =
-            (samples.len() as u64 * AUDIO_SAMPLE_RATE_HZ as u64 / sample_rate_hz as u64) as usize;
+        let n = resampled_len as usize;
         (0..n)
             .map(|i| {
                 samples[(i as u64 * sample_rate_hz as u64 / AUDIO_SAMPLE_RATE_HZ as u64) as usize]
             })
             .collect()
     };
-    if resampled.len() > AUDIO_SAMPLE_RATE_HZ as usize * MAX_AUDIO_SECONDS {
-        return Err(format!("audio exceeds {MAX_AUDIO_SECONDS}s cap"));
-    }
     let offset = modality_offset(seed, AUDIO_SALT, hidden);
     let mut tokens = Vec::new();
     for chunk in resampled.chunks(AUDIO_CHUNK_SAMPLES) {
@@ -270,6 +282,29 @@ pub fn project_audio_pcm(
         });
     }
     Ok(tokens)
+}
+
+fn read_media_file(path: &Path) -> Result<Vec<u8>, String> {
+    let file =
+        std::fs::File::open(path).map_err(|error| format!("could not open media file: {error}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("could not inspect media file: {error}"))?;
+    if !metadata.is_file() {
+        return Err("media input must be a regular file".into());
+    }
+    if metadata.len() > MAX_MEDIA_BYTES as u64 {
+        return Err(format!("media file exceeds {MAX_MEDIA_BYTES} byte cap"));
+    }
+
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_MEDIA_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("could not read media file: {error}"))?;
+    if bytes.len() > MAX_MEDIA_BYTES {
+        return Err(format!("media file exceeds {MAX_MEDIA_BYTES} byte cap"));
+    }
+    Ok(bytes)
 }
 
 pub fn project_audio_bytes(
@@ -297,24 +332,44 @@ pub fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
         }
     }
     let clean: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
-    for quad in clean.chunks(4) {
-        if quad.len() < 2 {
-            return Err("truncated base64".into());
-        }
-        let pad = quad.iter().filter(|&&b| b == b'=').count() + (4 - quad.len());
-        let mut acc = 0u32;
-        for i in 0..4 {
-            acc <<= 6;
-            if i < quad.len() && quad[i] != b'=' {
-                acc |= val(quad[i])?;
-            }
-        }
+    if clean.len() % 4 == 1 {
+        return Err("invalid base64 length".into());
+    }
+    let padding_start = clean.iter().position(|byte| *byte == b'=');
+    let data_len = padding_start.unwrap_or(clean.len());
+    let padding = clean.len() - data_len;
+    if padding > 0
+        && (clean.len() % 4 != 0
+            || padding > 2
+            || data_len % 4 != 2 && data_len % 4 != 3
+            || clean[data_len..].iter().any(|byte| *byte != b'='))
+    {
+        return Err("invalid base64 padding".into());
+    }
+    let remainder = data_len % 4;
+    if padding == 1 && remainder != 3 || padding == 2 && remainder != 2 {
+        return Err("invalid base64 padding".into());
+    }
+    let mut values = Vec::with_capacity(data_len);
+    for &byte in &clean[..data_len] {
+        values.push(val(byte)?);
+    }
+    if remainder == 2 && values.last().is_some_and(|value| value & 0x0f != 0)
+        || remainder == 3 && values.last().is_some_and(|value| value & 0x03 != 0)
+    {
+        return Err("non-zero unused bits in base64".into());
+    }
+    let mut out = Vec::new();
+    for chunk in values.chunks(4) {
+        let acc = (chunk[0] << 18)
+            | (chunk[1] << 12)
+            | (chunk.get(2).copied().unwrap_or(0) << 6)
+            | chunk.get(3).copied().unwrap_or(0);
         out.push((acc >> 16) as u8);
-        if pad < 2 {
+        if chunk.len() >= 3 {
             out.push((acc >> 8) as u8);
         }
-        if pad < 1 {
+        if chunk.len() == 4 {
             out.push(acc as u8);
         }
     }
@@ -375,7 +430,7 @@ pub fn core_multimodal_panel(
     });
     if ui.button("Project media + generate").clicked() {
         panel.output.clear();
-        match std::fs::read(panel.media_path.trim()) {
+        match read_media_file(Path::new(panel.media_path.trim())) {
             Ok(bytes) => {
                 let is_wav = bytes.len() >= 12 && &bytes[0..4] == b"RIFF";
                 let mut guard = match session.lock() {
@@ -483,6 +538,24 @@ mod tests {
         out
     }
 
+    fn float_wav(sample: f32) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&3u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&16_000u32.to_le_bytes());
+        out.extend_from_slice(&64_000u32.to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&sample.to_le_bytes());
+        out
+    }
+
     #[test]
     fn image_projection_shape_and_determinism() {
         let png = fixture_png();
@@ -508,10 +581,75 @@ mod tests {
     }
 
     #[test]
+    fn image_projection_rejects_dimensions_before_decode() {
+        let image = image::RgbImage::new(8193, 1);
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .unwrap();
+
+        let error = project_image_bytes(&encoded.into_inner(), 42, 192).unwrap_err();
+
+        assert!(error.contains("bounded decoder limit"));
+    }
+
+    #[test]
+    fn audio_rejects_non_finite_samples() {
+        assert!(
+            project_audio_pcm(&[f32::NAN], AUDIO_SAMPLE_RATE_HZ, 42, 192)
+                .unwrap_err()
+                .contains("non-finite")
+        );
+        assert!(
+            project_audio_pcm(&[f32::INFINITY], AUDIO_SAMPLE_RATE_HZ, 42, 192)
+                .unwrap_err()
+                .contains("non-finite")
+        );
+    }
+
+    #[test]
+    fn float_wav_decoder_rejects_non_finite_samples() {
+        for sample in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(decode_wav_mono(&float_wav(sample))
+                .unwrap_err()
+                .contains("non-finite"));
+        }
+    }
+
+    #[test]
+    fn audio_duration_limit_is_checked_before_low_rate_resampling() {
+        let samples = vec![0.0; 40_000];
+        let error = project_audio_pcm(&samples, 1, 42, 192).unwrap_err();
+        assert!(error.contains("30s cap"));
+    }
+
+    #[test]
+    fn media_file_read_rejects_oversized_files_before_loading() {
+        let path = std::env::temp_dir().join(format!(
+            "core-media-oversized-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_MEDIA_BYTES as u64 + 1).unwrap();
+
+        let error = read_media_file(&path).unwrap_err();
+
+        assert!(error.contains("byte cap"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn base64_roundtrip() {
         assert_eq!(base64_decode("aGVsbG8=").unwrap(), b"hello");
         assert_eq!(base64_decode("aGVsbG8").unwrap(), b"hello");
         assert!(base64_decode("!!!").is_err());
+        for malformed in ["a=AA", "A===", "aGVsbG8==", "Zh=="] {
+            assert!(base64_decode(malformed).is_err(), "{malformed}");
+        }
     }
 
     #[test]

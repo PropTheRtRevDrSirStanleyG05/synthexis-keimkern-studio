@@ -1,6 +1,21 @@
 # Synthexis KeimKern Studio — release notes
 
-## v0.3.3 candidate — merged-PR community knowledge
+## v0.3.4 validation release — reliability fixes
+
+This patch release hardens delta parsing against malformed lengths and
+arithmetic overflow, fixes percent-decoding of non-ASCII file URLs, and rejects
+unsupported loopback HTTP update URLs. Corpus folder ingestion is deterministic
+under its entry cap and reports truncation only when input was actually
+omitted. Media duration checks account for the longest reported stream, exact
+community-question retrieval handles whitespace before trailing punctuation,
+and update preferences use atomic replacement with valid XDG data-directory
+handling.
+
+Release artifacts are validation builds: the Windows executable is unsigned
+and the Android APK is debug-signed, not store-ready. Remaining production
+readiness gates are listed in [`docs/release-workflow.md`](docs/release-workflow.md).
+
+## v0.3.3 release — merged-PR community knowledge
 The public service and desktop client can import community packs directly from
 the repository's merged `main` tree without a separately signed OTA catalog.
 The public service polls every six hours by default (`KEIMKERN_AUTO_IMPORT_COMMUNITY_PACKS=0`

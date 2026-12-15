@@ -5,8 +5,7 @@
 //!   (`OptInRegistry` defaults to false for every model).
 //! - A manifest entry is only actionable after `validate()`: known
 //!   format tag, 64-hex SHA-256, non-zero size, non-empty license, and
-//!   an `https://` URL (plain `http://` is rejected except loopback;
-//!   `file://` is accepted for local fixtures / LAN mirrors).
+//!   an `https://` URL or `file://` URL (plain `http://` is rejected).
 //! - Downloads are resumable: bytes land in `<dest>.part`, resume
 //!   appends from the existing `.part` length, and the file is only
 //!   renamed into place after size + SHA-256 verification. A checksum
@@ -244,12 +243,8 @@ fn url_allowed(url: &str) -> Result<(), String> {
         Ok(())
     } else if url.starts_with("file://") {
         Ok(())
-    } else if url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost") {
-        Ok(()) // loopback fixture only
     } else {
-        Err(format!(
-            "url scheme not allowed (https/file/loopback only): {url}"
-        ))
+        Err(format!("url scheme not allowed (https/file only): {url}"))
     }
 }
 
@@ -438,12 +433,24 @@ pub fn make_delta(base: &[u8], target: &[u8]) -> Vec<u8> {
 }
 
 fn read_u64(d: &[u8], cur: &mut usize) -> Result<u64, String> {
-    if *cur + 8 > d.len() {
+    let end = cur.checked_add(8).ok_or("truncated delta")?;
+    if end > d.len() {
         return Err("truncated delta".into());
     }
-    let v = u64::from_le_bytes(d[*cur..*cur + 8].try_into().unwrap());
-    *cur += 8;
+    let v = u64::from_le_bytes(d[*cur..end].try_into().unwrap());
+    *cur = end;
     Ok(v)
+}
+
+fn checked_output_len(out: &[u8], additional: usize, target_len: usize) -> Result<(), String> {
+    let end = out
+        .len()
+        .checked_add(additional)
+        .ok_or("delta output length overflow")?;
+    if end > target_len {
+        return Err("delta output exceeds target length".into());
+    }
+    Ok(())
 }
 
 pub fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, String> {
@@ -451,49 +458,68 @@ pub fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, String> {
         return Err("bad delta magic".into());
     }
     let mut cur = 8;
-    let base_len = read_u64(delta, &mut cur)? as usize;
-    let target_len = read_u64(delta, &mut cur)? as usize;
-    if base_len != base.len() {
+    let base_len = read_u64(delta, &mut cur)?;
+    let target_len = usize::try_from(read_u64(delta, &mut cur)?)
+        .map_err(|_| "delta target length does not fit this platform")?;
+    if base_len != base.len() as u64 {
         return Err(format!(
             "delta base length {base_len} != installed {}",
             base.len()
         ));
     }
-    let mut out = Vec::with_capacity(target_len);
+    let mut out = Vec::new();
     while cur < delta.len() {
         let tag = delta[cur];
         cur += 1;
         match tag {
             0 => {
-                let off = read_u64(delta, &mut cur)? as usize;
-                let len = read_u64(delta, &mut cur)? as usize;
-                let slice = base
-                    .get(off..off + len)
-                    .ok_or("copy op out of base range")?;
+                let off = usize::try_from(read_u64(delta, &mut cur)?)
+                    .map_err(|_| "copy offset does not fit this platform")?;
+                let len = usize::try_from(read_u64(delta, &mut cur)?)
+                    .map_err(|_| "copy length does not fit this platform")?;
+                let end = off.checked_add(len).ok_or("copy op out of base range")?;
+                let slice = base.get(off..end).ok_or("copy op out of base range")?;
+                checked_output_len(&out, len, target_len)?;
+                out.try_reserve(len)
+                    .map_err(|error| format!("could not reserve delta output: {error}"))?;
                 out.extend_from_slice(slice);
             }
             1 => {
-                let off = read_u64(delta, &mut cur)? as usize;
-                let len = read_u64(delta, &mut cur)? as usize;
-                if cur + len > delta.len() {
+                let off = usize::try_from(read_u64(delta, &mut cur)?)
+                    .map_err(|_| "xor offset does not fit this platform")?;
+                let len = usize::try_from(read_u64(delta, &mut cur)?)
+                    .map_err(|_| "xor length does not fit this platform")?;
+                let payload_end = cur.checked_add(len).ok_or("truncated xor op")?;
+                if payload_end > delta.len() {
                     return Err("truncated xor op".into());
                 }
-                let slice = base.get(off..off + len).ok_or("xor op out of base range")?;
-                out.extend(slice.iter().zip(&delta[cur..cur + len]).map(|(a, b)| a ^ b));
-                cur += len;
+                let base_end = off.checked_add(len).ok_or("xor op out of base range")?;
+                let slice = base.get(off..base_end).ok_or("xor op out of base range")?;
+                checked_output_len(&out, len, target_len)?;
+                out.try_reserve(len)
+                    .map_err(|error| format!("could not reserve delta output: {error}"))?;
+                out.extend(
+                    slice
+                        .iter()
+                        .zip(&delta[cur..payload_end])
+                        .map(|(a, b)| a ^ b),
+                );
+                cur = payload_end;
             }
             2 => {
-                let len = read_u64(delta, &mut cur)? as usize;
-                if cur + len > delta.len() {
+                let len = usize::try_from(read_u64(delta, &mut cur)?)
+                    .map_err(|_| "literal length does not fit this platform")?;
+                let payload_end = cur.checked_add(len).ok_or("truncated literal op")?;
+                if payload_end > delta.len() {
                     return Err("truncated literal op".into());
                 }
-                out.extend_from_slice(&delta[cur..cur + len]);
-                cur += len;
+                checked_output_len(&out, len, target_len)?;
+                out.try_reserve(len)
+                    .map_err(|error| format!("could not reserve delta output: {error}"))?;
+                out.extend_from_slice(&delta[cur..payload_end]);
+                cur = payload_end;
             }
             t => return Err(format!("unknown delta op tag {t}")),
-        }
-        if out.len() > target_len {
-            return Err("delta output exceeds target length".into());
         }
     }
     if out.len() != target_len {
@@ -696,8 +722,8 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
+            if let (Some(high), Some(low)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) {
+                out.push((high << 4) | low);
                 i += 3;
                 continue;
             }
@@ -706,6 +732,15 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Open a manifest URL using the HTTPS range transport or local-file fixture.
@@ -928,6 +963,8 @@ mod tests {
         assert!(m.validate().is_ok());
         m.url = "http://example.invalid/m".into();
         assert!(m.validate().is_err(), "plain http rejected");
+        m.url = "http://localhost:8765/fixture".into();
+        assert!(m.validate().is_err(), "unsupported loopback HTTP rejected");
         m.url = "https://example.invalid/m".into();
         m.license = " ".into();
         assert!(m.validate().is_err(), "empty license rejected");
@@ -936,6 +973,36 @@ mod tests {
         assert!(m.validate().is_err());
         m.sha256 = sha256_hex(data).to_uppercase();
         assert!(m.validate().is_err(), "uppercase hash rejected");
+    }
+
+    #[test]
+    fn malformed_deltas_return_errors_without_trusting_declared_lengths() {
+        let base = b"base";
+        let mut delta = DELTA_MAGIC.to_vec();
+        delta.extend_from_slice(&(base.len() as u64).to_le_bytes());
+        delta.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(apply_delta(base, &delta).is_err());
+
+        let mut delta = DELTA_MAGIC.to_vec();
+        delta.extend_from_slice(&(base.len() as u64).to_le_bytes());
+        delta.extend_from_slice(&1_u64.to_le_bytes());
+        delta.push(0);
+        delta.extend_from_slice(&u64::MAX.to_le_bytes());
+        delta.extend_from_slice(&1_u64.to_le_bytes());
+        assert!(apply_delta(base, &delta).is_err());
+
+        let mut delta = DELTA_MAGIC.to_vec();
+        delta.extend_from_slice(&(base.len() as u64).to_le_bytes());
+        delta.extend_from_slice(&1_u64.to_le_bytes());
+        delta.push(1);
+        delta.extend_from_slice(&0_u64.to_le_bytes());
+        delta.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(apply_delta(base, &delta).is_err());
+    }
+
+    #[test]
+    fn percent_decode_handles_non_ascii_after_percent() {
+        assert_eq!(percent_decode("%€"), "%€");
     }
 
     #[test]

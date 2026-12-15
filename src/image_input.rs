@@ -59,7 +59,11 @@ fn decode_local_image(path: &Path) -> Result<RgbImage, String> {
         ));
     }
 
-    let reader = ImageReader::new(Cursor::new(encoded.as_slice()))
+    decode_image_bytes(&encoded)
+}
+
+pub(crate) fn decode_image_bytes(encoded: &[u8]) -> Result<RgbImage, String> {
+    let reader = ImageReader::new(Cursor::new(encoded))
         .with_guessed_format()
         .map_err(|error| format!("Could not identify image format: {error}"))?;
     let format = match reader.format() {
@@ -71,7 +75,7 @@ fn decode_local_image(path: &Path) -> Result<RgbImage, String> {
         .map_err(|error| format!("Could not read image dimensions: {error}"))?;
     validate_image_dimensions(width, height)?;
 
-    let mut reader = ImageReader::with_format(Cursor::new(encoded.as_slice()), format);
+    let mut reader = ImageReader::with_format(Cursor::new(encoded), format);
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_DECODE_DIMENSION);
     limits.max_image_height = Some(MAX_DECODE_DIMENSION);

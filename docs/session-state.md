@@ -74,7 +74,7 @@ same state; neither side starts cold.
 (model id, session id) — different model ids never leak state into
 each other. Optional disk persistence: `ApiConfig.session_dir` or
 env `KEIMKERN_SESSION_DIR`; per-session KEIMSES2 files (CRC-32,
-atomic tmp+rename, sanitized filenames, fail-closed caps on load;
+atomic temp-file replacement, SHA-256-derived filenames, fail-closed caps on load;
 corrupt files restart fresh). Evicted sessions persist before drop.
 
 Serialization: KEIMSES2 (dialogue snapshot, Chimera blob,
