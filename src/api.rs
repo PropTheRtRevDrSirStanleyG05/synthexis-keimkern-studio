@@ -5,8 +5,9 @@
 //!
 //! Std-only HTTP/1.1 server (no new dependencies): `GET /health`,
 //! `GET /v1/models`, `POST /v1/chat/completions` (JSON + SSE streaming),
-//! `POST /v1/completions`. The local API binds to the LAN by default without
-//! auth; the separate public/tunnel profile is isolated and rate-limited.
+//! `POST /v1/completions`. The local API binds to loopback by default;
+//! choose a non-loopback address and supply `--token` before network exposure.
+//! The separate public/tunnel profile is isolated and rate-limited.
 //! The single public model ID is
 //! `orion-synthexis`; an explicit `"role"` field can select a generation role.
 //! Chimera state is shared per (model id, session id) across pseudo
@@ -69,7 +70,7 @@ pub enum BackendMode {
 
 #[derive(Clone)]
 pub struct ApiConfig {
-    /// Bind address, e.g. "0.0.0.0:8765" (default LAN bind) or "127.0.0.1:8765".
+    /// Bind address. Defaults to loopback; set an explicit non-loopback address to expose the API on a network.
     pub addr: String,
     pub checkpoint: String,
     /// Optional bearer token; required on every request when set.
@@ -116,7 +117,7 @@ impl std::fmt::Debug for ApiConfig {
 impl Default for ApiConfig {
     fn default() -> Self {
         Self {
-            addr: "0.0.0.0:8765".to_string(),
+            addr: "127.0.0.1:8765".to_string(),
             checkpoint: "keimkern-scaled.ckpt".to_string(),
             token: None,
             session_dir: None,
@@ -5002,9 +5003,9 @@ mod tests {
     }
 
     #[test]
-    fn api_default_is_unauthenticated_lan_and_tunnel_profile_is_reserved() {
+    fn api_default_is_loopback_and_tunnel_profile_is_reserved() {
         let defaults = ApiConfig::default();
-        assert_eq!(defaults.addr, "0.0.0.0:8765");
+        assert_eq!(defaults.addr, "127.0.0.1:8765");
         assert!(defaults.token.is_none());
 
         let local_tunnel_backend = start_server(&ApiConfig {

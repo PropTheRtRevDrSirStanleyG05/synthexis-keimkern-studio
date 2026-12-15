@@ -257,25 +257,14 @@ pub struct BitNet {
     pub eos: u32,
 }
 
-/// Reinterpret LE u16 bytes without a second 656 MB copy when the
-/// allocation is 2-aligned (large allocations are page-aligned).
+/// Convert little-endian F16 bytes into host u16 words without relying on
+/// allocator alignment or reconstructing a Vec with a different layout.
 fn bytes_to_u16(bytes: Vec<u8>) -> Vec<u16> {
-    assert_eq!(bytes.len() % 2, 0);
-    if (bytes.as_ptr() as usize) % 2 == 0 {
-        let mut bytes = std::mem::ManuallyDrop::new(bytes);
-        unsafe {
-            Vec::from_raw_parts(
-                bytes.as_mut_ptr() as *mut u16,
-                bytes.len() / 2,
-                bytes.capacity() / 2,
-            )
-        }
-    } else {
-        bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
-            .collect()
-    }
+    assert_eq!(bytes.len() % 2, 0, "F16 payload must have an even byte length");
+    bytes
+        .chunks_exact(2)
+        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .collect()
 }
 
 fn load_norm(g: &Gguf, name: &str) -> Result<Vec<f32>, String> {
@@ -907,6 +896,11 @@ impl BitNet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn f16_byte_conversion_is_little_endian_and_uses_a_safe_vec_layout() {
+        assert_eq!(bytes_to_u16(vec![0x34, 0x12, 0xcd, 0xab]), vec![0x1234, 0xabcd]);
+    }
+
     #[test]
     fn bpe_roundtrip_synthetic() {
         let g_kv = vec![

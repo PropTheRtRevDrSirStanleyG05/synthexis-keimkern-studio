@@ -5586,6 +5586,100 @@ const MAGIC6: &[u8; 8] = b"KEIMKRN6";
 const MAGIC7: &[u8; 8] = b"KEIMKRN7";
 /// Common byte output generation v4 with all 256 byte IDs available.
 const MAGIC8: &[u8; 8] = b"KEIMKRN8";
+const MAX_CHECKPOINT_BYTES: usize = 512 * 1024 * 1024;
+const MAX_CHECKPOINT_PARAMETERS: usize = 64 * 1024 * 1024;
+const MAX_CHECKPOINT_VOCAB: usize = 1_000_000;
+const MAX_CHECKPOINT_DIMENSION: usize = 16_384;
+const MAX_CHECKPOINT_LAYERS: usize = 256;
+
+fn checked_checkpoint_model_parameters(
+    cfg: &KeimConfig,
+    with_jepa: bool,
+    with_ttt_e2e: bool,
+) -> Option<usize> {
+    fn matrix_cost(cfg: &KeimConfig, rows: usize, cols: usize) -> Option<usize> {
+        let weights = if cfg.dense {
+            rows.checked_mul(cols)?
+        } else {
+            rows.checked_mul(cfg.basis_k)?
+                .checked_add(rows.checked_mul(cfg.rank)?)?
+                .checked_add(cols.checked_mul(cfg.rank)?)?
+        };
+        weights.checked_add(rows)
+    }
+    let mut total = 0usize;
+    let mut add = |value: usize| -> Option<()> {
+        total = total.checked_add(value)?;
+        Some(())
+    };
+    // Three Q/K/V/gate components, router, and output head.
+    for _ in 0..9 {
+        add(matrix_cost(cfg, cfg.hidden, cfg.hidden)?)?;
+    }
+    for _ in 0..3 {
+        add(matrix_cost(cfg, 2, cfg.hidden)?)?;
+    }
+    add(matrix_cost(cfg, SULORA_EXPERTS, cfg.hidden)?)?;
+    add(matrix_cost(cfg, cfg.vocab, cfg.hidden)?)?;
+    for value in [
+        cfg.hidden.checked_mul(cfg.conv_width)?,
+        cfg.hidden,
+        ROSA_CHANNELS.checked_mul(ROSA_PATTERNS)?.checked_mul(ROSA_CODE_DIM)?,
+        SULORA_EXPERTS.checked_mul(SULORA_DIM)?,
+        5,
+        cfg.vocab.checked_mul(cfg.emb_dim)?,
+        cfg.hidden,
+        cfg.roles.checked_mul(cfg.role_dim)?,
+        cfg.role_dim.checked_mul(2)?.checked_mul(cfg.layers)?,
+        2usize.checked_mul(cfg.layers)?,
+        MAX_LOOPS.checked_mul(2)?.checked_mul(cfg.layers)?,
+    ] {
+        add(value)?;
+    }
+    if cfg.alpha_hyper_rank > 0 && !cfg.dense {
+        let outputs = 2usize.checked_mul(ALPHA_SPECS)?.checked_mul(cfg.basis_k)?;
+        add(cfg.role_dim.checked_mul(cfg.alpha_hyper_rank)?)?;
+        add(cfg.alpha_hyper_rank)?;
+        add(cfg.alpha_hyper_rank.checked_mul(outputs)?)?;
+        add(outputs)?;
+    }
+    if with_jepa {
+        add(jepa_parameter_count(cfg.hidden))?;
+    }
+    if with_ttt_e2e {
+        let hidden_sq = cfg.hidden.checked_mul(cfg.hidden)?;
+        add(hidden_sq.checked_mul(5)?.checked_add(cfg.hidden.checked_mul(7)?)?.checked_add(2)?)?;
+    }
+    Some(total)
+}
+
+fn validate_checkpoint_config(
+    cfg: &KeimConfig,
+    with_jepa: bool,
+    with_ttt_e2e: bool,
+) -> Result<(), &'static str> {
+    if cfg.vocab == 0 || cfg.vocab > MAX_CHECKPOINT_VOCAB
+        || cfg.hidden == 0 || cfg.hidden > MAX_CHECKPOINT_DIMENSION
+        || cfg.layers == 0 || cfg.layers > MAX_CHECKPOINT_LAYERS
+        || cfg.basis_k == 0 || cfg.basis_k > MAX_CHECKPOINT_DIMENSION
+        || cfg.rank == 0 || cfg.rank > MAX_CHECKPOINT_DIMENSION
+        || cfg.emb_dim == 0 || cfg.emb_dim > MAX_CHECKPOINT_DIMENSION
+        || cfg.conv_width == 0 || cfg.conv_width > MAX_CHECKPOINT_DIMENSION
+        || cfg.roles == 0 || cfg.roles > MAX_CHECKPOINT_DIMENSION
+        || cfg.role_dim == 0 || cfg.role_dim > MAX_CHECKPOINT_DIMENSION
+        || cfg.alpha_hyper_rank > MAX_CHECKPOINT_DIMENSION
+        || cfg.loops == 0 || cfg.loops > MAX_LOOPS
+        || cfg.heads == 0 || cfg.heads > cfg.hidden || cfg.hidden % cfg.heads != 0
+    {
+        return Err("checkpoint model dimensions are outside supported bounds");
+    }
+    let parameters = checked_checkpoint_model_parameters(cfg, with_jepa, with_ttt_e2e)
+        .ok_or("checkpoint model parameter count overflows")?;
+    if parameters > MAX_CHECKPOINT_PARAMETERS {
+        return Err("checkpoint model exceeds the 64-million-parameter loading limit");
+    }
+    Ok(())
+}
 pub fn tokenizer_bytes(model: &KeimModel) -> usize {
     match &model.tokenizer {
         None => 0,
@@ -5855,13 +5949,41 @@ fn serialize_checkpoint(model: &KeimModel) -> Vec<u8> {
 }
 
 pub fn save_checkpoint(model: &KeimModel, path: &str) -> std::io::Result<usize> {
+    let invalid = |message: &'static str| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);
+    validate_checkpoint_config(&model.cfg, model.jepa_enabled(), model.ttt_e2e_enabled())
+        .map_err(invalid)?;
+    if model.params.len() > MAX_CHECKPOINT_PARAMETERS
+        || model.params.iter().any(|parameter| !parameter.is_finite())
+    {
+        return Err(invalid("model parameters exceed checkpoint bounds or contain non-finite values"));
+    }
+    if let Some(tokenizer) = &model.tokenizer {
+        if tokenizer.vocabulary().is_empty()
+            || tokenizer.vocabulary().len() > MAX_CHECKPOINT_VOCAB
+            || tokenizer.base_vocabulary_size() == 0
+            || tokenizer.base_vocabulary_size() > tokenizer.vocabulary().len()
+            || tokenizer.merges().len() > MAX_CHECKPOINT_VOCAB.saturating_mul(16)
+        {
+            return Err(invalid("tokenizer exceeds checkpoint bounds"));
+        }
+    }
     let buf = serialize_checkpoint(model);
+    if buf.len() > MAX_CHECKPOINT_BYTES {
+        return Err(invalid("checkpoint exceeds the 512 MiB loading limit"));
+    }
     atomic_checkpoint_write(path, &buf)?;
     Ok(buf.len())
 }
 pub fn load_checkpoint(path: &str) -> std::io::Result<KeimModel> {
-    let buf = std::fs::read(path)?;
+    use std::io::Read as _;
+    let mut buf = Vec::new();
+    std::fs::File::open(path)?
+        .take((MAX_CHECKPOINT_BYTES + 1) as u64)
+        .read_to_end(&mut buf)?;
     let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, m.to_string());
+    if buf.len() > MAX_CHECKPOINT_BYTES {
+        return Err(bad("checkpoint exceeds the 512 MiB loading limit"));
+    }
     let is_v3 = buf.len() >= 8 && &buf[..8] == MAGIC3;
     let is_v4 = buf.len() >= 8 && &buf[..8] == MAGIC4;
     let is_v5 = buf.len() >= 8 && &buf[..8] == MAGIC5;
@@ -5910,25 +6032,35 @@ pub fn load_checkpoint(path: &str) -> std::io::Result<KeimModel> {
     } else {
         None
     };
-    let cfg = KeimConfig {
-        vocab: get(0) as usize,
-        hidden: get(1) as usize,
-        layers: get(2) as usize,
-        basis_k: get(3) as usize,
-        rank: get(4) as usize,
-        emb_dim: get(5) as usize,
-        conv_width: get(6) as usize,
-        roles: get(7) as usize,
-        role_dim: get(8) as usize,
-        seed: get(9),
-        dense: get(10) != 0,
-        loops: get(11) as usize,
-        random_loops: true,
-        adaptive_halting: get(12) != 0,
-        halt_threshold: 0.05,
-        heads: get(13) as usize,
-        alpha_hyper_rank: if has_alpha_rank { get(14) as usize } else { 0 },
+    let to_usize = |index: usize| -> std::io::Result<usize> {
+        usize::try_from(get(index)).map_err(|_| bad("checkpoint dimension is out of range"))
     };
+    if get(10) > 1 || get(12) > 1 {
+        return Err(bad("checkpoint boolean config field is invalid"));
+    }
+    let cfg = KeimConfig {
+        vocab: to_usize(0)?,
+        hidden: to_usize(1)?,
+        layers: to_usize(2)?,
+        basis_k: to_usize(3)?,
+        rank: to_usize(4)?,
+        emb_dim: to_usize(5)?,
+        conv_width: to_usize(6)?,
+        roles: to_usize(7)?,
+        role_dim: to_usize(8)?,
+        seed: get(9),
+        dense: get(10) == 1,
+        loops: to_usize(11)?,
+        random_loops: true,
+        adaptive_halting: get(12) == 1,
+        halt_threshold: 0.05,
+        heads: to_usize(13)?,
+        alpha_hyper_rank: if has_alpha_rank { to_usize(14)? } else { 0 },
+    };
+    let (with_jepa, with_ttt) = common_header
+        .map(|(has_jepa, has_ttt, _, _)| (has_jepa, has_ttt))
+        .unwrap_or((is_v4 || is_v5, is_v5));
+    validate_checkpoint_config(&cfg, with_jepa, with_ttt).map_err(bad)?;
     let mut model = if let Some((has_jepa, has_ttt, _, _)) = common_header {
         KeimModel::new_with_components(cfg, has_jepa, has_ttt)
     } else if is_v5 {
@@ -5950,9 +6082,19 @@ pub fn load_checkpoint(path: &str) -> std::io::Result<KeimModel> {
         *pos += 8;
         Ok(v)
     };
-    let vocab_len = read_u64(&buf, &mut pos)? as usize;
+    let vocab_len = usize::try_from(read_u64(&buf, &mut pos)?)
+        .map_err(|_| bad("tokenizer vocabulary length is out of range"))?;
+    if vocab_len > MAX_CHECKPOINT_VOCAB
+        || vocab_len > buf.len().saturating_sub(pos) / 4
+    {
+        return Err(bad("tokenizer vocabulary length exceeds checkpoint bounds"));
+    }
     if vocab_len > 0 {
-        let base = read_u64(&buf, &mut pos)? as usize;
+        let base = usize::try_from(read_u64(&buf, &mut pos)?)
+            .map_err(|_| bad("tokenizer base vocabulary length is out of range"))?;
+        if base == 0 || base > vocab_len {
+            return Err(bad("tokenizer base vocabulary length is invalid"));
+        }
         let mut vocabulary = Vec::with_capacity(vocab_len);
         for _ in 0..vocab_len {
             if pos + 4 > buf.len() {
@@ -5966,7 +6108,13 @@ pub fn load_checkpoint(path: &str) -> std::io::Result<KeimModel> {
             vocabulary.push(String::from_utf8_lossy(&buf[pos..pos + len]).into_owned());
             pos += len;
         }
-        let merges_len = read_u64(&buf, &mut pos)? as usize;
+        let merges_len = usize::try_from(read_u64(&buf, &mut pos)?)
+            .map_err(|_| bad("tokenizer merge count is out of range"))?;
+        if merges_len > MAX_CHECKPOINT_VOCAB.saturating_mul(16)
+            || merges_len > buf.len().saturating_sub(pos) / 8
+        {
+            return Err(bad("tokenizer merge count exceeds checkpoint bounds"));
+        }
         let mut merges = Vec::with_capacity(merges_len);
         for _ in 0..merges_len {
             if pos + 8 > buf.len() {
@@ -5980,13 +6128,19 @@ pub fn load_checkpoint(path: &str) -> std::io::Result<KeimModel> {
         model.tokenizer =
             Some(BpeTokenizer::from_parts(vocabulary, base, merges).map_err(|e| bad(&e))?);
     }
-    if pos + model.params.len() * 4 > buf.len() {
-        return Err(bad("truncated checkpoint params"));
+    let params_bytes = model.params.len().checked_mul(4)
+        .ok_or_else(|| bad("checkpoint parameter byte length overflows"))?;
+    let params_end = pos.checked_add(params_bytes)
+        .filter(|&end| end <= buf.len())
+        .ok_or_else(|| bad("truncated checkpoint params"))?;
+    for (index, parameter) in model.params.iter_mut().enumerate() {
+        let offset = pos + index * 4;
+        *parameter = f32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap());
+        if !parameter.is_finite() {
+            return Err(bad("checkpoint contains non-finite model parameters"));
+        }
     }
-    for i in 0..model.params.len() {
-        model.params[i] = f32::from_le_bytes(buf[pos + i * 4..pos + i * 4 + 4].try_into().unwrap());
-    }
-    pos += model.params.len() * 4;
+    pos = params_end;
     let has_jepa_payload =
         is_v4 || is_v5 || common_header.is_some_and(|(has_jepa, _, _, _)| has_jepa);
     let has_ttt_payload = is_v5 || common_header.is_some_and(|(_, has_ttt, _, _)| has_ttt);
@@ -6176,6 +6330,40 @@ mod tests {
         let mut model = KeimModel::new(cfg);
         model.tokenizer = Some(tok);
         model
+    }
+
+    #[test]
+    fn checkpoint_loader_rejects_hostile_dimensions_and_non_finite_parameters() {
+        let base = std::env::temp_dir().join(format!(
+            "keimkern-checkpoint-validation-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let model = KeimModel::new(small());
+        let mut bytes = serialize_checkpoint(&model);
+
+        // hidden dimension is config field 1 (the second u64 after the magic).
+        bytes[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+        std::fs::write(&base, &bytes).unwrap();
+        assert!(load_checkpoint(base.to_str().unwrap()).is_err());
+
+        let mut bytes = serialize_checkpoint(&model);
+        // v2 header is 120 bytes, followed by the empty tokenizer length.
+        bytes[128..132].copy_from_slice(&f32::NAN.to_le_bytes());
+        std::fs::write(&base, &bytes).unwrap();
+        let error = load_checkpoint(base.to_str().unwrap()).unwrap_err();
+        assert!(error.to_string().contains("non-finite"));
+        let _ = std::fs::remove_file(base);
+    }
+
+    #[test]
+    fn checkpoint_model_budget_uses_checked_arithmetic_and_bounds() {
+        let mut cfg = small();
+        cfg.vocab = usize::MAX;
+        assert!(validate_checkpoint_config(&cfg, false, false).is_err());
+        cfg = small();
+        cfg.hidden = usize::MAX;
+        assert!(checked_checkpoint_model_parameters(&cfg, true, true).is_none());
     }
 
     #[test]

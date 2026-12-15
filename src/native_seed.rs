@@ -402,8 +402,14 @@ pub struct GgufTensorInfo {
     pub offset: u64,
 }
 impl GgufTensorInfo {
+    pub fn checked_numel(&self) -> Result<usize, String> {
+        self.shape.iter().try_fold(1usize, |count, &dimension| {
+            count.checked_mul(dimension)
+                .ok_or_else(|| format!("gguf: tensor {} element count overflows", self.name))
+        })
+    }
     pub fn numel(&self) -> usize {
-        self.shape.iter().product()
+        self.checked_numel().unwrap_or(usize::MAX)
     }
 }
 pub struct GgufFile {
@@ -493,7 +499,7 @@ enum MetaVal {
 
 pub fn open_gguf(path: &str) -> Result<GgufFile, String> {
     let mut f = std::fs::File::open(path).map_err(|e| format!("open {path}: {e}"))?;
-    let file_bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let file_bytes = f.metadata().map_err(|e| format!("inspect {path}: {e}"))?.len();
     let mut r = Reader { f: &mut f, pos: 0 };
     if r.take(4)? != b"GGUF" {
         return Err("gguf: bad magic".into());
@@ -576,7 +582,8 @@ pub fn open_gguf(path: &str) -> Result<GgufFile, String> {
         }
         let mut dims = Vec::new();
         for _ in 0..nd {
-            dims.push(r.u64()? as usize);
+            dims.push(usize::try_from(r.u64()?)
+                .map_err(|_| format!("gguf: tensor {tname} dimension exceeds this platform"))?);
         }
         dims.reverse();
         let ty = r.u32()?;
@@ -589,6 +596,15 @@ pub fn open_gguf(path: &str) -> Result<GgufFile, String> {
         });
     }
     let data_start = (r.pos + alignment - 1) / alignment * alignment;
+    for tensor in &tensors {
+        let numel = tensor.checked_numel()?;
+        let byte_len = gguf_tensor_byte_len(tensor.ty, numel)?;
+        let start = data_start.checked_add(tensor.offset)
+            .ok_or_else(|| format!("gguf: tensor {} offset overflows", tensor.name))?;
+        if start.checked_add(byte_len).is_none_or(|end| end > file_bytes) {
+            return Err(format!("gguf: tensor {} payload exceeds source file", tensor.name));
+        }
+    }
     Ok(GgufFile {
         path: path.to_string(),
         file_bytes,
@@ -609,29 +625,34 @@ pub fn gguf_tensor_byte_len(ty: u32, numel: usize) -> Result<u64, String> {
     if let Some(nt) = GgufNativeType::from_id(ty) {
         return nt.byte_len(numel);
     }
+    let n = u64::try_from(numel).map_err(|_| "gguf: tensor element count exceeds u64")?;
     Ok(match ty {
-        0 => numel as u64 * 4,
-        1 | 30 => numel as u64 * 2,
+        0 => n.checked_mul(4).ok_or("gguf: F32 tensor byte length overflows")?,
+        1 | 30 => n.checked_mul(2).ok_or("gguf: F16/BF16 tensor byte length overflows")?,
         8 => {
             if numel % 32 != 0 {
                 return Err("Q8_0 numel not multiple of 32".into());
             }
-            (numel / 32 * 34) as u64
+            u64::try_from(numel / 32).ok()
+                .and_then(|blocks| blocks.checked_mul(34))
+                .ok_or("gguf: Q8_0 tensor byte length overflows")?
         }
-        other => {
-            return Err(format!(
-                "gguf: unsupported tensor type {other} (native Q1_0=41 TQ1_0=34 TQ2_0=35 \
-             I2_S=36 PQ2_0=142 PTQ1_0=143; dense F32=0 F16=1 Q8_0=8 BF16=30)"
-            ))
-        }
+        other => return Err(format!("gguf: unsupported tensor type {other}")),
     })
 }
+
 fn read_tensor_bytes(g: &GgufFile, t: &GgufTensorInfo) -> Result<Vec<u8>, String> {
-    let len = gguf_tensor_byte_len(t.ty, t.numel())?;
+    let len = gguf_tensor_byte_len(t.ty, t.checked_numel()?)?;
+    let start = g.data_start.checked_add(t.offset)
+        .ok_or_else(|| format!("gguf: tensor {} offset overflows", t.name))?;
+    let allocation_len = usize::try_from(len)
+        .map_err(|_| format!("gguf: tensor {} is too large for this platform", t.name))?;
+    if start.checked_add(len).is_none_or(|end| end > g.file_bytes) {
+        return Err(format!("gguf: tensor {} payload exceeds source file", t.name));
+    }
     let mut f = std::fs::File::open(&g.path).map_err(|e| e.to_string())?;
-    f.seek(SeekFrom::Start(g.data_start + t.offset))
-        .map_err(|e| e.to_string())?;
-    let mut b = vec![0u8; len as usize];
+    f.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+    let mut b = vec![0u8; allocation_len];
     f.read_exact(&mut b)
         .map_err(|e| format!("read {}: {e}", t.name))?;
     Ok(b)

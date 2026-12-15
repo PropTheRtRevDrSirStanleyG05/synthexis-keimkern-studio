@@ -495,8 +495,10 @@ def main(argv=None):
     finally:
         if out is not sys.stdout:
             out.close()
-    print(f"wrote {len(records)} procedural {args.split} tasks "
-          f"({', '.join(f'{f}={sum(r['family'] == f for r in records)}' for f in families)})",
+    family_counts = {family: sum(row["family"] == family for row in records)
+                     for family in families}
+    summary = ", ".join(f"{family}={count}" for family, count in family_counts.items())
+    print(f"wrote {len(records)} procedural {args.split} tasks ({summary})",
           file=sys.stderr)
     return 0
 
