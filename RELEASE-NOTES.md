@@ -5,6 +5,23 @@ inference remains enabled; only the optional thread power-throttling
 optimization is omitted from the affected C translation unit, while C++
 dependencies retain the Windows 10 API level.
 
+The Windows GNU release also explicitly links the bundled `ggml`, `ggml-cpu`,
+and `ggml-base` archives, whose filenames are skipped by the dependency's
+MinGW library scan.
+It statically links the MinGW C++ runtime so the executable does not require
+the separate `libstdc++-6.dll` at runtime.
+
+## v0.3.2 package notes
+
+The Linux x86_64 binary and its `.tar.gz`, `.deb`, and AppImage packages require
+glibc 2.39; compatibility with earlier glibc versions is not established. The
+Windows GNU x86_64 executable is cross-built and unsigned, and has not been run
+on Windows. The arm64 Android APK targets SDK 34 (minimum SDK 23), is
+debug-signed, is not store-ready, and has not been tested on a device or
+emulator. These are validation packages, not production-ready artifacts; the
+signed OTA catalog gate and remaining production-readiness checks are
+incomplete.
+
 ## v0.3.1 release notes
 
 This maintenance release corrects release packaging and OTA signing behavior.

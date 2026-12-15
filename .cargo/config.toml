@@ -2,3 +2,5 @@
 # llama-cpp-sys-2 reads target-specific CMake toolchain variables. This applies
 # only to the GNU/MinGW Windows cross-target and leaves native MSVC unaffected.
 CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_gnu = { value = ".cargo/mingw-llama-compat.cmake", relative = true, force = false }
+# cc-rs uses this to emit a static libstdc++ link for llama.cpp's C++ wrapper.
+CXXSTDLIB_STATIC_x86_64_pc_windows_gnu = { value = "true", force = false }

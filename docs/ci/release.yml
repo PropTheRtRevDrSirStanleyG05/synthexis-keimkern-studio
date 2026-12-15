@@ -261,7 +261,17 @@ jobs:
       - name: Install cargo-apk
         run: cargo install cargo-apk --locked
       - name: Build debug APK
-        run: cargo apk build --lib --target aarch64-linux-android
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain_bin="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          # cc-rs needs the underscored target-specific variables explicitly.
+          export CC_aarch64_linux_android="$toolchain_bin/clang"
+          export CXX_aarch64_linux_android="$toolchain_bin/clang++"
+          export AR_aarch64_linux_android="$toolchain_bin/llvm-ar"
+          export CFLAGS_aarch64_linux_android="--target=aarch64-linux-android23"
+          export CXXFLAGS_aarch64_linux_android="--target=aarch64-linux-android23"
+          cargo apk build --lib --target aarch64-linux-android
       - name: Compile SAF activity, add DEX, and sign APK
         shell: bash
         run: |
