@@ -1,5 +1,15 @@
 # Synthexis KeimKern Studio — release notes
 
+## v0.3.6 validation release — Assistant UI and saved conversations
+
+Refreshes the main Assistant chat experience with a locally saved conversation
+sidebar, selectable and deletable sessions, restored multi-turn transcripts,
+and bounded recent-turn context for follow-up prompts. Keeps advanced model,
+project, attachment, review, and testing controls available in collapsible
+sections. These packages are validation builds, not production-ready releases.
+The Windows executable is unsigned; the Android APK is debug-signed and not
+store-ready.
+
 ## v0.3.5 validation release — loader hardening and usability
 
 Hardens model and tensor loading against malformed dimensions, overflowing

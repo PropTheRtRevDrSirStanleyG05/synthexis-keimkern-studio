@@ -8,7 +8,7 @@ on:
       tag:
         description: "Release tag to validate or publish (vMAJOR.MINOR.PATCH)"
         required: true
-        default: "v0.3.5"
+        default: "v0.3.6"
       publish:
         description: "Publish after validation; leave false for a build-only preflight"
         required: true
