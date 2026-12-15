@@ -1,7 +1,7 @@
 # Synthexis KeimKern Studio
 
 **Repository slug:** `synthexis-keimkern-studio`  
-**Current package version:** `0.3.4` (validation-only; not production-ready)
+**Current package version:** `0.3.5` (validation-only; not production-ready)
 
 Synthexis KeimKern Studio is a GUI-first research project for a **standalone Procedurally Generated Seed AI** and the development harness it is intended to power. This repository contains an early, bounded prototype (CPU, with optional wgpu GPU kernels)—not a completed general-purpose language model, semantic coding agent, or finished harness. Pseudo-AI carries this release; seeded flagship AI is held back (below).
 
@@ -276,7 +276,7 @@ cargo test --locked --no-fail-fast
 cargo fmt --all -- --check
 ```
 
-These commands are for building and validating the application, not for the intended GUI-first training workflow. See [`RELEASE-NOTES.md`](RELEASE-NOTES.md) for v0.3.4 release notes and [`docs/release-workflow.md`](docs/release-workflow.md) for release details; the v0.3.0 package notes below are historical.
+These commands are for building and validating the application, not for the intended GUI-first training workflow. See [`RELEASE-NOTES.md`](RELEASE-NOTES.md) for v0.3.5 release notes and [`docs/release-workflow.md`](docs/release-workflow.md) for release details; the v0.3.0 package notes below are historical.
 
 ## Community knowledge contributions
 
@@ -293,8 +293,8 @@ Neither merged-main polling nor signed OTA downloads upload raw chats, private m
 Seeded AI files, sources, and seeded-model licenses are held back (project MIT
 only) — [seedify your own](docs/seedify-your-own.md). Four v0.3.0 package
 artifacts were published as validation builds, not production-ready packages.
-These are historical details; the latest public release is v0.3.2, including the
-Windows GNU llama.cpp fix:
+These are historical details; the latest public release is v0.3.4, including the
+Windows GNU llama.cpp fix and subsequent validation-only reliability updates:
 
 - Linux: `synthexis-keimkern-studio_0.3.0_amd64.deb` and
   `Synthexis-KeimKern-Studio-0.3.0-x86_64.AppImage`; both require glibc 2.39.
@@ -328,8 +328,8 @@ checks and prepare production-ready package builds. Ed25519 update signing keys
 and an end-to-end signed-catalog test are required if curated OTA assets are
 published; the current `ota-assets/assets.json` is empty, so releases without
 those assets skip signing. GPU work remains parked; there is no physical GPU or
-RTX 3070 validation. The v0.3.1 workflow maintenance release remains
-validation-only and does not clear these product-readiness gates. See the
+RTX 3070 validation. The v0.3.4 release remains validation-only and does not
+clear these product-readiness gates. See the
 [release workflow](docs/release-workflow.md).
 
 ## Craft Anything (planned)

@@ -50,12 +50,12 @@ curl -s -X POST localhost:8765/v1/orion-synthexis/dialogue \
 GUI path: `./target/release/seedcore-lab` (no arguments) opens
 Synthexis KeimKern Studio; the **Local API** section's *Start API*
 button serves the same API (checkpoint field above it, default
-`keimkern-scaled.ckpt`, bind default `0.0.0.0:8765`, unauthenticated) and the library
+`keimkern-scaled.ckpt`, bind default `127.0.0.1:8765`, unauthenticated) and the library
 auto-resolves the same way, so `/v1/orion-synthexis/experts` works
 from a GUI-started server too. GUI was not exercised headlessly in
 this round (no display in the build VM); the API path it starts is
-the one measured below. Use the optional bearer token or choose a loopback
-bind if you do not want the normal API reachable from the LAN; see
+the one measured below. The default bind stays loopback-only; to share it on a
+network, set a strong bearer token and choose a non-loopback bind; see
 [the API guide](orion-synthexis-api.md#local-api-binding-and-auth).
 
 ## Seeded experts: what listing/selection does

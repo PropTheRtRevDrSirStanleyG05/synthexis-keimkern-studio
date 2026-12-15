@@ -295,7 +295,7 @@ deterministic check applies it returns 0.5 labeled
 
 ## Local API binding and auth
 
-The normal local API binds to `0.0.0.0:8765` by default and has no auth.
+The normal local API binds to `127.0.0.1:8765` by default and has no auth. To expose it on a network, explicitly choose a non-loopback bind address and configure a bearer token.
 That makes it reachable by devices that can reach the host, including every
 enabled API route and whichever Seeded or GGUF backend the user selected. Set
 `--token` or the GUI's optional bearer-token field to protect every route with

@@ -6,7 +6,7 @@ Serve the KeimKern core over HTTP for any OpenAI-compatible client:
 
 - GUI: Procedural core tab → "Local API" section → set bind address/optional token → **Start API**.
 - Headless: `seedcore-lab --serve [addr] [--checkpoint PATH] [--token TOKEN]`
-  (defaults: `0.0.0.0:8765`, no token, checkpoint `keimkern-scaled.ckpt`).
+  (defaults: `127.0.0.1:8765`, no token, checkpoint `keimkern-scaled.ckpt`).
 
 Endpoints:
 
@@ -26,9 +26,9 @@ explicit `"role": "chat"|"code"|"tool"|"text"` field, not model-ID suffixes. Sam
 recurrence across turns unless `"session_state": false`; generation is
 serialized so state updates do not interleave.
 
-Security: the default `0.0.0.0` bind is LAN-reachable and unauthenticated.
+Security: the default `127.0.0.1` bind is loopback-only. Explicitly choose a non-loopback bind and set a bearer token before sharing it on a network.
 Add `--token` / a GUI token to require `Authorization: Bearer <token>`, or
-choose `127.0.0.1` for loopback-only access. CORS headers and OPTIONS preflight
+the default `127.0.0.1` bind is loopback-only. CORS headers and OPTIONS preflight
 are included for browser/WebView clients. There is no TLS; do not expose the
 normal API directly to the internet. The optional desktop Cloudflare Tunnel
 API is a separate unauthenticated listener restricted to Pseudo-AI + Chimera;

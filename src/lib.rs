@@ -233,7 +233,7 @@ pub fn desktop_main() -> Result<(), Box<dyn std::error::Error>> {
                 "--mcp starts bounded project-context tools over stdio (no network listener)."
             );
             println!(
-                "--serve starts the unauthenticated LAN OpenAI-compatible API (default 0.0.0.0:8765; optional --token enables bearer-token auth; checkpoint keimkern-scaled.ckpt; --library DIR of .keimseed/.keimnsd experts, else KEIMKERN_LIBRARY_DIR / ./seedify-library / ~/workspace/seedify-library)."
+                "--serve starts the OpenAI-compatible API (default loopback 127.0.0.1:8765; pass an explicit addr such as 0.0.0.0:8765 to expose it on a network; --token enables bearer-token auth; checkpoint keimkern-scaled.ckpt; --library DIR of .keimseed/.keimnsd experts, else KEIMKERN_LIBRARY_DIR / ./seedify-library / ~/workspace/seedify-library)."
             );
             Ok(())
         }
@@ -250,7 +250,10 @@ pub fn desktop_main() -> Result<(), Box<dyn std::error::Error>> {
             eframe::run_native(
                 "Synthexis KeimKern Studio · SeedCore Lab",
                 options,
-                Box::new(|_creation_context| Ok(Box::new(SeedCoreApp::default()))),
+                Box::new(|creation_context| {
+                    apply_studio_theme(&creation_context.egui_ctx);
+                    Ok(Box::new(SeedCoreApp::default()))
+                }),
             )?;
             Ok(())
         }
@@ -269,7 +272,10 @@ fn android_main(app: android_activity::AndroidApp) {
     if let Err(error) = eframe::run_native(
         "Synthexis KeimKern Studio",
         options,
-        Box::new(|_creation_context| Ok(Box::new(SeedCoreApp::default()))),
+        Box::new(|creation_context| {
+            apply_studio_theme(&creation_context.egui_ctx);
+            Ok(Box::new(SeedCoreApp::default()))
+        }),
     ) {
         eprintln!("Could not start Synthexis KeimKern Studio: {error}");
     }
@@ -723,7 +729,7 @@ impl Default for SeedCoreApp {
             gguf_last_verified_path: None,
             #[cfg(not(target_os = "android"))]
             gguf_status: "Select a local GGUF file or scan an existing model folder. Models are used in place.".to_string(),
-            api_addr: "0.0.0.0:8765".to_string(),
+            api_addr: "127.0.0.1:8765".to_string(),
             api_token: String::new(),
             api_server: Arc::new(std::sync::Mutex::new(None)),
             api_status: Arc::new(std::sync::Mutex::new(
@@ -7363,12 +7369,12 @@ impl SeedCoreApp {
 
             ui.separator();
             ui.heading("Local API · OpenAI-compatible (chat completions + completions + models)");
-            ui.label("The local API binds to the LAN by default and is unauthenticated unless you set a bearer token. Devices that can reach this host can call its enabled routes. It runs Pseudo-AI first, then the selected Seeded AI or GGUF backend.");
-            ui.horizontal(|ui| {
-                ui.label("Bind address:");
-                ui.text_edit_singleline(&mut self.api_addr);
-                ui.label("Bearer token (optional; recommended on shared networks):");
-                ui.text_edit_singleline(&mut self.api_token);
+            ui.label("Local-only by default (127.0.0.1). To share the API, choose a non-loopback bind address and set a strong bearer token. Enabled routes use the selected backend.");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Bind address");
+                ui.add(egui::TextEdit::singleline(&mut self.api_addr).desired_width(180.0));
+                ui.label("Bearer token");
+                ui.add(egui::TextEdit::singleline(&mut self.api_token).password(true).desired_width(200.0));
             });
             ui.horizontal(|ui| {
                 let running = self
@@ -9146,6 +9152,27 @@ ui.label("Training Studio: bounded 1 MiB local file/folder intake, hashed-contex
     }
 }
 
+fn apply_studio_theme(context: &egui::Context) {
+    let mut style = (*context.style()).clone();
+    style.visuals = egui::Visuals::dark();
+    style.visuals.panel_fill = egui::Color32::from_rgb(13, 19, 28);
+    style.visuals.window_fill = egui::Color32::from_rgb(22, 30, 42);
+    style.visuals.extreme_bg_color = egui::Color32::from_rgb(9, 14, 21);
+    style.visuals.faint_bg_color = egui::Color32::from_rgb(27, 36, 49);
+    style.visuals.override_text_color = Some(egui::Color32::from_rgb(225, 233, 243));
+    style.visuals.hyperlink_color = egui::Color32::from_rgb(102, 190, 255);
+    style.visuals.selection.bg_fill = egui::Color32::from_rgb(38, 115, 145);
+    style.visuals.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(105, 211, 194));
+    style.visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(22, 30, 42);
+    style.visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(30, 42, 57);
+    style.visuals.widgets.inactive.fg_stroke.color = egui::Color32::from_rgb(209, 220, 234);
+    style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(42, 62, 80);
+    style.visuals.widgets.active.bg_fill = egui::Color32::from_rgb(38, 115, 145);
+    style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+    style.spacing.button_padding = egui::vec2(12.0, 7.0);
+    context.set_style(style);
+}
+
 impl eframe::App for SeedCoreApp {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         if context.input(|input| !input.events.is_empty()) {
@@ -9154,29 +9181,44 @@ impl eframe::App for SeedCoreApp {
         self.poll_events(context);
         self.accept_dropped_corpus_source(context);
         self.accept_dropped_assistant_media(context);
+
+        // Keep product identity and navigation visible while long research panels scroll.
+        egui::TopBottomPanel::top("studio_header")
+            .frame(egui::Frame::default().fill(egui::Color32::from_rgb(13, 19, 28)))
+            .show(context, |ui| {
+                ui.add_space(5.0);
+                egui::Frame::group(ui.style())
+                    .fill(egui::Color32::from_rgb(20, 29, 41))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.heading(egui::RichText::new("Synthexis KeimKern Studio").size(24.0).strong());
+                                ui.label(egui::RichText::new("SeedCore Lab  ·  local research workspace").color(egui::Color32::from_rgb(157, 176, 198)));
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(egui::RichText::new("RESEARCH PROTOTYPE").small().strong().color(egui::Color32::from_rgb(116, 221, 196)));
+                                ui.separator();
+                                ui.label(egui::RichText::new("Generate · measure · verify").color(egui::Color32::from_rgb(177, 194, 211)));
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.selectable_value(&mut self.main_tab, MainTab::CoreLab, "Core lab");
+                            ui.selectable_value(&mut self.main_tab, MainTab::TrainingStudio, "Training studio");
+                            ui.selectable_value(&mut self.main_tab, MainTab::Architecture, "Architecture");
+                            ui.selectable_value(&mut self.main_tab, MainTab::Assistant, "Assistant & workspace");
+                            ui.selectable_value(&mut self.main_tab, MainTab::Community, "Community");
+                            ui.selectable_value(&mut self.main_tab, MainTab::Updates, "Library updates");
+                        });
+                    });
+                ui.add_space(5.0);
+            });
+
         egui::CentralPanel::default().show(context, |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.heading(egui::RichText::new("Synthexis KeimKern Studio").size(27.0).strong());
-                            ui.label("SeedCore Lab · procedural AI research prototype");
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(egui::RichText::new("GENERATE · MEASURE · VERIFY").color(egui::Color32::from_rgb(120, 210, 180)));
-                        });
-                    });
-                    // Wrapped so the tab bar stays usable on phone-width screens.
-                    ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(&mut self.main_tab, MainTab::CoreLab, "Procedural core");
-                        ui.selectable_value(&mut self.main_tab, MainTab::TrainingStudio, "Training Studio");
-                        ui.selectable_value(&mut self.main_tab, MainTab::Architecture, "Architecture map");
-                        ui.selectable_value(&mut self.main_tab, MainTab::Assistant, "Assistant + project context");
-                        ui.selectable_value(&mut self.main_tab, MainTab::Community, "Community contributions");
-                        ui.selectable_value(&mut self.main_tab, MainTab::Updates, "Library updates");
-                    });
-                    ui.separator();
+                    ui.add_space(8.0);
                     match self.main_tab {
                         MainTab::CoreLab => self.render_core_lab(ui),
                         MainTab::TrainingStudio => self.render_training_studio(ui),
@@ -9194,12 +9236,13 @@ impl eframe::App for SeedCoreApp {
                             &mut self.community_contributions_status,
                         ),
                     }
-                    ui.add_space(12.0);
-                    ui.collapsing("MCP, boundaries, and architecture", |ui| {
-                        ui.label("MCP mode provides bounded workspace inspection, lexical search, safe file reads, explicit project-map refresh, and read/write access only to the dedicated `.localloop/assistant_notes.md` memory file. It never writes project source files or runs a shell/compiler command.");
-                        ui.label("The Assistant offers Q&A and code-diff prompt workflows routed through the single active procedural model; this describes UI routing, not model performance. The active model may be the legacy hashed-context model or a tiny character-level or BPE-token recurrent model with an ordered supported recurrence stack; these prototypes are not capable language models or the complete Chimera design. Standard text generation uses token-aware decoding for a loaded BPE checkpoint, but no held-out coding or conversation capability has been demonstrated. Semantic context, coding ability, and useful general reasoning remain research goals.");
-                        ui.label("There is no claim of zero total RAM or VRAM: hidden state, active vectors, tokenizer/context, runtime, GUI, and OS all consume memory.");
+                    ui.add_space(14.0);
+                    ui.collapsing("About this prototype & safety boundaries", |ui| {
+                        ui.label("This app is a research prototype. Its procedural models are not production-ready general-purpose assistants; capability claims should be based on measured evaluations.");
+                        ui.label("MCP tools are local and bounded. The assistant's project context is read locally; generated changes remain review-first. Source files are not changed unless you explicitly confirm an action.");
+                        ui.label("Memory use includes the active model, hidden state, tokenizer/context, runtime, GUI, and operating system.");
                     });
+                    ui.add_space(12.0);
                 });
         });
         self.render_confirmation(context);

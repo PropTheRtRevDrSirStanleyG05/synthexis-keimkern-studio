@@ -1,5 +1,20 @@
 # Synthexis KeimKern Studio — release notes
 
+## v0.3.5 validation release — loader hardening and usability
+
+Hardens model and tensor loading against malformed dimensions, overflowing
+byte counts, out-of-file tensor ranges, oversized checkpoint allocations, and
+non-finite checkpoint parameters. Replaces an invalid raw-vector reinterpret
+cast in BitNet F16 handling, fixes the Python 3.11 eval-task generator syntax,
+and changes the local API default to loopback. The desktop UI receives a
+consistent dark theme, fixed navigation, clearer prototype/safety messaging,
+and a masked API-token field.
+
+The release workflow builds Linux x86_64 `.deb` and AppImage packages, an
+unsigned Windows x86_64 `.exe`, and an arm64 Android debug-signed APK. These
+remain validation artifacts: the Android APK is not store-ready; platform
+installation and device validation are still required before production claims.
+
 ## v0.3.4 validation release — reliability fixes
 
 This patch release hardens delta parsing against malformed lengths and

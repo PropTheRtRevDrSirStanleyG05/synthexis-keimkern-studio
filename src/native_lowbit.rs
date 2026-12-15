@@ -91,8 +91,14 @@ pub struct NativeTensor {
     pub byte_len: u64,
 }
 impl NativeTensor {
+    pub fn checked_numel(&self) -> Result<usize, String> {
+        self.shape.iter().try_fold(1usize, |count, &dimension| {
+            count.checked_mul(dimension)
+                .ok_or_else(|| format!("native tensor {} element count overflows", self.name))
+        })
+    }
     pub fn numel(&self) -> usize {
-        self.shape.iter().product()
+        self.checked_numel().unwrap_or(usize::MAX)
     }
     pub fn bits_per_weight(&self) -> f64 {
         if self.numel() == 0 {
@@ -105,23 +111,23 @@ impl NativeTensor {
 
 /// Payload bytes for `numel` weights of `kind` with `group` per scale.
 pub fn payload_bytes(kind: NativeKind, group: usize, numel: usize) -> Result<u64, String> {
-    Ok(match kind {
-        NativeKind::RawF16 => numel as u64 * 2,
-        NativeKind::RawF32 => numel as u64 * 4,
+    let bytes = match kind {
+        NativeKind::RawF16 => numel.checked_mul(2),
+        NativeKind::RawF32 => numel.checked_mul(4),
         NativeKind::Binary | NativeKind::TernaryDense | NativeKind::Ternary2Bit => {
             if group == 0 {
                 return Err("native_lowbit: low-bit kind needs group > 0".into());
             }
-            let groups = (numel + group - 1) / group;
+            let groups = numel / group + (if numel % group != 0 { 1 } else { 0 });
             let code_bytes = match kind {
-                NativeKind::Binary => (numel + 7) / 8,
-                // 5 trits per byte (3^5 = 243 <= 256).
-                NativeKind::TernaryDense => (numel + 4) / 5,
-                _ => (numel + 3) / 4,
+                NativeKind::Binary => numel / 8 + (if numel % 8 != 0 { 1 } else { 0 }),
+                NativeKind::TernaryDense => numel / 5 + (if numel % 5 != 0 { 1 } else { 0 }),
+                _ => numel / 4 + (if numel % 4 != 0 { 1 } else { 0 }),
             };
-            (groups * 2 + code_bytes) as u64
+            groups.checked_mul(2).and_then(|scales| scales.checked_add(code_bytes))
         }
-    })
+    }.ok_or_else(|| "native_lowbit: payload byte length overflows".to_string())?;
+    u64::try_from(bytes).map_err(|_| "native_lowbit: payload exceeds u64".into())
 }
 
 // f16 <-> f32 (round-to-nearest-even), self-contained.
@@ -129,53 +135,36 @@ pub fn f16_to_f32(bits: u16) -> f32 {
     let sign = ((bits >> 15) & 1) as u32;
     let exp = ((bits >> 10) & 0x1f) as i32;
     let frac = (bits & 0x3ff) as u32;
-    let v = if exp == 0 {
+    let value = if exp == 0 {
         (frac as f32) * (2.0f32).powi(-24)
     } else if exp == 31 {
-        if frac == 0 {
-            f32::INFINITY
-        } else {
-            f32::NAN
-        }
+        if frac == 0 { f32::INFINITY } else { f32::NAN }
     } else {
         (1.0 + frac as f32 / 1024.0) * (2.0f32).powi(exp - 15)
     };
-    if sign == 1 {
-        -v
-    } else {
-        v
-    }
+    if sign == 1 { -value } else { value }
 }
-pub fn f32_to_f16(v: f32) -> u16 {
-    if v.is_nan() {
-        return 0x7e00;
-    }
-    let bits = v.to_bits();
+
+pub fn f32_to_f16(value: f32) -> u16 {
+    if value.is_nan() { return 0x7e00; }
+    let bits = value.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
     let frac = bits & 0x7fffff;
-    if exp >= 31 {
-        return sign | 0x7c00;
-    }
+    if exp >= 31 { return sign | 0x7c00; }
     if exp <= 0 {
-        if exp < -10 {
-            return sign;
-        }
-        let m = frac | 0x800000;
+        if exp < -10 { return sign; }
+        let mantissa = frac | 0x800000;
         let shift = (14 - exp) as u32;
-        let mut half = (m >> shift) as u16;
-        let rem = m & ((1u32 << shift) - 1);
+        let mut half = (mantissa >> shift) as u16;
+        let rem = mantissa & ((1u32 << shift) - 1);
         let halfway = 1u32 << (shift - 1);
-        if rem > halfway || (rem == halfway && half & 1 == 1) {
-            half += 1;
-        }
+        if rem > halfway || (rem == halfway && half & 1 == 1) { half += 1; }
         return sign | half;
     }
     let mut half = sign | ((exp as u16) << 10) | (frac >> 13) as u16;
     let rem = frac & 0x1fff;
-    if rem > 0x1000 || (rem == 0x1000 && half & 1 == 1) {
-        half += 1;
-    }
+    if rem > 0x1000 || (rem == 0x1000 && half & 1 == 1) { half += 1; }
     half
 }
 
@@ -479,10 +468,10 @@ pub struct NativeFile {
 }
 impl NativeFile {
     pub fn total_bytes(&self) -> u64 {
-        self.tensors.iter().map(|t| t.byte_len).sum()
+        self.tensors.iter().fold(0u64, |total, tensor| total.saturating_add(tensor.byte_len))
     }
     pub fn total_weights(&self) -> usize {
-        self.tensors.iter().map(|t| t.numel()).sum()
+        self.tensors.iter().fold(0usize, |total, tensor| total.saturating_add(tensor.numel()))
     }
     pub fn bits_per_weight(&self) -> f64 {
         if self.total_weights() == 0 {
@@ -525,18 +514,22 @@ impl NativeFile {
             }
             header.extend_from_slice(&t.byte_len.to_le_bytes());
         }
+        if self.tensors.len() != self.payloads.len() {
+            return Err("native_lowbit: tensor/payload count mismatch".into());
+        }
         let mut out = header;
-        let mut offset = out.len() as u64;
         // Offsets are recomputed on parse; store payloads in table order.
         for (t, p) in self.tensors.iter().zip(self.payloads.iter()) {
+            let numel = t.checked_numel()?;
+            if payload_bytes(t.kind, t.group, numel)? != t.byte_len {
+                return Err(format!("native_lowbit: tensor {} shape/byte length mismatch", t.name));
+            }
             if p.len() as u64 != t.byte_len {
                 return Err(format!(
                     "native_lowbit: tensor {} payload len mismatch",
                     t.name
                 ));
             }
-            let _ = offset;
-            offset += t.byte_len;
             out.extend_from_slice(p);
         }
         Ok(out)
@@ -544,11 +537,11 @@ impl NativeFile {
     pub fn parse(bytes: &[u8]) -> Result<NativeFile, String> {
         let mut pos = 0usize;
         let take = |n: usize, pos: &mut usize| -> Result<&[u8], String> {
-            if *pos + n > bytes.len() {
-                return Err("native_lowbit: truncated".into());
-            }
-            let s = &bytes[*pos..*pos + n];
-            *pos += n;
+            let end = (*pos).checked_add(n)
+                .filter(|&end| end <= bytes.len())
+                .ok_or_else(|| "native_lowbit: truncated or length overflow".to_string())?;
+            let s = &bytes[*pos..end];
+            *pos = end;
             Ok(s)
         };
         if take(8, &mut pos)? != NATIVE_MAGIC {
@@ -575,10 +568,13 @@ impl NativeFile {
             }
             let mut shape = Vec::new();
             for _ in 0..ndim {
-                shape.push(u64::from_le_bytes(take(8, &mut pos)?.try_into().unwrap()) as usize);
+                shape.push(usize::try_from(u64::from_le_bytes(
+                    take(8, &mut pos)?.try_into().unwrap(),
+                )).map_err(|_| "native_lowbit: tensor dimension exceeds this platform")?);
             }
             let kind = NativeKind::from_code(take(1, &mut pos)?[0])?;
-            let group = u64::from_le_bytes(take(8, &mut pos)?.try_into().unwrap()) as usize;
+            let group = usize::try_from(u64::from_le_bytes(take(8, &mut pos)?.try_into().unwrap()))
+                .map_err(|_| "native_lowbit: scale group exceeds this platform")?;
             let tcode = take(1, &mut pos)?[0];
             let width = u32::from_le_bytes(take(4, &mut pos)?.try_into().unwrap());
             let transform = match tcode {
@@ -587,7 +583,10 @@ impl NativeFile {
                 other => return Err(format!("native_lowbit: transform code {other}")),
             };
             let byte_len = u64::from_le_bytes(take(8, &mut pos)?.try_into().unwrap());
-            let numel: usize = shape.iter().product();
+            let numel = shape.iter().try_fold(1usize, |count, &dimension| {
+                count.checked_mul(dimension)
+                    .ok_or_else(|| format!("native_lowbit: tensor {name} element count overflows"))
+            })?;
             let expect = payload_bytes(kind, group, numel)?;
             if byte_len != expect {
                 return Err(format!(
@@ -607,7 +606,9 @@ impl NativeFile {
         let mut payloads = Vec::new();
         for t in &mut tensors {
             t.offset = pos as u64;
-            payloads.push(take(t.byte_len as usize, &mut pos)?.to_vec());
+            let payload_len = usize::try_from(t.byte_len)
+                .map_err(|_| format!("native_lowbit: tensor {} payload too large", t.name))?;
+            payloads.push(take(payload_len, &mut pos)?.to_vec());
             // Validate low-bit payloads decode (fail closed on bad codes).
             if t.kind.is_lowbit() {
                 decode_lowbit(t.kind, t.group, t.numel(), payloads.last().unwrap())?;
@@ -654,7 +655,10 @@ pub fn import_unpacked(
     let mut payloads = Vec::new();
     let mut report = Vec::new();
     for (name, shape, values) in tensors {
-        let numel: usize = shape.iter().product();
+        let numel = shape.iter().try_fold(1usize, |count, &dimension| {
+            count.checked_mul(dimension)
+                .ok_or_else(|| format!("native_lowbit: tensor {name} element count overflows"))
+        })?;
         if values.len() != numel {
             return Err(format!(
                 "native_lowbit: {name} values {} != numel {numel}",
@@ -787,7 +791,7 @@ impl GgufNativeType {
         }
     }
     pub fn byte_len(self, numel: usize) -> Result<u64, String> {
-        let (blk, bytes) = match self {
+        let (block, bytes) = match self {
             Self::Q1_0 => (128, 18),
             Self::Tq1_0 => (256, 54),
             Self::Tq2_0 => (256, 66),
@@ -797,17 +801,21 @@ impl GgufNativeType {
                 if numel % 128 != 0 {
                     return Err(format!("I2_S numel {numel} not multiple of 128"));
                 }
-                return Ok((numel / 4 + 4) as u64);
+                let byte_len = (numel / 4).checked_add(4)
+                    .ok_or("I2_S tensor byte length overflows")?;
+                return u64::try_from(byte_len).map_err(|_| "I2_S tensor exceeds u64".into());
             }
         };
-        if numel % blk != 0 {
+        if numel % block != 0 {
             return Err(format!(
-                "{} numel {numel} not multiple of {blk}",
-                self.name()
+                "{} numel {numel} not multiple of {block}", self.name()
             ));
         }
-        Ok((numel / blk * bytes) as u64)
+        u64::try_from(numel / block).ok()
+            .and_then(|blocks| blocks.checked_mul(bytes))
+            .ok_or_else(|| format!("{} tensor byte length overflows", self.name()))
     }
+
     pub fn nominal_bpw(self) -> f64 {
         match self {
             Self::Q1_0 => 1.125,
@@ -1051,6 +1059,13 @@ pub fn native_matvec_folded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tensor_byte_length_arithmetic_is_checked() {
+        assert!(GgufNativeType::I2S.byte_len(usize::MAX).is_err());
+        assert!(gguf_tensor_byte_len(0, usize::MAX).is_err());
+        assert!(payload_bytes(NativeKind::RawF32, 0, usize::MAX).is_err());
+    }
 
     fn codes_fixture(n: usize, ternary: bool) -> Vec<i8> {
         (0..n)

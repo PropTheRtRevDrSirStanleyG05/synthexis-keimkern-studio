@@ -70,20 +70,25 @@ pub fn gguf_byte_len(ty: u32, numel: usize) -> Result<u64, String> {
     if let Some(nt) = GgufNativeType::from_id(ty) {
         return nt.byte_len(numel);
     }
+    let n = u64::try_from(numel).map_err(|_| "gguf: tensor element count exceeds u64")?;
     Ok(match ty {
-        0 => numel as u64 * 4,
-        1 | 30 => numel as u64 * 2,
+        0 => n.checked_mul(4).ok_or("gguf: F32 tensor byte length overflows")?,
+        1 | 30 => n.checked_mul(2).ok_or("gguf: F16/BF16 tensor byte length overflows")?,
         8 => {
             if numel % 32 != 0 {
                 return Err("Q8_0 numel not multiple of 32".into());
             }
-            (numel / 32 * 34) as u64
+            u64::try_from(numel / 32).ok()
+                .and_then(|blocks| blocks.checked_mul(34))
+                .ok_or("gguf: Q8_0 tensor byte length overflows")?
         }
         42 => {
             if numel % 64 != 0 {
                 return Err("Q2_0 numel not multiple of 64".into());
             }
-            (numel / 64 * 18) as u64
+            u64::try_from(numel / 64).ok()
+                .and_then(|blocks| blocks.checked_mul(18))
+                .ok_or("gguf: Q2_0 tensor byte length overflows")?
         }
         other => return Err(format!("unsupported gguf tensor type {other}")),
     })
@@ -168,11 +173,11 @@ pub fn parse_metadata(raw: &[u8]) -> Result<Vec<(String, Meta)>, String> {
     }
     impl<'a> P<'a> {
         fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-            if self.pos + n > self.b.len() {
-                return Err("metadata: truncated".into());
-            }
-            let s = &self.b[self.pos..self.pos + n];
-            self.pos += n;
+            let end = self.pos.checked_add(n)
+                .filter(|&end| end <= self.b.len())
+                .ok_or_else(|| "metadata: truncated or length overflow".to_string())?;
+            let s = &self.b[self.pos..end];
+            self.pos = end;
             Ok(s)
         }
         fn u32(&mut self) -> Result<u32, String> {
@@ -182,7 +187,8 @@ pub fn parse_metadata(raw: &[u8]) -> Result<Vec<(String, Meta)>, String> {
             Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
         }
         fn string(&mut self) -> Result<String, String> {
-            let n = self.u64()? as usize;
+            let n = usize::try_from(self.u64()?)
+                .map_err(|_| "metadata: string length exceeds this platform")?;
             Ok(String::from_utf8_lossy(self.take(n)?).into_owned())
         }
         fn value(&mut self, ty: u32) -> Result<Meta, String> {
@@ -198,11 +204,12 @@ pub fn parse_metadata(raw: &[u8]) -> Result<Vec<(String, Meta)>, String> {
                 8 => Meta::Str(self.string()?),
                 9 => {
                     let et = self.u32()?;
-                    let n = self.u64()?;
-                    if n > 16_000_000 {
-                        return Err("metadata: array too large".into());
+                    let n = usize::try_from(self.u64()?)
+                        .map_err(|_| "metadata: array length exceeds this platform")?;
+                    if n > 16_000_000 || n > self.b.len().saturating_sub(self.pos) {
+                        return Err("metadata: array too large or truncated".into());
                     }
-                    let mut v = Vec::with_capacity(n as usize);
+                    let mut v = Vec::with_capacity(n);
                     for _ in 0..n {
                         v.push(self.value(et)?);
                     }
@@ -239,8 +246,14 @@ pub struct GgufTensor {
     pub offset: u64, // relative to data_start
 }
 impl GgufTensor {
+    pub fn checked_numel(&self) -> Result<usize, String> {
+        self.shape.iter().try_fold(1usize, |count, &dimension| {
+            count.checked_mul(dimension)
+                .ok_or_else(|| format!("gguf: tensor {} element count overflows", self.name))
+        })
+    }
     pub fn numel(&self) -> usize {
-        self.shape.iter().product()
+        self.checked_numel().unwrap_or(usize::MAX)
     }
 }
 pub struct Gguf {
@@ -262,11 +275,18 @@ impl Gguf {
         self.tensors.iter().find(|t| t.name == name)
     }
     pub fn read_tensor(&self, t: &GgufTensor) -> Result<Vec<u8>, String> {
-        let len = gguf_byte_len(t.ty, t.numel())?;
+        let numel = t.checked_numel()?;
+        let len = gguf_byte_len(t.ty, numel)?;
+        let start = self.data_start.checked_add(t.offset)
+            .ok_or_else(|| format!("gguf: tensor {} offset overflows", t.name))?;
+        let _end = start.checked_add(len)
+            .filter(|&end| end <= self.file_bytes)
+            .ok_or_else(|| format!("gguf: tensor {} payload exceeds source file", t.name))?;
+        let allocation_len = usize::try_from(len)
+            .map_err(|_| format!("gguf: tensor {} is too large for this platform", t.name))?;
         let mut f = std::fs::File::open(&self.path).map_err(|e| e.to_string())?;
-        f.seek(SeekFrom::Start(self.data_start + t.offset))
-            .map_err(|e| e.to_string())?;
-        let mut b = vec![0u8; len as usize];
+        f.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+        let mut b = vec![0u8; allocation_len];
         f.read_exact(&mut b)
             .map_err(|e| format!("read {}: {e}", t.name))?;
         Ok(b)
@@ -274,7 +294,7 @@ impl Gguf {
 }
 
 pub fn open_gguf2(path: &str) -> Result<Gguf, String> {
-    let file_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let file_bytes = std::fs::metadata(path).map_err(|e| format!("inspect {path}: {e}"))?.len();
     let front = (64 * 1024 * 1024u64).min(file_bytes) as usize;
     let mut head = vec![0u8; front];
     {
@@ -283,11 +303,11 @@ pub fn open_gguf2(path: &str) -> Result<Gguf, String> {
     }
     let mut pos = 0usize;
     fn take(head: &[u8], pos: &mut usize, n: usize) -> Result<Vec<u8>, String> {
-        if *pos + n > head.len() {
-            return Err("gguf: header beyond front slice".into());
-        }
-        let s = head[*pos..*pos + n].to_vec();
-        *pos += n;
+        let end = (*pos).checked_add(n)
+            .filter(|&end| end <= head.len())
+            .ok_or_else(|| "gguf: header beyond front slice or length overflow".to_string())?;
+        let s = head[*pos..end].to_vec();
+        *pos = end;
         Ok(s)
     }
     if take(&head, &mut pos, 4)? != b"GGUF" {
@@ -308,7 +328,7 @@ pub fn open_gguf2(path: &str) -> Result<Gguf, String> {
         // Find KV end: parse with a cursor over head[kv_start..].
         let mut p = kv_start;
         let rd_u32 = |p: &mut usize| -> Result<u32, String> {
-            if *p + 4 > head.len() {
+            if (*p).checked_add(4).is_none_or(|end| end > head.len()) {
                 return Err("gguf: kv truncated".into());
             }
             let v = u32::from_le_bytes(head[*p..*p + 4].try_into().unwrap());
@@ -316,7 +336,7 @@ pub fn open_gguf2(path: &str) -> Result<Gguf, String> {
             Ok(v)
         };
         let rd_u64 = |p: &mut usize| -> Result<u64, String> {
-            if *p + 8 > head.len() {
+            if (*p).checked_add(8).is_none_or(|end| end > head.len()) {
                 return Err("gguf: kv truncated".into());
             }
             let v = u64::from_le_bytes(head[*p..*p + 8].try_into().unwrap());
@@ -330,15 +350,15 @@ pub fn open_gguf2(path: &str) -> Result<Gguf, String> {
                 4 | 5 | 6 => 4,
                 10 | 11 | 12 => 8,
                 8 => {
-                    if *p + 8 > head.len() {
+                    if (*p).checked_add(8).is_none_or(|end| end > head.len()) {
                         return Err("gguf: kv truncated".into());
                     }
                     let len = u64::from_le_bytes(head[*p..*p + 8].try_into().unwrap());
                     *p += 8;
-                    len as usize
+                    usize::try_from(len).map_err(|_| "gguf: metadata string too large")?
                 }
                 9 => {
-                    if *p + 12 > head.len() {
+                    if (*p).checked_add(12).is_none_or(|end| end > head.len()) {
                         return Err("gguf: kv truncated".into());
                     }
                     let et = u32::from_le_bytes(head[*p..*p + 4].try_into().unwrap());
@@ -354,18 +374,18 @@ pub fn open_gguf2(path: &str) -> Result<Gguf, String> {
                 }
                 other => return Err(format!("gguf: metadata type {other}")),
             };
-            if *p + n > head.len() {
-                return Err("gguf: kv truncated".into());
-            }
-            *p += n;
+            let end = (*p).checked_add(n)
+                .filter(|&end| end <= head.len())
+                .ok_or_else(|| "gguf: kv truncated or length overflow".to_string())?;
+            *p = end;
             Ok(())
         }
         for _ in 0..kv_count {
-            let klen = rd_u64(&mut p)? as usize;
-            if p + klen > head.len() {
-                return Err("gguf: kv truncated".into());
-            }
-            p += klen;
+            let klen = usize::try_from(rd_u64(&mut p)?)
+                .map_err(|_| "gguf: metadata key too large")?;
+            p = p.checked_add(klen)
+                .filter(|&end| end <= head.len())
+                .ok_or_else(|| "gguf: kv truncated or key length overflow".to_string())?;
             let ty = rd_u32(&mut p)?;
             skip_val(&head, &mut p, ty)?;
         }
@@ -392,7 +412,9 @@ pub fn open_gguf2(path: &str) -> Result<Gguf, String> {
         }
         let mut dims = Vec::new();
         for _ in 0..nd {
-            dims.push(u64::from_le_bytes(take(&head, &mut pos, 8)?.try_into().unwrap()) as usize);
+            let dimension = u64::from_le_bytes(take(&head, &mut pos, 8)?.try_into().unwrap());
+            dims.push(usize::try_from(dimension)
+                .map_err(|_| format!("gguf: tensor {name} dimension exceeds this platform"))?);
         }
         dims.reverse();
         let ty = u32::from_le_bytes(take(&head, &mut pos, 4)?.try_into().unwrap());
@@ -405,6 +427,15 @@ pub fn open_gguf2(path: &str) -> Result<Gguf, String> {
         });
     }
     let data_start = (pos as u64 + alignment - 1) / alignment * alignment;
+    for tensor in &tensors {
+        let numel = tensor.checked_numel()?;
+        let byte_len = gguf_byte_len(tensor.ty, numel)?;
+        let start = data_start.checked_add(tensor.offset)
+            .ok_or_else(|| format!("gguf: tensor {} offset overflows", tensor.name))?;
+        if start.checked_add(byte_len).is_none_or(|end| end > file_bytes) {
+            return Err(format!("gguf: tensor {} payload exceeds source file", tensor.name));
+        }
+    }
     Ok(Gguf {
         path: path.to_string(),
         file_bytes,
@@ -1815,6 +1846,30 @@ mod tests {
             f.write_all(&t.3).unwrap();
             written += t.3.len() as u64;
         }
+    }
+
+    #[test]
+    fn gguf_tensor_sizes_reject_overflow_and_out_of_file_ranges() {
+        let tensor = GgufTensor {
+            name: "hostile".into(),
+            shape: vec![usize::MAX, 2],
+            ty: 0,
+            offset: 0,
+        };
+        assert!(tensor.checked_numel().is_err());
+        assert!(gguf_byte_len(0, usize::MAX).is_err());
+        let file = Gguf {
+            path: String::new(),
+            file_bytes: 8,
+            metadata_raw: Vec::new(),
+            kv: Vec::new(),
+            tensors: Vec::new(),
+            data_start: 8,
+        };
+        let valid_shape_but_outside = GgufTensor {
+            name: "outside".into(), shape: vec![4], ty: 0, offset: 0,
+        };
+        assert!(file.read_tensor(&valid_shape_but_outside).is_err());
     }
 
     #[test]
