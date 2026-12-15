@@ -86,6 +86,7 @@ pub mod public_ota;
 mod reservoir;
 mod rosa;
 mod sandbox;
+mod saved_chats;
 pub mod seedify;
 pub mod seedify_frontier;
 pub mod seedify_g128;
@@ -409,6 +410,7 @@ enum Confirmation {
 
 struct SeedCoreApp {
     main_tab: MainTab,
+    settings_open: bool,
     community_contributions: community_contributions::ContributionStore,
     community_contributions_status: String,
     update_ui: update_ui::UpdateUiState,
@@ -418,6 +420,11 @@ struct SeedCoreApp {
     include_local_corpus_index: bool,
     project_root: String,
     task: String,
+    last_user_message: String,
+    saved_chat_sessions: Vec<saved_chats::SavedChatSession>,
+    active_saved_chat_id: Option<String>,
+    chat_store_path: Option<PathBuf>,
+    chat_store_status: String,
     assistant_image_path: String,
     assistant_image_status: String,
     assistant_audio_path: String,
@@ -635,8 +642,10 @@ impl Default for SeedCoreApp {
         let (event_sender, event_receiver) = mpsc::channel();
         let (community_contributions, community_contributions_status) =
             community_contributions::ContributionStore::load_default();
+        let (chat_store_path, saved_chat_sessions, chat_store_status) = saved_chats::load_default();
         Self {
             main_tab: MainTab::CoreLab,
+            settings_open: false,
             community_contributions,
             community_contributions_status,
             update_ui: update_ui::UpdateUiState::default(),
@@ -646,6 +655,11 @@ impl Default for SeedCoreApp {
             include_local_corpus_index: false,
             project_root: String::new(),
             task: String::new(),
+            last_user_message: String::new(),
+            saved_chat_sessions,
+            active_saved_chat_id: None,
+            chat_store_path,
+            chat_store_status,
             assistant_image_path: String::new(),
             assistant_image_status: "No image attached. Drop a local image or paste its path."
                 .to_string(),
@@ -733,7 +747,7 @@ impl Default for SeedCoreApp {
             api_token: String::new(),
             api_server: Arc::new(std::sync::Mutex::new(None)),
             api_status: Arc::new(std::sync::Mutex::new(
-                "API stopped. LAN bind by default; unauthenticated and reachable by devices on this network."
+                "API stopped. Loopback-only by default; network exposure requires explicit configuration and bearer-token authentication."
                     .to_string(),
             )),
             #[cfg(not(target_os = "android"))]
@@ -1118,6 +1132,260 @@ impl SeedCoreApp {
         Ok(contents)
     }
 
+    fn active_saved_chat(&self) -> Option<&saved_chats::SavedChatSession> {
+        let active_id = self.active_saved_chat_id.as_deref()?;
+        self.saved_chat_sessions
+            .iter()
+            .find(|session| session.id == active_id)
+    }
+
+    fn persist_saved_chats(&mut self) {
+        let Some(path) = self.chat_store_path.clone() else {
+            self.chat_store_status =
+                "Saved chat storage is unavailable; these sessions last only for this run.".into();
+            return;
+        };
+        self.saved_chat_sessions = saved_chats::normalize_sessions(
+            std::mem::take(&mut self.saved_chat_sessions),
+        );
+        match saved_chats::save(&path, &self.saved_chat_sessions) {
+            Ok(()) => {
+                self.chat_store_status = "Chats are saved locally on this device.".into();
+            }
+            Err(error) => {
+                self.chat_store_status = format!("Could not save chats locally: {error}");
+            }
+        }
+    }
+
+    fn start_new_saved_chat(&mut self) {
+        self.active_saved_chat_id = None;
+        self.task.clear();
+        self.last_user_message.clear();
+        self.assistant_output.clear();
+        self.assistant_status = "New chat. Previous sessions remain saved in the sidebar.".into();
+        self.checked_patch = None;
+        self.sandbox_report = None;
+        self.sandbox_status = "No draft to check.".into();
+    }
+
+    fn select_saved_chat(&mut self, id: &str) {
+        if self.assistant_busy() {
+            return;
+        }
+        let Some(session) = self
+            .saved_chat_sessions
+            .iter()
+            .find(|session| session.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        self.active_saved_chat_id = Some(session.id.clone());
+        self.task.clear();
+        self.last_user_message = session
+            .turns
+            .last()
+            .map(|turn| turn.user.clone())
+            .unwrap_or_default();
+        self.assistant_output = session
+            .turns
+            .last()
+            .map(|turn| turn.assistant.clone())
+            .unwrap_or_default();
+        if let Some(turn) = session.turns.last() {
+            self.assistant_mode = if turn.mode == "code" {
+                AssistantMode::CodingDiff
+            } else {
+                AssistantMode::GeneralQuestion
+            };
+        }
+        self.assistant_status = format!(
+            "Opened saved chat · {} exchange(s). New requests continue this conversation.",
+            session.turns.len()
+        );
+        self.checked_patch = None;
+        self.sandbox_report = None;
+        self.sandbox_status = "No isolated check for this saved draft.".into();
+    }
+
+    fn delete_saved_chat(&mut self, id: &str) {
+        if self.assistant_busy() {
+            return;
+        }
+        let was_active = self.active_saved_chat_id.as_deref() == Some(id);
+        self.saved_chat_sessions.retain(|session| session.id != id);
+        if was_active {
+            self.start_new_saved_chat();
+        }
+        self.persist_saved_chats();
+        self.chat_store_status = "Saved chat deleted from this device.".into();
+    }
+
+    fn ensure_saved_chat_for_request(&mut self, request: &str) -> Result<(), String> {
+        let active_exists = self
+            .active_saved_chat_id
+            .as_ref()
+            .is_some_and(|id| self.saved_chat_sessions.iter().any(|chat| &chat.id == id));
+        if !active_exists {
+            if self.saved_chat_sessions.len() >= saved_chats::MAX_SAVED_SESSIONS {
+                return Err(format!(
+                    "Saved-chat limit reached ({}). Delete an older session before starting another.",
+                    saved_chats::MAX_SAVED_SESSIONS
+                ));
+            }
+            let session = saved_chats::new_session(&saved_chats::title_from_prompt(request));
+            self.active_saved_chat_id = Some(session.id.clone());
+            self.saved_chat_sessions.push(session);
+        }
+        let active_id = self.active_saved_chat_id.clone().expect("active chat was created");
+        let mode = if self.assistant_mode == AssistantMode::CodingDiff {
+            "code"
+        } else {
+            "ask"
+        };
+        let session = self
+            .saved_chat_sessions
+            .iter_mut()
+            .find(|session| session.id == active_id)
+            .expect("active chat exists");
+        if session.turns.len() >= saved_chats::MAX_TURNS_PER_SESSION {
+            session.turns.remove(0);
+        }
+        session.turns.push(saved_chats::ChatTurn {
+            user: saved_chats::bounded_text(request, saved_chats::MAX_MESSAGE_BYTES),
+            assistant: String::new(),
+            mode: mode.into(),
+        });
+        session.updated_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.persist_saved_chats();
+        Ok(())
+    }
+
+    fn save_active_chat_reply(&mut self) {
+        let Some(active_id) = self.active_saved_chat_id.as_deref() else {
+            return;
+        };
+        let answer = saved_chats::bounded_text(
+            &self.assistant_output,
+            saved_chats::MAX_MESSAGE_BYTES,
+        );
+        if let Some(session) = self
+            .saved_chat_sessions
+            .iter_mut()
+            .find(|session| session.id == active_id)
+        {
+            if let Some(turn) = session.turns.last_mut() {
+                turn.assistant = answer;
+                session.updated_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+            }
+        }
+        self.persist_saved_chats();
+    }
+
+    fn recent_chat_context(&self) -> String {
+        let Some(session) = self.active_saved_chat() else {
+            return String::new();
+        };
+        let mut recent = Vec::new();
+        let mut total_bytes = 0usize;
+        for turn in session.turns.iter().rev().take(8) {
+            if turn.assistant.trim().is_empty() {
+                continue;
+            }
+            let remaining = (12 * 1024usize).saturating_sub(total_bytes);
+            if remaining == 0 {
+                break;
+            }
+            let entry = format!("User: {}\nAssistant: {}", turn.user, turn.assistant);
+            let truncated = entry.len() > remaining;
+            let bounded_entry = saved_chats::bounded_text(&entry, remaining);
+            total_bytes += bounded_entry.len();
+            recent.push(bounded_entry);
+            if truncated {
+                break;
+            }
+        }
+        recent.reverse();
+        recent.join("\n\n")
+    }
+
+    fn render_chat_sessions_sidebar(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Chats");
+        if ui
+            .add_enabled(!self.assistant_busy(), egui::Button::new("＋ New chat"))
+            .clicked()
+        {
+            self.start_new_saved_chat();
+        }
+        ui.small(&self.chat_store_status);
+        ui.separator();
+
+        let mut sessions = self
+            .saved_chat_sessions
+            .iter()
+            .map(|session| {
+                (
+                    session.id.clone(),
+                    session.title.clone(),
+                    session.updated_at,
+                    session.turns.len(),
+                )
+            })
+            .collect::<Vec<_>>();
+        sessions.sort_by(|left, right| right.2.cmp(&left.2));
+        let busy = self.assistant_busy();
+        let mut delete_id = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for (id, title, updated_at, turns) in sessions {
+                let selected = self.active_saved_chat_id.as_deref() == Some(id.as_str());
+                ui.push_id(&id, |ui| {
+                    ui.add_enabled_ui(!busy, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(selected, egui::RichText::new(&title).strong())
+                                .clicked()
+                            {
+                                self.select_saved_chat(&id);
+                            }
+                            if ui
+                                .button("×")
+                                .on_hover_text("Delete this saved chat")
+                                .clicked()
+                            {
+                                delete_id = Some(id.clone());
+                            }
+                        });
+                    });
+                    let age = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs()
+                        .saturating_sub(updated_at);
+                    let updated = if age < 60 {
+                        "just now".to_string()
+                    } else if age < 3_600 {
+                        format!("{}m ago", age / 60)
+                    } else if age < 86_400 {
+                        format!("{}h ago", age / 3_600)
+                    } else {
+                        format!("{}d ago", age / 86_400)
+                    };
+                    ui.small(format!("{turns} exchange(s) · {updated}"));
+                });
+            }
+        });
+        if let Some(id) = delete_id {
+            self.delete_saved_chat(&id);
+        }
+    }
+
     fn assistant_busy(&self) -> bool {
         self.generation_running
             || self.patch_check_running
@@ -1323,6 +1591,15 @@ impl SeedCoreApp {
                 return;
             }
         };
+        let image_text = self.task.clone();
+        let prior_chat_context = self.recent_chat_context();
+        let prompt = if prior_chat_context.is_empty() {
+            prompt
+        } else {
+            format!(
+                "Previous conversation for context only:\n{prior_chat_context}\n\nCurrent request:\n{prompt}"
+            )
+        };
         #[cfg(not(target_os = "android"))]
         let backend = self.assistant_backend;
         #[cfg(target_os = "android")]
@@ -1377,7 +1654,17 @@ impl SeedCoreApp {
         #[cfg(not(target_os = "android"))]
         let gguf_context_limit = self.gguf_context_limit.clamp(256, 32_768);
         let mode = self.assistant_mode;
-        let image_text = self.task.clone();
+        let pseudo_query = if prior_chat_context.is_empty() {
+            image_text.clone()
+        } else {
+            format!("Previous conversation:\n{prior_chat_context}\n\nCurrent user request: {image_text}")
+        };
+        if let Err(error) = self.ensure_saved_chat_for_request(&image_text) {
+            self.assistant_status = error;
+            return;
+        }
+        self.last_user_message = image_text.trim().to_string();
+        self.task.clear();
         self.generation_running = true;
         self.checked_patch = None;
         self.assistant_output.clear();
@@ -1399,7 +1686,7 @@ impl SeedCoreApp {
                         eprintln!("could not load installed community knowledge: {error}");
                     }
                     pseudo
-                        .answer_with_generation_memory(&image_text)
+                        .answer_with_generation_memory(&pseudo_query)
                         .filter(|answer| answer.confidence >= 0.8)
                         .map(|answer| answer.text)
                 };
@@ -1623,6 +1910,7 @@ impl SeedCoreApp {
         {
             self.generation_running = false;
             self.assistant_status = format!("Could not start local generation: {error}");
+            self.save_active_chat_reply();
         }
     }
 
@@ -4152,6 +4440,7 @@ impl SeedCoreApp {
                         }
                         Err(error) => self.assistant_status = error,
                     }
+                    self.save_active_chat_reply();
                 }
                 Ok(AppEvent::PostAnswerTraining(status)) => {
                     self.generation_running = false;
@@ -7083,6 +7372,222 @@ impl SeedCoreApp {
         });
     }
 
+    fn render_service_settings(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Network services");
+        ui.label("Manage local endpoints here. Network exposure requires explicit configuration and strong authentication.");
+        ui.add_space(8.0);
+        ui.heading("Local API · OpenAI-compatible (chat completions + completions + models)");
+        ui.label("Local-only by default (127.0.0.1). Network access uses a non-loopback bind address and a strong bearer token.");
+        #[cfg(not(target_os = "android"))]
+        ui.small(format!("Inference backend follows the Assistant selection: {:?}.", self.assistant_backend));
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Bind address");
+            ui.add(egui::TextEdit::singleline(&mut self.api_addr).hint_text("127.0.0.1:8765").desired_width(220.0));
+            ui.label("Bearer token");
+            ui.add(egui::TextEdit::singleline(&mut self.api_token).password(true).hint_text("Strong token for network access").desired_width(240.0));
+        });
+        ui.horizontal(|ui| {
+            let running = self
+                .api_server
+                .lock()
+                .map(|g| g.is_some())
+                .unwrap_or(false);
+            if !running && ui.button("Start API").clicked() {
+                #[cfg(not(target_os = "android"))]
+                let backend = self.assistant_backend;
+                #[cfg(target_os = "android")]
+                let backend = api::BackendMode::Seeded;
+                let config = api::ApiConfig {
+                    addr: self.api_addr.clone(),
+                    checkpoint: self.chat_ckpt_path.clone(),
+                    token: if self.api_token.trim().is_empty() {
+                        None
+                    } else {
+                        Some(self.api_token.trim().to_string())
+                    },
+                    backend,
+                    gguf_model_path: {
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            (backend == api::BackendMode::Gguf)
+                                .then(|| self.gguf_model_path.clone())
+                        }
+                        #[cfg(target_os = "android")]
+                        {
+                            None
+                        }
+                    },
+                    #[cfg(not(target_os = "android"))]
+                    gguf_runtime: if backend == api::BackendMode::Gguf {
+                        self.gguf_runtime.clone()
+                    } else {
+                        None
+                    },
+                    ..Default::default()
+                };
+                let slot = self.api_status.clone();
+                let server_slot = self.api_server.clone();
+                std::thread::spawn(move || {
+                    let set = |msg: String| {
+                        if let Ok(mut g) = slot.lock() {
+                            *g = msg;
+                        }
+                    };
+                    match api::start_server(&config) {
+                        Ok(server) => {
+                            let addr = server.addr;
+                            if let Ok(mut g) = server_slot.lock() {
+                                *g = Some(server);
+                            }
+                            set(format!(
+                                "Combined API running at http://{addr}/v1 ({:?} escalation backend). Pseudo-AI always runs first; API model id: orion-synthexis.",
+                                config.backend
+                            ));
+                        }
+                        Err(e) => set(format!("API start failed: {e}")),
+                    }
+                });
+            }
+            if running && ui.button("Stop API").clicked() {
+                if let Ok(mut g) = self.api_server.lock() {
+                    if let Some(server) = g.take() {
+                        server.stop();
+                    }
+                }
+                if let Ok(mut g) = self.api_status.lock() {
+                    *g = "API stopped.".to_string();
+                }
+            }
+        });
+        {
+            let status = self
+                .api_status
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            ui.monospace(status);
+        }
+
+        #[cfg(not(target_os = "android"))]
+        {
+            ui.separator();
+            ui.heading("Cloudflare Tunnel API · optional, off by default");
+            ui.colored_label(egui::Color32::from_rgb(244, 190, 90), "Public endpoint warning: the optional tunnel exposes a separate unauthenticated API. Anyone with its public URL can call it.");
+            ui.label("The service binds to 127.0.0.1:8766 and exposes only Pseudo-AI + Chimera recurrence; Seeded generation, GGUF, expert/library routes, and persistent public sessions are disabled.");
+            ui.horizontal(|ui| {
+                ui.radio_value(
+                    &mut self.cloudflare_tunnel_mode,
+                    cloudflare_tunnel::TunnelMode::Quick,
+                    "Quick temporary URL",
+                );
+                ui.radio_value(
+                    &mut self.cloudflare_tunnel_mode,
+                    cloudflare_tunnel::TunnelMode::AccountManaged,
+                    "Account-managed hostname",
+                );
+            });
+            let mut tunnel_running = false;
+            if let Ok(mut tunnel_slot) = self.cloudflare_tunnel.lock() {
+                if let Some(tunnel) = tunnel_slot.as_mut() {
+                    tunnel.refresh();
+                    tunnel_running = tunnel.is_running();
+                    if !tunnel_running {
+                        tunnel_slot.take();
+                    }
+                }
+            }
+            let starting = self
+                .cloudflare_tunnel_status
+                .lock()
+                .map(|status| status.starts_with("Starting") || status.starts_with("Preparing"))
+                .unwrap_or(false);
+            ui.horizontal(|ui| {
+                if !tunnel_running && !starting && ui.button("Start Cloudflare Tunnel").clicked() {
+                    if let Ok(mut status) = self.cloudflare_tunnel_status.lock() {
+                        *status = "Preparing isolated Chimera + Pseudo-AI API…".to_string();
+                    }
+                    if let Ok(mut endpoint) = self.cloudflare_tunnel_endpoint.lock() {
+                        endpoint.clear();
+                    }
+                    let mode = self.cloudflare_tunnel_mode;
+                    let checkpoint = self.chat_ckpt_path.clone();
+                    let slot = self.cloudflare_tunnel.clone();
+                    let status = self.cloudflare_tunnel_status.clone();
+                    let endpoint = self.cloudflare_tunnel_endpoint.clone();
+                    std::thread::spawn(move || {
+                        match cloudflare_tunnel::CloudflareTunnel::start(
+                            mode,
+                            &checkpoint,
+                            status.clone(),
+                            endpoint.clone(),
+                        ) {
+                            Ok(tunnel) => {
+                                if let Ok(mut active) = slot.lock() {
+                                    *active = Some(tunnel);
+                                }
+                            }
+                            Err(error) => {
+                                if let Ok(mut message) = status.lock() {
+                                    *message = format!("Tunnel start failed: {error}");
+                                }
+                            }
+                        }
+                    });
+                }
+                if tunnel_running && ui.button("Stop Cloudflare Tunnel").clicked() {
+                    if let Ok(mut active) = self.cloudflare_tunnel.lock() {
+                        if let Some(mut tunnel) = active.take() {
+                            tunnel.stop();
+                        }
+                    }
+                }
+            });
+            let endpoint = self
+                .cloudflare_tunnel_endpoint
+                .lock()
+                .map(|endpoint| endpoint.clone())
+                .unwrap_or_default();
+            if !endpoint.is_empty() {
+                ui.monospace(format!("Endpoint: {endpoint}"));
+            }
+            let status = self
+                .cloudflare_tunnel_status
+                .lock()
+                .map(|status| status.clone())
+                .unwrap_or_default();
+            ui.monospace(status);
+            if self.cloudflare_tunnel_mode == cloudflare_tunnel::TunnelMode::AccountManaged {
+                ui.small("Named mode reads CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, and CLOUDFLARE_TUNNEL_ID from the app environment. The existing tunnel's public-hostname ingress must route to http://127.0.0.1:8766. The API token is never entered into this UI or logged.");
+            }
+        }
+    }
+
+    fn render_settings_window(&mut self, context: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let mut is_open = self.settings_open;
+        egui::Window::new("Settings")
+            .open(&mut is_open)
+            .resizable(true)
+            .default_width(620.0)
+            .default_height(560.0)
+            .show(context, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.label("App-wide services and safety information. Training and model controls remain alongside their related workspace tools.");
+                    ui.add_space(8.0);
+                    self.render_service_settings(ui);
+                    ui.separator();
+                    ui.collapsing("About this prototype & safety boundaries", |ui| {
+                        ui.label("This app is a research prototype. Its procedural models are not production-ready general-purpose assistants; capability claims should be based on measured evaluations.");
+                        ui.label("MCP tools are local and bounded. The assistant's project context is read locally; generated changes remain review-first. Source files are not changed unless you explicitly confirm an action.");
+                        ui.label("Memory use includes the active model, hidden state, tokenizer/context, runtime, GUI, and operating system.");
+                    });
+                });
+            });
+        self.settings_open = is_open;
+    }
+
     fn render_core_lab(&mut self, ui: &mut egui::Ui) {
         ui.heading("Procedural core · weights generated from seeds");
         ui.label("The central experiment regenerates deterministic ternary weights from a compact seed. This screen now compares that path with compact stored trits and a dense f32 reference.");
@@ -7365,189 +7870,6 @@ impl SeedCoreApp {
                 let transcript = self.chat_transcript.lock().map(|g| g.clone()).unwrap_or_default();
                 ui.monospace(if transcript.is_empty() { "(transcript empty)".to_string() } else { transcript });
                 ui.ctx().request_repaint();
-            }
-
-            ui.separator();
-            ui.heading("Local API · OpenAI-compatible (chat completions + completions + models)");
-            ui.label("Local-only by default (127.0.0.1). To share the API, choose a non-loopback bind address and set a strong bearer token. Enabled routes use the selected backend.");
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Bind address");
-                ui.add(egui::TextEdit::singleline(&mut self.api_addr).desired_width(180.0));
-                ui.label("Bearer token");
-                ui.add(egui::TextEdit::singleline(&mut self.api_token).password(true).desired_width(200.0));
-            });
-            ui.horizontal(|ui| {
-                let running = self
-                    .api_server
-                    .lock()
-                    .map(|g| g.is_some())
-                    .unwrap_or(false);
-                if !running && ui.button("Start API").clicked() {
-                    #[cfg(not(target_os = "android"))]
-                    let backend = self.assistant_backend;
-                    #[cfg(target_os = "android")]
-                    let backend = api::BackendMode::Seeded;
-                    let config = api::ApiConfig {
-                        addr: self.api_addr.clone(),
-                        checkpoint: self.chat_ckpt_path.clone(),
-                        token: if self.api_token.trim().is_empty() {
-                            None
-                        } else {
-                            Some(self.api_token.trim().to_string())
-                        },
-                        backend,
-                        gguf_model_path: {
-                            #[cfg(not(target_os = "android"))]
-                            {
-                                (backend == api::BackendMode::Gguf)
-                                    .then(|| self.gguf_model_path.clone())
-                            }
-                            #[cfg(target_os = "android")]
-                            {
-                                None
-                            }
-                        },
-                        #[cfg(not(target_os = "android"))]
-                        gguf_runtime: if backend == api::BackendMode::Gguf {
-                            self.gguf_runtime.clone()
-                        } else {
-                            None
-                        },
-                        ..Default::default()
-                    };
-                    let slot = self.api_status.clone();
-                    let server_slot = self.api_server.clone();
-                    std::thread::spawn(move || {
-                        let set = |msg: String| {
-                            if let Ok(mut g) = slot.lock() {
-                                *g = msg;
-                            }
-                        };
-                        match api::start_server(&config) {
-                            Ok(server) => {
-                                let addr = server.addr;
-                                if let Ok(mut g) = server_slot.lock() {
-                                    *g = Some(server);
-                                }
-                                set(format!(
-                                    "Combined API running at http://{addr}/v1 ({:?} escalation backend). Pseudo-AI always runs first; API model id: orion-synthexis.",
-                                    config.backend
-                                ));
-                            }
-                            Err(e) => set(format!("API start failed: {e}")),
-                        }
-                    });
-                }
-                if running && ui.button("Stop API").clicked() {
-                    if let Ok(mut g) = self.api_server.lock() {
-                        if let Some(server) = g.take() {
-                            server.stop();
-                        }
-                    }
-                    if let Ok(mut g) = self.api_status.lock() {
-                        *g = "API stopped.".to_string();
-                    }
-                }
-            });
-            {
-                let status = self
-                    .api_status
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
-                ui.monospace(status);
-            }
-
-            #[cfg(not(target_os = "android"))]
-            {
-                ui.separator();
-                ui.heading("Cloudflare Tunnel API · optional, off by default");
-                ui.label("This starts a separate no-auth API on 127.0.0.1:8766. It exposes only Pseudo-AI + Chimera recurrence; Seeded generation, GGUF, expert/library routes, and persistent public sessions are disabled. Anyone with a public tunnel URL can call it.");
-                ui.horizontal(|ui| {
-                    ui.radio_value(
-                        &mut self.cloudflare_tunnel_mode,
-                        cloudflare_tunnel::TunnelMode::Quick,
-                        "Quick temporary URL",
-                    );
-                    ui.radio_value(
-                        &mut self.cloudflare_tunnel_mode,
-                        cloudflare_tunnel::TunnelMode::AccountManaged,
-                        "Account-managed hostname",
-                    );
-                });
-                let mut tunnel_running = false;
-                if let Ok(mut tunnel_slot) = self.cloudflare_tunnel.lock() {
-                    if let Some(tunnel) = tunnel_slot.as_mut() {
-                        tunnel.refresh();
-                        tunnel_running = tunnel.is_running();
-                        if !tunnel_running {
-                            tunnel_slot.take();
-                        }
-                    }
-                }
-                let starting = self
-                    .cloudflare_tunnel_status
-                    .lock()
-                    .map(|status| status.starts_with("Starting") || status.starts_with("Preparing"))
-                    .unwrap_or(false);
-                ui.horizontal(|ui| {
-                    if !tunnel_running && !starting && ui.button("Start Cloudflare Tunnel").clicked() {
-                        if let Ok(mut status) = self.cloudflare_tunnel_status.lock() {
-                            *status = "Preparing isolated Chimera + Pseudo-AI API…".to_string();
-                        }
-                        if let Ok(mut endpoint) = self.cloudflare_tunnel_endpoint.lock() {
-                            endpoint.clear();
-                        }
-                        let mode = self.cloudflare_tunnel_mode;
-                        let checkpoint = self.chat_ckpt_path.clone();
-                        let slot = self.cloudflare_tunnel.clone();
-                        let status = self.cloudflare_tunnel_status.clone();
-                        let endpoint = self.cloudflare_tunnel_endpoint.clone();
-                        std::thread::spawn(move || {
-                            match cloudflare_tunnel::CloudflareTunnel::start(
-                                mode,
-                                &checkpoint,
-                                status.clone(),
-                                endpoint.clone(),
-                            ) {
-                                Ok(tunnel) => {
-                                    if let Ok(mut active) = slot.lock() {
-                                        *active = Some(tunnel);
-                                    }
-                                }
-                                Err(error) => {
-                                    if let Ok(mut message) = status.lock() {
-                                        *message = format!("Tunnel start failed: {error}");
-                                    }
-                                }
-                            }
-                        });
-                    }
-                    if tunnel_running && ui.button("Stop Cloudflare Tunnel").clicked() {
-                        if let Ok(mut active) = self.cloudflare_tunnel.lock() {
-                            if let Some(mut tunnel) = active.take() {
-                                tunnel.stop();
-                            }
-                        }
-                    }
-                });
-                let endpoint = self
-                    .cloudflare_tunnel_endpoint
-                    .lock()
-                    .map(|endpoint| endpoint.clone())
-                    .unwrap_or_default();
-                if !endpoint.is_empty() {
-                    ui.monospace(format!("Endpoint: {endpoint}"));
-                }
-                let status = self
-                    .cloudflare_tunnel_status
-                    .lock()
-                    .map(|status| status.clone())
-                    .unwrap_or_default();
-                ui.monospace(status);
-                if self.cloudflare_tunnel_mode == cloudflare_tunnel::TunnelMode::AccountManaged {
-                    ui.small("Named mode reads CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, and CLOUDFLARE_TUNNEL_ID from the app environment. The existing tunnel's public-hostname ingress must route to http://127.0.0.1:8766. The API token is never entered into this UI or logged.");
-                }
             }
 
             ui.separator();
@@ -8627,292 +8949,429 @@ ui.label("Training Studio: bounded 1 MiB local file/folder intake, hashed-contex
         });
     }
 
-    fn render_assistant(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Procedural assistant harness");
-        ui.label("Pseudo-AI is always tried first; unresolved tasks go only to the selected Seeded AI or GGUF backend. Project context is retrieved locally; generated changes remain review-first.");
-        #[cfg(not(target_os = "android"))]
-        {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Combined backend");
-                ui.selectable_value(
-                    &mut self.assistant_backend,
-                    api::BackendMode::Seeded,
-                    "Pseudo-AI + Seeded AI",
-                );
-                ui.selectable_value(
-                    &mut self.assistant_backend,
-                    api::BackendMode::Gguf,
-                    "Pseudo-AI + GGUF",
-                );
-            });
-            if self.assistant_backend == api::BackendMode::Gguf {
-                self.render_gguf_browser(ui);
-            }
-        }
-        self.render_model_panel(ui);
+    fn render_chat_composer(&mut self, ui: &mut egui::Ui) {
         let busy = self.assistant_busy();
-        ui.horizontal(|ui| {
-            ui.label("Mode");
-            ui.add_enabled_ui(!busy, |ui| {
-                egui::ComboBox::from_id_salt("assistant-mode")
-                    .selected_text(match self.assistant_mode {
-                        AssistantMode::GeneralQuestion => "General Q&A",
-                        AssistantMode::CodingDiff => "Coding · propose diff",
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(
+                    &mut self.assistant_mode,
+                    AssistantMode::GeneralQuestion,
+                    "Ask",
+                );
+                ui.selectable_value(
+                    &mut self.assistant_mode,
+                    AssistantMode::CodingDiff,
+                    "Code",
+                );
+                if self.assistant_mode == AssistantMode::GeneralQuestion {
+                    ui.checkbox(
+                        &mut self.include_project_context,
+                        "Use project context",
+                    );
+                } else {
+                    ui.small("Project context is required in Code mode");
+                }
+            });
+        });
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(20, 29, 41))
+            .show(ui, |ui| {
+                let input_response = ui
+                    .add_enabled_ui(!busy, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.task)
+                                .desired_rows(3)
+                                .hint_text(match self.assistant_mode {
+                                    AssistantMode::GeneralQuestion => "Message Synthexis…",
+                                    AssistantMode::CodingDiff => {
+                                        "Describe a small change; include relevant files or constraints…"
+                                    }
+                                })
+                                .desired_width(f32::INFINITY),
+                        )
                     })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.assistant_mode,
-                            AssistantMode::GeneralQuestion,
-                            "General Q&A",
-                        );
-                        ui.selectable_value(
-                            &mut self.assistant_mode,
-                            AssistantMode::CodingDiff,
-                            "Coding · propose diff",
+                    .inner;
+                let send_shortcut = input_response.has_focus()
+                    && ui.input(|input| input.modifiers.ctrl && input.key_pressed(egui::Key::Enter));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.small("Enter for a new line · Ctrl+Enter to send");
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            let send_clicked = ui
+                                .add_enabled(
+                                    !busy && !self.task.trim().is_empty(),
+                                    egui::Button::new(if busy { "Working…" } else { "Send  ↑" }),
+                                )
+                                .clicked();
+                            if !busy && !self.task.trim().is_empty() && (send_clicked || send_shortcut) {
+                                self.spawn_generation();
+                            }
+                        },
+                    );
+                });
+            });
+    }
+
+    fn render_assistant_turn(&mut self, ui: &mut egui::Ui, busy: bool) {
+        let turns = self
+            .active_saved_chat()
+            .map(|session| session.turns.clone())
+            .unwrap_or_else(|| {
+                if self.last_user_message.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![saved_chats::ChatTurn {
+                        user: self.last_user_message.clone(),
+                        assistant: self.assistant_output.clone(),
+                        mode: if self.assistant_mode == AssistantMode::CodingDiff {
+                            "code".into()
+                        } else {
+                            "ask".into()
+                        },
+                    }]
+                }
+            });
+
+        if turns.is_empty() {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.heading("Start with a question or a small code task");
+                ui.label("Choose Ask or Code, type a request below, then send. Workspace context and attachments are optional and stay on this device.");
+                ui.small("Chats save locally. Follow-up requests use earlier turns from the selected session as context.");
+                if !self.assistant_status.is_empty() {
+                    ui.small(&self.assistant_status);
+                }
+            });
+            return;
+        }
+
+        let latest_index = turns.len() - 1;
+        for (index, turn) in turns.iter().enumerate() {
+            egui::Frame::group(ui.style())
+                .fill(egui::Color32::from_rgb(30, 42, 57))
+                .show(ui, |ui| {
+                    ui.strong("You");
+                    ui.label(&turn.user);
+                });
+
+            if index < latest_index {
+                egui::Frame::group(ui.style())
+                    .fill(egui::Color32::from_rgb(20, 29, 41))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.heading("Assistant");
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !turn.assistant.is_empty(),
+                                            egui::Button::new("Copy"),
+                                        )
+                                        .clicked()
+                                    {
+                                        ui.ctx().copy_text(turn.assistant.clone());
+                                    }
+                                },
+                            );
+                        });
+                        ui.label(&turn.assistant);
+                    });
+                continue;
+            }
+
+            egui::Frame::group(ui.style())
+                .fill(egui::Color32::from_rgb(20, 29, 41))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.heading("Assistant");
+                        if busy {
+                            ui.spinner();
+                        }
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui
+                                    .add_enabled(
+                                        !busy && !self.assistant_output.is_empty(),
+                                        egui::Button::new("Copy"),
+                                    )
+                                    .clicked()
+                                {
+                                    ui.ctx().copy_text(self.assistant_output.clone());
+                                }
+                                if ui
+                                    .add_enabled(!busy, egui::Button::new("New chat"))
+                                    .clicked()
+                                {
+                                    self.start_new_saved_chat();
+                                }
+                            },
                         );
                     });
-            });
-        });
-        if self.assistant_mode == AssistantMode::GeneralQuestion {
-            ui.add_enabled_ui(!busy, |ui| {
-                ui.checkbox(
-                    &mut self.include_project_context,
-                    "Include a few relevant files from the selected project",
-                );
-            });
-            if !self.include_project_context {
-                ui.small(
-                    "With this unchecked, ask ordinary questions without choosing a workspace.",
-                );
-            }
-        } else {
-            ui.small(
-                "Coding mode always retrieves a bounded selection from the chosen project folder.",
-            );
-        }
-        if self.assistant_mode == AssistantMode::CodingDiff || self.include_project_context {
-            self.render_workspace_panel(ui);
-        }
-        ui.group(|ui| {
-            ui.heading("Optional local corpus index");
-            ui.label("Build a persistent exact n-gram index from a chosen text/code/documentation source. The corpus stays in place; only a bounded index is written to the destination you choose.");
-            ui.checkbox(
-                &mut self.include_local_corpus_index,
-                "Include exact local corpus matches in this assistant's context",
-            );
-            ui.horizontal(|ui| {
-                ui.add_enabled_ui(!busy, |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.context_corpus_source)
+                    ui.small(&self.assistant_status);
+
+                    let output_rows = self.assistant_output.lines().count().clamp(8, 18);
+                    let mut output_editor =
+                        egui::TextEdit::multiline(&mut self.assistant_output)
+                            .desired_rows(output_rows)
                             .desired_width(f32::INFINITY)
-                            .hint_text("Local text/code/documentation file or folder"),
-                    );
+                            .hint_text("The response will appear here…")
+                            .lock_focus(true)
+                            .interactive(!busy);
+                    if self.assistant_mode == AssistantMode::CodingDiff {
+                        output_editor = output_editor.code_editor();
+                    }
+                    if ui.add(output_editor).changed() {
+                        self.checked_patch = None;
+                        self.sandbox_report = None;
+                        self.sandbox_status =
+                            "Draft output changed; run a new sandbox check to refresh diagnostics."
+                                .to_string();
+                        self.save_active_chat_reply();
+                    }
+
+                    if self.assistant_mode == AssistantMode::CodingDiff {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !busy && !self.assistant_output.trim().is_empty(),
+                                    egui::Button::new(if self.patch_check_running {
+                                        "Checking…"
+                                    } else {
+                                        "Check patch"
+                                    }),
+                                )
+                                .clicked()
+                            {
+                                self.check_patch();
+                            }
+                            let current_root =
+                                workspace::canonical_root(self.project_root.trim()).ok();
+                            let can_apply = !busy
+                                && self.checked_patch.as_ref().is_some_and(|(root, _)| {
+                                    current_root.as_ref() == Some(root)
+                                });
+                            if ui
+                                .add_enabled(can_apply, egui::Button::new("Apply checked patch…"))
+                                .clicked()
+                            {
+                                if let Some((root, patch)) = self.checked_patch.clone() {
+                                    self.confirmation =
+                                        Some(Confirmation::ApplyPatch { root, patch });
+                                }
+                            }
+                        });
+                        ui.small(&self.operation_status);
+                    }
                 });
-                if ui.add_enabled(!busy, egui::Button::new("File…")).clicked() {
-                    self.choose_context_corpus_file();
-                }
-                if ui.add_enabled(!busy, egui::Button::new("Folder…")).clicked() {
-                    self.choose_context_corpus_folder();
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.add_enabled_ui(!busy, |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.context_corpus_index_parent)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("Existing folder where the persistent index will be saved"),
-                    );
-                });
-                if ui.add_enabled(!busy, egui::Button::new("Index location…")).clicked() {
-                    self.choose_context_corpus_index_parent();
-                }
-            });
-            if !self.context_corpus_index_parent.trim().is_empty() {
-                ui.small(format!(
-                    "Persistent index path: {}/.keimkern-corpus-index",
-                    self.context_corpus_index_parent.trim()
-                ));
-            }
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(
-                        !busy
-                            && !self.context_corpus_index_running
-                            && !self.context_corpus_source.trim().is_empty()
-                            && !self.context_corpus_index_parent.trim().is_empty(),
-                        egui::Button::new(if self.context_corpus_index_running {
-                            "Building index…"
-                        } else {
-                            "Build / rebuild index"
-                        }),
-                    )
-                    .clicked()
-                {
-                    self.spawn_context_corpus_index_build();
-                }
-                let search_ready = self
-                    .context_corpus_index_path()
-                    .is_ok_and(|path| path.is_dir());
-                if ui
-                    .add_enabled(
-                        !busy
-                            && !self.context_corpus_search_running
-                            && search_ready
-                            && !self.task.trim().is_empty(),
-                        egui::Button::new(if self.context_corpus_search_running {
-                            "Searching…"
-                        } else {
-                            "Search index for task"
-                        }),
-                    )
-                    .clicked()
-                {
-                    self.spawn_context_corpus_search();
-                }
-            });
-            ui.small(&self.context_corpus_index_status);
-            if let Some(report) = &self.context_corpus_search_report {
-                for hit in &report.hits {
-                    ui.monospace(format!(
-                        "{} @ byte {} · {} `{}`",
-                        hit.source_path,
-                        hit.byte_offset,
-                        if hit.semantic_match {
-                            "Random Indexing expansion"
-                        } else {
-                            "exact phrase"
-                        },
-                        hit.matched_ngram
-                    ));
-                    ui.small(&hit.snippet);
-                }
-                if report.hits.is_empty() {
-                    ui.small("No exact phrase or corpus-derived Random Indexing alternative matched this query; lexical project retrieval remains separate.");
-                }
-            }
-            ui.small("Safety bounds: 256 files, 8 MiB/file, 128 MiB total corpus, 500,000 n-gram rows, an 8,192-term / 6 MiB Random Indexing lexicon, and a 256 MiB n-gram index. Hidden files, common build/cache folders, symlinks, system roots, and secret/credential/token-like paths are excluded by default. Exact hits are preferred; semantic expansions are corpus-local co-occurrence clues, not pretrained or general language understanding.");
-        });
-        ui.label(match self.assistant_mode {
-            AssistantMode::GeneralQuestion => "Ask a question",
-            AssistantMode::CodingDiff => "Describe one small coding change",
-        });
-        ui.add_enabled_ui(!busy, |ui| {
-            ui.add(
-                egui::TextEdit::multiline(&mut self.task)
-                    .desired_rows(3)
-                    .hint_text(match self.assistant_mode {
-                        AssistantMode::GeneralQuestion => {
-                            "Ask a general question for the procedural model…"
-                        }
-                        AssistantMode::CodingDiff => {
-                            "Include likely filenames, symbols, and constraints…"
-                        }
-                    })
-                    .desired_width(f32::INFINITY),
-            );
-        });
+        }
+    }
 
-        ui.small("You may attach one file in each slot; when multiple slots are filled, inference combines them in image → audio → video order. A video can also contain its own audio. The seed-derived projections provide conditioning only, not semantic media understanding.");
-        ui.label("Optional local image (PNG, JPEG, or BMP; maximum 5 MiB)");
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(!busy, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.assistant_image_path)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Drop an image here or paste its local path"),
-                );
-                if ui.button("Clear image").clicked() {
-                    self.assistant_image_path.clear();
-                    self.assistant_image_status = "No image attached.".to_string();
-                }
-            });
-        });
-        ui.small(&self.assistant_image_status);
-        ui.small("An attached image becomes at most 16 seed-derived 48×48 RGB patch vectors with 2D coordinates. The tanh-RNN path processes patches and text in sequence; the three-tap LIV path instead adds a fixed, scaled image mean-pool summary to text embeddings. Both are untrained image conditioning, not OCR or visual reasoning. Only the model's configured 1–8 latest text characters are used as context.");
-
-        ui.add_space(6.0);
-        ui.label("Optional local audio (WAV, MP3, FLAC, Ogg/Opus, M4A, AAC, AIFF, or WMA; FFmpeg-build dependent)");
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(!busy, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.assistant_audio_path)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Drop an audio file here or paste its local path"),
-                );
-                if ui.button("Clear audio").clicked() {
-                    self.assistant_audio_path.clear();
-                    self.assistant_audio_status = "No audio attached.".to_string();
-                }
-            });
-        });
-        ui.small(&self.assistant_audio_status);
-        ui.small("Audio must be at most 50 MiB and 30 seconds. FFmpeg decodes mono 16 kHz PCM in 40 ms chunks through the fixed seed-derived frontend, followed by an optional identity-start learned audio projector. This is conditioning plumbing only, not speech recognition or audio understanding.");
-
-        ui.add_space(6.0);
-        ui.label("Optional local video (MP4, M4V, MOV, MKV, WebM, AVI, MPEG, or WMV; FFmpeg-build dependent)");
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(!busy, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.assistant_video_path)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Drop a video file here or paste its local path"),
-                );
-                if ui.button("Clear video").clicked() {
-                    self.assistant_video_path.clear();
-                    self.assistant_video_status = "No video attached.".to_string();
-                }
-            });
-        });
-        ui.small(&self.assistant_video_status);
-        ui.small("Video must be at most 50 MiB and 30 seconds, with a known source rate no higher than 60 fps and at most 8 million source pixels per frame. Up to 8 frames are sampled and resized/padded to 192×192; an embedded audio track, if present, is decoded too. FFmpeg/FFprobe must be installed and on PATH.");
-        ui.small("Attach only one independent file at a time; a video can include its own audio. Fixed seed-derived image/audio/video frontends feed optional learned per-modality affine maps persisted in checkpoints since v20 (introduced in v18); each map starts at identity, and paired training updates only the matching modalities. This is not semantic media understanding; Gemma 4 12B informed the shared-space pattern only, with no weights or external model backend.");
-
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    !busy,
-                    egui::Button::new(if self.generation_running {
-                        "Generating…"
-                    } else if self.assistant_mode == AssistantMode::GeneralQuestion {
-                        "Ask procedural model"
-                    } else {
-                        "Generate procedural draft"
-                    }),
-                )
-                .clicked()
-            {
-                self.spawn_generation();
-            }
-            if self.assistant_mode == AssistantMode::CodingDiff {
-                if ui
-                    .add_enabled(
-                        !busy && !self.assistant_output.trim().is_empty(),
-                        egui::Button::new(if self.patch_check_running {
-                            "Checking…"
-                        } else {
-                            "Check patch (no writes)"
-                        }),
-                    )
-                    .clicked()
+    fn render_assistant(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Assistant");
+        ui.label("A local research prototype. Responses may be wrong; project files are never changed without your explicit confirmation.");
+        egui::CollapsingHeader::new("Model & runtime")
+            .default_open(false)
+            .show(ui, |ui| {
+                #[cfg(not(target_os = "android"))]
                 {
-                    self.check_patch();
-                }
-                let current_root = workspace::canonical_root(self.project_root.trim()).ok();
-                let can_apply = !busy
-                    && self
-                        .checked_patch
-                        .as_ref()
-                        .is_some_and(|(root, _)| current_root.as_ref() == Some(root));
-                if ui
-                    .add_enabled(can_apply, egui::Button::new("Apply checked patch…"))
-                    .clicked()
-                {
-                    if let Some((root, patch)) = self.checked_patch.clone() {
-                        self.confirmation = Some(Confirmation::ApplyPatch { root, patch });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Combined backend");
+                        ui.selectable_value(
+                            &mut self.assistant_backend,
+                            api::BackendMode::Seeded,
+                            "Pseudo-AI + Seeded AI",
+                        );
+                        ui.selectable_value(
+                            &mut self.assistant_backend,
+                            api::BackendMode::Gguf,
+                            "Pseudo-AI + GGUF",
+                        );
+                    });
+                    if self.assistant_backend == api::BackendMode::Gguf {
+                        self.render_gguf_browser(ui);
                     }
                 }
-            }
-        });
+                self.render_model_panel(ui);
+            });
+        let busy = self.assistant_busy();
+        let attachment_count = [
+            self.assistant_image_path.trim(),
+            self.assistant_audio_path.trim(),
+            self.assistant_video_path.trim(),
+        ]
+        .into_iter()
+        .filter(|path| !path.is_empty())
+        .count();
+        egui::CollapsingHeader::new(format!("Attachments · {attachment_count} selected"))
+            .default_open(attachment_count > 0)
+            .show(ui, |ui| {
+                ui.small("You may attach one file in each slot; when multiple slots are filled, inference combines them in image → audio → video order. A video can also contain its own audio. The seed-derived projections provide conditioning only, not semantic media understanding.");
+                ui.label("Optional local image (PNG, JPEG, or BMP; maximum 5 MiB)");
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(!busy, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.assistant_image_path)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Drop an image here or paste its local path"),
+                        );
+                        if ui.button("Clear image").clicked() {
+                            self.assistant_image_path.clear();
+                            self.assistant_image_status = "No image attached.".to_string();
+                        }
+                    });
+                });
+                ui.small(&self.assistant_image_status);
+                ui.small("An attached image becomes at most 16 seed-derived 48×48 RGB patch vectors with 2D coordinates. The tanh-RNN path processes patches and text in sequence; the three-tap LIV path instead adds a fixed, scaled image mean-pool summary to text embeddings. Both are untrained image conditioning, not OCR or visual reasoning. Only the model's configured 1–8 latest text characters are used as context.");
+
+                ui.add_space(6.0);
+                ui.label("Optional local audio (WAV, MP3, FLAC, Ogg/Opus, M4A, AAC, AIFF, or WMA; FFmpeg-build dependent)");
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(!busy, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.assistant_audio_path)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Drop an audio file here or paste its local path"),
+                        );
+                        if ui.button("Clear audio").clicked() {
+                            self.assistant_audio_path.clear();
+                            self.assistant_audio_status = "No audio attached.".to_string();
+                        }
+                    });
+                });
+                ui.small(&self.assistant_audio_status);
+                ui.small("Audio must be at most 50 MiB and 30 seconds. FFmpeg decodes mono 16 kHz PCM in 40 ms chunks through the fixed seed-derived frontend, followed by an optional identity-start learned audio projector. This is conditioning plumbing only, not speech recognition or audio understanding.");
+
+                ui.add_space(6.0);
+                ui.label("Optional local video (MP4, M4V, MOV, MKV, WebM, AVI, MPEG, or WMV; FFmpeg-build dependent)");
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(!busy, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.assistant_video_path)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Drop a video file here or paste its local path"),
+                        );
+                        if ui.button("Clear video").clicked() {
+                            self.assistant_video_path.clear();
+                            self.assistant_video_status = "No video attached.".to_string();
+                        }
+                    });
+                });
+                ui.small(&self.assistant_video_status);
+                ui.small("Video must be at most 50 MiB and 30 seconds, with a known source rate no higher than 60 fps and at most 8 million source pixels per frame. Up to 8 frames are sampled and resized/padded to 192×192; an embedded audio track, if present, is decoded too. FFmpeg/FFprobe must be installed and on PATH.");
+                ui.small("Attach only one independent file at a time; a video can include its own audio. Fixed seed-derived image/audio/video frontends feed optional learned per-modality affine maps persisted in checkpoints since v20 (introduced in v18); each map starts at identity, and paired training updates only the matching modalities. This is not semantic media understanding; Gemma 4 12B informed the shared-space pattern only, with no weights or external model backend.");
+
+            });
+        self.render_assistant_turn(ui, busy);
+        ui.add_space(8.0);
+        if self.assistant_mode == AssistantMode::CodingDiff || self.include_project_context {
+            egui::CollapsingHeader::new("Project context & workspace")
+                .default_open(self.assistant_mode == AssistantMode::CodingDiff)
+                .show(ui, |ui| self.render_workspace_panel(ui));
+        }
+        egui::CollapsingHeader::new("Local knowledge index · optional")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.heading("Optional local corpus index");
+                ui.label("Build a persistent exact n-gram index from a chosen text/code/documentation source. The corpus stays in place; only a bounded index is written to the destination you choose.");
+                ui.checkbox(
+                    &mut self.include_local_corpus_index,
+                    "Include exact local corpus matches in this assistant's context",
+                );
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(!busy, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.context_corpus_source)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Local text/code/documentation file or folder"),
+                        );
+                    });
+                    if ui.add_enabled(!busy, egui::Button::new("File…")).clicked() {
+                        self.choose_context_corpus_file();
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Folder…")).clicked() {
+                        self.choose_context_corpus_folder();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(!busy, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.context_corpus_index_parent)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Existing folder where the persistent index will be saved"),
+                        );
+                    });
+                    if ui.add_enabled(!busy, egui::Button::new("Index location…")).clicked() {
+                        self.choose_context_corpus_index_parent();
+                    }
+                });
+                if !self.context_corpus_index_parent.trim().is_empty() {
+                    ui.small(format!(
+                        "Persistent index path: {}/.keimkern-corpus-index",
+                        self.context_corpus_index_parent.trim()
+                    ));
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            !busy
+                                && !self.context_corpus_index_running
+                                && !self.context_corpus_source.trim().is_empty()
+                                && !self.context_corpus_index_parent.trim().is_empty(),
+                            egui::Button::new(if self.context_corpus_index_running {
+                                "Building index…"
+                            } else {
+                                "Build / rebuild index"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        self.spawn_context_corpus_index_build();
+                    }
+                    let search_ready = self
+                        .context_corpus_index_path()
+                        .is_ok_and(|path| path.is_dir());
+                    if ui
+                        .add_enabled(
+                            !busy
+                                && !self.context_corpus_search_running
+                                && search_ready
+                                && !self.task.trim().is_empty(),
+                            egui::Button::new(if self.context_corpus_search_running {
+                                "Searching…"
+                            } else {
+                                "Search index for task"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        self.spawn_context_corpus_search();
+                    }
+                });
+                ui.small(&self.context_corpus_index_status);
+                if let Some(report) = &self.context_corpus_search_report {
+                    for hit in &report.hits {
+                        ui.monospace(format!(
+                            "{} @ byte {} · {} `{}`",
+                            hit.source_path,
+                            hit.byte_offset,
+                            if hit.semantic_match {
+                                "Random Indexing expansion"
+                            } else {
+                                "exact phrase"
+                            },
+                            hit.matched_ngram
+                        ));
+                        ui.small(&hit.snippet);
+                    }
+                    if report.hits.is_empty() {
+                        ui.small("No exact phrase or corpus-derived Random Indexing alternative matched this query; lexical project retrieval remains separate.");
+                    }
+                }
+                ui.small("Safety bounds: 256 files, 8 MiB/file, 128 MiB total corpus, 500,000 n-gram rows, an 8,192-term / 6 MiB Random Indexing lexicon, and a 256 MiB n-gram index. Hidden files, common build/cache folders, symlinks, system roots, and secret/credential/token-like paths are excluded by default. Exact hits are preferred; semantic expansions are corpus-local co-occurrence clues, not pretrained or general language understanding.");
+            });
         if self.assistant_mode == AssistantMode::CodingDiff {
             let current_root = workspace::canonical_root(self.project_root.trim()).ok();
             let manifest_available = current_root.as_ref().is_some_and(|root| {
@@ -8929,226 +9388,205 @@ ui.label("Training Studio: bounded 1 MiB local file/folder intake, hashed-contex
             });
             let draft_available = !self.sandbox_apply_draft
                 || agent::extract_git_diff(&self.assistant_output).is_ok();
-            ui.group(|ui| {
-                ui.heading("Isolated sandbox checks");
-                ui.label("Run a compiler check against a bounded disposable copy; the selected project is never changed by this runner.");
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_enabled_ui(!busy, |ui| {
-                        egui::ComboBox::from_id_salt("sandbox-check-kind")
-                            .selected_text(self.sandbox_check_kind.label())
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut self.sandbox_check_kind,
-                                    sandbox::CheckKind::CargoRust,
-                                    "Cargo / Rust",
-                                );
-                                ui.selectable_value(
-                                    &mut self.sandbox_check_kind,
-                                    sandbox::CheckKind::CargoTest,
-                                    "Cargo tests",
-                                );
-                                ui.selectable_value(
-                                    &mut self.sandbox_check_kind,
-                                    sandbox::CheckKind::CargoClippy,
-                                    "Cargo / Clippy",
-                                );
-                                ui.selectable_value(
-                                    &mut self.sandbox_check_kind,
-                                    sandbox::CheckKind::TypeScript,
-                                    "TypeScript",
-                                );
-                                ui.selectable_value(
-                                    &mut self.sandbox_check_kind,
-                                    sandbox::CheckKind::HeadlessBrowser,
-                                    "Headless browser QA",
+            egui::CollapsingHeader::new("Review & test changes")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.heading("Isolated sandbox checks");
+                    ui.label("Run a compiler check against a bounded disposable copy; the selected project is never changed by this runner.");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_enabled_ui(!busy, |ui| {
+                            egui::ComboBox::from_id_salt("sandbox-check-kind")
+                                .selected_text(self.sandbox_check_kind.label())
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.sandbox_check_kind,
+                                        sandbox::CheckKind::CargoRust,
+                                        "Cargo / Rust",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.sandbox_check_kind,
+                                        sandbox::CheckKind::CargoTest,
+                                        "Cargo tests",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.sandbox_check_kind,
+                                        sandbox::CheckKind::CargoClippy,
+                                        "Cargo / Clippy",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.sandbox_check_kind,
+                                        sandbox::CheckKind::TypeScript,
+                                        "TypeScript",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.sandbox_check_kind,
+                                        sandbox::CheckKind::HeadlessBrowser,
+                                        "Headless browser QA",
+                                    );
+                                });
+                            ui.checkbox(
+                                &mut self.sandbox_apply_draft,
+                                "Apply generated diff to the disposable copy first",
+                            );
+                        });
+                        let can_run = !busy && manifest_available && draft_available;
+                        if ui
+                            .add_enabled(
+                                can_run,
+                                egui::Button::new(if self.sandbox_check_running {
+                                    "Checking…"
+                                } else if self.sandbox_apply_draft {
+                                    "Check draft in isolated copy"
+                                } else {
+                                    "Check workspace copy"
+                                }),
+                            )
+                            .clicked()
+                        {
+                            self.spawn_sandbox_check();
+                        }
+                        });
+                        if self.sandbox_check_kind == sandbox::CheckKind::HeadlessBrowser {
+                            ui.horizontal(|ui| {
+                                ui.label("Local HTML entry");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.browser_entry_path)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text("index.html or dist/index.html"),
                                 );
                             });
-                        ui.checkbox(
-                            &mut self.sandbox_apply_draft,
-                            "Apply generated diff to the disposable copy first",
-                        );
-                    });
-                    let can_run = !busy && manifest_available && draft_available;
-                    if ui
-                        .add_enabled(
-                            can_run,
-                            egui::Button::new(if self.sandbox_check_running {
-                                "Checking…"
-                            } else if self.sandbox_apply_draft {
-                                "Check draft in isolated copy"
+                            ui.small("Relative .html/.htm file only; Chromium opens the disposable copy with networking disabled. Existing root dist/build output is copied within the same project size limits.");
+                        }
+                        if !manifest_available {
+                            ui.small(match self.sandbox_check_kind {
+                            sandbox::CheckKind::CargoRust
+                            | sandbox::CheckKind::CargoTest
+                            | sandbox::CheckKind::CargoClippy => {
+                                "Choose a project containing Cargo.toml to run Cargo / Rust checks."
+                            }
+                                sandbox::CheckKind::TypeScript => {
+                                    "Choose a project containing tsconfig.json to run TypeScript checks."
+                                }
+                                sandbox::CheckKind::HeadlessBrowser => {
+                                    "Choose an existing relative .html/.htm file inside the selected project; symlinks and path traversal are rejected."
+                                }
+                            });
+                        }
+                    if self.sandbox_apply_draft && !draft_available {
+                        ui.small("The current output does not contain a valid Git diff; no patch will be applied.");
+                    }
+                    ui.small("Bubblewrap is required; checks fail closed if isolation is unavailable. Networking is disabled, the host filesystem is read-only, the home directory is hidden, and only the temporary project copy is writable. Browser QA also requires Chromium/Chrome and Python 3 with Playwright inside this namespace; no evidence is created unless the browser completes its authenticated page probe.");
+                    ui.label(&self.sandbox_status);
+                    if let Some(report) = self.sandbox_report.as_mut() {
+                        ui.small(&report.command_summary);
+                        if report.output_truncated {
+                            ui.colored_label(
+                                egui::Color32::YELLOW,
+                                "Output reached the per-stream capture limit and was truncated.",
+                            );
+                        }
+                        ui.collapsing("stdout", |ui| {
+                            if report.stdout.is_empty() {
+                                ui.small("(no stdout)");
                             } else {
-                                "Check workspace copy"
-                            }),
-                        )
-                        .clicked()
-                    {
-                        self.spawn_sandbox_check();
-                    }
-                    });
-                    if self.sandbox_check_kind == sandbox::CheckKind::HeadlessBrowser {
-                        ui.horizontal(|ui| {
-                            ui.label("Local HTML entry");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.browser_entry_path)
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text("index.html or dist/index.html"),
-                            );
-                        });
-                        ui.small("Relative .html/.htm file only; Chromium opens the disposable copy with networking disabled. Existing root dist/build output is copied within the same project size limits.");
-                    }
-                    if !manifest_available {
-                        ui.small(match self.sandbox_check_kind {
-                        sandbox::CheckKind::CargoRust
-                        | sandbox::CheckKind::CargoTest
-                        | sandbox::CheckKind::CargoClippy => {
-                            "Choose a project containing Cargo.toml to run Cargo / Rust checks."
-                        }
-                            sandbox::CheckKind::TypeScript => {
-                                "Choose a project containing tsconfig.json to run TypeScript checks."
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut report.stdout)
+                                        .desired_rows(5)
+                                        .code_editor()
+                                        .desired_width(f32::INFINITY)
+                                        .interactive(false),
+                                );
                             }
-                            sandbox::CheckKind::HeadlessBrowser => {
-                                "Choose an existing relative .html/.htm file inside the selected project; symlinks and path traversal are rejected."
+                        });
+                        ui.collapsing("stderr / diagnostics", |ui| {
+                            if report.stderr.is_empty() {
+                                ui.small("(no stderr)");
+                            } else {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut report.stderr)
+                                        .desired_rows(7)
+                                        .code_editor()
+                                        .desired_width(f32::INFINITY)
+                                        .interactive(false),
+                                );
                             }
                         });
                     }
-                if self.sandbox_apply_draft && !draft_available {
-                    ui.small("The current output does not contain a valid Git diff; no patch will be applied.");
-                }
-                ui.small("Bubblewrap is required; checks fail closed if isolation is unavailable. Networking is disabled, the host filesystem is read-only, the home directory is hidden, and only the temporary project copy is writable. Browser QA also requires Chromium/Chrome and Python 3 with Playwright inside this namespace; no evidence is created unless the browser completes its authenticated page probe.");
-                ui.label(&self.sandbox_status);
-                if let Some(report) = self.sandbox_report.as_mut() {
-                    ui.small(&report.command_summary);
-                    if report.output_truncated {
-                        ui.colored_label(
-                            egui::Color32::YELLOW,
-                            "Output reached the per-stream capture limit and was truncated.",
-                        );
-                    }
-                    ui.collapsing("stdout", |ui| {
-                        if report.stdout.is_empty() {
-                            ui.small("(no stdout)");
-                        } else {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut report.stdout)
-                                    .desired_rows(5)
-                                    .code_editor()
-                                    .desired_width(f32::INFINITY)
-                                    .interactive(false),
-                            );
-                        }
-                    });
-                    ui.collapsing("stderr / diagnostics", |ui| {
-                        if report.stderr.is_empty() {
-                            ui.small("(no stderr)");
-                        } else {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut report.stderr)
-                                    .desired_rows(7)
-                                    .code_editor()
-                                    .desired_width(f32::INFINITY)
-                                    .interactive(false),
-                            );
-                        }
-                    });
-                }
-            });
+                });
         }
-        ui.group(|ui| {
-            ui.heading("Verified idle Auto-Learn");
-            let enabled_changed = ui.checkbox(
-                &mut self.auto_learn_enabled,
-                "Enable candidate evaluation after successful isolated QA",
-            ).changed();
-            if enabled_changed && !self.auto_learn_enabled {
-                self.auto_learn_pending = None;
-                self.auto_learn_status = "Auto-Learn disabled; pending evidence was discarded. An active evaluation will not be adopted.".into();
-            }
-            ui.label("Regression corpus (must be separate from all training data)");
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.auto_learn_regression_path)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Choose or paste a held-out text file/folder path"),
-                );
-                if ui.button("File…").clicked() {
-                    self.choose_auto_learn_regression_file();
+        egui::CollapsingHeader::new("Verified idle Auto-Learn")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.heading("Verified idle Auto-Learn");
+                let enabled_changed = ui.checkbox(
+                    &mut self.auto_learn_enabled,
+                    "Enable candidate evaluation after successful isolated QA",
+                ).changed();
+                if enabled_changed && !self.auto_learn_enabled {
+                    self.auto_learn_pending = None;
+                    self.auto_learn_status = "Auto-Learn disabled; pending evidence was discarded. An active evaluation will not be adopted.".into();
                 }
-                if ui.button("Folder…").clicked() {
-                    self.choose_auto_learn_regression_folder();
+                ui.label("Regression corpus (must be separate from all training data)");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.auto_learn_regression_path)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Choose or paste a held-out text file/folder path"),
+                    );
+                    if ui.button("File…").clicked() {
+                        self.choose_auto_learn_regression_file();
+                    }
+                    if ui.button("Folder…").clicked() {
+                        self.choose_auto_learn_regression_folder();
+                    }
+                });
+                ui.small("The evaluator reads at most 1 MiB, requires a complete corpus with at least 32 final-tail examples, and compares loss plus next-character accuracy on the final 15% (up to 512 evenly spaced examples). The app cannot prove that this corpus was never used for training; it rejects overlap with the configured Training Studio source.");
+                ui.small("Only completed successful isolated Cargo check/test/Clippy, TypeScript, or authenticated headless-browser QA checks qualify. Browser evidence comes from the actual Chromium run in the no-network disposable namespace and is fingerprinted to that project copy. Failed, timed-out, truncated, unsupported, unauthenticated, or non-isolated results are rejected.");
+                if self.auto_learn_pending.is_some() && self.auto_learn_enabled {
+                    let elapsed = Instant::now().saturating_duration_since(self.last_user_interaction);
+                    if elapsed <= auto_learn::IDLE_DELAY {
+                        let remaining = auto_learn::IDLE_DELAY.saturating_sub(elapsed)
+                            + Duration::from_millis(1);
+                        ui.small(format!(
+                            "Waiting for more than 10 seconds without UI input · {:.1}s remaining.",
+                            remaining.as_secs_f32()
+                        ));
+                    } else if self.auto_learn_regression_path.trim().is_empty() {
+                        ui.small("QA evidence is ready, but a separate regression corpus is required.");
+                    } else if self.regression_corpus_conflicts_with_training_source() {
+                        ui.small("The selected regression corpus overlaps the configured training source and cannot be used.");
+                    }
                 }
-            });
-            ui.small("The evaluator reads at most 1 MiB, requires a complete corpus with at least 32 final-tail examples, and compares loss plus next-character accuracy on the final 15% (up to 512 evenly spaced examples). The app cannot prove that this corpus was never used for training; it rejects overlap with the configured Training Studio source.");
-            ui.small("Only completed successful isolated Cargo check/test/Clippy, TypeScript, or authenticated headless-browser QA checks qualify. Browser evidence comes from the actual Chromium run in the no-network disposable namespace and is fingerprinted to that project copy. Failed, timed-out, truncated, unsupported, unauthenticated, or non-isolated results are rejected.");
-            if self.auto_learn_pending.is_some() && self.auto_learn_enabled {
-                let elapsed = Instant::now().saturating_duration_since(self.last_user_interaction);
-                if elapsed <= auto_learn::IDLE_DELAY {
-                    let remaining = auto_learn::IDLE_DELAY.saturating_sub(elapsed)
-                        + Duration::from_millis(1);
+                ui.label(&self.auto_learn_status);
+                if let Some(quality) = &self.auto_learn_quality {
                     ui.small(format!(
-                        "Waiting for more than 10 seconds without UI input · {:.1}s remaining.",
-                        remaining.as_secs_f32()
+                        "Last guard: {} examples · loss {:.4} → {:.4} · next-character accuracy {:.2}% → {:.2}% · seed {:016x} → {:016x}.",
+                        quality.examples,
+                        quality.baseline_loss,
+                        quality.candidate_loss,
+                        quality.baseline_accuracy_percent,
+                        quality.candidate_accuracy_percent,
+                        quality.baseline_seed,
+                        quality.candidate_seed
                     ));
-                } else if self.auto_learn_regression_path.trim().is_empty() {
-                    ui.small("QA evidence is ready, but a separate regression corpus is required.");
-                } else if self.regression_corpus_conflicts_with_training_source() {
-                    ui.small("The selected regression corpus overlaps the configured training source and cannot be used.");
                 }
-            }
-            ui.label(&self.auto_learn_status);
-            if let Some(quality) = &self.auto_learn_quality {
-                ui.small(format!(
-                    "Last guard: {} examples · loss {:.4} → {:.4} · next-character accuracy {:.2}% → {:.2}% · seed {:016x} → {:016x}.",
-                    quality.examples,
-                    quality.baseline_loss,
-                    quality.candidate_loss,
-                    quality.baseline_accuracy_percent,
-                    quality.candidate_accuracy_percent,
-                    quality.baseline_seed,
-                    quality.candidate_seed
-                ));
-            }
-            let can_rollback = self.auto_learn_rollback.as_ref().is_some_and(|(_, accepted)| {
-                self.trained_model.as_ref() == Some(accepted)
+                let can_rollback = self.auto_learn_rollback.as_ref().is_some_and(|(_, accepted)| {
+                    self.trained_model.as_ref() == Some(accepted)
+                });
+                if ui
+                    .add_enabled(can_rollback, egui::Button::new("Roll back last Auto-Learn update"))
+                    .clicked()
+                {
+                    self.rollback_last_auto_learn();
+                }
+                ui.small("Adoption changes only the in-memory seed/model. One previous model is retained for a session-only rollback. Nothing is written to the project or checkpoint files; use the existing Lock Skill action in Training Studio if you want a durable versioned snapshot.");
+                if self.auto_learn_pending.is_some()
+                    && ui.button("Discard queued QA evidence").clicked()
+                {
+                    self.auto_learn_pending = None;
+                    self.auto_learn_status = "Queued Auto-Learn evidence discarded; no model change was made.".into();
+                }
             });
-            if ui
-                .add_enabled(can_rollback, egui::Button::new("Roll back last Auto-Learn update"))
-                .clicked()
-            {
-                self.rollback_last_auto_learn();
-            }
-            ui.small("Adoption changes only the in-memory seed/model. One previous model is retained for a session-only rollback. Nothing is written to the project or checkpoint files; use the existing Lock Skill action in Training Studio if you want a durable versioned snapshot.");
-            if self.auto_learn_pending.is_some()
-                && ui.button("Discard queued QA evidence").clicked()
-            {
-                self.auto_learn_pending = None;
-                self.auto_learn_status = "Queued Auto-Learn evidence discarded; no model change was made.".into();
-            }
-        });
-        ui.label(&self.assistant_status);
-        let response_changed = ui
-            .add(
-                egui::TextEdit::multiline(&mut self.assistant_output)
-                    .desired_rows(13)
-                    .code_editor()
-                    .desired_width(f32::INFINITY)
-                    .hint_text(match self.assistant_mode {
-                        AssistantMode::GeneralQuestion => "Procedural-model answer appears here…",
-                        AssistantMode::CodingDiff => {
-                            "Procedural model output appears here. It may not be a valid diff; review before checking."
-                        }
-                    })
-                    .lock_focus(true)
-                    .interactive(!busy),
-            )
-            .changed();
-        if response_changed {
-            self.checked_patch = None;
-            self.sandbox_report = None;
-            self.sandbox_status =
-                "Draft output changed; run a new sandbox check to refresh diagnostics.".to_string();
-        }
-        ui.label(&self.operation_status);
-        ui.small("Current output is from the tiny procedural prototype and may be incoherent. A sandbox check can apply the diff only to its disposable copy. Drafts are never applied to the selected project automatically: review the diff, then explicitly confirm application.");
     }
 }
 
@@ -9183,6 +9621,8 @@ impl eframe::App for SeedCoreApp {
         self.accept_dropped_assistant_media(context);
 
         // Keep product identity and navigation visible while long research panels scroll.
+        let mut open_settings = false;
+        let mut open_updates = false;
         egui::TopBottomPanel::top("studio_header")
             .frame(egui::Frame::default().fill(egui::Color32::from_rgb(13, 19, 28)))
             .show(context, |ui| {
@@ -9196,9 +9636,28 @@ impl eframe::App for SeedCoreApp {
                                 ui.label(egui::RichText::new("SeedCore Lab  ·  local research workspace").color(egui::Color32::from_rgb(157, 176, 198)));
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(egui::RichText::new("RESEARCH PROTOTYPE").small().strong().color(egui::Color32::from_rgb(116, 221, 196)));
+                                ui.menu_button("⚙ Settings", |ui| {
+                                    ui.label(egui::RichText::new("APP SETTINGS").small().strong());
+                                    ui.separator();
+                                    let api_running = self
+                                        .api_server
+                                        .lock()
+                                        .map(|server| server.is_some())
+                                        .unwrap_or(false);
+                                    ui.small(if api_running { "Local API · running" } else { "Local API · stopped" });
+                                    if ui.button("Local API & network services…").clicked() {
+                                        open_settings = true;
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Library updates…").clicked() {
+                                        open_updates = true;
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
+                                    ui.small("Training and model controls stay with their workspace tools.");
+                                }).response.on_hover_text("Settings, network services, and library updates");
                                 ui.separator();
-                                ui.label(egui::RichText::new("Generate · measure · verify").color(egui::Color32::from_rgb(177, 194, 211)));
+                                ui.label(egui::RichText::new("RESEARCH PROTOTYPE").small().strong().color(egui::Color32::from_rgb(116, 221, 196)));
                             });
                         });
                         ui.add_space(4.0);
@@ -9206,13 +9665,29 @@ impl eframe::App for SeedCoreApp {
                             ui.selectable_value(&mut self.main_tab, MainTab::CoreLab, "Core lab");
                             ui.selectable_value(&mut self.main_tab, MainTab::TrainingStudio, "Training studio");
                             ui.selectable_value(&mut self.main_tab, MainTab::Architecture, "Architecture");
-                            ui.selectable_value(&mut self.main_tab, MainTab::Assistant, "Assistant & workspace");
+                            ui.selectable_value(&mut self.main_tab, MainTab::Assistant, "Assistant");
                             ui.selectable_value(&mut self.main_tab, MainTab::Community, "Community");
-                            ui.selectable_value(&mut self.main_tab, MainTab::Updates, "Library updates");
                         });
                     });
                 ui.add_space(5.0);
             });
+
+        if self.main_tab == MainTab::Assistant {
+            egui::TopBottomPanel::bottom("assistant_composer")
+                .frame(egui::Frame::default().fill(egui::Color32::from_rgb(13, 19, 28)))
+                .show(context, |ui| {
+                    ui.add_space(4.0);
+                    self.render_chat_composer(ui);
+                    ui.add_space(4.0);
+                });
+        }
+
+        if self.main_tab == MainTab::Assistant {
+            egui::SidePanel::left("saved_chat_sessions")
+                .resizable(true)
+                .default_width(250.0)
+                .show(context, |ui| self.render_chat_sessions_sidebar(ui));
+        }
 
         egui::CentralPanel::default().show(context, |ui| {
             egui::ScrollArea::vertical()
@@ -9236,15 +9711,16 @@ impl eframe::App for SeedCoreApp {
                             &mut self.community_contributions_status,
                         ),
                     }
-                    ui.add_space(14.0);
-                    ui.collapsing("About this prototype & safety boundaries", |ui| {
-                        ui.label("This app is a research prototype. Its procedural models are not production-ready general-purpose assistants; capability claims should be based on measured evaluations.");
-                        ui.label("MCP tools are local and bounded. The assistant's project context is read locally; generated changes remain review-first. Source files are not changed unless you explicitly confirm an action.");
-                        ui.label("Memory use includes the active model, hidden state, tokenizer/context, runtime, GUI, and operating system.");
-                    });
                     ui.add_space(12.0);
                 });
         });
+        if open_settings {
+            self.settings_open = true;
+        }
+        if open_updates {
+            self.main_tab = MainTab::Updates;
+        }
+        self.render_settings_window(context);
         self.render_confirmation(context);
         if self.auto_learn_running
             || self.auto_learn_pending.as_ref().is_some_and(|_| {
@@ -9324,7 +9800,10 @@ mod tests {
     #[test]
     fn assistant_has_separate_q_and_a_and_coding_modes() {
         assert_ne!(AssistantMode::GeneralQuestion, AssistantMode::CodingDiff);
-        assert_eq!(SeedCoreApp::default().main_tab, MainTab::CoreLab);
+        let app = SeedCoreApp::default();
+        assert_eq!(app.main_tab, MainTab::CoreLab);
+        assert!(!app.settings_open, "the Settings window starts closed");
+        assert!(app.last_user_message.is_empty());
     }
 
     #[test]

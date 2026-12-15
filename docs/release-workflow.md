@@ -6,10 +6,11 @@ Separately, the public Pseudo-AI service worker polls the repository's `main` br
 
 The release workflow runs on a `v*` tag or from **Actions → Release → Run workflow**. A manual run defaults to `publish=false`, building and uploading verified artifacts without creating a release; manual publication requires `publish=true`. A tag push is the normal release path. Publication waits for the Linux, Windows, and Android jobs, verifies the `.deb`, AppImage, standalone `.exe`, APK, package versions, and checksums, then attaches the artifacts. Its `contents: write` permission is needed to attach release files.
 
-The latest public release is v0.3.4, which includes merged-main community-pack
-sync and reliability fixes. The v0.3.0 validation-release details below are
-historical; their package status is not a statement about the v0.3.4 artifacts.
-The v0.3.4 release remains validation-only, not a production-ready build.
+The latest public release is v0.3.5, which includes loader hardening and
+reliability fixes. The v0.3.0 validation-release details below are historical;
+their package status is not a statement about the v0.3.5 artifacts. The v0.3.5
+release remains validation-only, not a production-ready build. v0.3.6 is the
+current validation candidate and is not production-ready.
 
 ## Pre-release gates
 
