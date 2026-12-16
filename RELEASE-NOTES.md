@@ -1,5 +1,15 @@
 # Synthexis KeimKern Studio — release notes
 
+## v0.3.7 validation release — studio-style chat workspace
+
+Refines the Assistant into a local-LLM studio layout with a persistent workspace
+rail, a searchable secondary conversation sidebar, a visible backend selector,
+and a fixed composer. The app opens into Ask mode, restores the latest saved
+chat, and offers a clearly bounded quick-local mode before a generative model
+is configured. Chat deletion now asks for confirmation. These are validation
+packages, not production-ready builds; the Windows executable is unsigned and
+the Android APK is debug-signed and not store-ready.
+
 ## v0.3.6 validation release — Assistant UI and saved conversations
 
 Refreshes the main Assistant chat experience with a locally saved conversation
