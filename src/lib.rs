@@ -406,11 +406,14 @@ enum SeedOptimizerChoice {
 
 enum Confirmation {
     ApplyPatch { root: PathBuf, patch: String },
+    DeleteSavedChat { id: String, title: String },
 }
 
 struct SeedCoreApp {
     main_tab: MainTab,
     settings_open: bool,
+    chat_sidebar_open: bool,
+    chat_search: String,
     community_contributions: community_contributions::ContributionStore,
     community_contributions_status: String,
     update_ui: update_ui::UpdateUiState,
@@ -482,7 +485,6 @@ struct SeedCoreApp {
     chat_top_p: f32,
     chat_transcript: Arc<std::sync::Mutex<String>>,
     chat_session: Arc<std::sync::Mutex<Option<(keimkern::KeimModel, keimkern::KeimState)>>>,
-    #[cfg(not(target_os = "android"))]
     assistant_backend: api::BackendMode,
     #[cfg(not(target_os = "android"))]
     gguf_device: gguf_runtime::GgufDevice,
@@ -643,21 +645,36 @@ impl Default for SeedCoreApp {
         let (community_contributions, community_contributions_status) =
             community_contributions::ContributionStore::load_default();
         let (chat_store_path, saved_chat_sessions, chat_store_status) = saved_chats::load_default();
+        let active_chat = saved_chat_sessions.first();
+        let active_saved_chat_id = active_chat.map(|session| session.id.clone());
+        let last_turn = active_chat.and_then(|session| session.turns.last());
+        let last_user_message = last_turn.map(|turn| turn.user.clone()).unwrap_or_default();
+        let assistant_output = last_turn.map(|turn| turn.assistant.clone()).unwrap_or_default();
+        let assistant_mode = last_turn.map_or(AssistantMode::GeneralQuestion, |turn| {
+            if turn.mode == "code" { AssistantMode::CodingDiff } else { AssistantMode::GeneralQuestion }
+        });
+        let assistant_status = if active_chat.is_some() {
+            "Welcome back. Your most recent saved chat is ready to continue.".to_string()
+        } else {
+            "Ready when you are.".to_string()
+        };
         Self {
-            main_tab: MainTab::CoreLab,
+            main_tab: MainTab::Assistant,
             settings_open: false,
+            chat_sidebar_open: true,
+            chat_search: String::new(),
             community_contributions,
             community_contributions_status,
             update_ui: update_ui::UpdateUiState::default(),
             architecture_draft: architecture::ArchitectureDraft::chimera_starter(),
-            assistant_mode: AssistantMode::CodingDiff,
+            assistant_mode,
             include_project_context: false,
             include_local_corpus_index: false,
             project_root: String::new(),
             task: String::new(),
-            last_user_message: String::new(),
+            last_user_message,
             saved_chat_sessions,
-            active_saved_chat_id: None,
+            active_saved_chat_id,
             chat_store_path,
             chat_store_status,
             assistant_image_path: String::new(),
@@ -679,8 +696,8 @@ impl Default for SeedCoreApp {
             project_notes_dirty: false,
             project_notes_status:
                 "Saved notes are optional and remain in the selected project folder.".to_string(),
-            assistant_output: String::new(),
-            assistant_status: "No response generated yet.".to_string(),
+            assistant_output,
+            assistant_status,
             operation_status: "Ready. No workspace source files have been changed.".to_string(),
             generation_running: false,
             patch_check_running: false,
@@ -723,8 +740,7 @@ impl Default for SeedCoreApp {
             chat_top_p: 0.95,
             chat_transcript: Arc::new(std::sync::Mutex::new(String::new())),
             chat_session: Arc::new(std::sync::Mutex::new(None)),
-            #[cfg(not(target_os = "android"))]
-            assistant_backend: api::BackendMode::Seeded,
+            assistant_backend: api::BackendMode::PseudoOnly,
             #[cfg(not(target_os = "android"))]
             gguf_device: gguf_runtime::GgufDevice::Auto,
             #[cfg(not(target_os = "android"))]
@@ -1316,73 +1332,110 @@ impl SeedCoreApp {
         recent.join("\n\n")
     }
 
+    fn render_studio_navigation(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(8.0);
+        ui.small(egui::RichText::new("STUDIO").strong().color(egui::Color32::from_rgb(142, 162, 185)));
+        ui.separator();
+        for (tab, label) in [
+            (MainTab::Assistant, "◉  Assistant"),
+            (MainTab::CoreLab, "⌂  Core lab"),
+            (MainTab::TrainingStudio, "↗  Training"),
+            (MainTab::Architecture, "◇  Architecture"),
+            (MainTab::Community, "◎  Community"),
+        ] {
+            if ui.selectable_label(self.main_tab == tab, label).clicked() {
+                self.main_tab = tab;
+            }
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        ui.small("Local-first research studio");
+        ui.small("Your projects stay on this device.");
+    }
+
     fn render_chat_sessions_sidebar(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Chats");
+        ui.horizontal(|ui| {
+            ui.heading("Chats");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Hide").on_hover_text("Hide chat history").clicked() {
+                    self.chat_sidebar_open = false;
+                }
+            });
+        });
         if ui
-            .add_enabled(!self.assistant_busy(), egui::Button::new("＋ New chat"))
+            .add_enabled(!self.assistant_busy(), egui::Button::new("＋  New chat"))
             .clicked()
         {
             self.start_new_saved_chat();
         }
+        ui.horizontal(|ui| {
+            let search_width = (ui.available_width() - 30.0).max(80.0);
+            ui.add(egui::TextEdit::singleline(&mut self.chat_search)
+                .desired_width(search_width)
+                .hint_text("Find a chat"));
+            if !self.chat_search.is_empty() && ui.small_button("×").clicked() {
+                self.chat_search.clear();
+            }
+        });
         ui.small(&self.chat_store_status);
         ui.separator();
 
-        let mut sessions = self
-            .saved_chat_sessions
-            .iter()
-            .map(|session| {
-                (
-                    session.id.clone(),
-                    session.title.clone(),
-                    session.updated_at,
-                    session.turns.len(),
-                )
-            })
-            .collect::<Vec<_>>();
+        let mut sessions = self.saved_chat_sessions.iter().map(|session| (
+            session.id.clone(),
+            session.title.clone(),
+            session.updated_at,
+            session.turns.len(),
+            session.turns.last().map(|turn| turn.user.clone()).unwrap_or_default(),
+        )).collect::<Vec<_>>();
+        let search = self.chat_search.trim().to_lowercase();
+        sessions.retain(|(_, title, _, _, preview)| {
+            search.is_empty() || title.to_lowercase().contains(&search)
+                || preview.to_lowercase().contains(&search)
+        });
         sessions.sort_by(|left, right| right.2.cmp(&left.2));
         let busy = self.assistant_busy();
-        let mut delete_id = None;
+        let mut delete_chat = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for (id, title, updated_at, turns) in sessions {
+            if sessions.is_empty() {
+                ui.add_space(8.0);
+                ui.small(if self.saved_chat_sessions.is_empty() {
+                    "Your saved conversations will appear here."
+                } else {
+                    "No chats match that search."
+                });
+            }
+            for (id, title, updated_at, turns, preview) in sessions {
                 let selected = self.active_saved_chat_id.as_deref() == Some(id.as_str());
+                let display_title = saved_chats::bounded_text(&title, 32);
                 ui.push_id(&id, |ui| {
                     ui.add_enabled_ui(!busy, |ui| {
                         ui.horizontal(|ui| {
-                            if ui
-                                .selectable_label(selected, egui::RichText::new(&title).strong())
-                                .clicked()
+                            if ui.selectable_label(selected, egui::RichText::new(&display_title).strong())
+                                .on_hover_text(title.as_str()).clicked()
                             {
                                 self.select_saved_chat(&id);
                             }
-                            if ui
-                                .button("×")
-                                .on_hover_text("Delete this saved chat")
-                                .clicked()
-                            {
-                                delete_id = Some(id.clone());
+                            if ui.button("×").on_hover_text("Delete this saved chat").clicked() {
+                                delete_chat = Some((id.clone(), title.clone()));
                             }
                         });
                     });
                     let age = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs()
-                        .saturating_sub(updated_at);
-                    let updated = if age < 60 {
-                        "just now".to_string()
-                    } else if age < 3_600 {
-                        format!("{}m ago", age / 60)
-                    } else if age < 86_400 {
-                        format!("{}h ago", age / 3_600)
-                    } else {
-                        format!("{}d ago", age / 86_400)
-                    };
+                        .unwrap_or_default().as_secs().saturating_sub(updated_at);
+                    let updated = if age < 60 { "just now".to_string() }
+                        else if age < 3_600 { format!("{}m ago", age / 60) }
+                        else if age < 86_400 { format!("{}h ago", age / 3_600) }
+                        else { format!("{}d ago", age / 86_400) };
                     ui.small(format!("{turns} exchange(s) · {updated}"));
+                    if !preview.trim().is_empty() {
+                        ui.small(saved_chats::bounded_text(&preview, 64));
+                    }
                 });
             }
         });
-        if let Some(id) = delete_id {
-            self.delete_saved_chat(&id);
+        if let Some((id, title)) = delete_chat {
+            self.confirmation = Some(Confirmation::DeleteSavedChat { id, title });
         }
     }
 
@@ -1600,10 +1653,7 @@ impl SeedCoreApp {
                 "Previous conversation for context only:\n{prior_chat_context}\n\nCurrent request:\n{prompt}"
             )
         };
-        #[cfg(not(target_os = "android"))]
         let backend = self.assistant_backend;
-        #[cfg(target_os = "android")]
-        let backend = api::BackendMode::Seeded;
         #[cfg(not(target_os = "android"))]
         let gguf_runtime = if backend == api::BackendMode::Gguf {
             match self.gguf_runtime.clone() {
@@ -1691,7 +1741,9 @@ impl SeedCoreApp {
                         .map(|answer| answer.text)
                 };
                 let mut verification_status = None;
-                let (result, source) = if let Some(answer) = pseudo_answer {
+                let (result, source) = if backend == api::BackendMode::PseudoOnly && conditioned_media.is_some() {
+                    (Err("Quick local mode does not process attachments. Choose a trained Seeded model to use local media conditioning.".to_string()), "Pseudo-AI")
+                } else if let Some(answer) = pseudo_answer {
                     (Ok(answer), "Pseudo-AI")
                 } else if backend == api::BackendMode::Gguf {
                     #[cfg(not(target_os = "android"))]
@@ -1770,6 +1822,8 @@ impl SeedCoreApp {
                     #[cfg(target_os = "android")]
                     let result: Result<String, String> = Err("GGUF inference is unavailable in this Android build.".into());
                     (result, "GGUF")
+                } else if backend == api::BackendMode::PseudoOnly {
+                    (Err("Quick local mode could not find a confident built-in/community answer. Open Model & runtime and choose a trained Seeded model or a local GGUF model for open-ended generation.".to_string()), "Pseudo-AI")
                 } else {
                     let result = if let Some(procedural_model) = procedural_model.as_ref() {
                         if mixed_media {
@@ -1832,9 +1886,8 @@ impl SeedCoreApp {
                     };
                     (result, "Seeded AI")
                 };
-                let training_pending = result
-                    .as_ref()
-                    .is_ok_and(|answer| !answer.trim().is_empty())
+                let training_pending = backend != api::BackendMode::PseudoOnly
+                    && result.as_ref().is_ok_and(|answer| !answer.trim().is_empty())
                     && !image_text.trim().is_empty();
                 let skipped_training = match result.as_ref() {
                     Ok(answer) if answer.trim().is_empty() => Some(
@@ -5292,51 +5345,67 @@ impl SeedCoreApp {
     }
 
     fn begin_confirmed_action(&mut self, confirmation: Confirmation) {
-        let Confirmation::ApplyPatch { root, patch } = confirmation;
-        self.patch_apply_running = true;
-        self.operation_status = "Applying the checked patch…".to_string();
-        let sender = self.event_sender.clone();
-        if let Err(error) = thread::Builder::new()
-            .name("seedcore-git-patch-apply".to_string())
-            .spawn(move || {
-                let result = agent::apply_git_patch(&root, &patch);
-                let _ = sender.send(AppEvent::PatchApplied(result));
-            })
-        {
-            self.patch_apply_running = false;
-            self.operation_status = format!("Could not start patch application: {error}");
+        match confirmation {
+            Confirmation::DeleteSavedChat { id, .. } => self.delete_saved_chat(&id),
+            Confirmation::ApplyPatch { root, patch } => {
+                self.patch_apply_running = true;
+                self.operation_status = "Applying the checked patch…".to_string();
+                let sender = self.event_sender.clone();
+                if let Err(error) = thread::Builder::new()
+                    .name("seedcore-git-patch-apply".to_string())
+                    .spawn(move || {
+                        let result = agent::apply_git_patch(&root, &patch);
+                        let _ = sender.send(AppEvent::PatchApplied(result));
+                    })
+                {
+                    self.patch_apply_running = false;
+                    self.operation_status = format!("Could not start patch application: {error}");
+                }
+            }
         }
     }
 
     fn render_confirmation(&mut self, context: &egui::Context) {
-        let Some(confirmation) = self.confirmation.take() else {
-            return;
+        let Some(confirmation) = self.confirmation.take() else { return; };
+        let title = match &confirmation {
+            Confirmation::ApplyPatch { .. } => "Confirm project action",
+            Confirmation::DeleteSavedChat { .. } => "Delete saved chat?",
         };
-        let mut keep_open = true;
+        let mut open = true;
         let mut confirmed = false;
-        egui::Window::new("Confirm project action")
+        let mut dismiss = false;
+        egui::Window::new(title)
+            .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(context, |ui| {
-                let Confirmation::ApplyPatch { root, .. } = &confirmation;
-                ui.label("This will write the currently checked diff into the project folder:");
-                ui.monospace(root.display().to_string());
-                ui.label("Git will re-check it immediately before applying. Review the diff above first.");
-                ui.add_space(8.0);
+                match &confirmation {
+                    Confirmation::ApplyPatch { root, .. } => {
+                        ui.label("This will write the currently checked diff into the project folder:");
+                        ui.monospace(root.display().to_string());
+                        ui.label("Git will re-check it immediately before applying. Review the diff above first.");
+                    }
+                    Confirmation::DeleteSavedChat { title, .. } => {
+                        ui.label(egui::RichText::new(title.as_str()).strong());
+                        ui.label("This removes the conversation and its saved messages from this device. This cannot be undone.");
+                    }
+                }
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Confirm and continue").clicked() {
-                        confirmed = true;
-                        keep_open = false;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        keep_open = false;
-                    }
+                    let confirm = match &confirmation {
+                        Confirmation::ApplyPatch { .. } => ui.button("Confirm and continue"),
+                        Confirmation::DeleteSavedChat { .. } => ui.add(
+                            egui::Button::new("Delete chat").fill(egui::Color32::from_rgb(130, 48, 55)),
+                        ),
+                    };
+                    if confirm.clicked() { confirmed = true; dismiss = true; }
+                    if ui.button("Cancel").clicked() { dismiss = true; }
                 });
             });
         if confirmed {
             self.begin_confirmed_action(confirmation);
-        } else if keep_open {
+        } else if open && !dismiss {
             self.confirmation = Some(confirmation);
         }
     }
@@ -7378,7 +7447,6 @@ impl SeedCoreApp {
         ui.add_space(8.0);
         ui.heading("Local API · OpenAI-compatible (chat completions + completions + models)");
         ui.label("Local-only by default (127.0.0.1). Network access uses a non-loopback bind address and a strong bearer token.");
-        #[cfg(not(target_os = "android"))]
         ui.small(format!("Inference backend follows the Assistant selection: {:?}.", self.assistant_backend));
         ui.horizontal_wrapped(|ui| {
             ui.label("Bind address");
@@ -7393,10 +7461,7 @@ impl SeedCoreApp {
                 .map(|g| g.is_some())
                 .unwrap_or(false);
             if !running && ui.button("Start API").clicked() {
-                #[cfg(not(target_os = "android"))]
                 let backend = self.assistant_backend;
-                #[cfg(target_os = "android")]
-                let backend = api::BackendMode::Seeded;
                 let config = api::ApiConfig {
                     addr: self.api_addr.clone(),
                     checkpoint: self.chat_ckpt_path.clone(),
@@ -9039,6 +9104,10 @@ ui.label("Training Studio: bounded 1 MiB local file/folder intake, hashed-contex
                 ui.heading("Start with a question or a small code task");
                 ui.label("Choose Ask or Code, type a request below, then send. Workspace context and attachments are optional and stay on this device.");
                 ui.small("Chats save locally. Follow-up requests use earlier turns from the selected session as context.");
+                if self.assistant_backend == api::BackendMode::PseudoOnly {
+                    ui.add_space(4.0);
+                    ui.label("Quick local mode is ready for exact built-in/community knowledge; it is not a general text generator. Open Model & runtime above to set up a model for open-ended answers.");
+                }
                 if !self.assistant_status.is_empty() {
                     ui.small(&self.assistant_status);
                 }
@@ -9170,29 +9239,43 @@ ui.label("Training Studio: bounded 1 MiB local file/folder intake, hashed-contex
     }
 
     fn render_assistant(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Assistant");
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Assistant");
+            ui.add_enabled_ui(!self.assistant_busy(), |ui| {
+                egui::ComboBox::from_id_salt("assistant-backend-toolbar")
+                    .selected_text(match self.assistant_backend {
+                        api::BackendMode::PseudoOnly => "Quick local",
+                        api::BackendMode::Seeded => "Seeded model",
+                        api::BackendMode::Gguf => "GGUF model",
+                        api::BackendMode::ChimeraPseudoOnly => "Restricted local mode",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.assistant_backend, api::BackendMode::PseudoOnly,
+                            "Quick local · no model needed");
+                        ui.selectable_value(&mut self.assistant_backend, api::BackendMode::Seeded,
+                            "Seeded model · train or load first");
+                        #[cfg(not(target_os = "android"))]
+                        ui.selectable_value(&mut self.assistant_backend, api::BackendMode::Gguf,
+                            "GGUF model · choose a local file");
+                    });
+            });
+            if ui.button(if self.chat_sidebar_open { "Hide chats" } else { "Show chats" }).clicked() {
+                self.chat_sidebar_open = !self.chat_sidebar_open;
+            }
+        });
         ui.label("A local research prototype. Responses may be wrong; project files are never changed without your explicit confirmation.");
         egui::CollapsingHeader::new("Model & runtime")
             .default_open(false)
             .show(ui, |ui| {
+                ui.small(match self.assistant_backend {
+                    api::BackendMode::PseudoOnly => "Quick local mode uses exact built-in/community knowledge. For open-ended generation, switch to a trained Seeded model or a local GGUF file.",
+                    api::BackendMode::Seeded => "Train or load a Seeded model in Training Studio before sending a request.",
+                    api::BackendMode::Gguf => "Choose and load a GGUF model below. Model files stay at their current paths.",
+                    api::BackendMode::ChimeraPseudoOnly => "This restricted mode is not available in the desktop chat UI.",
+                });
                 #[cfg(not(target_os = "android"))]
-                {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Combined backend");
-                        ui.selectable_value(
-                            &mut self.assistant_backend,
-                            api::BackendMode::Seeded,
-                            "Pseudo-AI + Seeded AI",
-                        );
-                        ui.selectable_value(
-                            &mut self.assistant_backend,
-                            api::BackendMode::Gguf,
-                            "Pseudo-AI + GGUF",
-                        );
-                    });
-                    if self.assistant_backend == api::BackendMode::Gguf {
-                        self.render_gguf_browser(ui);
-                    }
+                if self.assistant_backend == api::BackendMode::Gguf {
+                    self.render_gguf_browser(ui);
                 }
                 self.render_model_panel(ui);
             });
@@ -9660,14 +9743,7 @@ impl eframe::App for SeedCoreApp {
                                 ui.label(egui::RichText::new("RESEARCH PROTOTYPE").small().strong().color(egui::Color32::from_rgb(116, 221, 196)));
                             });
                         });
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.selectable_value(&mut self.main_tab, MainTab::CoreLab, "Core lab");
-                            ui.selectable_value(&mut self.main_tab, MainTab::TrainingStudio, "Training studio");
-                            ui.selectable_value(&mut self.main_tab, MainTab::Architecture, "Architecture");
-                            ui.selectable_value(&mut self.main_tab, MainTab::Assistant, "Assistant");
-                            ui.selectable_value(&mut self.main_tab, MainTab::Community, "Community");
-                        });
+                        ui.add_space(2.0);
                     });
                 ui.add_space(5.0);
             });
@@ -9682,7 +9758,12 @@ impl eframe::App for SeedCoreApp {
                 });
         }
 
-        if self.main_tab == MainTab::Assistant {
+        egui::SidePanel::left("studio_navigation")
+            .resizable(false)
+            .default_width(164.0)
+            .show(context, |ui| self.render_studio_navigation(ui));
+
+        if self.main_tab == MainTab::Assistant && self.chat_sidebar_open {
             egui::SidePanel::left("saved_chat_sessions")
                 .resizable(true)
                 .default_width(250.0)
@@ -9801,7 +9882,7 @@ mod tests {
     fn assistant_has_separate_q_and_a_and_coding_modes() {
         assert_ne!(AssistantMode::GeneralQuestion, AssistantMode::CodingDiff);
         let app = SeedCoreApp::default();
-        assert_eq!(app.main_tab, MainTab::CoreLab);
+        assert_eq!(app.main_tab, MainTab::Assistant);
         assert!(!app.settings_open, "the Settings window starts closed");
         assert!(app.last_user_message.is_empty());
     }

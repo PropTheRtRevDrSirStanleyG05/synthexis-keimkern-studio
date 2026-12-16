@@ -1,6 +1,6 @@
 [package]
 name = "seedcore-lab"
-version = "0.3.6"
+version = "0.3.7"
 edition = "2021"
 license = "MIT"
 description = "Standalone procedural seed AI research prototype with a GUI-first development harness"
@@ -42,7 +42,7 @@ jni = "0.22.4"
 
 [package.metadata.android]
 package = "com.synthexis.keimkernstudio"
-apk_name = "Synthexis-KeimKern-Studio-0.3.6"
+apk_name = "Synthexis-KeimKern-Studio-0.3.7"
 
 [package.metadata.android.sdk]
 min_sdk_version = 23
