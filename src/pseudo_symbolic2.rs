@@ -1649,11 +1649,14 @@ impl Symbolic2Engine {
         deq_input[cfc_lanes..2 * cfc_lanes]
             .copy_from_slice(&cfc.states[2][..cfc_lanes]);
         modulate_deq_input(&mut deq_input, &route_weights);
-        let symbolic_context = bounded_response
+        let mut trailing_tokens = bounded_response
             .split_whitespace()
             .rev()
             .take(2)
-            .rev()
+            .collect::<Vec<_>>();
+        trailing_tokens.reverse();
+        let symbolic_context = trailing_tokens
+            .into_iter()
             .map(|token| {
                 token
                     .trim_matches(|character: char| !character.is_alphanumeric())
