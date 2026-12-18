@@ -467,6 +467,8 @@ struct SeedCoreApp {
     core_status: String,
     benchmark_running: bool,
     keimkern_status: Arc<std::sync::Mutex<String>>,
+    pseudo_response_conditioner:
+        Arc<std::sync::Mutex<crate::pseudo_symbolic2::Symbolic2Engine>>,
     seedify_path: String,
     teacher_path: String,
     teacher2_path: String,
@@ -658,6 +660,11 @@ impl Default for SeedCoreApp {
         } else {
             "Ready when you are.".to_string()
         };
+        let mut pseudo_response_conditioner =
+            crate::pseudo_symbolic2::Symbolic2Engine::new();
+        if let Err(error) = pseudo_response_conditioner.configure_deq_from_env() {
+            eprintln!("ignoring invalid Pseudo-AI DEQ setting: {error}");
+        }
         Self {
             main_tab: MainTab::Assistant,
             settings_open: false,
@@ -722,6 +729,9 @@ impl Default for SeedCoreApp {
                 .to_string(),
             benchmark_running: false,
             keimkern_status: Arc::new(std::sync::Mutex::new("KeimKern core not trained yet this session.".to_string())),
+            pseudo_response_conditioner: Arc::new(std::sync::Mutex::new(
+                pseudo_response_conditioner,
+            )),
             seedify_path: String::new(),
             teacher_path: String::new(),
             teacher2_path: String::new(),
@@ -1725,6 +1735,7 @@ impl SeedCoreApp {
             api::BackendMode::ChimeraPseudoOnly => "Pseudo-AI only; Chimera recurrence is active and generation is disabled…".to_string(),
         };
         let sender = self.event_sender.clone();
+        let pseudo_response_conditioner = self.pseudo_response_conditioner.clone();
         if let Err(error) = thread::Builder::new()
             .name("seedcore-local-generation".to_string())
             .spawn(move || {
@@ -1738,7 +1749,16 @@ impl SeedCoreApp {
                     pseudo
                         .answer_with_generation_memory(&pseudo_query)
                         .filter(|answer| answer.confidence >= 0.8)
-                        .map(|answer| answer.text)
+                        .map(|answer| {
+                            pseudo_response_conditioner
+                                .lock()
+                                .unwrap()
+                                .condition_response(
+                                    &pseudo_query,
+                                    &answer.text,
+                                    answer.mechanism,
+                                )
+                        })
                 };
                 let mut verification_status = None;
                 let (result, source) = if backend == api::BackendMode::PseudoOnly && conditioned_media.is_some() {

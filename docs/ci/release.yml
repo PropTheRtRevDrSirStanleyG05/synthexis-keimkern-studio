@@ -8,7 +8,7 @@ on:
       tag:
         description: "Release tag to validate or publish (vMAJOR.MINOR.PATCH)"
         required: true
-        default: "v0.3.7"
+        default: "v0.3.8"
       publish:
         description: "Publish after validation; leave false for a build-only preflight"
         required: true
@@ -98,7 +98,25 @@ jobs:
       - name: Cache Rust
         uses: swatinem/rust-cache@v2
       - name: Build (release)
-        run: cargo build --release --locked -p seedcore-lab
+        shell: bash
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          set -o pipefail
+          cargo build --release --locked -p seedcore-lab 2>&1 | tee "$RUNNER_TEMP/keimkern-build.log"
+      - name: Summarize Rust build failure
+        if: failure()
+        shell: bash
+        run: |
+          echo '### Rust build diagnostics (last 100 lines)' >> "$GITHUB_STEP_SUMMARY"
+          tail -n 100 "$RUNNER_TEMP/keimkern-build.log" >> "$GITHUB_STEP_SUMMARY" || true
+          while IFS= read -r line; do
+            safe_line="${line//'%'/'%25'}"
+            safe_line="${safe_line//$'\r'/'%0D'}"
+            safe_line="${safe_line//':'/'%3A'}"
+            safe_line="${safe_line//','/'%2C'}"
+            echo "::error title=Rust build diagnostic::$safe_line"
+          done < <(grep -Ei -B 4 -A 8 'error(\[[^]]+\])?:|could not compile|failed to run|did not execute successfully|panicked at' "$RUNNER_TEMP/keimkern-build.log" | tail -n 35)
       - name: Stage Linux artifact
         shell: bash
         run: |
@@ -195,7 +213,22 @@ jobs:
       - name: Cache Rust
         uses: swatinem/rust-cache@v2
       - name: Build (release)
-        run: cargo build --release --locked -p seedcore-lab
+        shell: pwsh
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          cargo build --release --locked -p seedcore-lab 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\keimkern-build.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Summarize Rust build failure
+        if: failure()
+        shell: pwsh
+        run: |
+          "### Rust build diagnostics (last 100 lines)" | Add-Content $env:GITHUB_STEP_SUMMARY
+          Get-Content "$env:RUNNER_TEMP\keimkern-build.log" -Tail 100 | Add-Content $env:GITHUB_STEP_SUMMARY
+          Get-Content "$env:RUNNER_TEMP\keimkern-build.log" | Where-Object { $_ -match 'error(\[[^]]+\])?:|could not compile|failed to run|did not execute successfully|panicked at|src.*:[0-9]+' } | Select-Object -Last 25 | ForEach-Object {
+            $safeLine = $_.Replace('%', '%25').Replace("`r", '%0D').Replace(':', '%3A').Replace(',', '%2C')
+            Write-Output "::error title=Rust build diagnostic::$safeLine"
+          }
       - name: Package Windows .exe and .zip
         shell: pwsh
         run: |
@@ -274,6 +307,8 @@ jobs:
         run: cargo install cargo-apk --locked
       - name: Build debug APK
         shell: bash
+        env:
+          CARGO_TERM_COLOR: never
         run: |
           set -euo pipefail
           toolchain_bin="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -283,7 +318,20 @@ jobs:
           export AR_aarch64_linux_android="$toolchain_bin/llvm-ar"
           export CFLAGS_aarch64_linux_android="--target=aarch64-linux-android23"
           export CXXFLAGS_aarch64_linux_android="--target=aarch64-linux-android23"
-          cargo apk build --lib --target aarch64-linux-android
+          cargo apk build --lib --target aarch64-linux-android 2>&1 | tee "$RUNNER_TEMP/keimkern-build.log"
+      - name: Summarize Rust build failure
+        if: failure()
+        shell: bash
+        run: |
+          echo '### Rust build diagnostics (last 100 lines)' >> "$GITHUB_STEP_SUMMARY"
+          tail -n 100 "$RUNNER_TEMP/keimkern-build.log" >> "$GITHUB_STEP_SUMMARY" || true
+          while IFS= read -r line; do
+            safe_line="${line//'%'/'%25'}"
+            safe_line="${safe_line//$'\r'/'%0D'}"
+            safe_line="${safe_line//':'/'%3A'}"
+            safe_line="${safe_line//','/'%2C'}"
+            echo "::error title=Rust build diagnostic::$safe_line"
+          done < <(grep -Ei -B 4 -A 8 'error(\[[^]]+\])?:|could not compile|failed to run|did not execute successfully|panicked at' "$RUNNER_TEMP/keimkern-build.log" | tail -n 35)
       - name: Compile SAF activity, add DEX, and sign APK
         shell: bash
         run: |

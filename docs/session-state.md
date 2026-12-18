@@ -11,12 +11,15 @@ same state; neither side starts cold.
 
 ## What is shared
 
-- **Chimera recurrence** — serialized `KeimState` (KEIMST3: matrix
+- **Chimera recurrence** — serialized `KeimState` (KEIMST4: matrix
   fast-state per effective layer, LIV conv history, ROSA masks,
-  conditioning, alpha gates, TTT-E2E fast-state matrix and JEPA latent
-  history; cfg fingerprint validated, fail-closed on mismatch/corruption).
-  KEIMST1/2 remain loadable; newly enabled recurrence state initializes
-  from the checkpoint. Pseudo turns absorb into the shared state
+  conditioning, alpha gates, TTT-E2E fast-state matrix, JEPA latent
+  history, and bounded Titans residual/momentum/surprise gate; cfg
+  fingerprint validated, fail-closed on mismatch/corruption). KEIMST1–3
+  remain loadable; Titans state initializes cold from an older snapshot.
+  The seeded SwiGLU projection is Tier 2 only; public/Tier 1 and raw-GGUF
+  API sessions synchronize the shared state without executing that projection.
+  Pseudo turns absorb into the shared state
   (`KeimModel::absorb_text` steps the transcript delta through the
   recurrence without generating); generation restores it and steps
   only the unabsorbed prompt delta, so OpenAI clients resending the

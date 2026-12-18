@@ -6,11 +6,7 @@ Separately, the public Pseudo-AI service worker polls the repository's `main` br
 
 The release workflow runs on a `v*` tag or from **Actions → Release → Run workflow**. A manual run defaults to `publish=false`, building and uploading verified artifacts without creating a release; manual publication requires `publish=true`. A tag push is the normal release path. Publication waits for the Linux, Windows, and Android jobs, verifies the `.deb`, AppImage, standalone `.exe`, APK, package versions, and checksums, then attaches the artifacts. Its `contents: write` permission is needed to attach release files.
 
-The latest public release is v0.3.6, which includes the Assistant UI refresh
-and locally saved multi-turn chats. The v0.3.0 validation-release details
-below are historical; their package status is not a statement about the v0.3.6
-artifacts. The v0.3.6 release remains validation-only, not a production-ready
-build. v0.3.7 is the current validation candidate and is not production-ready.
+The latest public release is v0.3.7, a validation build with the Assistant UI refresh and locally saved multi-turn chats. The v0.3.0 validation-release details below are historical. v0.3.8 is the current validation candidate; it adds broader Pseudo-AI CfC+DEQ response conditioning and bounded solver microcalls. A passing package build is not production readiness: v0.3.8 remains validation-only, not production-ready, and does not establish naturalness, semantic gains, or full Tier acceptance.
 
 ## Pre-release gates
 

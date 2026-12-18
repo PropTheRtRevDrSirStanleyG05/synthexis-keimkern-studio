@@ -1127,6 +1127,20 @@ impl<C: Responder, E: Responder> Cascade<C, E> {
         self.thresholds.gate.energy(q, GateContext::default())
     }
 
+    /// Configure the shared Pseudo-AI DEQ iteration budget (4..=32).
+    /// This controls response conditioning without changing solver payloads.
+    pub fn set_pseudo_deq_iterations(&mut self, iterations: u8) -> Result<(), String> {
+        self.thresholds.sym2_engine.set_deq_iterations(iterations)
+    }
+
+    pub fn pseudo_deq_iterations(&self) -> u8 {
+        self.thresholds.sym2_engine.deq_iterations()
+    }
+
+    pub fn configure_pseudo_deq_from_env(&mut self) -> Result<(), String> {
+        self.thresholds.sym2_engine.configure_deq_from_env()
+    }
+
     /// Deterministic adaptive tool plan for a query (pseudo_tools):
     /// intent->tool, schema slots, chaining. Empty steps = decline,
     /// escalate to core/expert. Execute via
@@ -1147,6 +1161,13 @@ impl<C: Responder, E: Responder> Cascade<C, E> {
         let start = Instant::now();
         self.seed_gate();
         let (text, tier, conf, energy, sample) = self.resolve(q);
+        let text = if matches!(tier, Tier::Pseudo | Tier::Cache | Tier::Rules) {
+            self.thresholds
+                .sym2_engine
+                .condition_response(q, &text, "cascade-pseudo")
+        } else {
+            text
+        };
         // Online gate update: core-accepted requests train the predictor
         // and recalibrate the threshold. Expert escalations never train it
         // (anti-collapse); while unseeded, any non-expert resolution
@@ -1545,6 +1566,34 @@ mod tests {
         assert_eq!(answer.tier, Tier::Pseudo);
         assert!(answer.text.starts_with("solution: "), "{}", answer.text);
     }
+    #[test]
+    fn cascade_exposes_bounded_pseudo_deq_compute_setting() {
+        let mut cascade = build(0.9);
+        assert_eq!(cascade.pseudo_deq_iterations(), 4);
+        cascade
+            .set_pseudo_deq_iterations(12)
+            .expect("valid DEQ iteration count");
+        assert_eq!(cascade.pseudo_deq_iterations(), 12);
+        assert!(cascade.set_pseudo_deq_iterations(3).is_err());
+        assert_eq!(cascade.pseudo_deq_iterations(), 12);
+    }
+
+    #[test]
+    fn cascade_pseudo_fluency_output_passes_through_cfc_deq_conditioner() {
+        let paragraph = "The big fast system can help teams use a good method, and it is important to make a clear plan. ".repeat(8);
+        let query = format!("paraphrase: {paragraph}");
+        let voice = pseudo_fluency::Voice::orion(pseudo_fluency::hash_seed(&query));
+        let (raw, _) = pseudo_fluency::answer(&query, &voice)
+            .expect("fixture must produce a deterministic paraphrase");
+        let expected = pseudo_symbolic2::Symbolic2Engine::new()
+            .condition_response(&query, &raw, "cascade-pseudo");
+
+        let mut cascade = build(0.9);
+        let answer = cascade.ask(&query);
+        assert_eq!(answer.tier, Tier::Pseudo);
+        assert_eq!(answer.text, expected);
+    }
+
     #[test]
     fn training_free_generators_resolve_in_pseudo_tier() {
         let mut c = build(0.9);

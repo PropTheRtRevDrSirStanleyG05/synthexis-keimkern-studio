@@ -1,5 +1,19 @@
 # Synthexis KeimKern Studio — release notes
 
+## v0.3.8 validation release — integrated Pseudo-AI conditioning
+
+Routes the supported API, generic cascade, desktop fallback, pseudo-tool text,
+and offline evaluation prose through the shared CfC+DEQ response conditioner.
+Adds bounded, configurable DEQ steps, mechanism-aware specialist modulation,
+and bounded in-loop TTT, ontology, CSP, equality, formal, Bayesian, abstract,
+IR/CEGIS/ATN, and foundations-solver hints. Keeps Forward-Forward influence
+behind verifier-gated positive and negative updates and preserves structured
+outputs using conservative heuristics. Tier 2 memory/runtime and compatibility
+work is also included. These changes are prototypes: they do not establish
+natural-tone quality, semantic gains, or full Tier acceptance. The release is
+validation-only, not production-ready. Windows is unsigned; Android is a
+debug-signed arm64 APK and is not store-ready.
+
 ## v0.3.7 validation release — studio-style chat workspace
 
 Refines the Assistant into a local-LLM studio layout with a persistent workspace

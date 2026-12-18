@@ -7,18 +7,23 @@
 //! the model input boundary; this is not the full learned universal byte-BPE.
 //!
 //! Hierarchy (Stanley's design): the procedural seed core is the core; Chimera
-//! recurrence layers live *inside* it. The Chimera stack in this core is the
-//! full six-component stack, heterogeneously scheduled across effective
-//! (looped) layers: State Matrix (Mamba-inspired, project-defined), LIV
-//! convolution (LFM2-style), TTT-E2E Hidden State (RWKV-7-inspired
-//! fast-weight matrix, prediction-error rank-one update), ROSA recurrence
-//! (RWKV-8-inspired 1-bit suffix routes), Gated DeltaNet (gated delta-rule
-//! matrix state, q/k normalization), and SuLoRA (routed subspace residual,
-//! shared seeded basis). All are bounded/project-defined versions; no
-//! canonical-parity claim. Matrix states are head-split and counted in
+//! recurrence layers live *inside* it. The Chimera stack in this core has six
+//! heterogeneous components scheduled across effective (looped) layers:
+//! State Matrix (Mamba-inspired, project-defined), LIV convolution (LFM2-style),
+//! TTT-E2E Hidden State (RWKV-7-inspired fast-weight matrix,
+//! prediction-error rank-one update), ROSA recurrence (RWKV-8-inspired 1-bit
+//! suffix routes), Gated DeltaNet (gated delta-rule matrix state, q/k
+//! normalization), and SuLoRA (routed subspace residual, shared seeded basis).
+//! After that stack, an attention-free seeded SwiGLU Titans-style runtime
+//! memory runs before causal JEPA. Its current bounded residual update is a
+//! prototype: sequence-loss training uses a straight-through identity
+//! derivative and does not update its seeded projection weights. All
+//! components remain project-defined; matrix states are counted in
 //! state_bytes_per_agent(). State carry across tokens is stop-gradient
 //! (truncated BPTT through the fast-state update is not claimed); gradients
-//! flow through each step's q/k/v/gate/eta/route-embedding paths. Every projection is parameterized as
+//! flow through each step's q/k/v/gate/eta/route-embedding paths, but do not
+//! train the current Titans SwiGLU projections. Core learned projections are
+//! parameterized as
 //!
 //! ```text
 //! W = sum_k alpha[row,k] * B_k(seed)  +  U V^T  +  bias
@@ -378,6 +383,9 @@ pub const SULORA_EXPERTS: usize = 8;
 pub const ROSA_CHANNELS: usize = 16;
 pub const ROSA_PATTERNS: usize = 16;
 pub const ROSA_CODE_DIM: usize = 8;
+const TITANS_SURPRISE_THRESHOLD_DEFAULT: f32 = 0.02;
+const TITANS_MOMENTUM_DECAY_BASE: f32 = 0.85;
+const TITANS_WRITE_RATE: f32 = 0.015;
 
 /// Common-input v1 has separate trainable rows for literal text bytes, opaque
 /// model-token bytes, typed controls/EOG, and an empty opaque token.
@@ -468,6 +476,9 @@ pub struct KeimModel {
     /// Versioned byte/event ingress adapter. Kept outside the legacy dense
     /// parameter prefix so KEIMKRN2–5 layouts remain byte-for-byte compatible.
     common_input_encoder: Option<CommonInputEncoder>,
+    /// Enabled only for the Tier 2 seeded backend; raw Tier 3 GGUF bridges
+    /// keep recurrence synchronization but do not consume seed-generated MAL weights.
+    titans_mal_enabled: bool,
     pub logical_weights: usize,
 }
 
@@ -586,6 +597,7 @@ impl KeimModel {
             ttt_hidden_state,
             ttt_e2e_training_steps: 0,
             common_input_encoder: None,
+            titans_mal_enabled: true,
             logical_weights: logical,
         };
         model.init_params();
@@ -609,6 +621,16 @@ impl KeimModel {
 
     pub fn ttt_e2e_training_steps(&self) -> u64 {
         self.ttt_e2e_training_steps
+    }
+
+    pub fn titans_mal_enabled(&self) -> bool {
+        self.titans_mal_enabled
+    }
+
+    /// Set the runtime tier boundary. Tier 3 may synchronize recurrent state,
+    /// but it must not execute the Tier 2 seed-generated Titans projections.
+    pub fn set_titans_mal_enabled(&mut self, enabled: bool) {
+        self.titans_mal_enabled = enabled;
     }
 
     pub fn common_input_version(&self) -> Option<u64> {
@@ -933,6 +955,15 @@ impl KeimModel {
         state: &mut KeimState,
         input: &UniversalInputToken,
     ) -> Result<(Vec<f32>, Vec<f32>), String> {
+        self.step_common_input_with_hidden_mode(state, input, true)
+    }
+
+    fn step_common_input_with_hidden_mode(
+        &self,
+        state: &mut KeimState,
+        input: &UniversalInputToken,
+        apply_titans: bool,
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
         let encoder = self
             .common_input_encoder
             .as_ref()
@@ -991,8 +1022,11 @@ impl KeimModel {
                 .checked_add(hidden)
                 .filter(|&end| end <= encoder.embeddings.len())
                 .ok_or_else(|| "common input row is outside the v1 encoder".to_string())?;
-            (logits, hidden_state) =
-                self.step_embedding_with_hidden(state, &encoder.embeddings[start..end]);
+            (logits, hidden_state) = self.step_embedding_with_hidden_mode(
+                state,
+                &encoder.embeddings[start..end],
+                apply_titans,
+            );
         }
         Ok((logits, hidden_state))
     }
@@ -1031,7 +1065,7 @@ impl KeimModel {
     pub fn absorb_common_text(&self, state: &mut KeimState, text: &str) -> Result<usize, String> {
         let input = UniversalInputToken::TextBytes(text.as_bytes().to_vec());
         if self.common_input_encoder.is_some() {
-            self.step_common_input(state, &input)?;
+            self.step_common_input_with_hidden_mode(state, &input, false)?;
             return Ok(text.len());
         }
         let tokenizer = self
@@ -1040,7 +1074,9 @@ impl KeimModel {
             .ok_or_else(|| "checkpoint has no BPE tokenizer".to_string())?;
         let ids = encode_common_text_for_chimera(tokenizer, text)?;
         for id in &ids {
-            self.step(state, *id);
+            let mut embedding = vec![0.0; self.cfg.hidden];
+            self.embed(*id, &mut embedding);
+            self.step_embedding_with_hidden_mode(state, &embedding, false);
         }
         Ok(ids.len())
     }
@@ -1085,6 +1121,9 @@ impl KeimModel {
         }
         if self.ttt_e2e_enabled() {
             order.push("TTT-E2E Hidden State (trainable fast-state recurrence)");
+        }
+        if self.titans_mal_enabled {
+            order.push("Titans MAL (seeded SwiGLU; bounded test-time residual)");
         }
         if self.jepa_enabled() {
             order.push("JEPA StatePredictor (causal latent residual)");
@@ -1245,8 +1284,8 @@ impl KeimModel {
     pub fn d_head(&self) -> usize {
         self.cfg.hidden / self.cfg.heads.max(1)
     }
-    /// Per-agent recurrent state bytes (matrix states + conv/ROSA/JEPA history).
-    /// Weights are shared across agents; this is the per-sub-agent cost.
+    /// Per-agent recurrent state bytes (matrix/conv/ROSA/JEPA/TTT/Titans
+    /// history). Weights are shared across agents; this is per-agent cost.
     pub fn state_bytes_per_agent(&self) -> usize {
         let dh = self.d_head();
         let mut total = 0usize;
@@ -1263,6 +1302,8 @@ impl KeimModel {
         if self.ttt_e2e_enabled() {
             total += self.cfg.hidden * self.cfg.hidden * 4 + 8;
         }
+        // Tier 2 Titans associative residual and test-time momentum.
+        total += self.cfg.hidden * 2 * 4 + 2 * 4 + 8;
         total
     }
     pub fn chimera_schedule(&self) -> Vec<String> {
@@ -1771,6 +1812,27 @@ impl KeimModel {
 /// a recurrent state cannot un-consume rejected draft tokens, so the
 /// round-start state is snapshotted and replayed over accepted tokens.
 #[derive(Clone)]
+struct TitansRuntimeState {
+    memory: Vec<f32>,
+    momentum: Vec<f32>,
+    surprise_ema: f32,
+    surprise_threshold: f32,
+    steps: u64,
+}
+
+impl TitansRuntimeState {
+    fn new(hidden: usize) -> Self {
+        Self {
+            memory: vec![0.0; hidden],
+            momentum: vec![0.0; hidden],
+            surprise_ema: 0.0,
+            surprise_threshold: TITANS_SURPRISE_THRESHOLD_DEFAULT,
+            steps: 0,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct KeimState {
     /// Head-split matrix fast-state per effective layer (empty for ROSA layer).
     mat: Vec<Vec<f32>>,
@@ -1786,6 +1848,9 @@ pub struct KeimState {
     ttt_state: Vec<f32>,
     /// Counts actual TTT-E2E recurrence evaluations in this session.
     ttt_steps: u64,
+    /// Bounded Tier 2 Titans MAL runtime state; Tier 1 retains its separate
+    /// dense-memory implementation and does not consume PRNG-seeded weights.
+    titans: TitansRuntimeState,
 }
 
 impl KeimState {
@@ -1798,17 +1863,29 @@ impl KeimState {
         self.ttt_steps
     }
 
-    /// Serialize the full Chimera recurrence (matrix fast-state,
-    /// LIV conv history, ROSA masks, conditioning, alpha gates) so a
-    /// session can persist / transfer between pseudo-AI and generated
-    /// tiers under one API model id (docs/session-state.md).
-    /// Format KEIMST3: KEIMST2 fields plus the TTT-E2E fast state and step
-    /// counter. KEIMST1/2 remain readable; newly enabled states initialize
-    /// from the checkpoint's learned fast-state matrix.
+    pub fn titans_mal_steps(&self) -> u64 {
+        self.titans.steps
+    }
+
+    /// Set the surprise floor for Titans test-time writes. Values are clamped
+    /// to a finite, useful interval so callers cannot destabilize session state.
+    pub fn set_titans_surprise_threshold(&mut self, threshold: f32) {
+        if threshold.is_finite() {
+            self.titans.surprise_threshold = threshold.clamp(1.0e-5, 4.0);
+        }
+    }
+
+    /// Serialize the full Chimera recurrence (matrix fast-state, LIV conv
+    /// history, ROSA masks, conditioning, alpha gates, JEPA/TTT state, and
+    /// Titans runtime residual) so sessions can persist/transfer under one
+    /// API model id (docs/session-state.md).
+    /// Format KEIMST4: KEIMST3 fields plus bounded Titans MAL state and
+    /// step counter. KEIMST1-3 remain readable; newly enabled state initializes
+    /// its Titans residual and momentum to zero.
     pub fn to_bytes(&self, model: &KeimModel) -> Vec<u8> {
         let cfg = &model.cfg;
         let mut out = Vec::new();
-        out.extend_from_slice(b"KEIMST3\0");
+        out.extend_from_slice(b"KEIMST4\0");
         for v in [
             cfg.seed,
             cfg.hidden as u64,
@@ -1851,6 +1928,11 @@ impl KeimState {
         out.extend_from_slice(&self.jepa_steps.to_le_bytes());
         put_f32s(&mut out, &self.ttt_state);
         out.extend_from_slice(&self.ttt_steps.to_le_bytes());
+        put_f32s(&mut out, &self.titans.memory);
+        put_f32s(&mut out, &self.titans.momentum);
+        out.extend_from_slice(&self.titans.surprise_ema.to_le_bytes());
+        out.extend_from_slice(&self.titans.surprise_threshold.to_le_bytes());
+        out.extend_from_slice(&self.titans.steps.to_le_bytes());
         out
     }
 
@@ -1902,6 +1984,7 @@ impl KeimState {
             b"KEIMST1\0" => 1,
             b"KEIMST2\0" => 2,
             b"KEIMST3\0" => 3,
+            b"KEIMST4\0" => 4,
             _ => return Err("keimstate bad magic".into()),
         };
         let fp = [
@@ -2010,6 +2093,31 @@ impl KeimState {
         } else {
             (Vec::new(), 0)
         };
+        let titans = if format_version >= 4 {
+            let memory = rd.f32s(cfg.hidden)?;
+            let momentum = rd.f32s(cfg.hidden)?;
+            if memory.len() != cfg.hidden || momentum.len() != cfg.hidden {
+                return Err("keimstate Titans MAL state shape mismatch".into());
+            }
+            let surprise_ema = f32::from_le_bytes(rd.take(4)?.try_into().unwrap());
+            let surprise_threshold = f32::from_le_bytes(rd.take(4)?.try_into().unwrap());
+            if !surprise_ema.is_finite()
+                || surprise_ema < 0.0
+                || !surprise_threshold.is_finite()
+                || !(1.0e-5..=4.0).contains(&surprise_threshold)
+            {
+                return Err("keimstate invalid Titans MAL gate".into());
+            }
+            TitansRuntimeState {
+                memory,
+                momentum,
+                surprise_ema,
+                surprise_threshold,
+                steps: rd.u64()?,
+            }
+        } else {
+            TitansRuntimeState::new(cfg.hidden)
+        };
         if rd.pos != buf.len() {
             return Err("keimstate trailing bytes".into());
         }
@@ -2023,6 +2131,7 @@ impl KeimState {
             jepa_steps,
             ttt_state,
             ttt_steps,
+            titans,
         })
     }
 }
@@ -2084,6 +2193,7 @@ impl KeimModel {
                 .map(|mixer| mixer.initial_state.clone())
                 .unwrap_or_default(),
             ttt_steps: 0,
+            titans: TitansRuntimeState::new(self.cfg.hidden),
         }
     }
 
@@ -2102,8 +2212,10 @@ impl KeimModel {
         // app/API loaders migrate before serving, so this branch is only a
         // compatibility path for checkpoints not yet activated for v1 input.
         let ids = tok.encode(text);
-        for &t in &ids {
-            self.step(st, t);
+        for &token in &ids {
+            let mut embedding = vec![0.0; self.cfg.hidden];
+            self.embed(token, &mut embedding);
+            self.step_embedding_with_hidden_mode(st, &embedding, false);
         }
         ids.len()
     }
@@ -2394,6 +2506,88 @@ impl KeimModel {
         Some(row)
     }
 
+    /// Attention-free Titans-style associative memory layer. Its two-layer
+    /// SwiGLU projections are regenerated from the Tier 2 model seed; only the
+    /// bounded residual and momentum live in shared recurrent session state.
+    /// This is a deterministic compact prototype, not a trained low-rank
+    /// checkpoint residual or a canonical Titans implementation.
+    fn titans_mal_step(&self, x: &mut [f32], state: &mut TitansRuntimeState) {
+        if !self.titans_mal_enabled {
+            return;
+        }
+        let h = self.cfg.hidden;
+        if state.memory.len() != h || state.momentum.len() != h {
+            state.memory = vec![0.0; h];
+            state.momentum = vec![0.0; h];
+            state.surprise_ema = 0.0;
+        }
+        let width = h.min(32).max(1);
+        let input_scale = 1.0 / ((2 * h) as f32).sqrt();
+        let mut gates = vec![0.0f32; width];
+        let mut values = vec![0.0f32; width];
+        for row in 0..width {
+            for col in 0..h {
+                let z = x[col] + state.memory[col];
+                gates[row] += basis_trit(self.cfg.seed ^ 0x5449_5441_4e53_0101, 0, row, col)
+                    * z * input_scale;
+                values[row] += basis_trit(self.cfg.seed ^ 0x5449_5441_4e53_0202, 0, row, col)
+                    * z * input_scale;
+            }
+            for col in 0..h {
+                let z = x[col] - state.memory[col];
+                gates[row] += basis_trit(self.cfg.seed ^ 0x5449_5441_4e53_0101, 0, row, h + col)
+                    * z * input_scale;
+                values[row] += basis_trit(self.cfg.seed ^ 0x5449_5441_4e53_0202, 0, row, h + col)
+                    * z * input_scale;
+            }
+        }
+        let mut hidden = vec![0.0f32; width];
+        for i in 0..width {
+            let silu = gates[i] / (1.0 + (-gates[i]).exp());
+            hidden[i] = silu * values[i];
+        }
+        let output_scale = 0.05 / (width as f32).sqrt();
+        for col in 0..h {
+            let mut output = 0.0f32;
+            for row in 0..width {
+                output += basis_trit(self.cfg.seed ^ 0x5449_5441_4e53_0303, 0, col, row)
+                    * hidden[row];
+            }
+            x[col] += output * output_scale;
+        }
+
+        // One-vector associative reconstruction objective: L = 1/2 ||M-x||².
+        // Surprise gates the local update; eta and decay adapt monotonically
+        // with normalized surprise and both state vectors remain bounded.
+        let surprise = x
+            .iter()
+            .zip(&state.memory)
+            .map(|(value, memory)| (value - memory).powi(2))
+            .sum::<f32>()
+            / h as f32;
+        let old_ema = state.surprise_ema;
+        state.surprise_ema = if old_ema == 0.0 {
+            surprise
+        } else {
+            0.99 * old_ema + 0.01 * surprise
+        };
+        if surprise >= state.surprise_threshold {
+            let relative = (surprise / (old_ema + 1.0e-4)).clamp(0.0, 8.0);
+            let adapt = relative / (1.0 + relative);
+            let eta = (TITANS_MOMENTUM_DECAY_BASE + 0.12 * adapt).clamp(0.5, 0.98);
+            let alpha = (0.001 + 0.009 * adapt).clamp(0.001, 0.01);
+            for i in 0..h {
+                let grad = state.memory[i] - x[i];
+                let momentum = (eta * state.momentum[i] - TITANS_WRITE_RATE * grad)
+                    .clamp(-0.5, 0.5);
+                state.momentum[i] = momentum;
+                state.memory[i] = ((1.0 - alpha) * state.memory[i] + momentum)
+                    .clamp(-4.0, 4.0);
+            }
+        }
+        state.steps = state.steps.saturating_add(1);
+    }
+
     /// One embedding vector in (text or encoder-free media projection,
     /// see core_multimodal), next-token logits out. Same Chimera path.
     pub fn step_embedding(&self, st: &mut KeimState, emb_in: &[f32]) -> Vec<f32> {
@@ -2406,6 +2600,15 @@ impl KeimModel {
         &self,
         st: &mut KeimState,
         emb_in: &[f32],
+    ) -> (Vec<f32>, Vec<f32>) {
+        self.step_embedding_with_hidden_mode(st, emb_in, true)
+    }
+
+    fn step_embedding_with_hidden_mode(
+        &self,
+        st: &mut KeimState,
+        emb_in: &[f32],
+        apply_titans: bool,
     ) -> (Vec<f32>, Vec<f32>) {
         let cfg = &self.cfg;
         let h = cfg.hidden;
@@ -2520,6 +2723,9 @@ impl KeimModel {
                 x[c] += ttt_output[c];
             }
             st.ttt_steps = st.ttt_steps.saturating_add(1);
+        }
+        if apply_titans {
+            self.titans_mal_step(&mut x, &mut st.titans);
         }
         if self.jepa_enabled() {
             if st.jepa_state.len() != h {
@@ -3088,6 +3294,10 @@ fn batch_grad(
         } else {
             Vec::new()
         };
+        // Keep the stateful Titans forward aligned with token-by-token
+        // inference. Its fixed seeded projection uses a straight-through
+        // identity derivative; MAL weights are not trained by this routine.
+        let mut titans_state = TitansRuntimeState::new(h);
         let mut logits_all: Vec<Vec<f32>> = Vec::with_capacity(t_len);
         let mut x_final: Vec<Vec<f32>> = Vec::with_capacity(t_len);
         let mut pre_ttt_x: Vec<Vec<f32>> = Vec::with_capacity(t_len);
@@ -3191,6 +3401,7 @@ fn batch_grad(
                     x[c] += ttt_outputs[t][c];
                 }
             }
+            model.titans_mal_step(&mut x, &mut titans_state);
             if model.jepa_enabled() {
                 let previous_state = jepa_state.clone();
                 let input = x.clone();
@@ -6678,6 +6889,47 @@ mod tests {
     }
 
     #[test]
+    fn titans_mal_is_bounded_persistent_and_disabled_for_tier3_bridge() {
+        let mut model = small_model();
+        let mut state = model.new_state(ROLE_CHAT);
+        let mut x = vec![0.2; model.cfg.hidden];
+        state.set_titans_surprise_threshold(0.005);
+        model.titans_mal_step(&mut x, &mut state.titans);
+        assert_eq!(state.titans_mal_steps(), 1);
+        assert!(x.iter().all(|value| value.is_finite()));
+        assert!(state.titans.memory.iter().all(|value| value.abs() <= 4.0));
+        assert!(state.titans.momentum.iter().all(|value| value.abs() <= 0.5));
+        assert!(state.titans.memory.iter().any(|value| *value != 0.0));
+
+        let snapshot = state.to_bytes(&model);
+        let restored = KeimState::from_bytes(&model, &snapshot).expect("restore Titans state");
+        assert_eq!(restored.titans.memory, state.titans.memory);
+        assert_eq!(restored.titans.momentum, state.titans.momentum);
+        assert_eq!(restored.titans_mal_steps(), 1);
+
+        let mut gated_state = model.new_state(ROLE_CHAT);
+        gated_state.set_titans_surprise_threshold(4.0);
+        let mut low_surprise = vec![0.2; model.cfg.hidden];
+        model.titans_mal_step(&mut low_surprise, &mut gated_state.titans);
+        assert!(gated_state.titans.memory.iter().all(|value| *value == 0.0));
+        assert_eq!(gated_state.titans_mal_steps(), 1);
+
+        model.enable_common_input_v1(32, 0.03).unwrap();
+        let mut pseudo_state = model.new_state(ROLE_CHAT);
+        assert!(model.absorb_text(&mut pseudo_state, "User: hello") > 0);
+        assert_eq!(pseudo_state.titans_mal_steps(), 0);
+
+        model.set_titans_mal_enabled(false);
+        assert!(!model.runtime_layer_order().iter().any(|name| name.contains("Titans MAL")));
+        let mut tier3_state = model.new_state(ROLE_CHAT);
+        let before = vec![0.2; model.cfg.hidden];
+        let mut tier3_x = before.clone();
+        model.titans_mal_step(&mut tier3_x, &mut tier3_state.titans);
+        assert_eq!(tier3_x, before);
+        assert_eq!(tier3_state.titans_mal_steps(), 0);
+    }
+
+    #[test]
     fn jepa_predictor_changes_legacy_forward_and_records_state_steps() {
         let full_model = small_model();
         let mut jepa_model = KeimModel::new_with_components(full_model.cfg.clone(), true, false);
@@ -6750,7 +7002,19 @@ mod tests {
         );
         let order = full_model.runtime_layer_order();
         assert!(order.iter().any(|layer| layer.contains("TTT-E2E")));
-        assert!(order.iter().any(|layer| layer.contains("JEPA")));
+        let titans_position = order
+            .iter()
+            .position(|layer| layer.contains("Titans MAL"))
+            .expect("Titans MAL layer in runtime schedule");
+        let jepa_position = order
+            .iter()
+            .position(|layer| layer.contains("JEPA"))
+            .expect("JEPA layer in runtime schedule");
+        let gated_delta_position = order
+            .iter()
+            .position(|layer| layer.contains("GatedDeltaNet"))
+            .expect("Gated DeltaNet in runtime schedule");
+        assert!(gated_delta_position < titans_position && titans_position < jepa_position);
     }
 
     #[test]
@@ -6930,7 +7194,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_keimstate_v1_v2_load_and_keimst3_persists_joint_recurrence() {
+    fn legacy_keimstate_v1_v2_v3_load_and_keimst4_persists_joint_recurrence() {
         let full_model = small_model();
         let mut legacy_model = KeimModel::new_legacy(full_model.cfg.clone());
         let legacy_params_len = legacy_model.params.len();
@@ -6941,9 +7205,15 @@ mod tests {
 
         let legacy_state = legacy_model.new_state(ROLE_CHAT);
         let mut v2_bytes = legacy_state.to_bytes(&legacy_model);
-        assert_eq!(&v2_bytes[..8], b"KEIMST3\0");
+        assert_eq!(&v2_bytes[..8], b"KEIMST4\0");
+        let v4_titans_payload = 24 + 8 * full_model.cfg.hidden;
+        v2_bytes.truncate(v2_bytes.len() - v4_titans_payload);
+        v2_bytes[..8].copy_from_slice(b"KEIMST3\0");
         assert!(legacy_state.jepa_state.is_empty());
         assert!(legacy_state.ttt_state.is_empty());
+        let restored_legacy_v3 = KeimState::from_bytes(&legacy_model, &v2_bytes).unwrap();
+        assert_eq!(restored_legacy_v3.titans_mal_steps(), 0);
+        assert!(restored_legacy_v3.titans.memory.iter().all(|value| *value == 0.0));
         v2_bytes.truncate(v2_bytes.len() - 12); // KEIMST2 omits TTT state + counter
         v2_bytes[..8].copy_from_slice(b"KEIMST2\0");
         let restored_legacy_v2 = KeimState::from_bytes(&legacy_model, &v2_bytes).unwrap();
@@ -6986,7 +7256,9 @@ mod tests {
         let mut jepa_state = jepa_only.new_state(ROLE_CHAT);
         jepa_only.step_embedding(&mut jepa_state, &embedding);
         let mut jepa_v2 = jepa_state.to_bytes(&jepa_only);
-        assert_eq!(&jepa_v2[..8], b"KEIMST3\0");
+        assert_eq!(&jepa_v2[..8], b"KEIMST4\0");
+        jepa_v2.truncate(jepa_v2.len() - v4_titans_payload);
+        jepa_v2[..8].copy_from_slice(b"KEIMST3\0");
         jepa_v2.truncate(jepa_v2.len() - 12);
         jepa_v2[..8].copy_from_slice(b"KEIMST2\0");
         let restored_jepa_v2 = KeimState::from_bytes(&jepa_only, &jepa_v2).unwrap();
@@ -7005,7 +7277,8 @@ mod tests {
         assert_eq!(active_state.jepa_steps(), 1);
         assert_eq!(active_state.ttt_e2e_steps(), 1);
         let v3_bytes = active_state.to_bytes(&full_model);
-        assert_eq!(&v3_bytes[..8], b"KEIMST3\0");
+        assert_eq!(&v3_bytes[..8], b"KEIMST4\0");
+        assert!(active_state.titans_mal_steps() > 0);
         let restored_active = KeimState::from_bytes(&full_model, &v3_bytes).unwrap();
         assert_eq!(restored_active.jepa_state, active_state.jepa_state);
         assert_eq!(restored_active.jepa_steps(), active_state.jepa_steps());
@@ -7013,6 +7286,13 @@ mod tests {
         assert_eq!(
             restored_active.ttt_e2e_steps(),
             active_state.ttt_e2e_steps()
+        );
+        assert_eq!(restored_active.titans.memory, active_state.titans.memory);
+        assert_eq!(restored_active.titans.momentum, active_state.titans.momentum);
+        assert_eq!(restored_active.titans_mal_steps(), active_state.titans_mal_steps());
+        assert_eq!(
+            restored_active.titans.surprise_threshold,
+            active_state.titans.surprise_threshold
         );
     }
 
