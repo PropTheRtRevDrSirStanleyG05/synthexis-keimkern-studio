@@ -2407,7 +2407,7 @@ fn condition_pseudo_tool_result(
     mechanism: &str,
     result: &mut Value,
 ) {
-    if let Some(text) = result.get_mut("text").and_then(Value::as_str).map(str::to_string) {
+    if let Some(text) = result.get_mut("text").and_then(|value| value.as_str()).map(str::to_string) {
         let mut hit = CascadeHit {
             text,
             tier: "pseudo-ai",
