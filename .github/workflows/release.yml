@@ -99,6 +99,8 @@ jobs:
         uses: swatinem/rust-cache@v2
       - name: Build (release)
         shell: bash
+        env:
+          CARGO_TERM_COLOR: never
         run: |
           set -o pipefail
           cargo build --release --locked -p seedcore-lab 2>&1 | tee "$RUNNER_TEMP/keimkern-build.log"
@@ -212,6 +214,8 @@ jobs:
         uses: swatinem/rust-cache@v2
       - name: Build (release)
         shell: pwsh
+        env:
+          CARGO_TERM_COLOR: never
         run: |
           cargo build --release --locked -p seedcore-lab 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\keimkern-build.log"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -303,6 +307,8 @@ jobs:
         run: cargo install cargo-apk --locked
       - name: Build debug APK
         shell: bash
+        env:
+          CARGO_TERM_COLOR: never
         run: |
           set -euo pipefail
           toolchain_bin="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
