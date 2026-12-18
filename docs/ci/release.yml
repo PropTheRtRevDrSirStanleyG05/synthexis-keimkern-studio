@@ -108,6 +108,13 @@ jobs:
         run: |
           echo '### Rust build diagnostics (last 100 lines)' >> "$GITHUB_STEP_SUMMARY"
           tail -n 100 "$RUNNER_TEMP/keimkern-build.log" >> "$GITHUB_STEP_SUMMARY" || true
+          while IFS= read -r line; do
+            safe_line="${line//'%'/'%25'}"
+            safe_line="${safe_line//$'\r'/'%0D'}"
+            safe_line="${safe_line//':'/'%3A'}"
+            safe_line="${safe_line//','/'%2C'}"
+            echo "::error title=Rust build diagnostic::$safe_line"
+          done < <(tail -n 25 "$RUNNER_TEMP/keimkern-build.log")
       - name: Stage Linux artifact
         shell: bash
         run: |
@@ -214,6 +221,10 @@ jobs:
         run: |
           "### Rust build diagnostics (last 100 lines)" | Add-Content $env:GITHUB_STEP_SUMMARY
           Get-Content "$env:RUNNER_TEMP\keimkern-build.log" -Tail 100 | Add-Content $env:GITHUB_STEP_SUMMARY
+          Get-Content "$env:RUNNER_TEMP\keimkern-build.log" -Tail 25 | ForEach-Object {
+            $safeLine = $_.Replace('%', '%25').Replace("`r", '%0D').Replace(':', '%3A').Replace(',', '%2C')
+            Write-Output "::error title=Rust build diagnostic::$safeLine"
+          }
       - name: Package Windows .exe and .zip
         shell: pwsh
         run: |
@@ -308,6 +319,13 @@ jobs:
         run: |
           echo '### Rust build diagnostics (last 100 lines)' >> "$GITHUB_STEP_SUMMARY"
           tail -n 100 "$RUNNER_TEMP/keimkern-build.log" >> "$GITHUB_STEP_SUMMARY" || true
+          while IFS= read -r line; do
+            safe_line="${line//'%'/'%25'}"
+            safe_line="${safe_line//$'\r'/'%0D'}"
+            safe_line="${safe_line//':'/'%3A'}"
+            safe_line="${safe_line//','/'%2C'}"
+            echo "::error title=Rust build diagnostic::$safe_line"
+          done < <(tail -n 25 "$RUNNER_TEMP/keimkern-build.log")
       - name: Compile SAF activity, add DEX, and sign APK
         shell: bash
         run: |
