@@ -114,7 +114,7 @@ jobs:
             safe_line="${safe_line//':'/'%3A'}"
             safe_line="${safe_line//','/'%2C'}"
             echo "::error title=Rust build diagnostic::$safe_line"
-          done < <(grep -Ei 'error(\[[^]]+\])?:|could not compile|failed to run|did not execute successfully|panicked at' "$RUNNER_TEMP/keimkern-build.log" | tail -n 20)
+          done < <(grep -Ei -B 4 -A 8 'error(\[[^]]+\])?:|could not compile|failed to run|did not execute successfully|panicked at' "$RUNNER_TEMP/keimkern-build.log" | tail -n 35)
       - name: Stage Linux artifact
         shell: bash
         run: |
@@ -221,7 +221,7 @@ jobs:
         run: |
           "### Rust build diagnostics (last 100 lines)" | Add-Content $env:GITHUB_STEP_SUMMARY
           Get-Content "$env:RUNNER_TEMP\keimkern-build.log" -Tail 100 | Add-Content $env:GITHUB_STEP_SUMMARY
-          Get-Content "$env:RUNNER_TEMP\keimkern-build.log" | Where-Object { $_ -match 'error(\[[^]]+\])?:|could not compile|failed to run|did not execute successfully|panicked at' } | Select-Object -Last 20 | ForEach-Object {
+          Get-Content "$env:RUNNER_TEMP\keimkern-build.log" | Where-Object { $_ -match 'error(\[[^]]+\])?:|could not compile|failed to run|did not execute successfully|panicked at|src.*:[0-9]+' } | Select-Object -Last 25 | ForEach-Object {
             $safeLine = $_.Replace('%', '%25').Replace("`r", '%0D').Replace(':', '%3A').Replace(',', '%2C')
             Write-Output "::error title=Rust build diagnostic::$safeLine"
           }
@@ -325,7 +325,7 @@ jobs:
             safe_line="${safe_line//':'/'%3A'}"
             safe_line="${safe_line//','/'%2C'}"
             echo "::error title=Rust build diagnostic::$safe_line"
-          done < <(grep -Ei 'error(\[[^]]+\])?:|could not compile|failed to run|did not execute successfully|panicked at' "$RUNNER_TEMP/keimkern-build.log" | tail -n 20)
+          done < <(grep -Ei -B 4 -A 8 'error(\[[^]]+\])?:|could not compile|failed to run|did not execute successfully|panicked at' "$RUNNER_TEMP/keimkern-build.log" | tail -n 35)
       - name: Compile SAF activity, add DEX, and sign APK
         shell: bash
         run: |
