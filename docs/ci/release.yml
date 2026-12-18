@@ -98,7 +98,16 @@ jobs:
       - name: Cache Rust
         uses: swatinem/rust-cache@v2
       - name: Build (release)
-        run: cargo build --release --locked -p seedcore-lab
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo build --release --locked -p seedcore-lab 2>&1 | tee "$RUNNER_TEMP/keimkern-build.log"
+      - name: Summarize Rust build failure
+        if: failure()
+        shell: bash
+        run: |
+          echo '### Rust build diagnostics (last 100 lines)' >> "$GITHUB_STEP_SUMMARY"
+          tail -n 100 "$RUNNER_TEMP/keimkern-build.log" >> "$GITHUB_STEP_SUMMARY" || true
       - name: Stage Linux artifact
         shell: bash
         run: |
@@ -195,7 +204,16 @@ jobs:
       - name: Cache Rust
         uses: swatinem/rust-cache@v2
       - name: Build (release)
-        run: cargo build --release --locked -p seedcore-lab
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p seedcore-lab 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\keimkern-build.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Summarize Rust build failure
+        if: failure()
+        shell: pwsh
+        run: |
+          "### Rust build diagnostics (last 100 lines)" | Add-Content $env:GITHUB_STEP_SUMMARY
+          Get-Content "$env:RUNNER_TEMP\keimkern-build.log" -Tail 100 | Add-Content $env:GITHUB_STEP_SUMMARY
       - name: Package Windows .exe and .zip
         shell: pwsh
         run: |
@@ -283,7 +301,13 @@ jobs:
           export AR_aarch64_linux_android="$toolchain_bin/llvm-ar"
           export CFLAGS_aarch64_linux_android="--target=aarch64-linux-android23"
           export CXXFLAGS_aarch64_linux_android="--target=aarch64-linux-android23"
-          cargo apk build --lib --target aarch64-linux-android
+          cargo apk build --lib --target aarch64-linux-android 2>&1 | tee "$RUNNER_TEMP/keimkern-build.log"
+      - name: Summarize Rust build failure
+        if: failure()
+        shell: bash
+        run: |
+          echo '### Rust build diagnostics (last 100 lines)' >> "$GITHUB_STEP_SUMMARY"
+          tail -n 100 "$RUNNER_TEMP/keimkern-build.log" >> "$GITHUB_STEP_SUMMARY" || true
       - name: Compile SAF activity, add DEX, and sign APK
         shell: bash
         run: |
