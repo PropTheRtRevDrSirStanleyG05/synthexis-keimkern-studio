@@ -896,6 +896,50 @@ pub struct CegisResult {
     pub iterations: usize,
     pub counterexamples: usize,
 }
+
+const MAX_CEGIS_QUERY_BYTES: usize = 512;
+const MAX_CEGIS_EXAMPLES: usize = 64;
+
+/// Parse and solve the explicit bounded `cegis:` query shape used by both the
+/// IR engine and in-loop response conditioning. This has no external oracle;
+/// it only fits caller-provided examples.
+pub fn answer_cegis_query(query: &str) -> Option<(String, f32)> {
+    if query.len() > MAX_CEGIS_QUERY_BYTES {
+        return None;
+    }
+    let lower = query.trim().to_lowercase();
+    let rest = lower.strip_prefix("cegis:")?;
+    let (sketch_text, examples_text) = rest.split_once(';')?;
+    let sketch = parse_ir(sketch_text.trim())?;
+    if sketch.holes() > 3 || examples_text.split(',').count() > MAX_CEGIS_EXAMPLES {
+        return None;
+    }
+    let mut examples = Vec::new();
+    let mut vars = Vec::<String>::new();
+    for part in examples_text.split(',') {
+        let (lhs, rhs) = part.split_once("->")?;
+        let mut env = HashMap::new();
+        for assignment in lhs.split_whitespace() {
+            let (name, value) = assignment.split_once('=')?;
+            let name = name.trim().to_string();
+            if !vars.contains(&name) {
+                vars.push(name.clone());
+            }
+            env.insert(name, value.trim().parse().ok()?);
+        }
+        examples.push((env, rhs.trim().parse().ok()?));
+    }
+    if vars.len() > 8 {
+        return None;
+    }
+    let var_refs = vars.iter().map(String::as_str).collect::<Vec<_>>();
+    let result = cegis(&sketch, &examples, None, &var_refs)?;
+    Some((
+        format!("synthesized {} ({} iterations)", result.expr, result.iterations),
+        0.96,
+    ))
+}
+
 pub fn cegis(
     sketch: &Ir,
     examples: &[(HashMap<String, i64>, i64)],
@@ -1713,30 +1757,8 @@ impl IrEngine {
             let (best, class) = simplify_expr(rest.trim())?;
             return Some((format!("{} (e-graph class {})", best, class), 0.97));
         }
-        if let Some(rest) = lower.strip_prefix("cegis:") {
-            // cegis: x * ? + ? ; x=1->5, x=2->8, x=3->11
-            let (sketch_s, ex_s) = rest.split_once(';')?;
-            let sketch = parse_ir(sketch_s.trim())?;
-            let mut examples = Vec::new();
-            let mut vars: Vec<String> = Vec::new();
-            for part in ex_s.split(',') {
-                let (lhs, rhs) = part.split_once("->")?;
-                let mut env = HashMap::new();
-                for assign in lhs.split_whitespace() {
-                    let (k, v) = assign.split_once('=')?;
-                    if !vars.contains(&k.trim().to_string()) {
-                        vars.push(k.trim().to_string());
-                    }
-                    env.insert(k.trim().to_string(), v.trim().parse().ok()?);
-                }
-                examples.push((env, rhs.trim().parse().ok()?));
-            }
-            let var_refs: Vec<&str> = vars.iter().map(|s| s.as_str()).collect();
-            let r = cegis(&sketch, &examples, None, &var_refs)?;
-            return Some((
-                format!("synthesized {} ({} iterations)", r.expr, r.iterations),
-                0.96,
-            ));
+        if lower.starts_with("cegis:") {
+            return answer_cegis_query(ql);
         }
         if let Some(rest) = lower.strip_prefix("atn:") {
             let ir = self.atn.parse(rest.trim())?;

@@ -170,7 +170,10 @@ struct Shared {
     token: Option<String>,
     pseudo: Mutex<PseudoEngine>,
     generation_memory_path: std::path::PathBuf,
+    pseudo_symbolic2_state_path: std::path::PathBuf,
+    pseudo_symbolic2_aux_state_path: std::path::PathBuf,
     pseudo_symbolic: Mutex<pseudo_more_symbolic::SymbolicEngine>,
+    pseudo_symbolic2: Mutex<crate::pseudo_symbolic2::Symbolic2Engine>,
     /// Adaptive tool planner for natural tool routes (plan only;
     /// execution stays sandbox/MCP-owned).
     tools: Mutex<pseudo_tools::ToolRouter>,
@@ -211,9 +214,55 @@ impl Shared {
         st.expert_wakes += expert_wakes;
         *st.tiers.entry(tier.to_string()).or_insert(0) += 1;
     }
+
+    fn answer_symbolic2(&self, query: &str) -> Option<(String, f32)> {
+        let answer = self.pseudo_symbolic2.lock().unwrap().answer(query);
+        if answer.is_some() {
+            self.persist_symbolic2_reservoir();
+        }
+        answer
+    }
+
+    fn condition_pseudo_hit(&self, query: &str, hit: &mut CascadeHit) {
+        condition_pseudo_hit_with_engine(
+            &self.pseudo_symbolic2.lock().unwrap(),
+            query,
+            hit,
+        );
+    }
+
+    fn persist_symbolic2_reservoir(&self) {
+        if self.public_api {
+            return;
+        }
+        let (bytes, auxiliary) = {
+            let engine = self.pseudo_symbolic2.lock().unwrap();
+            (engine.reservoir_state_bytes(), engine.auxiliary_state_bytes())
+        };
+        if let Err(error) = crate::atomic_file::write_atomic(
+            &self.pseudo_symbolic2_state_path,
+            &bytes,
+        ) {
+            eprintln!("could not persist Tier 1 RLS state: {error}");
+        }
+        let auxiliary = match auxiliary {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!("could not serialize Tier 1 symbolic state: {error}");
+                return;
+            }
+        };
+        if let Err(error) =
+            crate::atomic_file::write_atomic(&self.pseudo_symbolic2_aux_state_path, &auxiliary)
+        {
+            eprintln!("could not persist Tier 1 symbolic state: {error}");
+        }
+    }
+
     fn pseudo_bytes(&self) -> usize {
         self.pseudo.lock().unwrap().resident_bytes()
             + self.pseudo_symbolic.lock().unwrap().resident_bytes()
+            + self.pseudo_symbolic2.lock().unwrap().resident_bytes()
             + crate::pseudo_csp::resident_bytes()
             + crate::pseudo_bayes::resident_bytes()
             + crate::pseudo_equality::resident_bytes()
@@ -238,6 +287,9 @@ impl Shared {
             let mut candidates = Vec::new();
             if let Some(a) = self.pseudo_symbolic.lock().unwrap().answer(query) {
                 candidates.push((a.text, a.confidence, a.mechanism, Specialist::Symbolic));
+            }
+            if let Some((text, confidence)) = self.answer_symbolic2(query) {
+                candidates.push((text, confidence, "symbolic2", Specialist::Symbolic));
             }
             if let Some(a) = crate::pseudo_csp::answer(query) {
                 candidates.push((a.text, a.confidence, a.mechanism, Specialist::Symbolic));
@@ -276,6 +328,9 @@ impl Shared {
         }
         if let Some(a) = self.pseudo_symbolic.lock().unwrap().answer(query) {
             return Some((a.text, a.confidence, a.mechanism));
+        }
+        if let Some((text, confidence)) = self.answer_symbolic2(query) {
+            return Some((text, confidence, "symbolic2"));
         }
         if let Some(a) = crate::pseudo_csp::answer(query) {
             return Some((a.text, a.confidence, a.mechanism));
@@ -573,6 +628,218 @@ fn select_expert<'a>(
     Ok((ranked[0].1, reason, alternates))
 }
 
+fn read_bounded_state_file(path: &std::path::Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    if file
+        .metadata()
+        .map_err(|error| error.to_string())?
+        .len()
+        > max_bytes
+    {
+        return Err(format!("state file exceeds {max_bytes} byte limit"));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!("state file exceeds {max_bytes} byte limit"));
+    }
+    Ok(bytes)
+}
+
+fn pseudo_symbolic2_state_path(config: &ApiConfig) -> std::path::PathBuf {
+    generation_memory_path(config).with_extension("symbolic2-reservoir")
+}
+
+fn pseudo_symbolic2_aux_state_path(config: &ApiConfig) -> std::path::PathBuf {
+    generation_memory_path(config).with_extension("symbolic2-aux")
+}
+
+fn teacher_records_path(config: &ApiConfig) -> Option<std::path::PathBuf> {
+    std::env::var_os("KEIMKERN_TEACHER_RECORDS")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            config
+                .session_dir
+                .clone()
+                .or_else(|| std::env::var("KEIMKERN_SESSION_DIR").ok())
+                .map(|directory| {
+                    std::path::PathBuf::from(directory).join("teacher-records.jsonl")
+                })
+        })
+}
+
+fn teacher_topk_row_is_valid(row: &[(String, f32)]) -> bool {
+    if row.is_empty() || row.len() > 8 {
+        return false;
+    }
+    let mut previous_probability = 1.0f32;
+    let mut probability_sum = 0.0f32;
+    for (piece, probability) in row {
+        if piece.is_empty()
+            || piece.len() > 64
+            || !probability.is_finite()
+            || !(0.0..=1.0).contains(probability)
+            || *probability > previous_probability + 1.0e-5
+        {
+            return false;
+        }
+        previous_probability = *probability;
+        probability_sum += *probability;
+    }
+    probability_sum > 0.0 && probability_sum <= 1.01
+}
+
+fn read_teacher_records_bounded(
+    path: &std::path::Path,
+) -> Result<Vec<crate::teacher::TeacherRecord>, String> {
+    const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+    const MAX_RECORDS: usize = 128;
+    const MAX_LINE_BYTES: usize = 64 * 1024;
+    let bytes = read_bounded_state_file(path, MAX_FILE_BYTES)?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|error| format!("teacher JSONL is not UTF-8: {error}"))?;
+    let mut records = Vec::new();
+    for (line_index, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.len() > MAX_LINE_BYTES {
+            return Err(format!(
+                "teacher record line {} exceeds its size cap",
+                line_index + 1
+            ));
+        }
+        if records.len() >= MAX_RECORDS {
+            return Err(format!("teacher JSONL exceeds its {MAX_RECORDS} record cap"));
+        }
+        let mut record: crate::teacher::TeacherRecord = serde_json::from_str(line)
+            .map_err(|error| format!("teacher JSONL line {}: {error}", line_index + 1))?;
+        if record.prompt.trim().is_empty()
+            || record.answer.trim().is_empty()
+            || record.prompt.len() > 16 * 1024
+            || record.answer.len() > 16 * 1024
+            || record.teacher.len() > 256
+        {
+            return Err(format!(
+                "teacher JSONL line {} has invalid field sizes",
+                line_index + 1
+            ));
+        }
+        let topk_is_bounded = record.topk.len() <= 128
+            && record
+                .topk
+                .iter()
+                .all(|row| teacher_topk_row_is_valid(row));
+        if !topk_is_bounded {
+            record.topk.clear();
+        }
+        records.push(record);
+    }
+    Ok(records)
+}
+
+fn teacher_topk_aligns_with_answer(record: &crate::teacher::TeacherRecord) -> bool {
+    if record.topk.is_empty()
+        || record.topk.len() > 128
+        || record.topk.iter().any(|row| !teacher_topk_row_is_valid(row))
+    {
+        return false;
+    }
+    let mut greedy_text = String::new();
+    for candidates in &record.topk {
+        let Some((piece, _probability)) = candidates.first() else {
+            return false;
+        };
+        greedy_text.push_str(piece);
+    }
+    greedy_text.trim() == record.answer.trim()
+}
+
+fn verified_solver_anchors(shared: &Shared) -> Vec<(String, String)> {
+    let mut anchors = Vec::new();
+    for query in ["gcd 48 36", "lcm 4 6", "factorial 5"] {
+        let Some(answer) = shared.pseudo.lock().unwrap().answer(query) else {
+            continue;
+        };
+        if verify_candidate(shared, query, &answer.text).0 >= 0.8 {
+            anchors.push((query.to_string(), answer.text));
+        }
+    }
+    anchors
+}
+
+fn integrate_verified_teacher_records(shared: &Shared, config: &ApiConfig) {
+    if shared.public_api {
+        return;
+    }
+    let Some(path) = teacher_records_path(config) else {
+        return;
+    };
+    if !path.is_file() {
+        return;
+    }
+    let records = match read_teacher_records_bounded(&path) {
+        Ok(records) => records,
+        Err(error) => {
+            eprintln!("skipping teacher-record integration: {error}");
+            return;
+        }
+    };
+    if records.is_empty() {
+        return;
+    }
+
+    // Anchors are obtained from deterministic local solvers and independently
+    // checked by the existing verifier; each accepted teacher row is paired
+    // with exactly one anchor replay.
+    let anchors = verified_solver_anchors(shared);
+    if anchors.is_empty() {
+        eprintln!("skipping teacher-record integration: no verified replay anchors available");
+        return;
+    }
+
+    let mut accepted = Vec::new();
+    let mut rejected = 0usize;
+    for record in records {
+        if verify_candidate(shared, &record.prompt, &record.answer).0 < 0.8 {
+            rejected += 1;
+        } else {
+            accepted.push(record);
+        }
+    }
+    let mut learned = 0usize;
+    let mut soft_target_rows = 0usize;
+    {
+        let mut engine = shared.pseudo_symbolic2.lock().unwrap();
+        for (index, record) in accepted.into_iter().enumerate() {
+            let (anchor_query, anchor_answer) = &anchors[index % anchors.len()];
+            let aligned_topk = teacher_topk_aligns_with_answer(&record);
+            let topk = if aligned_topk { record.topk.as_slice() } else { &[] };
+            if engine.learn_verified_teacher_pair_with_topk(
+                &record.prompt,
+                &record.answer,
+                anchor_query,
+                anchor_answer,
+                topk,
+            ) {
+                learned += 1;
+                soft_target_rows += aligned_topk as usize;
+            }
+        }
+    }
+    if learned > 0 {
+        shared.persist_symbolic2_reservoir();
+    }
+    eprintln!(
+        "teacher-record integration: learned {learned} verified rows with 1:1 anchors ({soft_target_rows} aligned top-k); rejected {rejected}; source {}",
+        path.display()
+    );
+}
+
 fn generation_memory_path(config: &ApiConfig) -> std::path::PathBuf {
     if let Some(path) = std::env::var_os("KEIMKERN_PSEUDO_GENERATION_MEMORY") {
         return path.into();
@@ -655,6 +922,9 @@ pub fn start_server(config: &ApiConfig) -> Result<ApiServer, String> {
             model.enable_common_input_v1(32, 0.03).map_err(|error| {
                 format!("could not initialize common byte/event input: {error}")
             })?;
+            if public_api {
+                model.set_titans_mal_enabled(false);
+            }
             Some(model)
         }
         BackendMode::Gguf => {
@@ -673,6 +943,7 @@ pub fn start_server(config: &ApiConfig) -> Result<ApiServer, String> {
             model.enable_common_input_v1(32, 0.03).map_err(|error| {
                 format!("could not initialize common byte/event input: {error}")
             })?;
+            model.set_titans_mal_enabled(false);
             Some(model)
         }
         BackendMode::PseudoOnly => None,
@@ -731,6 +1002,32 @@ pub fn start_server(config: &ApiConfig) -> Result<ApiServer, String> {
         ),
     };
     let generation_memory_path = generation_memory_path(config);
+    let pseudo_symbolic2_state_path = pseudo_symbolic2_state_path(config);
+    let pseudo_symbolic2_aux_state_path = pseudo_symbolic2_aux_state_path(config);
+    let mut pseudo_symbolic2_engine = crate::pseudo_symbolic2::Symbolic2Engine::new();
+    if !public_api && pseudo_symbolic2_state_path.exists() {
+        match read_bounded_state_file(&pseudo_symbolic2_state_path, 256 * 1024) {
+            Ok(bytes) => {
+                if let Err(error) = pseudo_symbolic2_engine.restore_reservoir_state(&bytes) {
+                    eprintln!("could not restore Tier 1 RLS state: {error}");
+                }
+            }
+            Err(error) => eprintln!("could not read Tier 1 RLS state: {error}"),
+        }
+    }
+    if !public_api && pseudo_symbolic2_aux_state_path.exists() {
+        match read_bounded_state_file(&pseudo_symbolic2_aux_state_path, 1024 * 1024) {
+            Ok(bytes) => {
+                if let Err(error) = pseudo_symbolic2_engine.restore_auxiliary_state(&bytes) {
+                    eprintln!("could not restore Tier 1 symbolic state: {error}");
+                }
+            }
+            Err(error) => eprintln!("could not read Tier 1 symbolic state: {error}"),
+        }
+    }
+    if let Err(error) = pseudo_symbolic2_engine.configure_deq_from_env() {
+        eprintln!("ignoring invalid Pseudo-AI DEQ setting: {error}");
+    }
     let mut pseudo = PseudoEngine::with_builtins();
     if !public_api {
         if let Err(error) = pseudo.load_generation_memory(&generation_memory_path) {
@@ -751,7 +1048,10 @@ pub fn start_server(config: &ApiConfig) -> Result<ApiServer, String> {
         token: config.token.clone(),
         pseudo: Mutex::new(pseudo),
         generation_memory_path,
+        pseudo_symbolic2_state_path,
+        pseudo_symbolic2_aux_state_path,
         pseudo_symbolic: Mutex::new(pseudo_more_symbolic::SymbolicEngine::new()),
+        pseudo_symbolic2: Mutex::new(pseudo_symbolic2_engine),
         tools: Mutex::new(pseudo_tools::ToolRouter::with_builtins()),
         cache: Mutex::new(ExactCache::new(256 * 1024)),
         sessions: Mutex::new(HashMap::new()),
@@ -775,6 +1075,7 @@ pub fn start_server(config: &ApiConfig) -> Result<ApiServer, String> {
         public_api,
         public_request_times: Mutex::new(VecDeque::new()),
     });
+    integrate_verified_teacher_records(&shared, config);
     let shutdown = Arc::new(AtomicBool::new(false));
     let flag = shutdown.clone();
     let handle = std::thread::Builder::new()
@@ -1183,6 +1484,16 @@ pub struct CascadeHit {
     pub bytes_touched: usize,
 }
 
+fn condition_pseudo_hit_with_engine(
+    engine: &crate::pseudo_symbolic2::Symbolic2Engine,
+    query: &str,
+    hit: &mut CascadeHit,
+) {
+    if matches!(hit.tier, "pseudo-ai" | "cache" | "rules") {
+        hit.text = engine.condition_response(query, &hit.text, &hit.mechanism);
+    }
+}
+
 fn last_user_query(body: &Value) -> Option<String> {
     body.get("messages")?
         .as_array()?
@@ -1442,6 +1753,29 @@ fn learn_generated_after_delivery(
     if let Err(error) = pseudo.persist_generation_memory(&shared.generation_memory_path) {
         eprintln!("could not persist Pseudo-AI generation memory: {error}");
     }
+    drop(pseudo);
+    let anchors = verified_solver_anchors(shared);
+    let mut anchor_selector = 0x811c_9dc5u32;
+    for byte in query
+        .bytes()
+        .chain(std::iter::once(0))
+        .chain(answer.bytes())
+    {
+        anchor_selector = (anchor_selector ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+    }
+    if !anchors.is_empty() {
+        let (anchor_query, anchor_answer) = &anchors[anchor_selector as usize % anchors.len()];
+        let record_learned = shared
+            .pseudo_symbolic2
+            .lock()
+            .unwrap()
+            .learn_verified_teacher_pair(query, answer, anchor_query, anchor_answer);
+        if record_learned {
+            shared.persist_symbolic2_reservoir();
+        }
+    } else {
+        eprintln!("skipping symbolic2 update: no verified replay anchor available");
+    }
     true
 }
 
@@ -1591,6 +1925,12 @@ fn session_attribution(shared: &Shared, model_id: &str, session: &str) -> Value 
 /// Public stateless cascade: no session, cache, generation memory, or
 /// generation escalation. None is returned to the caller as an honest miss.
 fn public_cascade_try(shared: &Shared, query: &str) -> Option<CascadeHit> {
+    let mut hit = public_cascade_try_raw(shared, query)?;
+    shared.condition_pseudo_hit(query, &mut hit);
+    Some(hit)
+}
+
+fn public_cascade_try_raw(shared: &Shared, query: &str) -> Option<CascadeHit> {
     if let Err(error) = shared
         .pseudo
         .lock()
@@ -1638,6 +1978,18 @@ fn public_cascade_try(shared: &Shared, query: &str) -> Option<CascadeHit> {
 /// Cache -> rules -> pseudo-AI -> conversational. None = escalate to
 /// generation. Exact/deterministic tiers only; every hit is attributed.
 fn cascade_try(
+    shared: &Shared,
+    query: &str,
+    model_id: &str,
+    session: &str,
+    generation_memory_on: bool,
+) -> Option<CascadeHit> {
+    let mut hit = cascade_try_raw(shared, query, model_id, session, generation_memory_on)?;
+    shared.condition_pseudo_hit(query, &mut hit);
+    Some(hit)
+}
+
+fn cascade_try_raw(
     shared: &Shared,
     query: &str,
     model_id: &str,
@@ -1704,6 +2056,7 @@ fn cascade_try(
         if a.confidence >= 0.8 {
             if !a.mechanism.starts_with("generation-memory-")
                 && a.mechanism != "community-knowledge"
+                && a.mechanism != "symbolic2"
             {
                 shared.cache.lock().unwrap().put(query, &a.text);
             }
@@ -1718,7 +2071,9 @@ fn cascade_try(
     }
     if let Some((text, confidence, mechanism)) = shared.pseudo_more(query) {
         if confidence >= 0.8 {
-            shared.cache.lock().unwrap().put(query, &text);
+            if mechanism != "symbolic2" {
+                shared.cache.lock().unwrap().put(query, &text);
+            }
             return Some(CascadeHit {
                 text,
                 tier: "pseudo-ai",
@@ -2046,9 +2401,54 @@ fn tools_list() -> Value {
     ]})
 }
 
+fn condition_pseudo_tool_result(
+    engine: &crate::pseudo_symbolic2::Symbolic2Engine,
+    query: &str,
+    mechanism: &str,
+    result: &mut Value,
+) {
+    if let Some(text) = result.get_mut("text").and_then(Value::as_str).map(str::to_string) {
+        let mut hit = CascadeHit {
+            text,
+            tier: "pseudo-ai",
+            mechanism: mechanism.to_string(),
+            confidence: 0.0,
+            bytes_touched: 0,
+        };
+        condition_pseudo_hit_with_engine(engine, query, &mut hit);
+        if let Some(slot) = result.get_mut("text") {
+            *slot = Value::String(hit.text);
+        }
+    } else {
+        let serialized = serde_json::to_string(result).unwrap_or_default();
+        let _surface_style =
+            engine.response_style_index_with_mechanism(query, &serialized, mechanism);
+    }
+}
+
 /// Explicit tool dispatch shared by /tools/call and named endpoints.
 /// Returns (result JSON, tier, mechanism).
 fn call_tool(
+    shared: &Shared,
+    name: &str,
+    args: &Value,
+) -> Result<(Value, &'static str, String), String> {
+    let (mut result, tier, mechanism) = call_tool_raw(shared, name, args)?;
+    if tier == "pseudo-ai" {
+        let query = args
+            .get("query")
+            .or_else(|| args.get("expression"))
+            .or_else(|| args.get("message"))
+            .or_else(|| args.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let engine = shared.pseudo_symbolic2.lock().unwrap();
+        condition_pseudo_tool_result(&engine, query, &mechanism, &mut result);
+    }
+    Ok((result, tier, mechanism))
+}
+
+fn call_tool_raw(
     shared: &Shared,
     name: &str,
     args: &Value,
@@ -4378,6 +4778,135 @@ mod tests {
         path.to_string_lossy().into_owned()
     }
 
+    #[test]
+    fn pseudo_tool_result_conditions_text_and_preserves_structured_payload() {
+        let engine = crate::pseudo_symbolic2::Symbolic2Engine::new();
+        let prose = "This response explains the main idea in plain language and gives the reader enough context to understand why the result matters in practice.";
+        let mut text_result = json!({"answered": true, "text": prose});
+        condition_pseudo_tool_result(&engine, "explain the result", "pseudo-answer", &mut text_result);
+        assert!(text_result["text"].as_str().unwrap().ends_with(prose));
+        assert_ne!(text_result["text"].as_str().unwrap(), prose);
+
+        let mut structured = json!({"items": ["alpha", "beta"], "count": 2});
+        let original = structured.clone();
+        condition_pseudo_tool_result(
+            &engine,
+            "extract these items",
+            "extract",
+            &mut structured,
+        );
+        assert_eq!(structured, original);
+    }
+
+    #[test]
+    fn api_hit_boundary_conditions_all_pseudo_surface_tiers_only() {
+        let engine = crate::pseudo_symbolic2::Symbolic2Engine::new();
+        let prose = "This response explains the main idea in plain language and gives the reader enough context to understand why the result matters in practice.";
+        for tier in ["pseudo-ai", "cache", "rules"] {
+            let mut hit = CascadeHit {
+                text: prose.into(),
+                tier,
+                mechanism: "bm25".into(),
+                confidence: 0.95,
+                bytes_touched: 0,
+            };
+            condition_pseudo_hit_with_engine(&engine, "explain the result", &mut hit);
+            assert_ne!(hit.text, prose, "tier {tier} should be conditioned");
+            assert!(hit.text.ends_with(prose), "tier {tier} must preserve payload");
+        }
+
+        let mut short = CascadeHit {
+            text: "42".into(),
+            tier: "pseudo-ai",
+            mechanism: "symbolic-math".into(),
+            confidence: 1.0,
+            bytes_touched: 0,
+        };
+        condition_pseudo_hit_with_engine(&engine, "6 times 7", &mut short);
+        assert_eq!(short.text, "42");
+
+        let mut generated = CascadeHit {
+            text: prose.into(),
+            tier: "keimkern-core",
+            mechanism: "generated".into(),
+            confidence: 0.5,
+            bytes_touched: 0,
+        };
+        condition_pseudo_hit_with_engine(&engine, "explain the result", &mut generated);
+        assert_eq!(generated.text, prose);
+    }
+
+    #[test]
+    fn teacher_jsonl_reader_enforces_record_and_line_bounds() {
+        let path = std::env::temp_dir().join(format!(
+            "keimkern-teacher-records-{}-{}.jsonl",
+            std::process::id(),
+            now_unix()
+        ));
+        let record = crate::teacher::TeacherRecord {
+            prompt: "What is 2+2?".into(),
+            answer: "4".into(),
+            topk: vec![vec![("4".into(), 0.9)]],
+            teacher: "test".into(),
+        };
+        std::fs::write(
+            &path,
+            format!("{}\n", serde_json::to_string(&record).unwrap()),
+        )
+        .unwrap();
+        let loaded = read_teacher_records_bounded(&path).expect("bounded teacher record load");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].prompt, record.prompt);
+        assert_eq!(loaded[0].answer, record.answer);
+        assert!(teacher_topk_aligns_with_answer(&loaded[0]));
+        let mut misaligned = loaded[0].clone();
+        misaligned.answer = "not the greedy text".into();
+        assert!(!teacher_topk_aligns_with_answer(&misaligned));
+
+        let mut malformed_distribution = record.clone();
+        malformed_distribution.topk = vec![
+            (0..9)
+                .map(|index| (format!("piece-{index}"), 1.0 / 9.0))
+                .collect(),
+        ];
+        std::fs::write(
+            &path,
+            format!("{}\n", serde_json::to_string(&malformed_distribution).unwrap()),
+        )
+        .unwrap();
+        let sanitized = read_teacher_records_bounded(&path).expect("sanitize oversized top-k row");
+        assert!(sanitized[0].topk.is_empty());
+
+        let oversized = format!("{{\"prompt\":\"{}\"}}\n", "x".repeat(64 * 1024));
+        std::fs::write(&path, oversized).unwrap();
+        assert!(read_teacher_records_bounded(&path).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn pseudo_surface_conditioning_preserves_structured_and_short_outputs() {
+        let prose = "A useful explanation connects the situation to its constraints. It gives the reader a direct way to understand the result without changing the underlying facts. ".repeat(2);
+        assert!(crate::pseudo_symbolic2::is_naturalizable_response(&prose, "bm25"));
+        assert!(!crate::pseudo_symbolic2::is_naturalizable_response(
+            "42",
+            "symbolic-math"
+        ));
+        assert!(!crate::pseudo_symbolic2::is_naturalizable_response(
+            "```rust\nfn main() {}\n```",
+            "code-template"
+        ));
+        let raw_code = "fn compute_value(input: i32) -> i32 { let result = input + 1; result }\n"
+            .repeat(3);
+        assert!(!crate::pseudo_symbolic2::is_naturalizable_response(
+            &raw_code,
+            "cascade-pseudo"
+        ));
+        assert!(!crate::pseudo_symbolic2::is_naturalizable_response(
+            "{\"answer\":\"a long structured value\"}",
+            "json-schema"
+        ));
+    }
+
     fn http(addr: SocketAddr, request: &str) -> String {
         let mut stream = TcpStream::connect(addr).expect("connect");
         stream.write_all(request.as_bytes()).expect("write");
@@ -4867,6 +5396,9 @@ mod tests {
         assert!(runtime_layers
             .iter()
             .any(|layer| layer.to_string().contains("JEPA")));
+        assert!(runtime_layers
+            .iter()
+            .any(|layer| layer.to_string().contains("Titans MAL")));
 
         let body = json!({
             "model": "orion-synthexis", "prompt": "Q: 2+3=\nA: ",
@@ -5399,10 +5931,30 @@ mod tests {
     #[test]
     fn api_cascade_pseudo_first_with_attribution() {
         let ckpt = tiny_checkpoint();
+        let session_dir = std::env::temp_dir().join(format!(
+            "keim-api-pseudo-symbolic2-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&session_dir);
+        std::fs::create_dir_all(&session_dir).expect("create teacher-record session directory");
+        crate::teacher::write_teacher_jsonl(
+            session_dir
+                .join("teacher-records.jsonl")
+                .to_str()
+                .unwrap(),
+            &[crate::teacher::TeacherRecord {
+                prompt: "gcd 48 36".into(),
+                answer: "12".into(),
+                topk: vec![vec![("12".into(), 0.9), ("13".into(), 0.1)]],
+                teacher: "api-test".into(),
+            }],
+        )
+        .expect("write verified teacher fixture");
         let server = start_server(&ApiConfig {
             addr: "127.0.0.1:0".to_string(),
             checkpoint: ckpt.clone(),
             token: None,
+            session_dir: Some(session_dir.to_string_lossy().into_owned()),
             ..Default::default()
         })
         .expect("start server");
@@ -5424,6 +5976,32 @@ mod tests {
         assert!(resp.contains("\"tier\":\"pseudo-ai\""), "{resp}");
         assert!(resp.contains("\"mechanism\":\"symbolic-math\""), "{resp}");
         assert!(resp.contains("\"expert_wakes\":0"), "{resp}");
+
+        // Round-2 symbolic mechanisms are mounted on the same Tier 1 API
+        // cascade; this explicit local update does not wake a generator.
+        let resp = post(
+            addr,
+            "/v1/chat/completions",
+            json!({
+                "model": "orion-synthexis",
+                "messages": [{"role": "user", "content": "ttt learn: the fox leaps"}],
+            }),
+        );
+        assert!(resp.contains("\"mechanism\":\"symbolic2\""), "{resp}");
+        assert!(resp.contains("loss"), "{resp}");
+        // Learning commands must not be hidden by the exact response cache.
+        let repeated = post(
+            addr,
+            "/v1/chat/completions",
+            json!({
+                "model": "orion-synthexis",
+                "messages": [{"role": "user", "content": "ttt learn: the fox leaps"}],
+            }),
+        );
+        assert!(
+            repeated.contains("\"mechanism\":\"symbolic2\""),
+            "{repeated}"
+        );
 
         let resp = post(
             addr,
@@ -5613,8 +6191,34 @@ mod tests {
         assert!(tiers.contains("\"expert_wakes\":2"), "{tiers}");
         assert!(tiers.contains("conversational"), "{tiers}");
 
+        let symbolic2_state = session_dir.join("pseudo-generation-memory.symbolic2-reservoir");
+        assert!(
+            symbolic2_state.is_file(),
+            "private API must persist its bounded symbolic2 reservoir"
+        );
+        assert!(
+            std::fs::metadata(&symbolic2_state).unwrap().len() <= 256 * 1024,
+            "serialized RLS state exceeds its configured bound"
+        );
+        let persisted = std::fs::read(&symbolic2_state).expect("read private RLS snapshot");
+        let mut restored = crate::pseudo_symbolic2::Symbolic2Engine::new();
+        restored
+            .restore_reservoir_state(&persisted)
+            .expect("private RLS snapshot must restore cleanly");
+        let auxiliary_state = session_dir.join("pseudo-generation-memory.symbolic2-aux");
+        assert!(auxiliary_state.is_file(), "private API must persist symbolic TTT/CfC state");
+        assert!(
+            std::fs::metadata(&auxiliary_state).unwrap().len() <= 1024 * 1024,
+            "symbolic TTT/CfC snapshot exceeds its configured bound"
+        );
+        let auxiliary = std::fs::read(&auxiliary_state).expect("read symbolic auxiliary snapshot");
+        restored
+            .restore_auxiliary_state(&auxiliary)
+            .expect("symbolic TTT/CfC snapshot must restore cleanly");
+        assert_eq!(restored.learned_teacher_record_count(), 1);
         server.stop();
         let _ = std::fs::remove_file(ckpt);
+        let _ = std::fs::remove_dir_all(session_dir);
     }
 
     #[test]

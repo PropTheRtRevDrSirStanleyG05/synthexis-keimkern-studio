@@ -11,7 +11,9 @@
 //!   measured decode speed.
 //! - Selector wall time (measured, µs/call over N iterations).
 //! - Held-out exact-match per task family on eval/ tasks, scored from
-//!   a predictor callback. tool_call answers compare as parsed JSON;
+//!   a predictor callback. RealPredictor scores its surface-conditioned
+//!   pseudo/rule text as served; long-prose lead-ins can affect exact match.
+//!   tool_call answers compare as parsed JSON;
 //!   code_patch tasks are counted UNSCORED here (they need execution —
 //!   eval/run_patch_harness.py — and string-matching a patch would be
 //!   a fake metric). Mean NLL / perplexity are reported only when the
@@ -505,6 +507,7 @@ pub struct RealPredictor {
     checkpoint: String,
     pseudo: PseudoEngine,
     symbolic: crate::pseudo_more_symbolic::SymbolicEngine,
+    conditioner: crate::pseudo_symbolic2::Symbolic2Engine,
     pub max_tokens: usize,
     /// Compute core gold-answer NLL per task (scoring-only).
     /// Default off: per-task eval_loss re-steps the prompt in the
@@ -518,6 +521,17 @@ fn role_for_family(family: &str) -> usize {
         "code_patch" => ROLE_CODE,
         "tool_call" => ROLE_TOOL,
         _ => ROLE_CHAT,
+    }
+}
+
+fn condition_tier_prediction(
+    conditioner: &crate::pseudo_symbolic2::Symbolic2Engine,
+    query: &str,
+    prediction: &mut Prediction,
+) {
+    if matches!(prediction.tier.as_deref(), Some("pseudo-ai" | "rules" | "cache")) {
+        let mechanism = prediction.mechanism.as_deref().unwrap_or("unknown");
+        prediction.text = conditioner.condition_response(query, &prediction.text, mechanism);
     }
 }
 
@@ -539,11 +553,16 @@ impl RealPredictor {
         if model.tokenizer.is_none() {
             return Err(format!("checkpoint {checkpoint} has no BPE tokenizer"));
         }
+        let mut conditioner = crate::pseudo_symbolic2::Symbolic2Engine::new();
+        if let Err(error) = conditioner.configure_deq_from_env() {
+            eprintln!("ignoring invalid Pseudo-AI DEQ setting: {error}");
+        }
         Ok(RealPredictor {
             model,
             checkpoint: checkpoint.to_string(),
             pseudo: PseudoEngine::with_builtins(),
             symbolic: crate::pseudo_more_symbolic::SymbolicEngine::new(),
+            conditioner,
             max_tokens: 64,
             compute_nll: false,
         })
@@ -640,6 +659,7 @@ impl RealPredictor {
             );
             Prediction::tiered(text.trim().to_string(), "keimkern-core", "greedy-generate")
         };
+        condition_tier_prediction(&self.conditioner, query, &mut pred);
         pred.mean_nll = self.core_nll(task);
         pred
     }
@@ -872,6 +892,24 @@ mod tests {
             .unwrap()
             .contains("Held-out exact-match"));
     }
+    #[test]
+    fn pseudo_tier_predictions_share_conditioner_without_changing_short_answers() {
+        let conditioner = crate::pseudo_symbolic2::Symbolic2Engine::new();
+        let prose = "This response explains the main idea in plain language and gives the reader enough context to understand why the result matters in practice.";
+        let mut pseudo = Prediction::tiered(prose.into(), "pseudo-ai", "bm25");
+        condition_tier_prediction(&conditioner, "explain the result", &mut pseudo);
+        assert_ne!(pseudo.text, prose);
+        assert!(pseudo.text.ends_with(prose));
+
+        let mut exact = Prediction::tiered("42".into(), "rules", "rule-engine");
+        condition_tier_prediction(&conditioner, "compute 6 times 7", &mut exact);
+        assert_eq!(exact.text, "42");
+
+        let mut core = Prediction::tiered(prose.into(), "keimkern-core", "greedy-generate");
+        condition_tier_prediction(&conditioner, "explain the result", &mut core);
+        assert_eq!(core.text, prose);
+    }
+
     #[test]
     fn strip_answer_cue_only_trailing() {
         assert_eq!(

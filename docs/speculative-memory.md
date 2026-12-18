@@ -109,8 +109,9 @@ facts, two stores over the same facts:
   per-dimension majority counts (i16 × 4096 = 8 KiB, fixed size).
   Query unbinds and decodes by nearest candidate value.
 - **Titans** surprise-gated MLP (`paradigms_memory::TitansMemory`,
-  d=24, h=48, 9,504 B) over hash-projected text embeddings; gated writes
-  (redundant fact re-store writes ~0), momentum, forgetting gate.
+  d=24, h=48, 9,504 B of weights) over hash-projected text embeddings;
+  gated writes (redundant fact re-store writes ~0), momentum, forgetting
+  gate. V2 persistence stores another 9,504 B of momentum for this config.
 
 Candidate key/value **strings** are stored verbatim for decoding (counted);
 the **pairing is not stored** — association lives only in HDC counts +
@@ -119,12 +120,19 @@ embeddings are hash-regenerable (seed accounting).
 
 Persistence: `KEIMMEM1` magic + u32 version + payload + CRC-32; atomic
 save (tmp + rename); load rejects bad magic/version/checksum/truncation/
-trailing bytes/insane dims (all tested). `MemoryStore` maps
-(agent, project) → slug+hash filename (path-traversal-safe). Titans
-momentum restarts cold on load (weights, surprise EMA, counters persist).
-Round-trip is byte-identical (tested + bench).
+trailing bytes/insane dims (all tested). Version 2 persists Titans
+momentum with the weights, surprise EMA, and counters so post-restart
+online updates continue from the saved optimizer state. Version 1 remains
+readable and initializes momentum cold. `MemoryStore` maps
+(agent, project) → slug+hash filename (path-traversal-safe). Round-trip is
+byte-identical; v1 compatibility and v2 update-trajectory tests cover the
+format.
 
 ### Capacity (synthetic facts `key{i} attribute -> value{i}`, default cfg)
+
+The historical capacity measurements below predate v2's persisted momentum;
+recall measurements are unchanged, but current on-disk totals include a
+second Titans-sized optimizer-state payload.
 
 | facts | HDC recall@1 | Titans recall@1 | combined | abstain | persisted |
 |---|---|---|---|---|---|

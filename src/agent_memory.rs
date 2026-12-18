@@ -25,8 +25,8 @@
 //! Persistence: versioned binary format `KEIMMEM1` + CRC-32 checksum,
 //! atomic save (tmp file + rename), strict load validation (magic, version,
 //! checksum, length consistency, sane dimensions, no trailing bytes).
-//! Titans momentum state is runtime-only and restarts cold on load
-//! (weights + surprise EMA + counters persist).
+//! Format v2 persists Titans momentum alongside weights and surprise
+//! statistics; v1 remains readable and initializes momentum cold.
 //!
 //! Standalone (own RNG via paradigms_memory, no crate deps) like the
 //! `paradigms_*` spikes; lib.rs/GUI wiring deferred while parallel rounds
@@ -39,7 +39,8 @@ pub mod paradigms_memory;
 use paradigms_memory::{dot, norm, HyperVec, Rng, TitansMemory};
 
 pub const FORMAT_MAGIC: &[u8; 8] = b"KEIMMEM1";
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
+const LEGACY_FORMAT_VERSION: u32 = 1;
 
 #[derive(Clone, Debug)]
 pub struct MemoryConfig {
@@ -143,8 +144,7 @@ pub struct AgentMemory {
 
 impl AgentMemory {
     pub fn new(agent_id: &str, project_id: &str, cfg: MemoryConfig) -> Self {
-        let seed = hash_str(agent_id) ^ hash_str(project_id).rotate_left(32);
-        let mut titans = TitansMemory::new(cfg.d, cfg.h, &mut Rng::new(seed));
+        let mut titans = TitansMemory::new_dense_deterministic(cfg.d, cfg.h);
         // Initial loss at embedding RMS 0.5 is ~0.25; the default EMA of
         // 1.0 would gate out the first facts as "not surprising".
         titans.surprise_ema = 0.25;
@@ -283,10 +283,10 @@ impl AgentMemory {
     }
 
     // ------------------------------------------------------------ bytes
-    /// Payload breakdown: (titans weights, hdc counts, strings, total file
-    /// estimate). `to_bytes().len()` is the exact persisted size.
+    /// Payload breakdown: (Titans weights + momentum, HDC counts, strings,
+    /// total file size). `to_bytes().len()` is the exact persisted size.
     pub fn byte_breakdown(&self) -> (usize, usize, usize, usize) {
-        let titans = self.titans.payload_bytes();
+        let titans = self.titans.payload_bytes() + self.titans.state_bytes();
         let hdc = self.hdc_counts.len() * 2;
         let strings: usize = self
             .keys
@@ -370,6 +370,18 @@ impl AgentMemory {
                 buf.extend_from_slice(&x.to_le_bytes());
             }
         }
+        // Momentum is part of the online optimizer state, not a disposable
+        // cache: preserve it so restart does not silently change the update.
+        for velocity in [
+            &self.titans.s_w1,
+            &self.titans.s_b1,
+            &self.titans.s_w2,
+            &self.titans.s_b2,
+        ] {
+            for x in velocity {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+        }
         for c in &self.hdc_counts {
             buf.extend_from_slice(&c.to_le_bytes());
         }
@@ -394,7 +406,7 @@ impl AgentMemory {
             return Err("bad memory magic".into());
         }
         let version = u32::from_le_bytes(buf[8..12].try_into().unwrap());
-        if version != FORMAT_VERSION {
+        if version != LEGACY_FORMAT_VERSION && version != FORMAT_VERSION {
             return Err(format!("unsupported memory format version {version}"));
         }
         let (body, crc_bytes) = buf.split_at(buf.len() - 4);
@@ -442,6 +454,12 @@ impl AgentMemory {
         mem.titans.b1 = r.f32s(h)?;
         mem.titans.w2 = r.f32s(d * h)?;
         mem.titans.b2 = r.f32s(d)?;
+        if version >= 2 {
+            mem.titans.s_w1 = r.f32s(h * d)?;
+            mem.titans.s_b1 = r.f32s(h)?;
+            mem.titans.s_w2 = r.f32s(d * h)?;
+            mem.titans.s_b2 = r.f32s(d)?;
+        }
         mem.titans.eta = eta;
         mem.titans.theta = theta;
         mem.titans.alpha = alpha;
@@ -623,6 +641,16 @@ mod tests {
     }
 
     #[test]
+    fn tier1_titans_initialization_is_fixed_dense_not_seeded_per_identity() {
+        let a = AgentMemory::new("agent-a", "project-a", MemoryConfig::default());
+        let b = AgentMemory::new("agent-b", "project-b", MemoryConfig::default());
+        assert_eq!(a.titans.w1, b.titans.w1);
+        assert_eq!(a.titans.w2, b.titans.w2);
+        assert!(a.titans.w1.iter().any(|x| *x != 0.0));
+        assert!(a.titans.w2.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
     fn recall_top1_on_stored_facts() {
         let mem = sample_memory();
         for (k, v) in [
@@ -657,6 +685,10 @@ mod tests {
         assert_eq!(back.agent_id, "orion");
         assert_eq!(back.fact_count, mem.fact_count);
         assert_eq!(back.titans.w1, mem.titans.w1);
+        assert_eq!(back.titans.s_w1, mem.titans.s_w1);
+        assert_eq!(back.titans.s_b1, mem.titans.s_b1);
+        assert_eq!(back.titans.s_w2, mem.titans.s_w2);
+        assert_eq!(back.titans.s_b2, mem.titans.s_b2);
         assert_eq!(back.hdc_counts, mem.hdc_counts);
         assert_eq!(back.bundle(), mem.bundle());
         for k in &mem.keys {
@@ -673,6 +705,58 @@ mod tests {
             "{:.1} KiB",
             mem.kilobytes()
         );
+    }
+
+    #[test]
+    fn legacy_v1_loads_with_cold_momentum_and_v2_preserves_update_trajectory() {
+        let mut mem = sample_memory();
+        let bytes_v2 = mem.to_bytes();
+
+        // Build a valid v1 fixture from v2 by removing the four momentum
+        // arrays and recalculating the checksum. The v1 layout stored the
+        // weights immediately followed by the HDC counts.
+        let mut legacy = bytes_v2.clone();
+        let mut p = 12usize;
+        for s in [&mem.agent_id, &mem.project_id] {
+            p += 4 + s.len();
+        }
+        p += 4 * 8 + 4; // dimensions/write count and abstention threshold
+        p += 6 * 4 + 3 * 8; // Titans controls and counters
+        let weights_bytes = (mem.titans.w1.len()
+            + mem.titans.b1.len()
+            + mem.titans.w2.len()
+            + mem.titans.b2.len())
+            * 4;
+        let momentum_bytes = (mem.titans.s_w1.len()
+            + mem.titans.s_b1.len()
+            + mem.titans.s_w2.len()
+            + mem.titans.s_b2.len())
+            * 4;
+        let momentum_start = p + weights_bytes;
+        legacy
+            .drain(momentum_start..momentum_start + momentum_bytes)
+            .for_each(drop);
+        legacy[8..12].copy_from_slice(&LEGACY_FORMAT_VERSION.to_le_bytes());
+        let crc_at = legacy.len() - 4;
+        let crc = crc32(&legacy[..crc_at]);
+        legacy[crc_at..].copy_from_slice(&crc.to_le_bytes());
+
+        let old = AgentMemory::from_bytes(&legacy).expect("v1 remains readable");
+        assert_eq!(old.titans.w1, mem.titans.w1);
+        assert!(old.titans.s_w1.iter().all(|&x| x == 0.0));
+        assert!(old.titans.s_b1.iter().all(|&x| x == 0.0));
+        assert!(old.titans.s_w2.iter().all(|&x| x == 0.0));
+        assert!(old.titans.s_b2.iter().all(|&x| x == 0.0));
+
+        let mut restored = AgentMemory::from_bytes(&bytes_v2).expect("v2 restore");
+        let k = text_embedding("trajectory probe", mem.cfg.d);
+        let v = text_embedding("persist optimizer velocity", mem.cfg.d);
+        mem.titans.present(&k, &v, false);
+        restored.titans.present(&k, &v, false);
+        assert_eq!(restored.titans.w1, mem.titans.w1);
+        assert_eq!(restored.titans.s_w1, mem.titans.s_w1);
+        assert_eq!(restored.titans.w2, mem.titans.w2);
+        assert_eq!(restored.titans.s_w2, mem.titans.s_w2);
     }
 
     #[test]

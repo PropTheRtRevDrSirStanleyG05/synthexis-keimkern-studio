@@ -8,7 +8,7 @@
 //!
 //! One `UnifiedSession` per (model id, session id) carries everything
 //! both sides share:
-//!   - serialized Chimera recurrence (`KeimState::to_bytes`, KEIMST3):
+//!   - serialized Chimera recurrence (`KeimState::to_bytes`, KEIMST4):
 //!     pseudo turns absorb into it (`KeimModel::absorb_text`), the
 //!     generator inherits it instead of starting fresh per request;
 //!   - dialogue snapshot (slots, pending form, topic stack, name,

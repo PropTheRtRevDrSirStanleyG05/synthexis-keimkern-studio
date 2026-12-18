@@ -147,10 +147,10 @@ pub struct TitansMemory {
     pub b1: Vec<f32>, // h
     pub w2: Vec<f32>, // d x h
     pub b2: Vec<f32>, // d
-    s_w1: Vec<f32>,
-    s_b1: Vec<f32>,
-    s_w2: Vec<f32>,
-    s_b2: Vec<f32>, // momentum state
+    pub(crate) s_w1: Vec<f32>,
+    pub(crate) s_b1: Vec<f32>,
+    pub(crate) s_w2: Vec<f32>,
+    pub(crate) s_b2: Vec<f32>, // momentum state
     pub eta: f32,   // momentum decay
     pub theta: f32, // write learning rate
     pub alpha: f32, // forgetting gate (weight decay per write)
@@ -162,6 +162,40 @@ pub struct TitansMemory {
 }
 
 impl TitansMemory {
+    /// Deterministic dense initialization for Tier 1 use. Values are fixed
+    /// coordinate functions, not PRNG-derived basis tiles or seeded weights.
+    pub fn new_dense_deterministic(d: usize, h: usize) -> Self {
+        assert!(d > 0 && h > 0, "Titans dimensions must be non-zero");
+        let s1 = (1.0 / d as f32).sqrt();
+        let s2 = (1.0 / h as f32).sqrt();
+        let w1 = (0..h * d)
+            .map(|i| ((((i * 37 + 11) % 29) as f32 - 14.0) / 14.0) * s1)
+            .collect();
+        let w2 = (0..d * h)
+            .map(|i| ((((i * 19 + 7) % 31) as f32 - 15.0) / 15.0) * s2)
+            .collect();
+        TitansMemory {
+            d,
+            h,
+            w1,
+            b1: vec![0.0; h],
+            w2,
+            b2: vec![0.0; d],
+            s_w1: vec![0.0; h * d],
+            s_b1: vec![0.0; h],
+            s_w2: vec![0.0; d * h],
+            s_b2: vec![0.0; d],
+            eta: 0.9,
+            theta: 0.05,
+            alpha: 0.0005,
+            surprise_ema: 1.0,
+            gate_frac: 0.3,
+            gate_floor: 0.005,
+            writes: 0,
+            seen: 0,
+        }
+    }
+
     pub fn new(d: usize, h: usize, rng: &mut Rng) -> Self {
         let s1 = (1.0 / d as f32).sqrt();
         let s2 = (1.0 / h as f32).sqrt();
@@ -191,9 +225,11 @@ impl TitansMemory {
     pub fn payload_bytes(&self) -> usize {
         (self.w1.len() + self.b1.len() + self.w2.len() + self.b2.len()) * 4
     }
+    /// Runtime optimizer-state bytes (the four momentum buffers), separate
+    /// from the serialized parameter payload returned by `payload_bytes`.
     pub fn state_bytes(&self) -> usize {
-        self.payload_bytes()
-    } // momentum mirror
+        (self.s_w1.len() + self.s_b1.len() + self.s_w2.len() + self.s_b2.len()) * 4
+    }
 
     fn hidden(&self, k: &[f32]) -> Vec<f32> {
         (0..self.h)
