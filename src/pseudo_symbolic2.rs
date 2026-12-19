@@ -2,7 +2,7 @@
 //! symbolic/HDC-JEPA predictor, non-neural TTT (online CTW/PPM +
 //! HDC accumulator with symbolic-loss gating), MegaHAL bidirectional
 //! Markov, compact lexical ontology, reservoir/echo-state spike.
-//! Deterministic, explicitly bounded local prototypes; no broad language-quality claim.
+//! Deterministic, explicitly bounded local mechanisms; no broad language-quality claim.
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -833,7 +833,7 @@ pub struct CfcCell {
 impl CfcCell {
     pub fn new() -> Self {
         // Dense, fixed small coefficients: Tier 1 must not initialize neural
-        // weights from a seeded PRNG. This is a mechanics prototype, not a
+        // weights from a seeded PRNG. Fixed dense coefficients, not a
         // trained liquid network.
         let coeff = |i: usize, scale: f32| (((i * 13 + 7) % 17) as f32 - 8.0) * scale / 8.0;
         Self {
@@ -1187,7 +1187,10 @@ pub fn is_naturalizable_response(text: &str, mechanism: &str) -> bool {
         .any(|marker| line.starts_with(marker))
             || line.contains("=>")
     });
-    if trimmed.chars().count() < 120
+    let letter_choice = trimmed.len() > 2
+        && trimmed.as_bytes()[0].is_ascii_uppercase() && trimmed.as_bytes()[1] == b'.';
+    if letter_choice
+        || trimmed.chars().count() < 120
         || trimmed.split_whitespace().count() < 18
         || trimmed.starts_with('{')
         || trimmed.starts_with('[')

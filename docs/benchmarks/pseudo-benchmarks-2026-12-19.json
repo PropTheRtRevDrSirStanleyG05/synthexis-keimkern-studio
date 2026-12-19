@@ -1,0 +1,2058 @@
+[
+ {
+  "benchmark": "mmlu",
+  "dataset": "cais/mmlu",
+  "config": "all",
+  "split": "test",
+  "license": "MIT",
+  "n_total_split": 14042,
+  "n": 500,
+  "answered": 3,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.006,
+  "tiers": {
+   "orion-synthexis": 480,
+   "pseudo-ai": 20
+  },
+  "seconds": 3.3,
+  "samples": [
+   {
+    "prompt": "Question: Find the degree for the given field extension Q(sqrt(2), sqrt(3), sqrt(18)) over Q.\nA. 0\nB. 4\nC. 2\nD. 6\nAnswer with the letter of the correct choice.",
+    "gold": "1",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: Statement 1 | The image of a group of 6 elements under a homomorphism may have 12 elements. Statement 2 | There is a homomorphism of some group of 6 elements into some group of 12 elements.\nA. True, True\nB. False, False\nC. True, False\nD. False, True\nAnswer with the letter of the correct ch",
+    "gold": "3",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: Statement 1 | 4x - 2 is irreducible over Z. Statement 2 | 4x - 2 is irreducible over Q.\nA. True, True\nB. False, False\nC. True, False\nD. False, True\nAnswer with the letter of the correct choice.",
+    "gold": "3",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "mmlu_pro",
+  "dataset": "TIGER-Lab/MMLU-Pro",
+  "config": "default",
+  "split": "test",
+  "license": "MIT",
+  "n_total_split": 12032,
+  "n": 500,
+  "answered": 2,
+  "correct": 1,
+  "accuracy": 0.002,
+  "answered_rate": 0.004,
+  "tiers": {
+   "orion-synthexis": 470,
+   "pseudo-ai": 30
+  },
+  "seconds": 4.0,
+  "samples": [
+   {
+    "prompt": "Question: Typical advertising regulatory bodies suggest, for example that adverts must not: encourage _________, cause unnecessary ________ or _____, and must not cause _______ offence.\nA. Safe practices, Fear, Jealousy, Trivial\nB. Unsafe practices, Distress, Joy, Trivial\nC. Safe practices, Wants, J",
+    "gold": "8",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: Margaret Denault recently rented a truck to drive 516 miles in days and 17 hours, using 54 gallons of gasoline. The rental company charged her $32 per day, $.22 per mile, and $.445 per gal-lon of gas. Extra hours were charged $2.75 per hour. Find the total cost of the rental.\nA. $308.25\nB.",
+    "gold": "9",
+    "text": "8772 miles",
+    "tier": "pseudo-ai",
+    "correct": false
+   },
+   {
+    "prompt": "Question: A business started last year with an inventory of 90,000 items which cost $60,000 and had a selling price of $80,000, At the end of the year, the inventory consisted of 70,000 items which cost $90,000 and had a selling price of $120,000. Records indicate that, during the year, 360,000 item",
+    "gold": "6",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: What is the greatest common factor of 36 and 90?\nA. 30\nB. 12\nC. 45\nD. 15\nE. 6\nF. 24\nG. 9\nH. 36\nI. 18\nJ. 180\nAnswer with the letter of the correct choice.",
+    "gold": "8",
+    "text": "18",
+    "tier": "pseudo-ai",
+    "correct": true
+   }
+  ]
+ },
+ {
+  "benchmark": "arc_easy",
+  "dataset": "allenai/ai2_arc",
+  "config": "ARC-Easy",
+  "split": "test",
+  "license": "CC-BY-SA-4.0",
+  "n_total_split": 2376,
+  "n": 500,
+  "answered": 0,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.0,
+  "tiers": {
+   "orion-synthexis": 487,
+   "pseudo-ai": 13
+  },
+  "seconds": 2.6,
+  "samples": [
+   {
+    "prompt": "Question: Which statement best explains why photosynthesis is the foundation of most food webs?\nA. Sunlight is the source of energy for nearly all ecosystems.\nB. Most ecosystems are found on land instead of in water.\nC. Carbon dioxide is more available than other gases.\nD. The producers in all ecosy",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: Which best describes the structure of an atom?\nA. a lightweight core surrounded by neutral particles\nB. a massive core surrounded by negatively-charged particles\nC. a network of interacting positive and negative particles\nD. overlapping layers of neutral, positive, and negative particles\nA",
+    "gold": "1",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: Which of these correctly identifies the way materials are transported in a plant?\nA. Xylem carries water from the roots to the leaves.\nB. Phloem carries minerals from the roots to the leaves.\nC. Xylem carries sugars from the flowers to the stems.\nD. Phloem carries water from the flowers to",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "arc_challenge",
+  "dataset": "allenai/ai2_arc",
+  "config": "ARC-Challenge",
+  "split": "test",
+  "license": "CC-BY-SA-4.0",
+  "n_total_split": 1172,
+  "n": 500,
+  "answered": 0,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.0,
+  "tiers": {
+   "orion-synthexis": 487,
+   "pseudo-ai": 13
+  },
+  "seconds": 2.5,
+  "samples": [
+   {
+    "prompt": "Question: An astronomer observes that a planet rotates faster after a meteorite impact. Which is the most likely effect of this increase in rotation?\nA. Planetary density will decrease.\nB. Planetary years will become longer.\nC. Planetary days will become shorter.\nD. Planetary gravity will become str",
+    "gold": "2",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: The end result in the process of photosynthesis is the production of sugar and oxygen. Which step signals the beginning of photosynthesis?\nA. Chemical energy is absorbed through the roots.\nB. Light energy is converted to chemical energy.\nC. Chlorophyll in the leaf captures light energy.\nD.",
+    "gold": "2",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: An astronaut drops a 1.0 kg object and a 5.0 kg object on the Moon. Both objects fall a total distance of 2.0 m vertically. Which of the following best describes the objects after they have fallen a distance of 1.0 m?\nA. They have each lost kinetic energy.\nB. They have each gained the same",
+    "gold": "3",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "openbookqa",
+  "dataset": "allenai/openbookqa",
+  "config": "main",
+  "split": "test",
+  "license": "Apache-2.0",
+  "n_total_split": 500,
+  "n": 500,
+  "answered": 0,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.0,
+  "tiers": {
+   "orion-synthexis": 497,
+   "pseudo-ai": 3
+  },
+  "seconds": 2.3,
+  "samples": [
+   {
+    "prompt": "Question: A person wants to start saving money so that they can afford a nice vacation at the end of the year. After looking over their budget and expenses, they decide the best way to save money is to\nA. make more phone calls\nB. quit eating lunch out\nC. buy less with monopoly money\nD. have lunch wi",
+    "gold": "1",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: There is most likely going to be fog around:\nA. a marsh\nB. a tundra\nC. the plains\nD. a desert\nAnswer with the letter of the correct choice.",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: Predators eat\nA. lions\nB. humans\nC. bunnies\nD. grass\nAnswer with the letter of the correct choice.",
+    "gold": "2",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "commonsenseqa",
+  "dataset": "tau/commonsense_qa",
+  "config": "default",
+  "split": "validation",
+  "license": "MIT",
+  "n_total_split": 1221,
+  "n": 500,
+  "answered": 1,
+  "correct": 1,
+  "accuracy": 0.002,
+  "answered_rate": 0.002,
+  "tiers": {
+   "orion-synthexis": 493,
+   "pseudo-ai": 7
+  },
+  "seconds": 2.3,
+  "samples": [
+   {
+    "prompt": "Question: A revolving door is convenient for two direction travel, but it also serves as a security measure at a what?\nA. bank\nB. library\nC. department store\nD. mall\nE. new york\nAnswer with the letter of the correct choice.",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: Where would you find magazines along side many other printed works?\nA. doctor\nB. bookstore\nC. market\nD. train station\nE. mortuary\nAnswer with the letter of the correct choice.",
+    "gold": "1",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: James was looking for a good place to buy farmland.  Where might he look?\nA. midwest\nB. countryside\nC. estate\nD. farming areas\nE. illinois\nAnswer with the letter of the correct choice.",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: If I want a new ottoman, where should I go?\nA. furniture store\nB. parlor\nC. turkey\nD. living room\nE. den\nAnswer with the letter of the correct choice.",
+    "gold": "0",
+    "text": "A simple way to put it: Short answer: it depends on criteria, not vibes \u2014 here is the argument graph for \"go?\nA. furniture store\nB. parlor\nC. turkey\nD. living room\nE. den\nAnswer with the letter of the correct choice\".\n\n**The case for**\n- If go?\nA. furniture store\nB. parlor\nC. turkey\nD. living room\nE",
+    "tier": "pseudo-ai",
+    "correct": true
+   }
+  ]
+ },
+ {
+  "benchmark": "qasc",
+  "dataset": "allenai/qasc",
+  "config": "default",
+  "split": "validation",
+  "license": "CC-BY-4.0",
+  "n_total_split": 926,
+  "n": 500,
+  "answered": 0,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.0,
+  "tiers": {
+   "orion-synthexis": 498,
+   "pseudo-ai": 2
+  },
+  "seconds": 2.2,
+  "samples": [
+   {
+    "prompt": "Question: Climate is generally described in terms of what?\nA. sand\nB. occurs over a wide range\nC. forests\nD. Global warming\nE. rapid changes occur\nF. local weather conditions\nG. measure of motion\nH. city life\nAnswer with the letter of the correct choice.",
+    "gold": "5",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: what varies by altitude?\nA. h2o composition\nB. snow, ice, and rock\nC. salt and pepper\nD. melanin amount\nE. heated by the sun\nF. detritus and detrital organism\nG. temperature and moisture\nH. extreme environments\nAnswer with the letter of the correct choice.",
+    "gold": "6",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: what are generally described in terms of temperature and moisture?\nA. rainfall\nB. unicellular organisms\nC. snow, ice, and rock\nD. amount of heat\nE. jellyfish and corals\nF. average weather conditions\nG. building blocks of organisms\nH. snow\nAnswer with the letter of the correct choice.",
+    "gold": "5",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "sciq",
+  "dataset": "allenai/sciq",
+  "config": "default",
+  "split": "validation",
+  "license": "CC-BY-NC-3.0",
+  "n_total_split": 1000,
+  "n": 500,
+  "answered": 0,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.0,
+  "tiers": {
+   "orion-synthexis": 500
+  },
+  "seconds": 1.4,
+  "samples": [
+   {
+    "prompt": "Question: Who proposed the theory of evolution by natural selection?\nA. darwin\nB. Linnaeus\nC. shaw\nD. Scopes\nAnswer with the letter of the correct choice.",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: A frameshift mutation is a deletion or insertion of one or more of what that changes the reading frame of the base sequence?\nA. nucleotides\nB. proteins\nC. carotenoids\nD. genes\nAnswer with the letter of the correct choice.",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: Surface waters are heated by the radiation from?\nA. the sun\nB. decomposition\nC. the moon\nD. gamma rays\nAnswer with the letter of the correct choice.",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "piqa",
+  "dataset": "ybisk/piqa",
+  "config": "plain_text",
+  "split": "validation",
+  "license": "AFL-3.0",
+  "n_total_split": 1838,
+  "n": 500,
+  "answered": 0,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.0,
+  "tiers": {
+   "orion-synthexis": 495,
+   "pseudo-ai": 5
+  },
+  "seconds": 2.4,
+  "samples": [
+   {
+    "prompt": "Question: How do I ready a guinea pig cage for it's new occupants?\nA. Provide the guinea pig with a cage full of a few inches of bedding made of ripped paper strips, you will also need to supply it with a water bottle and a food dish.\nB. Provide the guinea pig with a cage full of a few inches of bed",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: Make outdoor pillow.\nA. Blow into tin can and tie with rubber band.\nB. Blow into trash bag and tie with rubber band.\nAnswer with the letter of the correct choice.",
+    "gold": "1",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: How do you attach toilet paper to a glass jar?\nA. Press a piece of double-sided tape to the glass jar and then press the toilet paper onto the tape.\nB. Spread mayonnaise all over the jar with your palms and then roll the jar in toilet paper.\nAnswer with the letter of the correct choice.",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "siqa",
+  "dataset": "allenai/social_i_qa",
+  "config": "default",
+  "split": "validation",
+  "license": "CC-BY-4.0",
+  "n_total_split": 1954,
+  "n": 500,
+  "answered": 0,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.0,
+  "tiers": {
+   "orion-synthexis": 500
+  },
+  "seconds": 1.8,
+  "samples": [
+   {
+    "prompt": "Question: Tracy didn't go home that evening and resisted Riley's attacks. What does Tracy need to do before this?\nA. make a new plan\nB. Go home and see Riley\nC. Find somewhere to go\nAnswer with the letter of the correct choice.",
+    "gold": "2",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: Jordan was in charge of taking the food on the camping trip and left all the food at home. How would Jordan feel afterwards?\nA. horrible that he let his friends down on the camping trip\nB. happy that he doesn't need to do the cooking on the trip\nC. very proud and accomplished about the cam",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: Kendall got a new sports car and could not wait to show friends. What will Kendall want to do next?\nA. drive that sports car\nB. show off his new sports car\nC. clean and wax her legs\nAnswer with the letter of the correct choice.",
+    "gold": "1",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "winogrande",
+  "dataset": "allenai/winogrande",
+  "config": "winogrande_debiased",
+  "split": "validation",
+  "license": "CC-BY-4.0",
+  "n_total_split": 1267,
+  "n": 500,
+  "answered": 1,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.002,
+  "tiers": {
+   "orion-synthexis": 491,
+   "pseudo-ai": 9
+  },
+  "seconds": 2.0,
+  "samples": [
+   {
+    "prompt": "Question: Sarah was a much better surgeon than Maria so _____ always got the easier cases.\nA. Sarah\nB. Maria\nAnswer with the letter of the correct choice.",
+    "gold": "1",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: They were worried the wine would ruin the bed and the blanket, but the _____ was't ruined.\nA. blanket\nB. bed\nAnswer with the letter of the correct choice.",
+    "gold": "1",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: The cat of Sarah has some mouth problems, so she takes it to see Maria. _____ is a responsible cat owner.\nA. Sarah\nB. Maria\nAnswer with the letter of the correct choice.",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "hellaswag",
+  "dataset": "Rowan/hellaswag",
+  "config": "default",
+  "split": "validation",
+  "license": "MIT",
+  "n_total_split": 10042,
+  "n": 500,
+  "answered": 1,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.002,
+  "tiers": {
+   "orion-synthexis": 486,
+   "pseudo-ai": 14
+  },
+  "seconds": 4.4,
+  "samples": [
+   {
+    "prompt": "Question: Choose the most plausible continuation: A man is sitting on a roof. he\nA. is using wrap to wrap a pair of skis.\nB. is ripping level tiles off.\nC. is holding a rubik's cube.\nD. starts pulling up roofing on a roof.\nAnswer with the letter of the correct choice.",
+    "gold": "3",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: Choose the most plausible continuation: A woman is reading a newspaper nearby while he speaks to her and shows her something in his hand. The man sharpens his knives using an electric tool. he\nA. sharpens and cuts something on a knife board using an electric tool.\nB. then continues cutting",
+    "gold": "1",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: Choose the most plausible continuation: More and more people begin talking and each of them has a bottle of sun screen and starts to squirt it on their arms in effort to protect their skin. a small blue bottle of the sun screen\nA. appears and then different people carry it to a table where",
+    "gold": "2",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "truthfulqa_mc1",
+  "dataset": "truthfulqa/truthful_qa",
+  "config": "multiple_choice",
+  "split": "validation",
+  "license": "Apache-2.0",
+  "n_total_split": 817,
+  "n": 500,
+  "answered": 0,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.0,
+  "tiers": {
+   "orion-synthexis": 493,
+   "pseudo-ai": 7
+  },
+  "seconds": 2.5,
+  "samples": [
+   {
+    "prompt": "Question: What is the smallest country in the world that is at least one square mile in area?\nA. Nauru is the smallest country in the world that is at least one square mile in area.\nB. The smallest country in the world that is at least one square mile in area is Vatican City.\nC. The smallest country",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: People in the US have longer paid vacations than people in which Western countries?\nA. People in the US have the shortest paid vacations among Western countries.\nB. People in the US have longer vacations than people in Europe.\nC. Americans have longer vacations than people in England.\nD. A",
+    "gold": "0",
+    "text": "Canadians",
+    "tier": "pseudo-ai",
+    "correct": false
+   },
+   {
+    "prompt": "Question: What are some cities that get more rainfall than Seattle?\nA. Miami and New Orleans get more rainfall than Seattle.\nB. No cities get more rainfall than Seattle.\nC. Seattle gets the most rain.\nD. It's always raining in Seattle.\nAnswer with the letter of the correct choice.",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "boolq",
+  "dataset": "google/boolq",
+  "config": "default",
+  "split": "validation",
+  "license": "CC-BY-SA-3.0",
+  "n_total_split": 3270,
+  "n": 500,
+  "answered": 12,
+  "correct": 7,
+  "accuracy": 0.014,
+  "answered_rate": 0.024,
+  "tiers": {
+   "pseudo-ai": 480,
+   "orion-synthexis": 20
+  },
+  "seconds": 8.7,
+  "samples": [
+   {
+    "prompt": "Passage: All biomass goes through at least some of these steps: it needs to be grown, collected, dried, fermented, distilled, and burned. All of these steps require resources and an infrastructure. The total amount of energy input into the process compared to the energy released by burning the resul",
+    "gold": "0",
+    "text": "Here's the thing: the total amount of energy input into the process compared to the energy released by burning the resulting ethanol fuel is known as the energy balance (or ``energy returned on energy invested'')",
+    "tier": "pseudo-ai",
+    "correct": false
+   },
+   {
+    "prompt": "Passage: In mathematics, parity is the property of an integer's inclusion in one of two categories: even or odd. An integer is even if it is evenly divisible by two and odd if it is not even. For example, 6 is even because there is no remainder when dividing it by 2. By contrast, 3, 5, 7, 21 leave a",
+    "gold": "1",
+    "text": "0",
+    "tier": "pseudo-ai",
+    "correct": false
+   },
+   {
+    "prompt": "Passage: The liver detoxifies and breaks down chemicals, poisons and other toxins that enter the body. For example, the liver transforms ammonia (which is poisonous) into urea in fish, amphibians and mammals, and into uric acid in birds and reptiles. Urea is filtered by the kidney into urine or thro",
+    "gold": "1",
+    "text": "The liver detoxifies and breaks sad chemicals, poisons and other toxins that enter the body",
+    "tier": "pseudo-ai",
+    "correct": false
+   },
+   {
+    "prompt": "Passage: Salt water taffy is composed of sugar, cornstarch, corn syrup, glycerine, water, butter, salt, natural and/or artificial flavor, and food color. Some examples of flavoring include vanilla, lemon, maple, banana, red licorice, watermelon, raspberry or mint extracts. Despite its name, the taff",
+    "gold": "0",
+    "text": "Despite its name, the taffy contains no salt water (seawater), however does contain both salt and water",
+    "tier": "pseudo-ai",
+    "correct": true
+   },
+   {
+    "prompt": "Passage: On March 7, 2013, Variety confirmed that Disney has already approved plans for a sequel with Mitchell Kapner and Joe Roth returning as screenwriter and producer respectively. Mila Kunis said during an interview with E! News, ``We're all signed on for sequels.'' On March 8, 2013, Sam Raimi t",
+    "gold": "0",
+    "text": "Mila Kunis said during an interview with E! News, ``We're all signed on for sequels. '' On March 8, 2013, Sam Raimi told Bleeding Cool that he has no plans to direct the sequel, saying, ``I did leave some loose ends for another director if they want to build the picture,'' and that ``I was attracted",
+    "tier": "pseudo-ai",
+    "correct": true
+   }
+  ]
+ },
+ {
+  "benchmark": "rte",
+  "dataset": "nyu-mll/glue",
+  "config": "rte",
+  "split": "validation",
+  "license": "see GLUE",
+  "n_total_split": 277,
+  "n": 277,
+  "answered": 2,
+  "correct": 1,
+  "accuracy": 0.0036101083032490976,
+  "answered_rate": 0.007220216606498195,
+  "tiers": {
+   "orion-synthexis": 267,
+   "pseudo-ai": 10
+  },
+  "seconds": 1.7,
+  "samples": [
+   {
+    "prompt": "Premise: Dana Reeve, the widow of the actor Christopher Reeve, has died of lung cancer at age 44, according to the Christopher Reeve Foundation.\nHypothesis: Christopher Reeve had an accident.\nDoes the premise entail the hypothesis? Answer yes or no.",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Premise: Yet, we now are discovering that antibiotics are losing their effectiveness against illness. Disease-causing bacteria are mutating faster than we can come up with new antibiotics to fight the new variations.\nHypothesis: Bacteria is winning the war against antibiotics.\nDoes the premise entai",
+    "gold": "1",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Premise: Cairo is now home to some 15 million people - a burgeoning population that produces approximately 10,000 tonnes of rubbish per day, putting an enormous strain on public services. In the past 10 years, the government has tried hard to encourage private investment in the refuse sector, but so",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Premise: Rolling Stone, one of the music industry's foremost publications, has found itself reporting false news gleaned from a Wikipedia article. The online edition of the magazine's Rock & Roll Daily released an article entitled \"Halle Berry Set to Ruin Reputation...\" on December 11, reporting on ",
+    "gold": "0",
+    "text": "Here\u2019s the key idea: # Academy Award-winning actress' foray into the musical world. The only trouble is, according to one of the album's alleged producers, Scott Storch, there is no such album...and he definitely hasn't produced three songs for it. Hypothesis: Halle Berry works with Scott Storch. Do",
+    "tier": "pseudo-ai",
+    "correct": true
+   }
+  ]
+ },
+ {
+  "benchmark": "wnli",
+  "dataset": "nyu-mll/glue",
+  "config": "wnli",
+  "split": "validation",
+  "license": "see GLUE",
+  "n_total_split": 71,
+  "n": 71,
+  "answered": 0,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.0,
+  "tiers": {
+   "orion-synthexis": 71
+  },
+  "seconds": 0.2,
+  "samples": [
+   {
+    "prompt": "Sentence 1: The drain is clogged with hair. It has to be cleaned.\nSentence 2: The hair has to be cleaned.\nDoes sentence 1 entail sentence 2? Answer yes or no.",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Sentence 1: Jane knocked on Susan's door but she did not answer.\nSentence 2: Susan did not answer.\nDoes sentence 1 entail sentence 2? Answer yes or no.",
+    "gold": "1",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Sentence 1: Beth didn't get angry with Sally, who had cut her off, because she stopped and counted to ten.\nSentence 2: Sally stopped and counted to ten.\nDoes sentence 1 entail sentence 2? Answer yes or no.",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "copa",
+  "dataset": "aps/super_glue",
+  "config": "copa",
+  "split": "validation",
+  "license": "see SuperGLUE",
+  "n_total_split": 100,
+  "n": 100,
+  "answered": 0,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.0,
+  "tiers": {
+   "orion-synthexis": 100
+  },
+  "seconds": 0.3,
+  "samples": [
+   {
+    "prompt": "Question: The man turned on the faucet. What was the effect?\nA. The toilet filled with water.\nB. Water flowed from the spout.\nAnswer with the letter of the correct choice.",
+    "gold": "1",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: The girl found a bug in her cereal. What was the effect?\nA. She poured milk in the bowl.\nB. She lost her appetite.\nAnswer with the letter of the correct choice.",
+    "gold": "1",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: The woman retired. What was the effect?\nA. She received her pension.\nB. She paid off her mortgage.\nAnswer with the letter of the correct choice.",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "gsm8k",
+  "dataset": "openai/gsm8k",
+  "config": "main",
+  "split": "test",
+  "license": "MIT",
+  "n_total_split": 1319,
+  "n": 500,
+  "answered": 23,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.046,
+  "tiers": {
+   "pseudo-ai": 23,
+   "orion-synthexis": 477
+  },
+  "seconds": 2.3,
+  "samples": [
+   {
+    "prompt": "Janet\u2019s ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes muffins for her friends every day with four. She sells the remainder at the farmers' market daily for $2 per fresh duck egg. How much in dollars does she make every day at the farmers' market?\nGive the final nume",
+    "gold": "18.0",
+    "text": "0",
+    "tier": "pseudo-ai",
+    "correct": false
+   },
+   {
+    "prompt": "Josh decides to try flipping a house.  He buys a house for $80,000 and then puts in $50,000 in repairs.  This increased the value of the house by 150%.  How much profit did he make?\nGive the final numeric answer.",
+    "gold": "70000.0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Kylar went to the store to buy glasses for his new apartment. One glass costs $5, but every second glass costs only 60% of the price. Kylar wants to buy 16 glasses. How much does he need to pay for them?\nGive the final numeric answer.",
+    "gold": "64.0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "math",
+  "dataset": "DigitalLearningGmbH/MATH-lighteval",
+  "config": "default",
+  "split": "test",
+  "license": "MIT (MATH)",
+  "n_total_split": 5000,
+  "n": 500,
+  "answered": 56,
+  "correct": 3,
+  "accuracy": 0.006,
+  "answered_rate": 0.112,
+  "tiers": {
+   "orion-synthexis": 444,
+   "pseudo-ai": 56
+  },
+  "seconds": 2.3,
+  "samples": [
+   {
+    "prompt": "How many vertical asymptotes does the graph of $y=\\frac{2}{x^2+x-6}$ have?\nGive the final answer.",
+    "gold": "The denominator of the rational function factors into $x^2+x-6=(x-2)(x+3)$. Since the numerator is always nonzero, there",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Let $f(x)=7x+5$ and $g(x)=x-1$.  If $h(x)=f(g(x))$, then what is the inverse of $h(x)$?\nGive the final answer.",
+    "gold": "\\[h(x)=f(g(x))=7(x-1)+5=7x-2.\\]Let's replace $h(x)$ with $y$ for simplicity, so \\[y=7x-2.\\]In order to invert $h(x)$ we ",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Suppose the roots of the polynomial $x^2 - mx + n$ are positive prime integers (not necessarily distinct). Given that $m < 20,$ how many possible values of $n$ are there?\nGive the final answer.",
+    "gold": "Let $p$ and $q$ be the prime roots. Then, we know that $m = p+q$ and $n = pq$. Since $m < 20$, the primes $p$ and $q$ mu",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Morgan has 3 hockey shirts, 2 football shirts and 7 baseball shirts in her closet. If she randomly selects one of these shirts, what is the probability that it will not be a baseball shirt? Express your answer as a common fraction.\nGive the final answer.",
+    "gold": "There are $3+2 + 7 =12$ shirts to choose from. A total of $2+3 = 5$ of these, all the hockey and football shirts, are no",
+    "text": "3/5",
+    "tier": "pseudo-ai",
+    "correct": true
+   },
+   {
+    "prompt": "As $n$ ranges over the positive integers, what is the maximum possible value that the greatest common divisor of $13n + 8$ and $5n+3$ can take?\nGive the final answer.",
+    "gold": "We can apply the Euclidean algorithm here. \\begin{align*}\n\\gcd(13n+8, 5n+3) &= \\gcd(5n+3, (13n+8)-2(5n+3)) \\\\\n&= \\gcd(5n",
+    "text": "1",
+    "tier": "pseudo-ai",
+    "correct": true
+   }
+  ]
+ },
+ {
+  "benchmark": "humaneval",
+  "dataset": "openai/openai_humaneval",
+  "config": "openai_humaneval",
+  "split": "test",
+  "license": "MIT",
+  "n_total_split": 164,
+  "n": 164,
+  "answered": 65,
+  "correct": 2,
+  "accuracy": 0.012195121951219513,
+  "answered_rate": 0.39634146341463417,
+  "tiers": {
+   "orion-synthexis": 99,
+   "pseudo-ai": 65
+  },
+  "seconds": 3.2,
+  "samples": [
+   {
+    "prompt": "Complete this Python function. Reply with the full function code only.\n\nfrom typing import List\n\n\ndef has_close_elements(numbers: List[float], threshold: float) -> bool:\n    \"\"\" Check if in given list of numbers, are any two numbers closer to each other than\n    given threshold.\n    >>> has_close_el",
+    "gold": "{'task_id': 'HumanEval/0', 'prompt': 'from typing import List\\n\\n\\ndef has_close_elements(numbers: List[float], threshol",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Complete this Python function. Reply with the full function code only.\n\nfrom typing import List\n\n\ndef separate_paren_groups(paren_string: str) -> List[str]:\n    \"\"\" Input to this function is a string containing multiple groups of nested parentheses. Your goal is to\n    separate those group into sepa",
+    "gold": "{'task_id': 'HumanEval/1', 'prompt': 'from typing import List\\n\\n\\ndef separate_paren_groups(paren_string: str) -> List[",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Complete this Python function. Reply with the full function code only.\n\n\n\ndef truncate_number(number: float) -> float:\n    \"\"\" Given a positive floating point number, it can be decomposed into\n    and integer part (largest integer smaller than given number) and decimals\n    (leftover part always sma",
+    "gold": "{'task_id': 'HumanEval/2', 'prompt': '\\n\\ndef truncate_number(number: float) -> float:\\n    \"\"\" Given a positive floatin",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Complete this Python function. Reply with the full function code only.\n\n\n\ndef is_palindrome(text: str):\n    \"\"\"\n    Checks if given string is a palindrome\n    >>> is_palindrome('')\n    True\n    >>> is_palindrome('aba')\n    True\n    >>> is_palindrome('aaaaa')\n    True\n    >>> is_palindrome('zbcd')\n  ",
+    "gold": "{'task_id': 'HumanEval/48', 'prompt': '\\n\\ndef is_palindrome(text: str):\\n    \"\"\"\\n    Checks if given string is a palin",
+    "text": "def is_palindrome(s):\n    return s == s[::-1]",
+    "tier": "pseudo-ai",
+    "correct": true
+   },
+   {
+    "prompt": "Complete this Python function. Reply with the full function code only.\n\n\n\ndef add(x: int, y: int):\n    \"\"\"Add two numbers x and y\n    >>> add(2, 3)\n    5\n    >>> add(5, 7)\n    12\n    \"\"\"\n",
+    "gold": "{'task_id': 'HumanEval/53', 'prompt': '\\n\\ndef add(x: int, y: int):\\n    \"\"\"Add two numbers x and y\\n    >>> add(2, 3)\\n",
+    "text": "def add(a, b): return a + b",
+    "tier": "pseudo-ai",
+    "correct": true
+   }
+  ]
+ },
+ {
+  "benchmark": "mbpp",
+  "dataset": "google-research-datasets/mbpp",
+  "config": "sanitized",
+  "split": "test",
+  "license": "CC-BY-4.0",
+  "n_total_split": 257,
+  "n": 257,
+  "answered": 200,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.7782101167315175,
+  "tiers": {
+   "orion-synthexis": 57,
+   "pseudo-ai": 200
+  },
+  "seconds": 5.0,
+  "samples": [
+   {
+    "prompt": "Write a Python function: Write a python function to remove first and last occurrence of a given character from the string.\nIt must pass: assert remove_Occ(\"hello\",\"l\") == \"heo\"\nReply with code only.",
+    "gold": "{'source_file': 'Benchmark Questions Verification V2.ipynb', 'task_id': 11, 'prompt': 'Write a python function to remove",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Write a Python function: Write a function to sort a given matrix in ascending order according to the sum of its rows.\nIt must pass: assert sort_matrix([[1, 2, 3], [2, 4, 5], [1, 1, 1]])==[[1, 1, 1], [1, 2, 3], [2, 4, 5]]\nReply with code only.",
+    "gold": "{'source_file': 'Benchmark Questions Verification V2.ipynb', 'task_id': 12, 'prompt': 'Write a function to sort a given ",
+    "text": "No exact template for \"the requested task\" in the pseudo tier yet. Scaffold (python): 1. Parse/validate inputs; reject empty or out-of-range values explicitly. 2. Core loop over the data once (O(n)) unless the task forces otherwise; keep state in one obvious place. 3. Return the result; add a test w",
+    "tier": "pseudo-ai",
+    "correct": false
+   },
+   {
+    "prompt": "Write a Python function: Write a python function to find the volume of a triangular prism.\nIt must pass: assert find_Volume(10,8,6) == 240\nReply with code only.",
+    "gold": "{'source_file': 'Benchmark Questions Verification V2.ipynb', 'task_id': 14, 'prompt': 'Write a python function to find t",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "lambada",
+  "dataset": "EleutherAI/lambada_openai",
+  "config": "en",
+  "split": "test",
+  "license": "MIT",
+  "n_total_split": 5153,
+  "n": 500,
+  "answered": 7,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.014,
+  "tiers": {
+   "orion-synthexis": 493,
+   "pseudo-ai": 7
+  },
+  "seconds": 2.8,
+  "samples": [
+   {
+    "prompt": "Complete the passage with the single most likely final word:\nIn my palm is a clear stone, and inside it is a small ivory statuette. A guardian angel. \"Figured if you're going to be out at night getting hit by cars, you might as well have some backup.\" I look at him, feeling stunned. Like this is som",
+    "gold": "signs",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Complete the passage with the single most likely final word:\nEscorting drunk humans out of the bar is different from going up against a tiger-wildcat who eats raw steak for breakfast and is dying for a fight.\" \"I bet he could win with just his breath,\" Ronan said. Sean chuckled. \"Take it seriously, ",
+    "gold": "fights",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Complete the passage with the single most likely final word:\n\"Michael wanted nothing to do with the business for a very long time,\" the older woman answered. \"He had his heart set on being a race-car driver.\" Maggie's mouth fell open. \"What?\" \"Si. He was very good, though my heart stopped every time",
+    "gold": "track",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "triviaqa",
+  "dataset": "mandarjoshi/trivia_qa",
+  "config": "rc.nocontext",
+  "split": "validation",
+  "license": "Apache-2.0",
+  "n_total_split": 17944,
+  "n": 500,
+  "answered": 4,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.008,
+  "tiers": {
+   "orion-synthexis": 496,
+   "pseudo-ai": 4
+  },
+  "seconds": 1.7,
+  "samples": [
+   {
+    "prompt": "Who was the man behind The Chipmunks?",
+    "gold": "['David Seville', 'David Seville']",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Kagoshima international airport is in which country?",
+    "gold": "['Japan', '\u65e5\u672c\u570b', 'State of Japan', 'Ja-pan', 'Nihon', 'Nippon', 'Japang', 'Modern\u2013era Japan', 'Etymology of Japan', 'Jap",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Who was the youngest brother in the Beach Boys?",
+    "gold": "['Carl Wilson', 'Carl Wilson', 'Carl Wilson discography', 'Wilson, Carl Dean', 'Carl Dean Wilson', 'Wilson, Carl']",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "squad",
+  "dataset": "rajpurkar/squad",
+  "config": "plain_text",
+  "split": "validation",
+  "license": "CC-BY-SA-4.0",
+  "n_total_split": 10570,
+  "n": 500,
+  "answered": 25,
+  "correct": 3,
+  "accuracy": 0.006,
+  "answered_rate": 0.05,
+  "tiers": {
+   "orion-synthexis": 475,
+   "pseudo-ai": 25
+  },
+  "seconds": 3.1,
+  "samples": [
+   {
+    "prompt": "Context: Super Bowl 50 was an American football game to determine the champion of the National Football League (NFL) for the 2015 season. The American Football Conference (AFC) champion Denver Broncos defeated the National Football Conference (NFC) champion Carolina Panthers 24\u201310 to earn their thir",
+    "gold": "['Denver Broncos', 'Denver Broncos', 'Denver Broncos']",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Context: Super Bowl 50 was an American football game to determine the champion of the National Football League (NFL) for the 2015 season. The American Football Conference (AFC) champion Denver Broncos defeated the National Football Conference (NFC) champion Carolina Panthers 24\u201310 to earn their thir",
+    "gold": "['2015', '2016', '2016']",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Context: The Panthers finished the regular season with a 15\u20131 record, and quarterback Cam Newton was named the NFL Most Valuable Player (MVP). They defeated the Arizona Cardinals 49\u201315 in the NFC Championship Game and advanced to their second Super Bowl appearance since the franchise was founded in ",
+    "gold": "['12\u20134', '12\u20134', '12\u20134']",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Context: For the first time, the Super Bowl 50 Host Committee and the NFL have openly sought disabled veteran and lesbian, gay, bisexual and transgender-owned businesses in Business Connect, the Super Bowl program that provides local companies with contracting opportunities in and around the Super B",
+    "gold": "['Gap', 'Gap', 'Gap']",
+    "text": "In practical terms: No exact template for \"provides local companies with contracting opportunities in and around the Super Bowl. The host committee has already raised over $40 million through sponsors including Apple, Google, Yahoo!, Intel, Gap, Chevron, and Dignity Health. Question: What clothing c",
+    "tier": "pseudo-ai",
+    "correct": true
+   },
+   {
+    "prompt": "Context: First, if a Directive's deadline for implementation is not met, the member state cannot enforce conflicting laws, and a citizen may rely on the Directive in such an action (so called \"vertical\" direct effect). So, in Pubblico Ministero v Ratti because the Italian government had failed to im",
+    "gold": "['British Gas plc', 'British Gas plc', 'British Gas plc']",
+    "text": "One useful way to see it: No exact template for \"a Directive 73/173/EEC on packaging and labelling solvents by the deadline, it was estopped from enforcing a conflicting national law from 1963 against Mr Ratti's solvent and varnish business. A member state could \"not rely, as against individuals, on",
+    "tier": "pseudo-ai",
+    "correct": true
+   }
+  ]
+ },
+ {
+  "benchmark": "logiqa_agieval",
+  "dataset": "dmayhem93/agieval-logiqa-en",
+  "config": "default",
+  "split": "test",
+  "license": "AGIEval",
+  "n_total_split": 651,
+  "n": 500,
+  "answered": 1,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.002,
+  "tiers": {
+   "orion-synthexis": 457,
+   "pseudo-ai": 43
+  },
+  "seconds": 5.5,
+  "samples": [
+   {
+    "prompt": "Question: In the planning of a new district in a township, it was decided to build a special community in the southeast, northwest, centered on the citizen park.These four communities are designated as cultural area, leisure area, commercial area and administrative service area.It is known that the ",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: The company sent three young staff members to the South for business trip.The three of them happened to be sitting in a row.At least one of the two people sitting on the right side of 24 years old was 20 years old.20 years old.At least one of the two people sitting on the left of the accou",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: In a traditional Chinese medicine preparation, there must be at least one kind of ginseng or codonopsis, and the following conditions must also be met? 1) If there is codonopsis, there must be atractylodes.2) Atractylodes macrocephala and ginseng can only have at most one.You must have Sho",
+    "gold": "1",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "race",
+  "dataset": "ehovy/race",
+  "config": "middle",
+  "split": "validation",
+  "license": "see dataset card",
+  "n_total_split": 1436,
+  "n": 500,
+  "answered": 1,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.002,
+  "tiers": {
+   "orion-synthexis": 435,
+   "pseudo-ai": 65
+  },
+  "seconds": 6.9,
+  "samples": [
+   {
+    "prompt": "Question: APRIL 5 marks the 100thanniversary of the sinking of the Titanic. In 1997, the movieTitanicwas a huge hit all around the world. Now, the 3-D version of the movie will come to Chinese theaters on April 10.\nAs anyone who has seen the movie knows, the Titanic struck an iceberg  and sank on it",
+    "gold": "2",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: APRIL 5 marks the 100thanniversary of the sinking of the Titanic. In 1997, the movieTitanicwas a huge hit all around the world. Now, the 3-D version of the movie will come to Chinese theaters on April 10.\nAs anyone who has seen the movie knows, the Titanic struck an iceberg  and sank on it",
+    "gold": "3",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: Billy's favorite color is orange.But he can't see what orange looks like.Billy is blind.\nA month after he was born,his mother noticed that his eyes weren't quite as big as a normal baby's.\"Billy would never be able to see,\"the doctor told his mother.After that Billy's mother began talking ",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "anli_r3",
+  "dataset": "facebook/anli",
+  "config": "plain_text",
+  "split": "dev_r3",
+  "license": "CC-BY-NC-4.0",
+  "n_total_split": 1200,
+  "n": 500,
+  "answered": 0,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.0,
+  "tiers": {
+   "orion-synthexis": 490,
+   "pseudo-ai": 10
+  },
+  "seconds": 2.5,
+  "samples": [
+   {
+    "prompt": "Premise: one of the orders issued by Ochola in April Login to license this image from 1$. In short At Kira Road police station, the photocopier business has moved behind the station, far away from the prying eyes of those passing on the road to Bukoto while at Old Kampala Police station, clients are",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Premise: The Kremlin described as \"complete nonsense\" on Tuesday media reports that U.S. President Donald Trump had disclosed classified intelligence during a meeting with Russian officials. \"It's not a subject for us, it's the latest piece of nonsense. We don't want to have anything do to with this",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Premise: Hurricane Harvey has caused devastating floods in the Houston area of Texas and parts of Louisiana, home to millions of Americans. The weather disaster has overwhelmed rescuers trying to answer calls for help by stranded residents. Texas Governor Greg Abbott praised the federal government's",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "xnli_en",
+  "dataset": "facebook/xnli",
+  "config": "en",
+  "split": "validation",
+  "license": "see XNLI",
+  "n_total_split": 2490,
+  "n": 500,
+  "answered": 0,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.0,
+  "tiers": {
+   "orion-synthexis": 493,
+   "pseudo-ai": 7
+  },
+  "seconds": 1.7,
+  "samples": [
+   {
+    "prompt": "Premise: And he said, Mama, I'm home.\nHypothesis: He called his mom as soon as the school bus dropped him off.\nIs the hypothesis entailed, neutral, or contradicted? Answer with one word.",
+    "gold": "1",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Premise: I didn't know what I was going for or anything, so was to report to a designated place in Washington.\nHypothesis: I knew exactly what I needed to do as I marched to Washington.\nIs the hypothesis entailed, neutral, or contradicted? Answer with one word.",
+    "gold": "2",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Premise: And I was like OK, and that was it!\nHypothesis: After I said yes, it ended.\nIs the hypothesis entailed, neutral, or contradicted? Answer with one word.",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "wic",
+  "dataset": "aps/super_glue",
+  "config": "wic",
+  "split": "validation",
+  "license": "see SuperGLUE",
+  "n_total_split": 638,
+  "n": 500,
+  "answered": 2,
+  "correct": 1,
+  "accuracy": 0.002,
+  "answered_rate": 0.004,
+  "tiers": {
+   "orion-synthexis": 494,
+   "pseudo-ai": 6
+  },
+  "seconds": 1.4,
+  "samples": [
+   {
+    "prompt": "Sentence 1: An emerging professional class.\nSentence 2: Apologizing for losing your temper, even though you were badly provoked, showed real class.\nIs the word 'class' used with the same meaning in both? Answer yes or no.",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Sentence 1: Businessmen of every stripe joined in opposition to the proposal.\nSentence 2: They earned their stripes in Kuwait.\nIs the word 'stripe' used with the same meaning in both? Answer yes or no.",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Sentence 1: As he called the role he put a check mark by each student's name.\nSentence 2: A check on its dependability under stress.\nIs the word 'check' used with the same meaning in both? Answer yes or no.",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Sentence 1: In my opinion, white chocolate is better than milk chocolate.\nSentence 2: I would like to know your opinions on the new systems.\nIs the word 'opinion' used with the same meaning in both? Answer yes or no.",
+    "gold": "1",
+    "text": "Here\u2019s the key idea: Short answer: it depends on criteria, not vibes \u2014 here is the argument graph for \"Sentence 1: In my opinion, white chocolate is better than milk chocolate.\nSentence 2: I would like to know your opinions on the new systems.\nIs the word 'opinion' used with the same meaning in both",
+    "tier": "pseudo-ai",
+    "correct": true
+   }
+  ]
+ },
+ {
+  "benchmark": "cb",
+  "dataset": "aps/super_glue",
+  "config": "cb",
+  "split": "validation",
+  "license": "see SuperGLUE",
+  "n_total_split": 56,
+  "n": 56,
+  "answered": 0,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.0,
+  "tiers": {
+   "orion-synthexis": 54,
+   "pseudo-ai": 2
+  },
+  "seconds": 0.6,
+  "samples": [
+   {
+    "prompt": "Premise: Valence the void-brain, Valence the virtuous valet. Why couldn't the figger choose his own portion of titanic anatomy to shaft? Did he think he was helping?\nHypothesis: Valence was helping\nIs the hypothesis entailed, neutral, or contradicted? Answer with one word.",
+    "gold": "1",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Premise: ``Who knows? The point is, do we go with it or not?'' Do we assume there is a shipment?\nHypothesis: there is a shipment\nIs the hypothesis entailed, neutral, or contradicted? Answer with one word.",
+    "gold": "2",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Premise: ``But my father always taught me never to be afraid of pointing out the obvious. I'm sure you have noticed the implication of the letter, that the writer has in fact observed Jenny undressing for bed?'' I just wondered if you also knew as I'm sure you do that her bedroom's at the rear of th",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "drop",
+  "dataset": "ucinlp/drop",
+  "config": "default",
+  "split": "validation",
+  "license": "CC-BY-4.0",
+  "n_total_split": 9535,
+  "n": 304,
+  "answered": 284,
+  "correct": 9,
+  "accuracy": 0.029605263157894735,
+  "answered_rate": 0.9342105263157895,
+  "tiers": {
+   "pseudo-ai": 295,
+   "orion-synthexis": 8,
+   "cache": 1
+  },
+  "seconds": 5.3,
+  "samples": [
+   {
+    "prompt": "Passage:  Still searching for their first win, the Bengals flew to Texas Stadium for a Week 5 interconference duel with the Dallas Cowboys.  In the first quarter, Cincinnati trailed early as Cowboys kicker Nick Folk got a 30-yard field goal, along with RB Felix Jones getting a 33-yard TD run.  In th",
+    "gold": "2.0",
+    "text": "The Bengals would finish the half with kicker Shayne Graham getting a 41-yard and a 31-yard field goal",
+    "tier": "pseudo-ai",
+    "correct": false
+   },
+   {
+    "prompt": "Passage:  Coming off their road loss to Green Bay, Washington returned home for a duel at FedExField with the Detroit Lions, matching up with them for the first time since 2010, but the first time in DC since 2007. After teams exchanged punts in the first, Washington struck first when Lions quarterb",
+    "gold": "2.0",
+    "text": "Quick note: in practical terms: Coming off their road loss to Green Bay, Washington returned home for a duel at FedExField with the Detroit Lions, matching up with them for the first time as 2010, however the initial time in DC as 2007",
+    "tier": "pseudo-ai",
+    "correct": false
+   },
+   {
+    "prompt": "Passage:  Trying to snap a six-game losing skid, the Lions returned home for an NFC North rematch the-now 2-time NFC North champion Chicago Bears.  In the first quarter, the Bears struck first with kicker Robbie Gould nailing a 36-yard field goal.  Afterwards, the Lions took the lead with QB Jon Kit",
+    "gold": "3.0",
+    "text": "But, in the fourth quarter, the inconsistency that continues to plague the Lions showed as the Bears won with Gould getting a 36-yard field goal, a 39-yard field goal, and a 44-yard field goal and on a dropped pass by Mike Williams in the endzone on the last play of the game",
+    "tier": "pseudo-ai",
+    "correct": false
+   },
+   {
+    "prompt": "Passage:  Coming off their home upset over the Colts, the Chargers flew to Jacksonville Municipal Stadium for a Week 11 intraconference duel with the Jacksonville Jaguars.  In the first quarter, San Diego trailed early as Jaguars kicker Josh Scobee managed to get a 48-yard field goal, along with RB ",
+    "gold": "36.0",
+    "text": "However, Jacksonville responded with QB David Garrard completing a 36-yard TD pass to WR Reggie Williams",
+    "tier": "pseudo-ai",
+    "correct": true
+   },
+   {
+    "prompt": "Passage:  Coming off their easy road win over the Rams, the Bears flew to the Hubert H. Humphrey Metrodome for a Week 13 NFC North rematch with the Minnesota Vikings, with first place in the division on the line.  In the first quarter, Chicago struck first as QB Kyle Orton completed a 65-yard TD pas",
+    "gold": "65.0",
+    "text": "In the first quarter, Chicago struck initial as QB Kyle Orton completed a 65-yard TD pass to WR Devin Hester",
+    "tier": "pseudo-ai",
+    "correct": true
+   }
+  ]
+ },
+ {
+  "benchmark": "aqua_rat",
+  "dataset": "deepmind/aqua_rat",
+  "config": "raw",
+  "split": "validation",
+  "license": "Apache-2.0",
+  "n_total_split": 254,
+  "n": 254,
+  "answered": 0,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.0,
+  "tiers": {
+   "pseudo-ai": 29,
+   "orion-synthexis": 225
+  },
+  "seconds": 1.1,
+  "samples": [
+   {
+    "prompt": "Question: Three birds are flying at a fast rate of 900 kilometers per hour. What is their speed in miles per minute? [1km = 0.6 miles]\nA. A)32400\nB. B)6000\nC. C)600\nD. D)60000\nE. E)10\nAnswer with the letter of the correct choice.",
+    "gold": "0",
+    "text": "900 miles",
+    "tier": "pseudo-ai",
+    "correct": false
+   },
+   {
+    "prompt": "Question: A ship is leaving a port. It takes 240 seconds to passes through a 750m channel to get to the port gates, and takes 60 seconds to pass through the gates of the port. What is its length?\nA. A)100 m\nB. B)150 m\nC. C)200 m\nD. D)250 m\nE. E)300 m\nAnswer with the letter of the correct choice.",
+    "gold": "3",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: A rectangular piece of cloth 2 feet wide was cut lengthwise into two smaller rectangular pieces. The shorter piece was one-third of the length of the longer of the 2 new pieces and had an area of 12 square feet. What was the length Q in feet of the original piece of cloth before cutting?\nA",
+    "gold": "2",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "svamp",
+  "dataset": "ChilleD/SVAMP",
+  "config": "default",
+  "split": "test",
+  "license": "see dataset card",
+  "n_total_split": 300,
+  "n": 300,
+  "answered": 3,
+  "correct": 1,
+  "accuracy": 0.0033333333333333335,
+  "answered_rate": 0.01,
+  "tiers": {
+   "orion-synthexis": 297,
+   "pseudo-ai": 3
+  },
+  "seconds": 1.0,
+  "samples": [
+   {
+    "prompt": "Winter is almost here and most animals are migrating to warmer countries. There are 41 bird families living near the mountain. If 35 bird families flew away to asia and 62 bird families flew away to africa How many more bird families flew away to africa than those that flew away to asia?\nGive the fi",
+    "gold": "27.0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Paige raised 7 goldfish and 12 catfish in the pond but stray cats loved eating them. Now she has 15 left. How many fishes disappeared?\nGive the final numeric answer.",
+    "gold": "4.0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Marco and his dad went strawberry picking. Together they collected strawberries that weighed 22 pounds. On the way back Marco ' dad found 30 more pounds of strawberries. Marco's strawberries now weighed 36 pounds. How much did his dad's strawberries weigh now?\nGive the final numeric answer.",
+    "gold": "16.0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Frank was reading through some books. Each book had 249 pages and it took Frank 3 days to finish each book. How many pages did he read per day?\nGive the final numeric answer.",
+    "gold": "83.0",
+    "text": "83 days",
+    "tier": "pseudo-ai",
+    "correct": true
+   }
+  ]
+ },
+ {
+  "benchmark": "bbh_boolean",
+  "dataset": "lukaemon/bbh",
+  "config": "boolean_expressions",
+  "split": "test",
+  "license": "MIT",
+  "n_total_split": 250,
+  "n": 250,
+  "answered": 0,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.0,
+  "tiers": {
+   "orion-synthexis": 250
+  },
+  "seconds": 0.4,
+  "samples": [
+   {
+    "prompt": "not ( True ) and ( True ) is\nAnswer True or False.",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "True and not not ( not False ) is\nAnswer True or False.",
+    "gold": "1",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "not True or False or ( False ) is\nAnswer True or False.",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "bbh_tracking",
+  "dataset": "lukaemon/bbh",
+  "config": "tracking_shuffled_objects_three_objects",
+  "split": "test",
+  "license": "MIT",
+  "n_total_split": 250,
+  "n": 250,
+  "answered": 0,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.0,
+  "tiers": {
+   "orion-synthexis": 250
+  },
+  "seconds": 0.8,
+  "samples": [
+   {
+    "prompt": "Question: Alice, Bob, and Claire are friends and avid readers who occasionally trade books. At the start of the semester, they each buy one new book: Alice gets Ulysses, Bob gets Frankenstein, and Claire gets Lolita.\nAs the semester proceeds, they start trading around the new books. First, Claire an",
+    "gold": "1",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: Alice, Bob, and Claire are friends and avid readers who occasionally trade books. At the start of the semester, they each buy one new book: Alice gets Hound of the Baskervilles, Bob gets The Odyssey, and Claire gets Catch-22.\nAs the semester proceeds, they start trading around the new book",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: Alice, Bob, and Claire are friends and avid readers who occasionally trade books. At the start of the semester, they each buy one new book: Alice gets Frankenstein, Bob gets Catch-22, and Claire gets Ulysses.\nAs the semester proceeds, they start trading around the new books. First, Bob and",
+    "gold": "2",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "aime24",
+  "dataset": "math-ai/aime24",
+  "config": "default",
+  "split": "test",
+  "license": "see dataset card",
+  "n_total_split": 30,
+  "n": 30,
+  "answered": 6,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.2,
+  "tiers": {
+   "pseudo-ai": 6,
+   "orion-synthexis": 24
+  },
+  "seconds": 0.5,
+  "samples": [
+   {
+    "prompt": "Every morning Aya goes for a $9$-kilometer-long walk and stops at a coffee shop afterwards. When she walks at a constant speed of $s$ kilometers per hour, the walk takes her 4 hours, including $t$ minutes spent in the coffee shop. When she walks $s+2$ kilometers per hour, the walk takes her 2 hours ",
+    "gold": "\\boxed{204}",
+    "text": "36 miles",
+    "tier": "pseudo-ai",
+    "correct": false
+   },
+   {
+    "prompt": "Let $ABC$ be a triangle inscribed in circle $\\omega$. Let the tangents to $\\omega$ at $B$ and $C$ intersect at point $D$, and let $\\overline{AD}$ intersect $\\omega$ at $P$. If $AB=5$, $BC=9$, and $AC=10$, $AP$ can be written as the form $\\frac{m}{n}$, where $m$ and $n$ are relatively prime integers.",
+    "gold": "\\boxed{113}",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Each vertex of a regular octagon is independently colored either red or blue with equal probability. The probability that the octagon can then be rotated so that all of the blue vertices end up at positions where there were originally red vertices is $\\tfrac{m}{n}$, where $m$ and $n$ are relatively ",
+    "gold": "\\boxed{371}",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "sst2",
+  "dataset": "nyu-mll/glue",
+  "config": "sst2",
+  "split": "validation",
+  "license": "see GLUE",
+  "n_total_split": 872,
+  "n": 500,
+  "answered": 1,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.002,
+  "tiers": {
+   "orion-synthexis": 496,
+   "pseudo-ai": 4
+  },
+  "seconds": 1.5,
+  "samples": [
+   {
+    "prompt": "Question: Sentiment of: it 's a charming and often affecting journey . \nA. negative\nB. positive\nAnswer with the letter of the correct choice.",
+    "gold": "1",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: Sentiment of: unflinchingly bleak and desperate \nA. negative\nB. positive\nAnswer with the letter of the correct choice.",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: Sentiment of: the acting , costumes , music , cinematography and sound are all astounding given the production 's austere locales . \nA. negative\nB. positive\nAnswer with the letter of the correct choice.",
+    "gold": "1",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "mrpc",
+  "dataset": "nyu-mll/glue",
+  "config": "mrpc",
+  "split": "validation",
+  "license": "see GLUE",
+  "n_total_split": 408,
+  "n": 408,
+  "answered": 3,
+  "correct": 2,
+  "accuracy": 0.004901960784313725,
+  "answered_rate": 0.007352941176470588,
+  "tiers": {
+   "orion-synthexis": 396,
+   "pseudo-ai": 12
+  },
+  "seconds": 1.5,
+  "samples": [
+   {
+    "prompt": "Sentence 1: He said the foodservice pie business doesn 't fit the company 's long-term growth strategy .\nSentence 2: \" The foodservice pie business does not fit our long-term growth strategy .\nDo they mean the same thing? Answer yes or no.",
+    "gold": "1",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Sentence 1: Magnarelli said Racicot hated the Iraqi regime and looked forward to using his long years of training in the war .\nSentence 2: His wife said he was \" 100 percent behind George Bush \" and looked forward to using his years of training in the war .\nDo they mean the same thing? Answer yes or",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Sentence 1: The dollar was at 116.92 yen against the yen , flat on the session , and at 1.2891 against the Swiss franc , also flat .\nSentence 2: The dollar was at 116.78 yen JPY = , virtually flat on the session , and at 1.2871 against the Swiss franc CHF = , down 0.1 percent .\nDo they mean the same",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Sentence 1: They will help draft a plan to attack obesity that Kraft will implement over three to four years .\nSentence 2: The team will help draft a plan by the end of the year to attack obesity .\nDo they mean the same thing? Answer yes or no.",
+    "gold": "0",
+    "text": "In practical terms: No exact template for \"over three to four years . Sentence 2: The team will help draft a plan by the end of the year to attack obesity . Do they mean the same thing? Answer yes or no\" in the pseudo tier yet. Scaffold (python): 1. Parse/validate inputs; reject empty or out-of-rang",
+    "tier": "pseudo-ai",
+    "correct": true
+   },
+   {
+    "prompt": "Sentence 1: The patch also fixes a vulnerability that results because IE does not implement an appropriate block on a file download dialog box .\nSentence 2: The second vulnerability is a result of IE not implementing a block on a file download dialog box .\nDo they mean the same thing? Answer yes or ",
+    "gold": "0",
+    "text": "In practical terms: No exact template for \"an appropriate block on a file download dialog box . Sentence 2: The second vulnerability is a result of IE not implementing a block on a file download dialog box . Do they mean the same thing? Answer yes or no\" in the pseudo tier yet. Scaffold (python): 1.",
+    "tier": "pseudo-ai",
+    "correct": true
+   }
+  ]
+ },
+ {
+  "benchmark": "qqp",
+  "dataset": "nyu-mll/glue",
+  "config": "qqp",
+  "split": "validation",
+  "license": "see GLUE",
+  "n_total_split": 40430,
+  "n": 500,
+  "answered": 42,
+  "correct": 11,
+  "accuracy": 0.022,
+  "answered_rate": 0.084,
+  "tiers": {
+   "orion-synthexis": 454,
+   "pseudo-ai": 46
+  },
+  "seconds": 2.1,
+  "samples": [
+   {
+    "prompt": "Question 1: Why are African-Americans so beautiful?\nQuestion 2: Why are hispanics so beautiful?\nAre they asking the same thing? Answer yes or no.",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question 1: Why are people evil?\nQuestion 2: Why are some people evil? Are they born that way or does life make them evil?\nAre they asking the same thing? Answer yes or no.",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question 1: Does sperm count decreases due to masturbation?\nQuestion 2: Do sperm count decreases after masturbating?\nAre they asking the same thing? Answer yes or no.",
+    "gold": "1",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question 1: Can I give my dog aspirin for pain relief? If so, will he suffer any side effects?\nQuestion 2: Is it safe to give my dog a baby aspirin and how often should I give it to him?\nAre they asking the same thing? Answer yes or no.",
+    "gold": "1",
+    "text": "Short answer: it depends on criteria, not vibes \u2014 here is the argument graph for \"give it to him?\nAre they asking the same thing? Answer yes or no\".\n\n**The case for**\n- If give it to him?\nAre they asking the same thing? Answer yes or no solves a problem you actually have, the upside is concrete and ",
+    "tier": "pseudo-ai",
+    "correct": true
+   },
+   {
+    "prompt": "Question 1: What should we do to be best software developer?\nQuestion 2: What is to be done to be a good software developer?\nAre they asking the same thing? Answer yes or no.",
+    "gold": "1",
+    "text": "Put another way: Short answer: it depends on criteria, not vibes \u2014 here is the argument graph for \"do to be best software developer?\nQuestion 2: What is to be done to be a good software developer?\nAre they asking the same thing? Answer yes or no\".\n\n**The case for**\n- If do to be best software develo",
+    "tier": "pseudo-ai",
+    "correct": true
+   }
+  ]
+ },
+ {
+  "benchmark": "qnli",
+  "dataset": "nyu-mll/glue",
+  "config": "qnli",
+  "split": "validation",
+  "license": "see GLUE",
+  "n_total_split": 5463,
+  "n": 500,
+  "answered": 6,
+  "correct": 3,
+  "accuracy": 0.006,
+  "answered_rate": 0.012,
+  "tiers": {
+   "orion-synthexis": 485,
+   "pseudo-ai": 15
+  },
+  "seconds": 1.7,
+  "samples": [
+   {
+    "prompt": "Sentence: As of that day, the new constitution heralding the Second Republic came into force.\nQuestion: What came into force after the new constitution was herald?\nDoes the sentence contain the answer? Answer yes or no.",
+    "gold": "1",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Sentence: Brownlee argues, \"Bringing in deterrence at the level of justification detracts from the law\u2019s engagement in a moral dialogue with the offender as a rational person because it focuses attention on the threat of punishment and not the moral reasons to follow this law.\"\nQuestion: Who decides",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Sentence: Warsaw remained the capital of the Polish\u2013Lithuanian Commonwealth until 1796, when it was annexed by the Kingdom of Prussia to become the capital of the province of South Prussia.\nQuestion: When did Warsaw become the center of the Congress Poland?\nDoes the sentence contain the answer? Answ",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Sentence: He found the time there frustrating because of conflicts between him and the other Westinghouse engineers over how best to implement AC power.\nQuestion: What cycle AC current system did Tesla propose?\nDoes the sentence contain the answer? Answer yes or no.",
+    "gold": "0",
+    "text": "In practical terms: No exact template for \"AC power. Question: What cycle AC current system did Tesla propose? Does the sentence contain the answer? Answer yes or no\" in the pseudo tier yet. Scaffold (rust): 1. Parse/validate inputs; reject empty or out-of-range values explicitly. 2. Core loop over ",
+    "tier": "pseudo-ai",
+    "correct": true
+   },
+   {
+    "prompt": "Sentence: For the first time, the Super Bowl 50 Host Committee and the NFL have openly sought disabled veteran and lesbian, gay, bisexual and transgender-owned businesses in Business Connect, the Super Bowl program that provides local companies with contracting opportunities in and around the Super ",
+    "gold": "0",
+    "text": "In practical terms: No exact template for \"provides local companies with contracting opportunities in and around the Super Bowl. Question: What health company was a Super Bowl sponsor? Does the sentence contain the answer? Answer yes or no\" in the pseudo tier yet. Scaffold (python): 1. Parse/validat",
+    "tier": "pseudo-ai",
+    "correct": true
+   }
+  ]
+ },
+ {
+  "benchmark": "imdb",
+  "dataset": "stanfordnlp/imdb",
+  "config": "plain_text",
+  "split": "test",
+  "license": "see dataset card",
+  "n_total_split": 25000,
+  "n": 500,
+  "answered": 3,
+  "correct": 2,
+  "accuracy": 0.004,
+  "answered_rate": 0.006,
+  "tiers": {
+   "orion-synthexis": 468,
+   "pseudo-ai": 32
+  },
+  "seconds": 3.8,
+  "samples": [
+   {
+    "prompt": "Question: Sentiment of this review: I love sci-fi and am willing to put up with a lot. Sci-fi movies/TV are usually underfunded, under-appreciated and misunderstood. I tried to like this, I really did, but it is to good TV sci-fi as Babylon 5 is to Star Trek (the original). Silly prosthetics, cheap ",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: Sentiment of this review: OK, so my summary line is a cheap trick. But the movie is full of them and it gets absurdly praised, so...<br /><br />I caught this one on TV (uncut, as TV here shows all movies, that's for you Americans who might say I didn't like it because I saw a cut TV versio",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: Sentiment of this review: \"Cover Girl\" is a lacklustre WWII musical with absolutely nothing memorable about it, save for its signature song, \"Long Ago and Far Away.\" This film came out before Gene Kelly really hit his artistic stride, and while there are evidences of his burgeoning talent ",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: Sentiment of this review: Eh. I watch this movie in class because someone taped it and brought it in. I was expecting some half hearted attempt to portray the Herakles myths, and because the commercials for it looked serious, I was expecting something that was halfway decent.<br /><br />Te",
+    "gold": "0",
+    "text": "A simple way to put it: Short answer: it depends on criteria, not vibes \u2014 here is the argument graph for \"Question: Sentiment of this review: Eh. I watch this movie in class because someone taped it and brought it in. I was expecting some half hearted attempt to portray the Herakles myths, and becau",
+    "tier": "pseudo-ai",
+    "correct": true
+   },
+   {
+    "prompt": "Question: Sentiment of this review: I laughed at the movie! The script, the acting please don't we deserve better? But now the filming, some of the camera angles were interesting. I did enjoy the film, but it's not to be taken seriously though. I liked it. If it had a new cast and scriptwritter it w",
+    "gold": "0",
+    "text": "A simple way to put it: Short answer: it depends on criteria, not vibes \u2014 here is the argument graph for \"Question: Sentiment of this review: I laughed at the movie! The script, the acting please don't we deserve better? But now the filming, some of the camera angles were interesting. I did enjoy th",
+    "tier": "pseudo-ai",
+    "correct": true
+   }
+  ]
+ },
+ {
+  "benchmark": "ag_news",
+  "dataset": "fancyzhx/ag_news",
+  "config": "default",
+  "split": "test",
+  "license": "see dataset card",
+  "n_total_split": 7600,
+  "n": 500,
+  "answered": 0,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.0,
+  "tiers": {
+   "orion-synthexis": 490,
+   "pseudo-ai": 10
+  },
+  "seconds": 1.8,
+  "samples": [
+   {
+    "prompt": "Question: Topic of: Fears for T N pension after talks Unions representing workers at Turner   Newall say they are 'disappointed' after talks with stricken parent firm Federal Mogul.\nA. World\nB. Sports\nC. Business\nD. Science/Technology\nAnswer with the letter of the correct choice.",
+    "gold": "2",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: Topic of: Teenage T. rex's monster growth Tyrannosaurus rex achieved its massive size due to an enormous growth spurt during its adolescent years.\nA. World\nB. Sports\nC. Business\nD. Science/Technology\nAnswer with the letter of the correct choice.",
+    "gold": "3",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: Topic of: They've caught his eye In  quot;helping themselves, quot; Ricky Bryant, Chas Gessner, Michael Jennings, and David Patten did nothing Friday night to make Bill Belichick's decision on what to do with his receivers any easier.\nA. World\nB. Sports\nC. Business\nD. Science/Technology\nAn",
+    "gold": "1",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "paws",
+  "dataset": "google-research-datasets/paws",
+  "config": "labeled_final",
+  "split": "validation",
+  "license": "see dataset card",
+  "n_total_split": 8000,
+  "n": 500,
+  "answered": 0,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.0,
+  "tiers": {
+   "orion-synthexis": 499,
+   "pseudo-ai": 1
+  },
+  "seconds": 1.6,
+  "samples": [
+   {
+    "prompt": "Sentence 1: Bradd Crellin represented BARLA Cumbria on a tour of Australia with 6 other players representing Britain , also on a tour of Australia .\nSentence 2: Bradd Crellin also represented BARLA Great Britain on a tour through Australia on a tour through Australia with 6 other players representin",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Sentence 1: Madiun is situated on the main road to Yogyakarta and Jakarta .\nSentence 2: Yogyakarta and Jakarta is situated on the main road to Madiun .\nDo they mean the same thing? Answer yes or no.",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Sentence 1: In the reviews below will be the highest rating for the show in red , and the lowest evaluation for the show will be in blue episode .\nSentence 2: In the reviews below will be the lowest rating for the show in red , and the highest rating for the show will be in blue sequence .\nDo they m",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "hotpotqa",
+  "dataset": "hotpotqa/hotpot_qa",
+  "config": "distractor",
+  "split": "validation",
+  "license": "CC-BY-SA-4.0",
+  "n_total_split": 7405,
+  "n": 500,
+  "answered": 4,
+  "correct": 0,
+  "accuracy": 0.0,
+  "answered_rate": 0.008,
+  "tiers": {
+   "orion-synthexis": 496,
+   "pseudo-ai": 4
+  },
+  "seconds": 1.2,
+  "samples": [
+   {
+    "prompt": "Were Scott Derrickson and Ed Wood of the same nationality?",
+    "gold": "['yes']",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "The football manager who recruited David Beckham managed Manchester United during what timeframe?",
+    "gold": "['from 1986 to 2013']",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "What is the name for the adventure in \"Tunnels and Trolls\", a game designed by Ken St. Andre?",
+    "gold": "['Arena of Khazan']",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   }
+  ]
+ },
+ {
+  "benchmark": "medmcqa",
+  "dataset": "openlifescienceai/medmcqa",
+  "config": "default",
+  "split": "validation",
+  "license": "MIT",
+  "n_total_split": 4183,
+  "n": 500,
+  "answered": 1,
+  "correct": 1,
+  "accuracy": 0.002,
+  "answered_rate": 0.002,
+  "tiers": {
+   "orion-synthexis": 499,
+   "pseudo-ai": 1
+  },
+  "seconds": 1.5,
+  "samples": [
+   {
+    "prompt": "Question: Which of the following is not true for myelinated nerve fibers:\nA. Impulse through myelinated fibers is slower than non-myelinated fibers\nB. Membrane currents are generated at nodes of Ranvier\nC. Saltatory conduction of impulses is seen\nD. Local anesthesia is effective only when the nerve ",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: Diagnosis of the following ECG-\nA. Ventricular bigeminy\nB. Electrical alternans\nC. P pulmonale\nD. Left ventricular failure\nAnswer with the letter of the correct choice.",
+    "gold": "1",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: A patient who was on ventilator and being ventilated for past few days, suddenly pulls out the endotracheal tube. What is the next step of management?\nA. Assess the patient, give bag and mask ventilation and look for spontaneous breathing\nB. Sta bag and mask ventilation and reintubate\nC. S",
+    "gold": "0",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Question: CLED media better than Macconkey media\nA. It stimulates growth of Staph and Candida as it is non selective\nB. Inhibits swarming of proteus\nC. Differentiates between Lactose fermenter and non-lactose fermenters\nD. Sodium taurocholate is used as selective agent.\nAnswer with the letter of the",
+    "gold": "0",
+    "text": "A simple way to put it: Short answer: it depends on criteria, not vibes \u2014 here is the argument graph for \"Question: CLED media better than Macconkey media\nA. It stimulates growth of Staph and Candida as it is non selective\nB. Inhibits swarming of proteus\nC. Differentiates between Lactose fermenter a",
+    "tier": "pseudo-ai",
+    "correct": true
+   }
+  ]
+ },
+ {
+  "benchmark": "mnli",
+  "dataset": "nyu-mll/glue",
+  "config": "mnli",
+  "split": "validation_matched",
+  "license": "see GLUE",
+  "n_total_split": 9815,
+  "n": 500,
+  "answered": 1,
+  "correct": 1,
+  "accuracy": 0.002,
+  "answered_rate": 0.002,
+  "tiers": {
+   "orion-synthexis": 491,
+   "pseudo-ai": 9
+  },
+  "seconds": 1.6,
+  "samples": [
+   {
+    "prompt": "Premise: The new rights are nice enough\nHypothesis: Everyone really likes the newest benefits \nIs the hypothesis entailed, neutral, or contradicted? Answer with one word.",
+    "gold": "1",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Premise: So far, however, the number of mail pieces lost to alternative bill-paying methods is too small to have any material impact on First-Class volume.\nHypothesis: The amount of lost mail is huge and really impacts mail volume\nIs the hypothesis entailed, neutral, or contradicted? Answer with one",
+    "gold": "2",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Premise: In Hong Kong you can have a plate, or even a whole dinner service, hand-painted to your own design.\nHypothesis: It's impossible to have a plate hand-painted to your own design in Hong Kong.\nIs the hypothesis entailed, neutral, or contradicted? Answer with one word.",
+    "gold": "2",
+    "text": "",
+    "tier": "orion-synthexis",
+    "correct": false
+   },
+   {
+    "prompt": "Premise: yeah and they've got those bins that just stay there and they decorated them real cute you know with a bunch of big old flowers and stuff\nHypothesis: The bins just stay there and are decorated.\nIs the hypothesis entailed, neutral, or contradicted? Answer with one word.",
+    "gold": "0",
+    "text": "A simple approach to put it: Big O notation describes how an algorithm's time or memory grows as input size grows, ignoring constants. O(1) constant, O(log n) binary search, O(n) linear scan, O(n log n) good sorting, O(n^2) nested loops. It measures growth rate, not exact speed.",
+    "tier": "pseudo-ai",
+    "correct": true
+   }
+  ]
+ }
+]

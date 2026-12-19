@@ -1,11 +1,9 @@
-//! Combined-intelligence prototype: seedified models as a layer/expert
+//! Combined intelligence: seedified models as a layer/expert
 //! library, KeimKern core as conductor, budget-aware layer selection.
 //!
-//! Standalone module (serde/serde_json only + crate::seedify when built
-//! in-crate). Registration in lib.rs is a one-line `pub mod combined;`
-//! deferred while parallel rounds edit lib.rs; the example binary
-//! `examples/combined_demo.rs` includes this file directly and exercises
-//! registry extraction, selection, and the stitching spike.
+//! Wired into the GUI (`combined_panel`/`agent_panel` in lib.rs) and
+//! exercised by `examples/combined_demo.rs` (registry extraction,
+//! selection, stitching spike).
 //!
 //! Honesty boundary: selection + accounting are real and measured.
 //! Cross-family layer stitching is NOT claimed working — adapters must
@@ -176,10 +174,10 @@ pub struct Selection {
 /// Chimera state 123KB + adapter parameters allowance. Counted, not free.
 pub const CONDUCTOR_STATE_BYTES: u64 = 626_279 + 122_944 + 262_144;
 
-/// Budget-aware selector. Strategy (prototype, rule-based):
+/// Budget-aware selector. Strategy (rule-based):
 /// 1. Backbone = model with best role match whose embed+head +
 ///    conductor + at least 1 layer fits the budget; tie-break cosine,
-///    then params. Same-family layers only in this prototype —
+///    then params. Same-family layers only in this selector —
 ///    cross-family stitching needs trained adapters (design doc).
 /// 2. Greedily add backbone layers in depth order (early layers first:
 ///    residual stream must be built before it can be refined) until
@@ -274,7 +272,7 @@ pub fn select_capped(
 // ------------------------------------------------------------ adapters
 /// Ridge-regression adapter fit: learn W (out x in) mapping source
 /// hidden states X to target hidden states Y, W = Y X^T (X X^T + lI)^-1.
-/// This is the procedural alpha/U/V adapter's dense prototype: at scale
+/// This is the procedural alpha/U/V adapter's dense form: at scale
 /// W is parameterized as sum alpha_k B_k(seed) + U V^T instead of stored.
 /// Returns (W row-major, cosine of W X vs Y averaged per sample).
 pub fn fit_adapter_ridge(
@@ -304,7 +302,7 @@ pub fn fit_adapter_ridge(
         a[i * din + i] += lambda;
     }
     // Solve W A = B via Gauss-Jordan on augmented [A^T | B^T] columns.
-    // Small dims only (prototype); O(din^3).
+    // Small dims only; O(din^3).
     let mut aug = vec![0f32; din * (din + dout)];
     for i in 0..din {
         for j in 0..din {
@@ -686,15 +684,14 @@ impl HotCache {
 
 // ------------------------------------------------------------ GUI panel
 /// GUI panel (egui): budget slider, role, selected layers, working set.
-/// Wiring into the main app is one call once `pub mod combined;` lands
-/// in lib.rs; kept here so the panel ships with the prototype.
+/// Called from the main app in lib.rs.
 pub fn combined_panel(
     ui: &mut eframe::egui::Ui,
     reg: &LayerRegistry,
     budget_gb: &mut f32,
     role: &mut String,
 ) {
-    ui.heading("Combined intelligence (prototype)");
+    ui.heading("Combined intelligence");
     ui.label("Seedified layer library + KeimKern conductor. Same-family selection; cross-family needs trained adapters.");
     ui.small("Mixing spike (docs/seeded-mixing-spike.md): ridge-adapter MLP mixing did not beat the single best expert at this scale/tier; whole-backbone selection is the shipped path until end-to-end adapter training proves net gain.");
     ui.add(

@@ -3,9 +3,10 @@
 //! For one input sequence, the adapter pools hidden states, scores a bank of output subspaces,
 //! selects the top-r routes, and applies their softmax gates to rank-wise projections through a
 //! deterministic frozen input basis. The fixed top-r identities are locally constant in the
-//! backward pass; gradients still flow through selected softmax gates. This module is an isolated
-//! reference only: it is not yet wired into the GUI, trainer, inference path, TTT tape, or checkpoint
-//! format. It is distinct from both the legacy multi-branch adapter and the already runnable
+//! backward pass; gradients still flow through selected softmax gates. Wired through
+//! architecture.rs (layer draft/config) into training.rs (forward/backward, checkpoint
+//! tensors) and the GPU ROSA+SuLoRA path with CPU fallback. It is distinct from both the
+//! legacy multi-branch adapter and the already runnable
 //! MoSLoRA A-W-B adapter.
 
 pub const MAX_RUNNABLE_SULORA_RANK: usize = 8;

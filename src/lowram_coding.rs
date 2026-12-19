@@ -1790,7 +1790,7 @@ pub fn coding_panel(
 mod tests {
     use super::*;
     fn fixture(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("keim-lowram-{}-{}", std::process::id(), tag));
+        let dir = crate::test_support::unique_temp_path(&format!("keim-lowram-{tag}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::create_dir_all(dir.join("tests")).unwrap();

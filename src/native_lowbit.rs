@@ -1059,6 +1059,7 @@ pub fn native_matvec_folded(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native_seed::gguf_tensor_byte_len;
 
     #[test]
     fn tensor_byte_length_arithmetic_is_checked() {

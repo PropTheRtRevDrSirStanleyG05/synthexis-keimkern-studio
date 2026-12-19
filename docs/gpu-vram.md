@@ -6,6 +6,35 @@ The GPU path uses `wgpu` and WGSL across Vulkan, DX12, and Metal. The `gpu` feat
 
 The shared cached GPU engine is wired into active KeimKern inference for dense matrix-vector projections, procedural projections, State Matrix, TTT recurrence, KeimKern's Gated DeltaNet component, and LIV token steps. ROSA+SuLoRA uses its own cached GPU forward kernel. Recurrent state remains in the serializable CPU-side model state between tokens. Dense and procedural projection outputs are read back for the remaining CPU-side inference pipeline; the procedural shader regenerates basis tiles from the counter-based ternary hash instead of materializing a full basis matrix.
 
+## Pseudo-AI Tier + Titans coverage (2026-12-18)
+
+`src/gpu_pseudo.rs` adds fused WGSL kernels for the Tier-1 Central
+Executive Brain dense ops — matvec (with activation/transpose),
+CfC step, DEQ fixed-point solve, Titans SwiGLU read, ESN reservoir
+step + RLS readout, hypernetwork head, and HDC bundle/bind/dot —
+each with a CPU reference implementing the identical equations.
+`src/pseudo_brain.rs` dispatches through it (Titans write gradient,
+RLS covariance update, and symbolic/text mechanisms remain CPU state
+updates; their dense matvecs dispatch). Device selection is shared
+with the Chimera kernels: GUI GPU panel radio (Auto/CPU/GPU),
+`GET/POST /v1/orion-synthexis/device`, and an optional `device`
+field on `POST /v1/orion-synthexis/brain`. Auto prefers a physical
+adapter and stays on CPU for software adapters (tiny DIM=32 ops;
+dispatch overhead may exceed CPU time — no speedup claimed);
+explicit GPU forces dispatch; explicit CPU forces every CPU
+reference path, including Chimera `try_*` kernels. Android and
+`--no-default-features` builds fall back to CPU with the reason in
+the compute status (`gpu_pseudo::status()`, brain attribution, API
+`compute` object). VRAM estimate for brain weights + one op's
+buffers/staging is reported by `gpu_pseudo::vram_estimate_bytes()`
+(driver/pipeline overhead excluded).
+
+Parity: `gpu_pseudo` tests compare every kernel against its CPU
+reference (tolerance 1e-4) when an adapter is available, plus Naga
+WGSL validation. On the current host that adapter is llvmpipe
+software rendering — dispatch/parity evidence only, not physical-GPU
+behaviour or speed. RTX 3070 validation remains unperformed.
+
 ## Training coverage: partial, not end-to-end
 
 Selected backward components in the active trainer now have optional GPU dispatch with CPU-reference fallbacks:

@@ -6559,10 +6559,12 @@ mod tests {
         assert!(load_checkpoint(base.to_str().unwrap()).is_err());
 
         let mut bytes = serialize_checkpoint(&model);
-        // v2 header is 120 bytes, followed by the empty tokenizer length.
-        bytes[128..132].copy_from_slice(&f32::NAN.to_le_bytes());
+        // Header: magic 8 + 14 config u64s + alpha rank + encoder
+        // flags/versions (3 u64s) + empty tokenizer length = 160 bytes;
+        // first learned parameter follows.
+        bytes[160..164].copy_from_slice(&f32::NAN.to_le_bytes());
         std::fs::write(&base, &bytes).unwrap();
-        let error = load_checkpoint(base.to_str().unwrap()).unwrap_err();
+        let error = match load_checkpoint(base.to_str().unwrap()) { Ok(_) => panic!("expected error"), Err(e) => e };
         assert!(error.to_string().contains("non-finite"));
         let _ = std::fs::remove_file(base);
     }
@@ -6695,10 +6697,7 @@ mod tests {
 
     #[test]
     fn common_input_v1_migration_preserves_legacy_load_and_roundtrips_keimkrn6() {
-        let legacy_path = std::env::temp_dir().join(format!(
-            "keimkern-common-input-legacy-{}.ckpt",
-            std::process::id()
-        ));
+        let legacy_path = crate::test_support::unique_temp_path("keimkern-common-input-legacy.ckpt");
         let source = small_model();
         let mut legacy = KeimModel::new_legacy(source.cfg.clone());
         let legacy_param_len = legacy.params.len();
@@ -6728,10 +6727,7 @@ mod tests {
             encoder
         );
 
-        let path = std::env::temp_dir().join(format!(
-            "keimkern-common-input-v1-{}.ckpt",
-            std::process::id()
-        ));
+        let path = crate::test_support::unique_temp_path("keimkern-common-input-v1.ckpt");
         save_checkpoint(&model, path.to_str().unwrap()).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(&bytes[..8], MAGIC6);
@@ -6834,10 +6830,7 @@ mod tests {
             .params
             .copy_from_slice(&source.params[..legacy_param_len]);
         legacy.tokenizer = source.tokenizer.clone();
-        let path = std::env::temp_dir().join(format!(
-            "keimkern-online-common-input-{}.ckpt",
-            std::process::id()
-        ));
+        let path = crate::test_support::unique_temp_path("keimkern-online-common-input.ckpt");
         save_checkpoint(&legacy, path.to_str().unwrap()).unwrap();
         let mut live = load_checkpoint(path.to_str().unwrap()).unwrap();
         let task = gen_tasks(1, false, 3).remove(0);
@@ -7027,7 +7020,7 @@ mod tests {
             .copy_from_slice(&source.params[..base_param_len]);
         legacy.tokenizer = source.tokenizer.clone();
         let legacy_path =
-            std::env::temp_dir().join(format!("keimkern-jepa-legacy-{}.ckpt", std::process::id()));
+            crate::test_support::unique_temp_path("keimkern-jepa-legacy.ckpt");
         save_checkpoint(&legacy, legacy_path.to_str().unwrap()).unwrap();
         assert_eq!(&std::fs::read(&legacy_path).unwrap()[..8], b"KEIMKRN2");
 
@@ -7098,10 +7091,7 @@ mod tests {
             .copy_from_slice(&source.params[..jepa_params_len]);
         jepa_only.tokenizer = source.tokenizer.clone();
         jepa_only.jepa_training_steps = 3;
-        let path = std::env::temp_dir().join(format!(
-            "keimkern-jepa-v4-compat-{}.ckpt",
-            std::process::id()
-        ));
+        let path = crate::test_support::unique_temp_path("keimkern-jepa-v4-compat.ckpt");
         save_checkpoint(&jepa_only, path.to_str().unwrap()).unwrap();
         assert_eq!(&std::fs::read(&path).unwrap()[..8], b"KEIMKRN4");
         let loaded = load_checkpoint(path.to_str().unwrap()).unwrap();
@@ -7115,10 +7105,7 @@ mod tests {
     #[test]
     fn keimkrn5_rejects_invalid_ttt_config_tensors_and_trailing_bytes() {
         let model = small_model();
-        let base = std::env::temp_dir().join(format!(
-            "keimkern-ttt-invalid-base-{}.ckpt",
-            std::process::id()
-        ));
+        let base = crate::test_support::unique_temp_path("keimkern-ttt-invalid-base.ckpt");
         save_checkpoint(&model, base.to_str().unwrap()).unwrap();
         let original = std::fs::read(&base).unwrap();
         let rate_offset = 8 + 112 + 8 + tokenizer_bytes(&model) + model.params.len() * 4 + 16;
@@ -7175,10 +7162,7 @@ mod tests {
         cfg.alpha_hyper_rank = 1;
         let mut legacy = KeimModel::new_legacy(cfg);
         legacy.tokenizer = source.tokenizer.clone();
-        let path = std::env::temp_dir().join(format!(
-            "keimkern-jepa-legacy-v3-{}.ckpt",
-            std::process::id()
-        ));
+        let path = crate::test_support::unique_temp_path("keimkern-jepa-legacy-v3.ckpt");
         save_checkpoint(&legacy, path.to_str().unwrap()).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(&bytes[..8], b"KEIMKRN3");
@@ -7526,7 +7510,7 @@ mod tests {
     #[test]
     fn checkpoint_roundtrip_and_generate() {
         let model = small_model();
-        let path = std::env::temp_dir().join("keimkern_test.ckpt");
+        let path = crate::test_support::unique_temp_path("keimkern_test.ckpt");
         let bytes = save_checkpoint(&model, path.to_str().unwrap()).unwrap();
         assert_eq!(
             bytes,
@@ -7649,7 +7633,7 @@ mod tests {
         assert!(model.ttt_e2e_training_steps() > old_ttt_steps);
 
         let path =
-            std::env::temp_dir().join(format!("keimkern_online_turn_{}.ckpt", std::process::id()));
+            crate::test_support::unique_temp_path("keimkern_online_turn.ckpt");
         save_checkpoint(&model, path.to_str().unwrap()).unwrap();
         assert_eq!(&std::fs::read(&path).unwrap()[..8], MAGIC6);
         let restored = load_checkpoint(path.to_str().unwrap()).unwrap();
@@ -7744,10 +7728,7 @@ mod tests {
             trained_mask
         );
 
-        let path = std::env::temp_dir().join(format!(
-            "keimkern_online_byte_generation_{}.ckpt",
-            std::process::id()
-        ));
+        let path = crate::test_support::unique_temp_path("keimkern_online_byte_generation.ckpt");
         save_checkpoint(&model, path.to_str().unwrap()).unwrap();
         assert_eq!(&std::fs::read(&path).unwrap()[..8], MAGIC8);
         let restored = load_checkpoint(path.to_str().unwrap()).unwrap();
@@ -7993,10 +7974,7 @@ mod tests {
     #[test]
     fn online_turn_transaction_publishes_checkpoint_before_live_weights() {
         let mut model = small_model();
-        let path = std::env::temp_dir().join(format!(
-            "keimkern_online_transaction_{}.ckpt",
-            std::process::id()
-        ));
+        let path = crate::test_support::unique_temp_path("keimkern_online_transaction.ckpt");
         save_checkpoint(&model, path.to_str().unwrap()).unwrap();
         let baseline = model.params.clone();
         let stale_stage = path.parent().unwrap().join(format!(
@@ -8031,10 +8009,7 @@ mod tests {
     #[test]
     fn online_turn_checkpoint_failure_rolls_back_memory_and_preserves_valid_model() {
         let mut model = small_model();
-        let path = std::env::temp_dir().join(format!(
-            "keimkern_online_rollback_{}.ckpt",
-            std::process::id()
-        ));
+        let path = crate::test_support::unique_temp_path("keimkern_online_rollback.ckpt");
         save_checkpoint(&model, path.to_str().unwrap()).unwrap();
         let baseline = serialize_checkpoint(&model);
         let impossible_child = path.join("child.ckpt");
@@ -8087,10 +8062,7 @@ mod tests {
 
     #[test]
     fn online_success_cleanup_removes_this_process_candidates_only() {
-        let directory = std::env::temp_dir().join(format!(
-            "keimkern_process_stage_cleanup_{}",
-            std::process::id()
-        ));
+        let directory = crate::test_support::unique_temp_path("keimkern_process_stage_cleanup");
         std::fs::create_dir_all(&directory).unwrap();
         let process_id = std::process::id();
         let matching_stage = directory.join(format!(".active.ckpt.candidate-{process_id}-7.tmp"));
@@ -8169,11 +8141,7 @@ mod tests {
 
     #[test]
     fn failed_checkpoint_publication_preserves_existing_destination() {
-        let root = std::env::temp_dir().join(format!(
-            "keimkern_atomic_failure_{}_{}",
-            std::process::id(),
-            AtomicU64::new(0).fetch_add(1, Ordering::Relaxed)
-        ));
+        let root = crate::test_support::unique_temp_path("keimkern_atomic_failure");
         std::fs::create_dir_all(&root).unwrap();
         let destination = root.join("blocked.ckpt");
         std::fs::create_dir(&destination).unwrap();
@@ -8250,13 +8218,13 @@ mod tests {
         let (l1, _) = eval_loss(&hyper, &pool);
         assert!((l0 - l1).abs() < 1e-6, "identity init loss {l0} vs {l1}");
         // Joint v5 checkpoint round-trip preserves rank + params.
-        let path = std::env::temp_dir().join("keimkern_alpha_hyper.ckpt");
+        let path = crate::test_support::unique_temp_path("keimkern_alpha_hyper.ckpt");
         save_checkpoint(&hyper, path.to_str().unwrap()).unwrap();
         assert_eq!(&std::fs::read(&path).unwrap()[..8], b"KEIMKRN5");
         let loaded = load_checkpoint(path.to_str().unwrap()).unwrap();
         assert_eq!(loaded.cfg.alpha_hyper_rank, 8);
         assert_eq!(loaded.params, hyper.params);
-        let path0 = std::env::temp_dir().join("keimkern_legacy.ckpt");
+        let path0 = crate::test_support::unique_temp_path("keimkern_legacy.ckpt");
         save_checkpoint(&base, path0.to_str().unwrap()).unwrap();
         let loaded0 = load_checkpoint(path0.to_str().unwrap()).unwrap();
         assert_eq!(loaded0.cfg.alpha_hyper_rank, 0);

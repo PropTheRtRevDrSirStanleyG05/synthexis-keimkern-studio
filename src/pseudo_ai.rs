@@ -3868,6 +3868,14 @@ impl PseudoEngine {
             })
     }
 
+    /// Grounding documents for long-form composition: installed
+    /// community-knowledge answer for the topic, if any. Local only;
+    /// web snippets reach composition as caller-supplied sources.
+    pub fn grounding_sources(&self, topic: &str) -> Vec<String> {
+        self.community_knowledge.answer(topic)
+            .map(|a| vec![a.text]).unwrap_or_default()
+    }
+
     pub fn load_community_knowledge_default(&mut self) -> Result<(), String> {
         self.community_knowledge = CommunityKnowledgeStore::load_default()?;
         Ok(())

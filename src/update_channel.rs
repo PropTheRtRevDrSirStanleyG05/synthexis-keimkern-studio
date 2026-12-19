@@ -913,7 +913,7 @@ mod tests {
     use super::*;
 
     fn tmpdir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("keim-update-{tag}-{}", std::process::id()));
+        let d = crate::test_support::unique_temp_path(&format!("keim-update-{tag}"));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

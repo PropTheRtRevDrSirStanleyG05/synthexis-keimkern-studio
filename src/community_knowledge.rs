@@ -896,7 +896,7 @@ mod tests {
             .install_catalog_pack(&catalog, &asset, &bytes, now)
             .unwrap();
         let path =
-            std::env::temp_dir().join(format!("community-store-{}-{now}.json", std::process::id()));
+            crate::test_support::unique_temp_path("community-store.json");
         store.save(&path).unwrap();
         let loaded = CommunityKnowledgeStore::load(&path).unwrap();
         assert_eq!(

@@ -793,7 +793,7 @@ mod tests {
 
     #[test]
     fn store_isolation_and_path_safety() {
-        let dir = std::env::temp_dir().join(format!("keimmem-test-{}", std::process::id()));
+        let dir = crate::test_support::unique_temp_path("keimmem-test");
         let store = MemoryStore::new(&dir);
         let mut a = AgentMemory::new("agent-a", "proj", MemoryConfig::default());
         a.remember("favorite color", "teal");

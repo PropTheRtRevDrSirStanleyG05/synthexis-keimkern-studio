@@ -1659,7 +1659,7 @@ impl GgufRuntime {
         })?;
         if !is_supported_architecture(&architecture) {
             return Err(format!(
-                "unsupported GGUF architecture {architecture:?}; this build accepts Gemma 4 and Qwen 3.5 only"
+                "unsupported GGUF architecture {architecture:?}; this build accepts Gemma 4, Qwen 3 and Qwen 3.5 only"
             ));
         }
         let (engine, backend_name, device_status) = match device {
@@ -2061,6 +2061,7 @@ pub fn family_for_architecture(architecture: &str) -> &'static str {
     match architecture.to_ascii_lowercase().as_str() {
         "gemma4" | "gemma-4" | "gemma4-assistant" | "gemma-4-assistant" => "Gemma 4",
         "qwen35" | "qwen3_5" | "qwen3.5" => "Qwen 3.5",
+        "qwen3" => "Qwen 3",
         _ => "Other / unsupported",
     }
 }
@@ -2075,6 +2076,7 @@ pub fn is_supported_architecture(architecture: &str) -> bool {
             | "qwen35"
             | "qwen3_5"
             | "qwen3.5"
+            | "qwen3"
     )
 }
 
@@ -2086,7 +2088,10 @@ fn runtime_status_for_architecture(architecture: &str) -> &'static str {
         "qwen35" | "qwen3_5" | "qwen3.5" => {
             "llama.cpp Qwen 3.5 GGUF path; 0.8B is the family smoke target. The 9B catalog entry has not been inference-tested here."
         }
-        _ => "Unsupported by the current Gemma 4 / Qwen 3.5 runtime selection.",
+        "qwen3" => {
+            "llama.cpp Qwen 3 GGUF path (Tier 2/3 escalation); confirmed when a selected file loads and generates."
+        }
+        _ => "Unsupported by the current Gemma 4 / Qwen 3 / Qwen 3.5 runtime selection.",
     }
 }
 
@@ -2359,11 +2364,7 @@ mod tests {
             bytes.extend_from_slice(&6u32.to_le_bytes());
             bytes.extend_from_slice(&value.to_le_bytes());
         }
-        let path = std::env::temp_dir().join(format!(
-            "gguf-sampler-metadata-{}-{}.gguf",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("test")
-        ));
+        let path = crate::test_support::unique_temp_path("gguf-sampler-metadata.gguf");
         std::fs::write(&path, bytes).unwrap();
         let info = inspect_gguf(&path).unwrap();
         let _ = std::fs::remove_file(&path);

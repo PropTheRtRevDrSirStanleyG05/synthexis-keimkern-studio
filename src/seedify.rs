@@ -1103,7 +1103,7 @@ mod tests {
                 / 4096.0;
             assert!(mse < 1e-5, "type {ty} mse {mse}");
             // Streaming path agrees with legacy parse.
-            let path = std::env::temp_dir().join(format!("keim-ggufq-{ty}.gguf"));
+            let path = crate::test_support::unique_temp_path(&format!("keim-ggufq-{ty}.gguf"));
             std::fs::write(&path, &bytes).unwrap();
             let src = open_model(path.to_str().unwrap()).unwrap();
             let mut streamed = Vec::new();
@@ -1129,10 +1129,7 @@ mod tests {
                 .collect(),
         };
         let bytes = write_gguf_fixture(&[fixture], &[14]);
-        let path = std::env::temp_dir().join(format!(
-            "keim-selected-q6k-rows-{}.gguf",
-            std::process::id()
-        ));
+        let path = crate::test_support::unique_temp_path("keim-selected-q6k-rows.gguf");
         std::fs::write(&path, &bytes).unwrap();
         let parsed = parse_gguf(&bytes).unwrap();
         let source = open_model(path.to_str().unwrap()).unwrap();

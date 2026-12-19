@@ -508,6 +508,7 @@ pub struct RealPredictor {
     pseudo: PseudoEngine,
     symbolic: crate::pseudo_more_symbolic::SymbolicEngine,
     conditioner: crate::pseudo_symbolic2::Symbolic2Engine,
+    brain: crate::pseudo_brain::CentralExecutive,
     pub max_tokens: usize,
     /// Compute core gold-answer NLL per task (scoring-only).
     /// Default off: per-task eval_loss re-steps the prompt in the
@@ -526,12 +527,15 @@ fn role_for_family(family: &str) -> usize {
 
 fn condition_tier_prediction(
     conditioner: &crate::pseudo_symbolic2::Symbolic2Engine,
+    brain: &mut crate::pseudo_brain::CentralExecutive,
     query: &str,
     prediction: &mut Prediction,
 ) {
-    if matches!(prediction.tier.as_deref(), Some("pseudo-ai" | "rules" | "cache")) {
-        let mechanism = prediction.mechanism.as_deref().unwrap_or("unknown");
-        prediction.text = conditioner.condition_response(query, &prediction.text, mechanism);
+    if matches!(prediction.tier.as_deref(),
+        Some("pseudo-ai" | "rules" | "cache" | "conversational")) {
+        let mechanism = prediction.mechanism.as_deref().unwrap_or("unknown").to_string();
+        let conditioned = conditioner.condition_response(query, &prediction.text, &mechanism);
+        prediction.text = brain.finalize_answer(query, &conditioned, &mechanism, 0.9).text;
     }
 }
 
@@ -563,6 +567,7 @@ impl RealPredictor {
             pseudo: PseudoEngine::with_builtins(),
             symbolic: crate::pseudo_more_symbolic::SymbolicEngine::new(),
             conditioner,
+            brain: crate::pseudo_brain::CentralExecutive::new(),
             max_tokens: 64,
             compute_nll: false,
         })
@@ -659,7 +664,7 @@ impl RealPredictor {
             );
             Prediction::tiered(text.trim().to_string(), "keimkern-core", "greedy-generate")
         };
-        condition_tier_prediction(&self.conditioner, query, &mut pred);
+        condition_tier_prediction(&self.conditioner, &mut self.brain, query, &mut pred);
         pred.mean_nll = self.core_nll(task);
         pred
     }
@@ -885,7 +890,7 @@ mod tests {
             "oracle",
             &mut |t| Prediction::text(t.answer.clone()),
         );
-        let dir = std::env::temp_dir().join(format!("keim-eval-{}", std::process::id()));
+        let dir = crate::test_support::unique_temp_path("keim-eval");
         let (json, md) = write_report(&report, &dir).unwrap();
         assert!(json.exists() && md.exists());
         assert!(std::fs::read_to_string(&md)
@@ -897,16 +902,19 @@ mod tests {
         let conditioner = crate::pseudo_symbolic2::Symbolic2Engine::new();
         let prose = "This response explains the main idea in plain language and gives the reader enough context to understand why the result matters in practice.";
         let mut pseudo = Prediction::tiered(prose.into(), "pseudo-ai", "bm25");
-        condition_tier_prediction(&conditioner, "explain the result", &mut pseudo);
+        condition_tier_prediction(&conditioner, &mut crate::pseudo_brain::CentralExecutive::new(), "explain the result", &mut pseudo);
         assert_ne!(pseudo.text, prose);
-        assert!(pseudo.text.ends_with(prose));
+        // Brain bottleneck may vary prose; meaning must survive.
+        assert!(crate::pseudo_brain::cosine(
+            &crate::pseudo_brain::bundle(prose),
+            &crate::pseudo_brain::bundle(&pseudo.text)) > 0.55, "{}", pseudo.text);
 
         let mut exact = Prediction::tiered("42".into(), "rules", "rule-engine");
-        condition_tier_prediction(&conditioner, "compute 6 times 7", &mut exact);
+        condition_tier_prediction(&conditioner, &mut crate::pseudo_brain::CentralExecutive::new(), "compute 6 times 7", &mut exact);
         assert_eq!(exact.text, "42");
 
         let mut core = Prediction::tiered(prose.into(), "keimkern-core", "greedy-generate");
-        condition_tier_prediction(&conditioner, "explain the result", &mut core);
+        condition_tier_prediction(&conditioner, &mut crate::pseudo_brain::CentralExecutive::new(), "explain the result", &mut core);
         assert_eq!(core.text, prose);
     }
 

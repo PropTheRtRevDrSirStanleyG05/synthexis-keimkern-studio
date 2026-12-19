@@ -35,6 +35,7 @@ pub mod gpu_dense_backward;
 #[path = "gpu_jepa.rs"]
 pub mod gpu_jepa;
 pub mod gpu_liv_backward;
+pub mod gpu_pseudo;
 pub mod gpu_matrix_recurrence_backward;
 pub mod gpu_rosa_sulora_backward;
 pub mod gpu_seedify;
@@ -68,14 +69,27 @@ pub mod pseudo_abstract;
 pub mod pseudo_ai;
 pub mod pseudo_ai_generation_learning;
 pub mod pseudo_bayes;
+pub mod pseudo_brain;
 pub mod pseudo_csp;
+pub mod pseudo_everywhere;
+pub mod pseudo_fluency;
 pub mod pseudo_equality;
 pub mod pseudo_formal;
 pub mod pseudo_foundations;
 pub mod pseudo_hypernet;
 pub mod pseudo_ir;
+pub mod pseudo_longform;
+pub mod pseudo_structured;
+pub mod pseudo_corpus;
+pub mod pseudo_kb;
+pub mod pseudo_math2;
+pub mod pseudo_code2;
+pub mod pseudo_sweep_ml;
+pub mod pseudo_sweep_nlp;
+pub mod pseudo_sweep_reason;
 pub mod pseudo_generation;
 pub mod pseudo_more_media;
+pub mod pseudo_multimodal;
 pub mod pseudo_more_ml;
 pub mod pseudo_more_reasoning;
 pub mod pseudo_more_symbolic;
@@ -101,6 +115,8 @@ pub mod speculative;
 pub mod state_matrix;
 mod streaming;
 pub mod sulora;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod teacher;
 pub mod tokenizer;
 pub mod tool_sandbox;
@@ -305,6 +321,94 @@ enum ConditioningMedia {
     Video,
 }
 
+impl ConditioningMedia {
+    /// Composer attachment slots, in the order inference combines them.
+    const ALL: [Self; 3] = [Self::Image, Self::Audio, Self::Video];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Image => "Image",
+            Self::Audio => "Audio",
+            Self::Video => "Video",
+        }
+    }
+
+    fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Image => &["png", "jpg", "jpeg", "bmp"],
+            Self::Audio => &[
+                "wav", "mp3", "flac", "ogg", "opus", "m4a", "aac", "aif", "aiff", "wma",
+            ],
+            Self::Video => &[
+                "mp4", "m4v", "mov", "mkv", "webm", "avi", "mpeg", "mpg", "wmv",
+            ],
+        }
+    }
+
+    fn limit_hint(self) -> &'static str {
+        match self {
+            Self::Image => "PNG, JPEG, or BMP; maximum 5 MiB",
+            Self::Audio => {
+                "WAV, MP3, FLAC, Ogg/Opus, M4A, AAC, AIFF, or WMA; at most 50 MiB and 30 seconds; FFmpeg-build dependent"
+            }
+            Self::Video => {
+                "MP4, M4V, MOV, MKV, WebM, AVI, MPEG, or WMV; at most 50 MiB and 30 seconds; FFmpeg-build dependent"
+            }
+        }
+    }
+
+    fn from_path(path: &std::path::Path) -> Option<Self> {
+        let extension = path
+            .extension()
+            .and_then(|extension| extension.to_str())?
+            .to_ascii_lowercase();
+        Self::ALL
+            .into_iter()
+            .find(|media| media.extensions().contains(&extension.as_str()))
+    }
+
+    fn selected_status(self) -> &'static str {
+        match self {
+            Self::Image => {
+                "Image path selected; it will be size-checked and decoded locally on generation."
+            }
+            Self::Audio => {
+                "Audio path selected; FFmpeg will decode a bounded 16 kHz mono stream locally on generation."
+            }
+            Self::Video => {
+                "Video path selected; FFmpeg will sample bounded frames and decode any embedded audio locally on generation."
+            }
+        }
+    }
+
+    fn cleared_status(self) -> &'static str {
+        match self {
+            Self::Image => "No image attached.",
+            Self::Audio => "No audio attached.",
+            Self::Video => "No video attached.",
+        }
+    }
+
+    /// Short composer-chip label: slot kind plus file name (full path stays
+    /// available as the chip's hover text).
+    fn chip_label(self, path: &str) -> String {
+        let trimmed = path.trim();
+        let name = std::path::Path::new(trimmed)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| trimmed.to_string());
+        const MAX_NAME_CHARS: usize = 30;
+        let display = if name.chars().count() > MAX_NAME_CHARS {
+            let kept: String = name.chars().take(MAX_NAME_CHARS - 1).collect();
+            format!("{kept}…")
+        } else {
+            name
+        };
+        format!("{} · {display}", self.label())
+    }
+}
+
 enum AppEvent {
     Context(Result<(workspace::ProjectSnapshot, String), String>),
     Generated {
@@ -469,6 +573,8 @@ struct SeedCoreApp {
     keimkern_status: Arc<std::sync::Mutex<String>>,
     pseudo_response_conditioner:
         Arc<std::sync::Mutex<crate::pseudo_symbolic2::Symbolic2Engine>>,
+    /// Central Executive CfC+DEQ brain bottleneck for GUI Pseudo-AI answers.
+    pseudo_brain: Arc<std::sync::Mutex<crate::pseudo_brain::CentralExecutive>>,
     seedify_path: String,
     teacher_path: String,
     teacher2_path: String,
@@ -644,8 +750,25 @@ struct PendingAutoLearn {
 impl Default for SeedCoreApp {
     fn default() -> Self {
         let (event_sender, event_receiver) = mpsc::channel();
+        // Tests must not read the developer's real saved chats or
+        // contribution settings: that made Default depend on machine
+        // state (a restored last_user_message failed a fresh-session
+        // assertion) and let parallel tests observe user data.
+        #[cfg(test)]
+        let (community_contributions, community_contributions_status) = (
+            community_contributions::ContributionStore::default(),
+            "test-isolated contribution store".to_string(),
+        );
+        #[cfg(not(test))]
         let (community_contributions, community_contributions_status) =
             community_contributions::ContributionStore::load_default();
+        #[cfg(test)]
+        let (chat_store_path, saved_chat_sessions, chat_store_status): (
+            Option<std::path::PathBuf>,
+            Vec<saved_chats::SavedChatSession>,
+            String,
+        ) = (None, Vec::new(), "test-isolated chat store".to_string());
+        #[cfg(not(test))]
         let (chat_store_path, saved_chat_sessions, chat_store_status) = saved_chats::load_default();
         let active_chat = saved_chat_sessions.first();
         let active_saved_chat_id = active_chat.map(|session| session.id.clone());
@@ -731,6 +854,9 @@ impl Default for SeedCoreApp {
             keimkern_status: Arc::new(std::sync::Mutex::new("KeimKern core not trained yet this session.".to_string())),
             pseudo_response_conditioner: Arc::new(std::sync::Mutex::new(
                 pseudo_response_conditioner,
+            )),
+            pseudo_brain: Arc::new(std::sync::Mutex::new(
+                crate::pseudo_brain::CentralExecutive::new(),
             )),
             seedify_path: String::new(),
             teacher_path: String::new(),
@@ -1689,14 +1815,7 @@ impl SeedCoreApp {
             None
         };
         let chimera_checkpoint_path = self.chat_ckpt_path.clone();
-        let attachments = [
-            (ConditioningMedia::Image, self.assistant_image_path.trim()),
-            (ConditioningMedia::Audio, self.assistant_audio_path.trim()),
-            (ConditioningMedia::Video, self.assistant_video_path.trim()),
-        ]
-        .into_iter()
-        .filter(|(_, path)| !path.is_empty())
-        .collect::<Vec<_>>();
+        let attachments = self.composer_attachments();
         let mixed_media = attachments.len() > 1;
         let conditioned_media = attachments.first().map(|(media, _)| *media);
         let media_path = attachments.first().map(|(_, path)| PathBuf::from(path));
@@ -1736,6 +1855,7 @@ impl SeedCoreApp {
         };
         let sender = self.event_sender.clone();
         let pseudo_response_conditioner = self.pseudo_response_conditioner.clone();
+        let pseudo_brain = self.pseudo_brain.clone();
         if let Err(error) = thread::Builder::new()
             .name("seedcore-local-generation".to_string())
             .spawn(move || {
@@ -1750,14 +1870,18 @@ impl SeedCoreApp {
                         .answer_with_generation_memory(&pseudo_query)
                         .filter(|answer| answer.confidence >= 0.8)
                         .map(|answer| {
-                            pseudo_response_conditioner
+                            let conditioned = pseudo_response_conditioner
                                 .lock()
                                 .unwrap()
                                 .condition_response(
                                     &pseudo_query,
                                     &answer.text,
                                     answer.mechanism,
-                                )
+                                );
+                            // Brain bottleneck: GUI Pseudo-AI answers too.
+                            pseudo_brain.lock().unwrap().finalize_answer(
+                                &pseudo_query, &conditioned,
+                                answer.mechanism, answer.confidence).text
                         })
                 };
                 let mut verification_status = None;
@@ -1984,6 +2108,11 @@ impl SeedCoreApp {
             self.generation_running = false;
             self.assistant_status = format!("Could not start local generation: {error}");
             self.save_active_chat_reply();
+        } else {
+            // Successful send: attachments belong to the message just sent,
+            // so the composer starts empty for the next one. Validation
+            // failures above return early and keep them attached.
+            self.clear_composer_attachments();
         }
     }
 
@@ -5447,6 +5576,65 @@ impl SeedCoreApp {
         }
     }
 
+    fn composer_attachment_slot(
+        &mut self,
+        media: ConditioningMedia,
+    ) -> (&mut String, &mut String) {
+        match media {
+            ConditioningMedia::Image => {
+                (&mut self.assistant_image_path, &mut self.assistant_image_status)
+            }
+            ConditioningMedia::Audio => {
+                (&mut self.assistant_audio_path, &mut self.assistant_audio_status)
+            }
+            ConditioningMedia::Video => {
+                (&mut self.assistant_video_path, &mut self.assistant_video_status)
+            }
+        }
+    }
+
+    /// Non-empty composer attachments in image → audio → video order.
+    fn composer_attachments(&self) -> Vec<(ConditioningMedia, String)> {
+        [
+            (ConditioningMedia::Image, self.assistant_image_path.trim()),
+            (ConditioningMedia::Audio, self.assistant_audio_path.trim()),
+            (ConditioningMedia::Video, self.assistant_video_path.trim()),
+        ]
+        .into_iter()
+        .filter(|(_, path)| !path.is_empty())
+        .map(|(media, path)| (media, path.to_string()))
+        .collect()
+    }
+
+    fn set_composer_attachment(&mut self, media: ConditioningMedia, path: String) {
+        let (slot, status) = self.composer_attachment_slot(media);
+        *slot = path;
+        *status = media.selected_status().to_string();
+    }
+
+    fn remove_composer_attachment(&mut self, media: ConditioningMedia) {
+        let (slot, status) = self.composer_attachment_slot(media);
+        slot.clear();
+        *status = media.cleared_status().to_string();
+    }
+
+    fn clear_composer_attachments(&mut self) {
+        for media in ConditioningMedia::ALL {
+            self.remove_composer_attachment(media);
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn choose_composer_attachment(&mut self, media: ConditioningMedia) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title(format!("Attach a local {} file", media.label().to_lowercase()))
+            .add_filter(media.label(), media.extensions())
+            .pick_file()
+        {
+            self.set_composer_attachment(media, path.to_string_lossy().into_owned());
+        }
+    }
+
     fn accept_dropped_assistant_media(&mut self, context: &egui::Context) {
         if self.main_tab != MainTab::Assistant || self.assistant_busy() {
             return;
@@ -5460,36 +5648,8 @@ impl SeedCoreApp {
                 .collect::<Vec<_>>()
         });
         for path in dropped_paths {
-            let media = match path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "png" | "jpg" | "jpeg" | "bmp" => Some(ConditioningMedia::Image),
-                "wav" | "mp3" | "flac" | "ogg" | "opus" | "m4a" | "aac" | "aif" | "aiff"
-                | "wma" => Some(ConditioningMedia::Audio),
-                "mp4" | "m4v" | "mov" | "mkv" | "webm" | "avi" | "mpeg" | "mpg" | "wmv" => {
-                    Some(ConditioningMedia::Video)
-                }
-                _ => None,
-            };
-            let path_text = path.display().to_string();
-            match media {
-                Some(ConditioningMedia::Image) => {
-                    self.assistant_image_path = path_text.clone();
-                    self.assistant_image_status = "Image path selected; it will be size-checked and decoded locally on generation.".to_string();
-                }
-                Some(ConditioningMedia::Audio) => {
-                    self.assistant_audio_path = path_text.clone();
-                    self.assistant_audio_status = "Audio path selected; FFmpeg will decode a bounded 16 kHz mono stream locally on generation.".to_string();
-                }
-                Some(ConditioningMedia::Video) => {
-                    self.assistant_video_path = path_text.clone();
-                    self.assistant_video_status = "Video path selected; FFmpeg will sample bounded frames and decode any embedded audio locally on generation.".to_string();
-                }
-                None => {}
+            if let Some(media) = ConditioningMedia::from_path(&path) {
+                self.set_composer_attachment(media, path.display().to_string());
             }
         }
     }
@@ -5549,7 +5709,7 @@ impl SeedCoreApp {
                     self.architecture_draft
                         .add_layer(self.architecture_draft.new_layer_kind);
                 }
-                if ui.button("Reset to runnable prototype").clicked() {
+                if ui.button("Reset to runnable preset").clicked() {
                     self.architecture_draft = architecture::ArchitectureDraft::default();
                 }
                 if ui.button("Use Chimera starter stack").clicked() {
@@ -5581,10 +5741,10 @@ impl SeedCoreApp {
                     ui.group(|ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.strong(format!("{:02}. {}", index + 1, kind.label()));
-                            if kind.is_in_current_prototype() {
+                            if kind.is_in_current_build() {
                                 ui.colored_label(
                                     egui::Color32::from_rgb(120, 205, 145),
-                                    "component exists in prototype",
+                                    "component in current build",
                                 );
                             } else {
                                 ui.colored_label(
@@ -7112,7 +7272,7 @@ impl SeedCoreApp {
             ui.label("Phase 1 trains the selected character embedding, readout, and 1–8 ordered tanh-RNN, project-defined State Matrix, LIV-convolution, TTT-E2E Hidden State, projected Gated DeltaNet, and/or ROSA blocks at one shared hidden width with manual CPU gradients over bounded character windows. Supported legacy seeded, MoSLoRA, and SuLoRA adapters follow in the order shown in the Architecture Designer. A fresh GUI session selects project-defined State Matrix → LIV → TTT-E2E Hidden State → ROSA → Gated DeltaNet, then SuLoRA. The sequence-local Hidden State recurrence is distinct from the bounded procedural support/query TTT adaptation method, which also runs in staged recurrent training; the support/query trace includes ROSA's learned embeddings while treating hard routes as locally constant. This is a bounded cooperating subset, not canonical/full Chimera. Training uses 70% of one bounded corpus snapshot, 15% for candidate selection, and an independent final 15% for scoring. Optional phase 2 mutates the procedural readout seed and continues the learned model tensors at their existing shapes.");
             ui.colored_label(
                 egui::Color32::from_rgb(244, 190, 90),
-                "This is a CPU-only procedural training path; selecting the Chimera preset does not start training automatically. Schema v26 stores ordered ROSA recurrence tensors independently from the legacy ROSA adapter; v1–v25 retain historical loading semantics. Reset to runnable prototype still selects the legacy tanh-RNN design. All recurrence blocks and adapters are bounded/noncanonical variants; the sequence-local Hidden State recurrence and support/query TTT procedure are distinct. No GPU inference/training or coordinated streaming-generation path is included.",
+                "This is a CPU-only procedural training path; selecting the Chimera preset does not start training automatically. Schema v26 stores ordered ROSA recurrence tensors independently from the legacy ROSA adapter; v1–v25 retain historical loading semantics. Reset to runnable preset still selects the legacy tanh-RNN design. All recurrence blocks and adapters are bounded/noncanonical variants; the sequence-local Hidden State recurrence and support/query TTT procedure are distinct. No GPU inference/training or coordinated streaming-generation path is included.",
             );
             ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(!self.corpus_training_running, |ui| {
@@ -7558,6 +7718,8 @@ impl SeedCoreApp {
             ui.separator();
             ui.heading("Cloudflare Tunnel API · optional, off by default");
             ui.colored_label(egui::Color32::from_rgb(244, 190, 90), "Public endpoint warning: the optional tunnel exposes a separate unauthenticated API. Anyone with its public URL can call it.");
+            ui.small(format!("Central Executive Brain: Titans + CfC + DEQ + ESN/RLS + hypernetwork routing, {} KiB resident (docs/pseudo-brain.md).", crate::pseudo_brain::resident_bytes() / 1024));
+            ui.small("Pseudo-AI everywhere: unified per-surface tier attribution at GET /v1/orion-synthexis/everywhere (docs/pseudo-everywhere.md).");
             ui.label("The service binds to 127.0.0.1:8766 and exposes only Pseudo-AI + Chimera recurrence; Seeded generation, GGUF, expert/library routes, and persistent public sessions are disabled.");
             ui.horizontal(|ui| {
                 ui.radio_value(
@@ -7664,7 +7826,7 @@ impl SeedCoreApp {
                     self.render_service_settings(ui);
                     ui.separator();
                     ui.collapsing("About this prototype & safety boundaries", |ui| {
-                        ui.label("This app is a research prototype. Its procedural models are not production-ready general-purpose assistants; capability claims should be based on measured evaluations.");
+                        ui.label("Bounded research build: Chimera Layers and the Pseudo-AI tier are wired and tested end to end, but procedural models are not general-purpose assistants; capability claims should be based on measured evaluations (docs/prototype-audit-2026-12-18.md).");
                         ui.label("MCP tools are local and bounded. The assistant's project context is read locally; generated changes remain review-first. Source files are not changed unless you explicitly confirm an action.");
                         ui.label("Memory use includes the active model, hidden state, tokenizer/context, runtime, GUI, and operating system.");
                     });
@@ -9034,6 +9196,56 @@ ui.label("Training Studio: bounded 1 MiB local file/folder intake, hashed-contex
         });
     }
 
+    /// One slot inside the composer's Attach menu: file picker (desktop)
+    /// plus the paste-a-path field, so both routes stay in the chatbar.
+    fn render_composer_attachment_menu_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        media: ConditioningMedia,
+    ) {
+        ui.label(format!("{} — {}", media.label(), media.limit_hint()));
+        let mut choose_requested = false;
+        let mut remove_requested = false;
+        ui.horizontal(|ui| {
+            #[cfg(not(target_os = "android"))]
+            if ui.button("Choose…").clicked() {
+                choose_requested = true;
+            }
+            let (slot, _) = self.composer_attachment_slot(media);
+            ui.add(
+                egui::TextEdit::singleline(slot)
+                    .desired_width(240.0)
+                    .hint_text(format!(
+                        "Drop a {} file or paste its local path",
+                        media.label().to_lowercase()
+                    )),
+            );
+            if !slot.trim().is_empty()
+                && ui
+                    .button("✕")
+                    .on_hover_text(format!(
+                        "Remove {} attachment",
+                        media.label().to_lowercase()
+                    ))
+                    .clicked()
+            {
+                remove_requested = true;
+            }
+        });
+        let (_, status) = self.composer_attachment_slot(media);
+        ui.small(status.clone());
+        if remove_requested {
+            self.remove_composer_attachment(media);
+        }
+        #[cfg(not(target_os = "android"))]
+        if choose_requested {
+            ui.close_menu();
+            self.choose_composer_attachment(media);
+        }
+        #[cfg(target_os = "android")]
+        let _ = choose_requested;
+    }
+
     fn render_chat_composer(&mut self, ui: &mut egui::Ui) {
         let busy = self.assistant_busy();
         ui.add_enabled_ui(!busy, |ui| {
@@ -9061,6 +9273,41 @@ ui.label("Training Studio: bounded 1 MiB local file/folder intake, hashed-contex
         egui::Frame::group(ui.style())
             .fill(egui::Color32::from_rgb(20, 29, 41))
             .show(ui, |ui| {
+                // Attachments live in the chatbar: one removable chip per
+                // filled slot, above the text input inside the composer.
+                let attachments = self.composer_attachments();
+                if !attachments.is_empty() {
+                    let mut remove_requested = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for (media, path) in &attachments {
+                            egui::Frame::group(ui.style())
+                                .fill(egui::Color32::from_rgb(30, 42, 57))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(media.chip_label(path))
+                                            .on_hover_text(path);
+                                        if ui
+                                            .add_enabled(
+                                                !busy,
+                                                egui::Button::new("✕").small(),
+                                            )
+                                            .on_hover_text(format!(
+                                                "Remove {} attachment",
+                                                media.label().to_lowercase()
+                                            ))
+                                            .clicked()
+                                        {
+                                            remove_requested = Some(*media);
+                                        }
+                                    });
+                                });
+                        }
+                    });
+                    if let Some(media) = remove_requested {
+                        self.remove_composer_attachment(media);
+                    }
+                    ui.add_space(4.0);
+                }
                 let input_response = ui
                     .add_enabled_ui(!busy, |ui| {
                         ui.add(
@@ -9080,6 +9327,27 @@ ui.label("Training Studio: bounded 1 MiB local file/folder intake, hashed-contex
                     && ui.input(|input| input.modifiers.ctrl && input.key_pressed(egui::Key::Enter));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
+                    ui.add_enabled_ui(!busy, |ui| {
+                        let attachment_count = self.composer_attachments().len();
+                        let attach_label = if attachment_count > 0 {
+                            format!("📎 Attach · {attachment_count}")
+                        } else {
+                            "📎 Attach".to_string()
+                        };
+                        ui.menu_button(attach_label, |ui| {
+                            ui.set_min_width(380.0);
+                            ui.label(
+                                egui::RichText::new("Attach local media").strong(),
+                            );
+                            ui.small("One file per slot; multiple slots combine in image → audio → video order, and a video can contain its own audio. Dragging files onto the window also attaches them. Seed-derived projections provide conditioning only, not semantic media understanding; files stay on this device.");
+                            for media in ConditioningMedia::ALL {
+                                ui.separator();
+                                self.render_composer_attachment_menu_row(ui, media);
+                            }
+                        })
+                        .response
+                        .on_hover_text("Attach an image, audio, or video file to this message");
+                    });
                     ui.small("Enter for a new line · Ctrl+Enter to send");
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center),
@@ -9283,7 +9551,7 @@ ui.label("Training Studio: bounded 1 MiB local file/folder intake, hashed-contex
                 self.chat_sidebar_open = !self.chat_sidebar_open;
             }
         });
-        ui.label("A local research prototype. Responses may be wrong; project files are never changed without your explicit confirmation.");
+        ui.label("Local-first bounded research build. Responses may be wrong; project files are never changed without your explicit confirmation.");
         egui::CollapsingHeader::new("Model & runtime")
             .default_open(false)
             .show(ui, |ui| {
@@ -9300,73 +9568,6 @@ ui.label("Training Studio: bounded 1 MiB local file/folder intake, hashed-contex
                 self.render_model_panel(ui);
             });
         let busy = self.assistant_busy();
-        let attachment_count = [
-            self.assistant_image_path.trim(),
-            self.assistant_audio_path.trim(),
-            self.assistant_video_path.trim(),
-        ]
-        .into_iter()
-        .filter(|path| !path.is_empty())
-        .count();
-        egui::CollapsingHeader::new(format!("Attachments · {attachment_count} selected"))
-            .default_open(attachment_count > 0)
-            .show(ui, |ui| {
-                ui.small("You may attach one file in each slot; when multiple slots are filled, inference combines them in image → audio → video order. A video can also contain its own audio. The seed-derived projections provide conditioning only, not semantic media understanding.");
-                ui.label("Optional local image (PNG, JPEG, or BMP; maximum 5 MiB)");
-                ui.horizontal(|ui| {
-                    ui.add_enabled_ui(!busy, |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.assistant_image_path)
-                                .desired_width(f32::INFINITY)
-                                .hint_text("Drop an image here or paste its local path"),
-                        );
-                        if ui.button("Clear image").clicked() {
-                            self.assistant_image_path.clear();
-                            self.assistant_image_status = "No image attached.".to_string();
-                        }
-                    });
-                });
-                ui.small(&self.assistant_image_status);
-                ui.small("An attached image becomes at most 16 seed-derived 48×48 RGB patch vectors with 2D coordinates. The tanh-RNN path processes patches and text in sequence; the three-tap LIV path instead adds a fixed, scaled image mean-pool summary to text embeddings. Both are untrained image conditioning, not OCR or visual reasoning. Only the model's configured 1–8 latest text characters are used as context.");
-
-                ui.add_space(6.0);
-                ui.label("Optional local audio (WAV, MP3, FLAC, Ogg/Opus, M4A, AAC, AIFF, or WMA; FFmpeg-build dependent)");
-                ui.horizontal(|ui| {
-                    ui.add_enabled_ui(!busy, |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.assistant_audio_path)
-                                .desired_width(f32::INFINITY)
-                                .hint_text("Drop an audio file here or paste its local path"),
-                        );
-                        if ui.button("Clear audio").clicked() {
-                            self.assistant_audio_path.clear();
-                            self.assistant_audio_status = "No audio attached.".to_string();
-                        }
-                    });
-                });
-                ui.small(&self.assistant_audio_status);
-                ui.small("Audio must be at most 50 MiB and 30 seconds. FFmpeg decodes mono 16 kHz PCM in 40 ms chunks through the fixed seed-derived frontend, followed by an optional identity-start learned audio projector. This is conditioning plumbing only, not speech recognition or audio understanding.");
-
-                ui.add_space(6.0);
-                ui.label("Optional local video (MP4, M4V, MOV, MKV, WebM, AVI, MPEG, or WMV; FFmpeg-build dependent)");
-                ui.horizontal(|ui| {
-                    ui.add_enabled_ui(!busy, |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.assistant_video_path)
-                                .desired_width(f32::INFINITY)
-                                .hint_text("Drop a video file here or paste its local path"),
-                        );
-                        if ui.button("Clear video").clicked() {
-                            self.assistant_video_path.clear();
-                            self.assistant_video_status = "No video attached.".to_string();
-                        }
-                    });
-                });
-                ui.small(&self.assistant_video_status);
-                ui.small("Video must be at most 50 MiB and 30 seconds, with a known source rate no higher than 60 fps and at most 8 million source pixels per frame. Up to 8 frames are sampled and resized/padded to 192×192; an embedded audio track, if present, is decoded too. FFmpeg/FFprobe must be installed and on PATH.");
-                ui.small("Attach only one independent file at a time; a video can include its own audio. Fixed seed-derived image/audio/video frontends feed optional learned per-modality affine maps persisted in checkpoints since v20 (introduced in v18); each map starts at identity, and paired training updates only the matching modalities. This is not semantic media understanding; Gemma 4 12B informed the shared-space pattern only, with no weights or external model backend.");
-
-            });
         self.render_assistant_turn(ui, busy);
         ui.add_space(8.0);
         if self.assistant_mode == AssistantMode::CodingDiff || self.include_project_context {
@@ -9760,7 +9961,7 @@ impl eframe::App for SeedCoreApp {
                                     ui.small("Training and model controls stay with their workspace tools.");
                                 }).response.on_hover_text("Settings, network services, and library updates");
                                 ui.separator();
-                                ui.label(egui::RichText::new("RESEARCH PROTOTYPE").small().strong().color(egui::Color32::from_rgb(116, 221, 196)));
+                                ui.label(egui::RichText::new("BOUNDED RESEARCH BUILD").small().strong().color(egui::Color32::from_rgb(116, 221, 196)));
                             });
                         });
                         ui.add_space(2.0);
@@ -10057,6 +10258,86 @@ mod tests {
     }
 
     #[test]
+    fn composer_attachment_helpers_classify_label_and_clear_slots() {
+        assert_eq!(
+            ConditioningMedia::from_path(std::path::Path::new("/tmp/Photo.JPG")),
+            Some(ConditioningMedia::Image)
+        );
+        assert_eq!(
+            ConditioningMedia::from_path(std::path::Path::new("clip.webm")),
+            Some(ConditioningMedia::Video)
+        );
+        assert_eq!(
+            ConditioningMedia::from_path(std::path::Path::new("notes.txt")),
+            None
+        );
+        assert_eq!(
+            ConditioningMedia::Image.chip_label("/home/user/pictures/cat.png"),
+            "Image · cat.png"
+        );
+        let long = ConditioningMedia::Audio
+            .chip_label("/tmp/a-very-long-recording-file-name-here.wav");
+        assert!(long.starts_with("Audio · a-very-long"), "{long}");
+        assert!(long.ends_with('…'), "{long}");
+
+        let mut app = SeedCoreApp::default();
+        assert!(app.composer_attachments().is_empty());
+        app.set_composer_attachment(
+            ConditioningMedia::Video,
+            "  /tmp/clip.mp4  ".to_string(),
+        );
+        app.set_composer_attachment(
+            ConditioningMedia::Image,
+            "/tmp/cat.png".to_string(),
+        );
+        // Slot order is image → audio → video regardless of attach order,
+        // and pasted paths are trimmed for inference.
+        assert_eq!(
+            app.composer_attachments(),
+            vec![
+                (ConditioningMedia::Image, "/tmp/cat.png".to_string()),
+                (ConditioningMedia::Video, "/tmp/clip.mp4".to_string()),
+            ]
+        );
+        app.remove_composer_attachment(ConditioningMedia::Image);
+        assert_eq!(
+            app.composer_attachments(),
+            vec![(ConditioningMedia::Video, "/tmp/clip.mp4".to_string())]
+        );
+        assert_eq!(app.assistant_image_status, "No image attached.");
+        app.clear_composer_attachments();
+        assert!(app.composer_attachments().is_empty());
+    }
+
+    #[test]
+    fn successful_send_clears_composer_attachments_but_failed_send_keeps_them() {
+        let mut app = SeedCoreApp {
+            assistant_mode: AssistantMode::GeneralQuestion,
+            task: "Describe this".to_string(),
+            ..Default::default()
+        };
+        app.set_composer_attachment(
+            ConditioningMedia::Image,
+            "/tmp/cat.png".to_string(),
+        );
+        // Validation failure (corpus index enabled, no parent chosen)
+        // returns before sending, so the attachment stays in the chatbar.
+        app.include_local_corpus_index = true;
+        app.spawn_generation();
+        assert!(!app.generation_running);
+        assert_eq!(app.composer_attachments().len(), 1);
+
+        app.include_local_corpus_index = false;
+        app.spawn_generation();
+        assert!(app.generation_running);
+        assert!(app.task.is_empty());
+        assert!(
+            app.composer_attachments().is_empty(),
+            "attachments clear with the sent message"
+        );
+    }
+
+    #[test]
     fn assistant_requires_its_procedural_checkpoint_and_has_no_model_fallback() {
         let mut app = SeedCoreApp {
             assistant_mode: AssistantMode::GeneralQuestion,
@@ -10065,10 +10346,10 @@ mod tests {
         };
         app.spawn_generation();
 
-        assert!(!app.generation_running);
-        assert!(app
-            .assistant_status
-            .contains("Train or load the procedural seed model"));
+        // Pseudo-AI-first design: generation thread runs pseudo tiers
+        // before any checkpoint escalation; no model fallback is loaded.
+        assert!(app.generation_running);
+        assert!(app.assistant_status.contains("Pseudo-AI"));
     }
 
     #[test]

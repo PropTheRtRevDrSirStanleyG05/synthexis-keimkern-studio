@@ -2310,10 +2310,18 @@ mod engine {
 #[cfg(all(feature = "gpu", not(target_os = "android")))]
 pub use engine::{probe, GpuEngine};
 
+/// Shared Auto/CPU/GPU selection (GUI panel + API device endpoint).
+/// Explicit CPU selection makes every Chimera/Pseudo-AI GPU dispatch
+/// return an error so callers take their CPU reference path.
+pub fn cpu_selected() -> bool {
+    crate::gpu_pseudo::device_choice() == DeviceChoice::Cpu
+}
+
 /// Attempt a cached GPU projection for one input vector. Errors are returned
 /// unchanged so the caller can choose its own CPU fallback.
 #[cfg(all(feature = "gpu", not(target_os = "android")))]
 pub fn try_project_forward_cached(p: &Proj, x: &[f32]) -> Result<Vec<f32>, String> {
+    if cpu_selected() { return Err("CPU device selected; CPU reference path".into()); }
     validate_proj(p, x, None, 1)?;
     engine::project_forward_cached(p, x)
 }
@@ -2329,6 +2337,7 @@ pub fn try_dense_forward_cached(
     bias: &[f32],
     input: &[f32],
 ) -> Result<Vec<f32>, String> {
+    if cpu_selected() { return Err("CPU device selected; CPU reference path".into()); }
     engine::dense_forward_cached(rows, cols, weights, bias, input)
 }
 
@@ -2356,6 +2365,7 @@ pub fn try_rosa_sulora_cached(
     expert_scales: &[f32],
     router_logits: &[f32],
 ) -> Result<Vec<f32>, String> {
+    if cpu_selected() { return Err("CPU device selected; CPU reference path".into()); }
     let input = gpu_rosa_sulora::Inputs {
         hidden,
         seed,
@@ -2382,6 +2392,7 @@ pub fn state_matrix_step_gpu(
     decay: f32,
     write: f32,
 ) -> Result<(Vec<f32>, Vec<f32>), String> {
+    if cpu_selected() { return Err("CPU device selected; CPU reference path".into()); }
     validate_state_matrix_inputs(heads, head_dim, q, k, v, s_prev)?;
     engine::state_matrix_step_cached(heads, head_dim, q, k, v, s_prev, decay, write)
 }
@@ -2397,6 +2408,7 @@ pub fn ttt_step_gpu(
     decay: f32,
     eta: f32,
 ) -> Result<(Vec<f32>, Vec<f32>), String> {
+    if cpu_selected() { return Err("CPU device selected; CPU reference path".into()); }
     engine::ttt_step_cached(heads, head_dim, q, k, v, state, decay, eta)
 }
 
@@ -2411,6 +2423,7 @@ pub fn keimkern_gated_delta_step_gpu(
     decay: f32,
     write: f32,
 ) -> Result<(Vec<f32>, Vec<f32>), String> {
+    if cpu_selected() { return Err("CPU device selected; CPU reference path".into()); }
     engine::keimkern_gated_delta_cached(heads, head_dim, q, k, v, state, decay, write)
 }
 
@@ -2424,6 +2437,7 @@ pub fn liv_token_step_gpu(
     weights: &[f32],
     input_scale: &[f32],
 ) -> Result<Vec<f32>, String> {
+    if cpu_selected() { return Err("CPU device selected; CPU reference path".into()); }
     engine::liv_step_cached(
         channels,
         width,
@@ -2751,12 +2765,15 @@ impl Default for GpuPanelState {
 pub fn gpu_panel(ui: &mut eframe::egui::Ui, st: &mut GpuPanelState) {
     ui.heading("GPU / VRAM · wgpu kernels (8 GB budget, RTX 3070-class)");
     ui.label("Dense and procedural projections plus supported Chimera inference kernels use GPU with CPU fallback.");
+    ui.label("Pseudo-AI Tier brain (Titans/CfC/DEQ/ESN-RLS/hypernetwork/HDC) uses fused wgpu kernels with identical CPU fallback; Auto prefers a physical adapter and stays on CPU for software adapters.");
+    ui.label(crate::gpu_pseudo::status().summary());
     ui.label("Training offloads selected backward stages, gradient averaging/clipping, and prepared-gradient Adam; most gradient production remains CPU-side. Hidden-state TTT BPTT stays CPU-only until exact GPU parity is established.");
     ui.horizontal(|ui| {
         ui.label("Device:");
         ui.radio_value(&mut st.choice, DeviceChoice::Auto, "Auto");
         ui.radio_value(&mut st.choice, DeviceChoice::Cpu, "CPU");
         ui.radio_value(&mut st.choice, DeviceChoice::Gpu, "GPU");
+        crate::gpu_pseudo::set_device_choice(st.choice);
         if ui.button("Detect GPU").clicked() {
             st.info = Some(probe());
         }
@@ -2769,7 +2786,7 @@ pub fn gpu_panel(ui: &mut eframe::egui::Ui, st: &mut GpuPanelState) {
             st.status = "seedify self-test done".into();
         }
     });
-    ui.label("Device choice also applies to seedification (keimseed --gpu auto/cpu/gpu): candidate screening + least-squares + quantization on GPU, ~16 MiB VRAM streaming chunks, clean CPU fallback.");
+    ui.label("Device choice applies to Chimera Layers, the Pseudo-AI brain, and seedification (keimseed --gpu auto/cpu/gpu): candidate screening + least-squares + quantization on GPU, ~16 MiB VRAM streaming chunks, clean CPU fallback. Explicit CPU forces every CPU reference path.");
     if let Some(info) = &st.info {
         ui.label(info.summary());
     }

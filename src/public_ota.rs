@@ -503,10 +503,7 @@ mod tests {
             "It installs approved community knowledge for Pseudo-AI retrieval."
         );
 
-        let path = std::env::temp_dir().join(format!(
-            "public-ota-community-store-{}-{now}.json",
-            std::process::id()
-        ));
+        let path = crate::test_support::unique_temp_path("public-ota-community-store.json");
         store.save(&path).unwrap();
         let persisted = CommunityKnowledgeStore::load(&path).unwrap();
         assert_eq!(

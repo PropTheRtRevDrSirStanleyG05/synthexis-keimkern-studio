@@ -177,6 +177,10 @@ struct Shared {
     /// Adaptive tool planner for natural tool routes (plan only;
     /// execution stays sandbox/MCP-owned).
     tools: Mutex<pseudo_tools::ToolRouter>,
+    /// Central Executive Brain (Titans/CfC/DEQ/ESN-RLS, docs/pseudo-brain.md).
+    brain: Mutex<crate::pseudo_brain::CentralExecutive>,
+    /// Unified per-surface tier attribution (docs/pseudo-everywhere.md).
+    everywhere: Mutex<crate::pseudo_everywhere::TierRegistry>,
     cache: Mutex<ExactCache>,
     sessions: Mutex<HashMap<String, ConversationalEngine>>,
     /// Unified pseudo<->real session state per (model id, session id).
@@ -209,10 +213,35 @@ impl Shared {
     }
 
     fn record(&self, tier: &str, expert_wakes: u64) {
-        let mut st = self.stats.lock().unwrap();
-        st.requests += 1;
-        st.expert_wakes += expert_wakes;
-        *st.tiers.entry(tier.to_string()).or_insert(0) += 1;
+        {
+            let mut st = self.stats.lock().unwrap();
+            st.requests += 1;
+            st.expert_wakes += expert_wakes;
+            *st.tiers.entry(tier.to_string()).or_insert(0) += 1;
+        }
+        // Unified attribution registry: every API answer is recorded on
+        // the Api surface with its tier; pseudo tiers wake no expert.
+        let static_tier: &'static str = match tier {
+            "cache" => "cache",
+            "rules" => "rules",
+            "pseudo-ai" => "pseudo-ai",
+            "conversational" => "conversational",
+            "ngram" => "ngram",
+            "hdc" => "hdc",
+            "retrieval" => "retrieval",
+            "keimkern-core" => "keimkern-core",
+            "seeded-experts" => "seeded-experts",
+            _ => "orion-synthexis",
+        };
+        let mut attribution = crate::pseudo_everywhere::Attribution::pseudo(
+            crate::pseudo_everywhere::Surface::Api,
+            tier,
+            1.0,
+            self.pseudo_bytes(),
+        );
+        attribution.tier = static_tier;
+        attribution.expert_wakes = expert_wakes;
+        self.everywhere.lock().unwrap().record(&attribution);
     }
 
     fn answer_symbolic2(&self, query: &str) -> Option<(String, f32)> {
@@ -223,12 +252,20 @@ impl Shared {
         answer
     }
 
+    /// THE Pseudo-AI bottleneck (Stanley 2026-12-18): symbolic2 CfC/DEQ
+    /// conditioning, then Central Executive CfC+DEQ finalize_answer —
+    /// every tier (cache/rules/pseudo-ai/conversational), no bypass.
     fn condition_pseudo_hit(&self, query: &str, hit: &mut CascadeHit) {
         condition_pseudo_hit_with_engine(
             &self.pseudo_symbolic2.lock().unwrap(),
             query,
             hit,
         );
+        let finalized = self.brain.lock().unwrap().finalize_answer(
+            query, &hit.text, &hit.mechanism, hit.confidence);
+        hit.text = finalized.text;
+        hit.brain = format!("{} calibrated_confidence={:.3}",
+            finalized.attribution, finalized.calibrated_confidence);
     }
 
     fn persist_symbolic2_reservoir(&self) {
@@ -274,12 +311,25 @@ impl Shared {
             + crate::pseudo_more_reasoning::resident_bytes()
             + natural_intent::resident_bytes()
             + crate::pseudo_hypernet::resident_bytes()
+            + self.brain.lock().unwrap().resident_bytes()
             + self.tools.lock().unwrap().resident_bytes()
             + self.cache.lock().unwrap().bytes
     }
     /// Round-2 pseudo mechanisms (symbolic, CSP/Bayesian/equality,
     /// abstract/formal, ML/media); spam/abuse filters excluded per Stanley 2026-12-12.
     fn pseudo_more(&self, query: &str) -> Option<(String, f32, &'static str)> {
+        // Central Executive: exact symbolic scratchpad + verified teacher
+        // paraphrase recall first; routing/uncertainty recorded in brain.
+        {
+            let mut brain = self.brain.lock().unwrap();
+            let decision = brain.process(query, false);
+            if let Some(exact) = decision.scratchpad {
+                return Some((exact, 1.0, "pseudo-brain-scratchpad"));
+            }
+            if let Some((text, score)) = brain.teacher.recall(query, 0.85) {
+                return Some((text, score, "pseudo-brain-teacher"));
+            }
+        }
         if self.pseudo_hypernetwork {
             use crate::pseudo_hypernet::{generate_expert_mix, Specialist};
             let intent = natural_intent::route(query).map(|route| route.intent);
@@ -359,7 +409,18 @@ impl Shared {
         if let Some(a) = pseudo_more_ml::answer(query) {
             return Some((a.text, a.confidence, a.mechanism));
         }
-        pseudo_more_media::answer(query).map(|a| (a.text, a.confidence, a.mechanism))
+        if let Some(a) = pseudo_more_media::answer(query) {
+            return Some((a.text, a.confidence, a.mechanism));
+        }
+        // Gap-closure composition (long-form/opinion/creative/
+        // multi-hop/codegen), auto-grounded in installed community
+        // knowledge (+ KB inside the engine); brain finalize applies
+        // in cascade_try.
+        for sweep in [crate::pseudo_sweep_ml::answer(query), crate::pseudo_sweep_reason::answer(query), crate::pseudo_sweep_nlp::answer(query)] {
+            if sweep.is_some() { return sweep; }
+        }
+        let grounding = self.pseudo.lock().unwrap().grounding_sources(query);
+        crate::pseudo_longform::answer(query, &grounding)
     }
 }
 
@@ -1053,6 +1114,7 @@ pub fn start_server(config: &ApiConfig) -> Result<ApiServer, String> {
         pseudo_symbolic: Mutex::new(pseudo_more_symbolic::SymbolicEngine::new()),
         pseudo_symbolic2: Mutex::new(pseudo_symbolic2_engine),
         tools: Mutex::new(pseudo_tools::ToolRouter::with_builtins()),
+        brain: Mutex::new(crate::pseudo_brain::CentralExecutive::new()),
         cache: Mutex::new(ExactCache::new(256 * 1024)),
         sessions: Mutex::new(HashMap::new()),
         store: Mutex::new(SessionStore::new(
@@ -1068,6 +1130,7 @@ pub fn start_server(config: &ApiConfig) -> Result<ApiServer, String> {
             },
         )),
         stats: Mutex::new(ApiStats::default()),
+        everywhere: Mutex::new(crate::pseudo_everywhere::TierRegistry::default()),
         library_dir,
         library_error,
         experts,
@@ -1482,6 +1545,10 @@ pub struct CascadeHit {
     pub mechanism: String,
     pub confidence: f32,
     pub bytes_touched: usize,
+    /// CfC+DEQ brain bottleneck attribution; empty until finalized.
+    /// Every Pseudo-AI hit leaving cascade_try/public_cascade_try has
+    /// this set — tests assert no bypass.
+    pub brain: String,
 }
 
 fn condition_pseudo_hit_with_engine(
@@ -1489,7 +1556,7 @@ fn condition_pseudo_hit_with_engine(
     query: &str,
     hit: &mut CascadeHit,
 ) {
-    if matches!(hit.tier, "pseudo-ai" | "cache" | "rules") {
+    if matches!(hit.tier, "pseudo-ai" | "cache" | "rules" | "conversational") {
         hit.text = engine.condition_response(query, &hit.text, &hit.mechanism);
     }
 }
@@ -1947,6 +2014,7 @@ fn public_cascade_try_raw(shared: &Shared, query: &str) -> Option<CascadeHit> {
             mechanism: "rule-engine".into(),
             confidence,
             bytes_touched: bytes,
+            brain: String::new(),
         });
     }
     let direct = shared
@@ -1961,6 +2029,7 @@ fn public_cascade_try_raw(shared: &Shared, query: &str) -> Option<CascadeHit> {
             mechanism: answer.mechanism.to_string(),
             confidence: answer.confidence,
             bytes_touched: bytes,
+            brain: String::new(),
         });
     }
     shared
@@ -1972,6 +2041,7 @@ fn public_cascade_try_raw(shared: &Shared, query: &str) -> Option<CascadeHit> {
             mechanism: mechanism.to_string(),
             confidence,
             bytes_touched: bytes,
+            brain: String::new(),
         })
 }
 
@@ -2012,6 +2082,7 @@ fn cascade_try_raw(
             mechanism: "exact-cache".into(),
             confidence: 1.0,
             bytes_touched: bytes,
+            brain: String::new(),
         });
     }
     if let Some((a, c)) = rule_answer(query) {
@@ -2021,6 +2092,7 @@ fn cascade_try_raw(
             mechanism: "rule-engine".into(),
             confidence: c,
             bytes_touched: bytes,
+            brain: String::new(),
         });
     }
     // Explicit tool-scope natural routes preempt direct pseudo
@@ -2038,6 +2110,7 @@ fn cascade_try_raw(
                     mechanism: format!("natural:{}:tool-planner", r.intent),
                     confidence: r.confidence,
                     bytes_touched: bytes,
+                    brain: String::new(),
                 });
             }
         }
@@ -2066,6 +2139,7 @@ fn cascade_try_raw(
                 mechanism: a.mechanism.to_string(),
                 confidence: a.confidence,
                 bytes_touched: bytes,
+                brain: String::new(),
             });
         }
     }
@@ -2080,6 +2154,7 @@ fn cascade_try_raw(
                 mechanism: mechanism.to_string(),
                 confidence,
                 bytes_touched: bytes,
+                brain: String::new(),
             });
         }
     }
@@ -2142,6 +2217,7 @@ fn cascade_try_raw(
                     mechanism,
                     confidence: conf,
                     bytes_touched: bytes,
+                    brain: String::new(),
                 });
             }
         }
@@ -2158,6 +2234,7 @@ fn cascade_try_raw(
                     mechanism: format!("natural:{}:{}:{}", r.intent, a.mechanism, a.intent.name()),
                     confidence: a.confidence.min(r.confidence),
                     bytes_touched: bytes + conv_bytes,
+                    brain: String::new(),
                 });
             }
         }
@@ -2174,6 +2251,7 @@ fn cascade_try_raw(
             mechanism: format!("{}:{}", a.mechanism, a.intent.name()),
             confidence: a.confidence,
             bytes_touched: bytes + conv_bytes,
+            brain: String::new(),
         });
     }
     None
@@ -2192,7 +2270,7 @@ fn attribution(
             "expert_wakes": expert_wakes,
             "resident_bytes": resident_bytes,
             "bytes_touched": h.bytes_touched,
-            "latency_us": latency_us as u64,
+            "latency_us": latency_us as u64, "brain": h.brain,
         }),
         None => json!({
             "service": "orion-synthexis", "tier": "keimkern-core",
@@ -2414,6 +2492,7 @@ fn condition_pseudo_tool_result(
             mechanism: mechanism.to_string(),
             confidence: 0.0,
             bytes_touched: 0,
+            brain: String::new(),
         };
         condition_pseudo_hit_with_engine(engine, query, &mut hit);
         if let Some(slot) = result.get_mut("text") {
@@ -2434,7 +2513,7 @@ fn call_tool(
     args: &Value,
 ) -> Result<(Value, &'static str, String), String> {
     let (mut result, tier, mechanism) = call_tool_raw(shared, name, args)?;
-    if tier == "pseudo-ai" {
+    if matches!(tier, "pseudo-ai" | "conversational") {
         let query = args
             .get("query")
             .or_else(|| args.get("expression"))
@@ -2444,6 +2523,20 @@ fn call_tool(
             .unwrap_or("");
         let engine = shared.pseudo_symbolic2.lock().unwrap();
         condition_pseudo_tool_result(&engine, query, &mechanism, &mut result);
+        drop(engine);
+        // Brain bottleneck for tool answers too: finalize text payloads,
+        // run structured payloads through CfC+DEQ without altering them.
+        let payload = result.get("text").and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| serde_json::to_string(&result).unwrap_or_default());
+        let finalized = shared.brain.lock().unwrap()
+            .finalize_answer(query, &payload, &mechanism, 0.9);
+        if result.get("text").and_then(Value::as_str).is_some() {
+            result["text"] = Value::String(finalized.text);
+        }
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("brain_attribution".into(), Value::String(finalized.attribution));
+        }
     }
     Ok((result, tier, mechanism))
 }
@@ -2986,6 +3079,25 @@ fn write_response(
     stream.flush()
 }
 
+fn compute_status_json() -> Value {
+    let st = crate::gpu_pseudo::status();
+    json!({
+        "choice": crate::gpu_pseudo::device_choice_name(st.choice),
+        "auto_backend": st.auto_backend,
+        "adapter_available": st.adapter.available,
+        "adapter_name": st.adapter.name,
+        "adapter_backend": st.adapter.backend,
+        "adapter_device_type": st.adapter.device_type,
+        "physical_adapter": st.physical_adapter,
+        "fallback_reason": st.fallback_reason,
+        "vram_estimate_bytes": st.vram_estimate_bytes,
+        "gpu_ops": st.gpu_ops,
+        "cpu_ops": st.cpu_ops,
+        "fallbacks": st.fallbacks,
+        "summary": st.summary(),
+    })
+}
+
 fn write_json(stream: &mut TcpStream, status: u16, value: &Value) -> std::io::Result<()> {
     write_response(
         stream,
@@ -3041,19 +3153,23 @@ fn public_chat_response(shared: &Shared, body: &Value, model_id: &str) -> Result
     }
 
     let hit = public_cascade_try(shared, query);
-    let (content, tier, mechanism, confidence) = match hit.as_ref() {
+    let (content, tier, mechanism, confidence, brain_attr) = match hit.as_ref() {
         Some(hit) => (
             hit.text.clone(),
             hit.tier,
             hit.mechanism.clone(),
             hit.confidence,
+            hit.brain.clone(),
         ),
-        None => (
-            "I don't have a verified Pseudo-AI answer for that yet.".to_string(),
-            "no-match",
-            "no-verified-match".to_string(),
-            0.0,
-        ),
+        None => {
+            // Even the honest no-match answer passes the brain bottleneck.
+            let finalized = shared.brain.lock().unwrap().finalize_answer(
+                query,
+                "I don't have a verified Pseudo-AI answer for that yet, so I won't guess.",
+                "no-verified-match", 0.0);
+            (finalized.text, "no-match", "no-verified-match".to_string(), 0.0,
+             finalized.attribution)
+        }
     };
     let (chimera_jepa_steps, chimera_ttt_steps) =
         if shared.backend == BackendMode::ChimeraPseudoOnly {
@@ -3096,7 +3212,7 @@ fn public_chat_response(shared: &Shared, body: &Value, model_id: &str) -> Result
             "backend": backend_mode_label(shared.backend),
             "tier": tier,
             "mechanism": mechanism,
-            "confidence": confidence,
+            "confidence": confidence, "brain": brain_attr,
             "escalation": "disabled",
             "seeded_generation": "disabled",
             "gguf": "disabled",
@@ -4563,6 +4679,104 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
             }
         }
 
+        ("GET", "/v1/orion-synthexis/brain") => {
+            let brain = shared.brain.lock().unwrap();
+            write_json(&mut stream, 200, &json!({
+                "object": "orion_synthexis.brain",
+                "resident_bytes": brain.resident_bytes(),
+                "titans_updates": brain.titans.updates,
+                "titans_skipped": brain.titans.skipped,
+                "teacher_records": brain.teacher.records.len(),
+                "negative_entries": brain.negative.entries.len(),
+                "skills": brain.skills.skills.len(),
+                "compute": compute_status_json(),
+                "mechanisms": ["titans", "esn-rls", "cfc", "deq", "hypernetwork",
+                    "widening", "teacher-distillation", "verifier-rsi",
+                    "negative-memory", "active-inference", "symbolic-scratchpad",
+                    "jepa-mcts", "skill-graph", "multi-agent", "hdc-blending",
+                    "map-elites", "denoising-rewrite", "analogical-transfer"],
+            }))
+        }
+        ("POST", "/v1/orion-synthexis/brain") => {
+            let body: Value = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(e) => return error_json(&mut stream, 400, &format!("invalid JSON: {e}")),
+            };
+            if let Some(device) = body.get("device").and_then(|v| v.as_str()) {
+                match crate::gpu_pseudo::parse_device_choice(device) {
+                    Some(choice) => crate::gpu_pseudo::set_device_choice(choice),
+                    None => return error_json(&mut stream, 400, "device must be auto, cpu, or gpu"),
+                }
+            }
+            let query = body.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let mut brain = shared.brain.lock().unwrap();
+            match brain.process_checked(query, false) {
+                Ok(d) => write_json(&mut stream, 200, &json!({
+                    "object": "orion_synthexis.brain_decision",
+                    "route": d.route, "uncertainty": d.uncertainty,
+                    "action": format!("{:?}", d.action),
+                    "deq_iterations": d.deq_iterations,
+                    "deq_residual": d.deq_residual,
+                    "scratchpad": d.scratchpad,
+                    "attribution": d.attribution,
+                    "compute": compute_status_json(),
+                    "resident_bytes": brain.resident_bytes(),
+                })),
+                Err(e) => error_json(&mut stream, 400, &e),
+            }
+        }
+        ("GET", "/v1/orion-synthexis/device") => {
+            write_json(&mut stream, 200, &json!({
+                "object": "orion_synthexis.device",
+                "compute": compute_status_json(),
+                "tiers": ["pseudo-ai", "chimera", "seed", "gguf"],
+                "note": "choice applies to Pseudo-AI brain + Chimera kernels; Auto prefers a physical adapter, software/no adapter falls back to CPU; explicit cpu forces CPU reference paths",
+            }))
+        }
+        ("POST", "/v1/orion-synthexis/device") => {
+            let body: Value = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(e) => return error_json(&mut stream, 400, &format!("invalid JSON: {e}")),
+            };
+            let device = body.get("device").and_then(|v| v.as_str()).unwrap_or("");
+            match crate::gpu_pseudo::parse_device_choice(device) {
+                Some(choice) => {
+                    crate::gpu_pseudo::set_device_choice(choice);
+                    write_json(&mut stream, 200, &json!({
+                        "object": "orion_synthexis.device",
+                        "compute": compute_status_json(),
+                    }))
+                }
+                None => error_json(&mut stream, 400, "device must be auto, cpu, or gpu"),
+            }
+        }
+        ("GET", "/v1/orion-synthexis/everywhere") => {
+            let registry = shared.everywhere.lock().unwrap();
+            let surfaces: Vec<Value> = crate::pseudo_everywhere::Surface::ALL
+                .iter()
+                .map(|surface| {
+                    let stats = registry.by_surface.get(surface);
+                    json!({
+                        "surface": surface.name(),
+                        "requests": stats.map(|s| s.requests).unwrap_or(0),
+                        "pseudo_resolved": stats.map(|s| s.pseudo_resolved).unwrap_or(0),
+                        "expert_wakes": stats.map(|s| s.expert_wakes).unwrap_or(0),
+                        "wakes_saved": stats.map(|s| s.wakes_saved).unwrap_or(0),
+                        "coverage": registry.coverage(*surface),
+                    })
+                })
+                .collect();
+            write_json(&mut stream, 200, &json!({
+                "object": "orion_synthexis.everywhere",
+                "panel": registry.panel_text(),
+                "markdown": registry.markdown(),
+                "total_wakes_saved": registry.total_wakes_saved(),
+                "mechanisms": registry.by_mechanism,
+                "tiers": registry.by_tier,
+                "surfaces": surfaces,
+                "resident_bytes": shared.pseudo_bytes(),
+            }))
+        }
         ("GET", "/v1/orion-synthexis/tools") => write_json(&mut stream, 200, &tools_list()),
         ("GET", "/v1/orion-synthexis/tiers") => {
             let (requests, expert_wakes, tiers) = {
@@ -4802,13 +5016,14 @@ mod tests {
     fn api_hit_boundary_conditions_all_pseudo_surface_tiers_only() {
         let engine = crate::pseudo_symbolic2::Symbolic2Engine::new();
         let prose = "This response explains the main idea in plain language and gives the reader enough context to understand why the result matters in practice.";
-        for tier in ["pseudo-ai", "cache", "rules"] {
+        for tier in ["pseudo-ai", "cache", "rules", "conversational"] {
             let mut hit = CascadeHit {
                 text: prose.into(),
                 tier,
                 mechanism: "bm25".into(),
                 confidence: 0.95,
                 bytes_touched: 0,
+                brain: String::new(),
             };
             condition_pseudo_hit_with_engine(&engine, "explain the result", &mut hit);
             assert_ne!(hit.text, prose, "tier {tier} should be conditioned");
@@ -4821,6 +5036,7 @@ mod tests {
             mechanism: "symbolic-math".into(),
             confidence: 1.0,
             bytes_touched: 0,
+            brain: String::new(),
         };
         condition_pseudo_hit_with_engine(&engine, "6 times 7", &mut short);
         assert_eq!(short.text, "42");
@@ -4831,6 +5047,7 @@ mod tests {
             mechanism: "generated".into(),
             confidence: 0.5,
             bytes_touched: 0,
+            brain: String::new(),
         };
         condition_pseudo_hit_with_engine(&engine, "explain the result", &mut generated);
         assert_eq!(generated.text, prose);
@@ -4838,11 +5055,7 @@ mod tests {
 
     #[test]
     fn teacher_jsonl_reader_enforces_record_and_line_bounds() {
-        let path = std::env::temp_dir().join(format!(
-            "keimkern-teacher-records-{}-{}.jsonl",
-            std::process::id(),
-            now_unix()
-        ));
+        let path = crate::test_support::unique_temp_path("keimkern-teacher-records.jsonl");
         let record = crate::teacher::TeacherRecord {
             prompt: "What is 2+2?".into(),
             answer: "4".into(),
@@ -5199,11 +5412,7 @@ mod tests {
 
     #[test]
     fn public_pseudo_only_mode_is_stateless_and_never_escalates() {
-        let private_session_dir = std::env::temp_dir().join(format!(
-            "orion-public-session-test-{}-{}",
-            std::process::id(),
-            now_unix()
-        ));
+        let private_session_dir = crate::test_support::unique_temp_path("orion-public-session-test");
         let server = start_server(&ApiConfig {
             addr: "127.0.0.1:0".to_string(),
             checkpoint: "missing-public-checkpoint.ckpt".into(),
@@ -5464,11 +5673,11 @@ mod tests {
                 KeimModel::new(cfg.clone())
             };
             model.tokenizer = Some(tok.clone());
-            let path = std::env::temp_dir().join(format!(
-                "keimkern-api-jepa-guard-{}-{}.ckpt",
-                std::process::id(),
-                if legacy { "legacy" } else { "untrained" }
-            ));
+            let path = crate::test_support::unique_temp_path(if legacy {
+                "keimkern-api-jepa-guard-legacy.ckpt"
+            } else {
+                "keimkern-api-jepa-guard-untrained.ckpt"
+            });
             save_checkpoint(&model, path.to_str().unwrap()).expect("save fixture");
             for backend in [BackendMode::Seeded, BackendMode::Gguf] {
                 let error = start_server(&ApiConfig {
@@ -5512,10 +5721,7 @@ mod tests {
         crate::keimkern::train(&mut model, &pool, 1, 1, 1e-3, 42, 0);
         assert!(model.jepa_training_steps() > 0);
         assert!(!model.ttt_e2e_enabled());
-        let path = std::env::temp_dir().join(format!(
-            "keimkern-api-jepa-only-{}.ckpt",
-            std::process::id()
-        ));
+        let path = crate::test_support::unique_temp_path("keimkern-api-jepa-only.ckpt");
         save_checkpoint(&model, path.to_str().unwrap()).expect("save JEPA-only fixture");
         for backend in [BackendMode::Seeded, BackendMode::Gguf] {
             let error = start_server(&ApiConfig {
@@ -5675,10 +5881,7 @@ mod tests {
     #[test]
     fn pseudo_route_does_not_load_gguf_but_generation_route_attempts_lazy_load() {
         let ckpt = tiny_checkpoint();
-        let missing_model = std::env::temp_dir().join(format!(
-            "keimkern-api-lazy-gguf-{}.gguf",
-            std::process::id()
-        ));
+        let missing_model = crate::test_support::unique_temp_path("keimkern-api-lazy-gguf.gguf");
         let _ = std::fs::remove_file(&missing_model);
         let server = start_server(&ApiConfig {
             addr: "127.0.0.1:0".into(),
@@ -5931,10 +6134,7 @@ mod tests {
     #[test]
     fn api_cascade_pseudo_first_with_attribution() {
         let ckpt = tiny_checkpoint();
-        let session_dir = std::env::temp_dir().join(format!(
-            "keim-api-pseudo-symbolic2-{}",
-            std::process::id()
-        ));
+        let session_dir = crate::test_support::unique_temp_path("keim-api-pseudo-symbolic2");
         let _ = std::fs::remove_dir_all(&session_dir);
         std::fs::create_dir_all(&session_dir).expect("create teacher-record session directory");
         crate::teacher::write_teacher_jsonl(
@@ -6042,8 +6242,8 @@ mod tests {
         assert!(resp.contains("Hello"), "{resp}");
         assert!(resp.contains("\"expert_wakes\":0"), "{resp}");
 
-        // The pseudo_only flag cannot suppress the combined service's
-        // normal selected-backend fallback.
+        // In-depth explanation now resolves in Pseudo-AI long-form
+        // (gap closure 2026-12-18) instead of waking the core.
         let resp = post(
             addr,
             "/v1/chat/completions",
@@ -6054,8 +6254,9 @@ mod tests {
                 "max_tokens": 3,
             }),
         );
-        assert!(resp.contains("\"tier\":\"keimkern-core\""), "{resp}");
-        assert!(resp.contains("\"expert_wakes\":1"), "{resp}");
+        assert!(resp.contains("\"tier\":\"pseudo-ai\""), "{resp}");
+        assert!(resp.contains("pseudo-longform"), "{resp}");
+        assert!(resp.contains("\"expert_wakes\":0"), "{resp}");
 
         // Legacy cascade:false is ignored: Pseudo-AI still answers first.
         let resp = post(
@@ -6125,6 +6326,8 @@ mod tests {
             json!({"query": "convert 5 km to miles"}),
         );
         assert!(resp.contains("3.106856 miles"), "{resp}");
+        assert!(resp.contains("brain_attribution"), "tool answer must pass brain: {resp}");
+        assert!(resp.contains("cfc-deq-brain"), "{resp}");
         let resp = post(
             addr,
             "/v1/orion-synthexis/search",
@@ -6151,6 +6354,33 @@ mod tests {
         );
         assert!(resp.contains("\"best_index\":1"), "{resp}");
         assert!(resp.contains("exact-symbolic-math"), "{resp}");
+        let resp = post(
+            addr,
+            "/v1/orion-synthexis/brain",
+            json!({"query": "what is 17 * 6"}),
+        );
+        assert!(resp.contains("17 * 6 = 102"), "{resp}");
+        assert!(resp.contains("pseudo-brain"), "{resp}");
+        assert!(resp.contains("compute"), "brain decision carries compute status: {resp}");
+        let resp = http(addr, "GET /v1/orion-synthexis/device HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(resp.contains("orion_synthexis.device"), "{resp}");
+        assert!(resp.contains("vram_estimate_bytes"), "{resp}");
+        let resp = post(addr, "/v1/orion-synthexis/device", json!({"device": "cpu"}));
+        assert!(resp.contains("\"choice\":\"cpu\""), "{resp}");
+        let resp = post(addr, "/v1/orion-synthexis/device", json!({"device": "bogus"}));
+        assert!(resp.contains("400"), "{resp}");
+        let resp = post(addr, "/v1/orion-synthexis/device", json!({"device": "auto"}));
+        assert!(resp.contains("\"choice\":\"auto\""), "{resp}");
+        // Conversational tool answers also pass the brain bottleneck.
+        let resp = post(addr, "/v1/orion-synthexis/dialogue",
+            json!({"message": "hello there"}));
+        assert!(resp.contains("brain_attribution"), "dialogue bypass: {resp}");
+        let denied = post(addr, "/v1/orion-synthexis/brain", json!({"query": ""}));
+        assert!(denied.contains("400 Bad Request"), "{denied}");
+        let resp = http(addr, "GET /v1/orion-synthexis/everywhere HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(resp.contains("orion_synthexis.everywhere"), "{resp}");
+        assert!(resp.contains("total_wakes_saved"), "{resp}");
+        assert!(resp.contains("\"surface\":\"api\""), "{resp}");
         let resp = post(
             addr,
             "/v1/orion-synthexis/tools/call",
@@ -6188,7 +6418,7 @@ mod tests {
             addr,
             "GET /v1/orion-synthexis/tiers HTTP/1.1\r\nHost: x\r\n\r\n",
         );
-        assert!(tiers.contains("\"expert_wakes\":2"), "{tiers}");
+        assert!(tiers.contains("\"expert_wakes\":1"), "{tiers}"); // long-form gap closure saved one wake
         assert!(tiers.contains("conversational"), "{tiers}");
 
         let symbolic2_state = session_dir.join("pseudo-generation-memory.symbolic2-reservoir");
@@ -6397,7 +6627,7 @@ mod tests {
             "messages": [
                 {"role": "user", "content": "15% of 200"},
                 {"role": "assistant", "content": "30"},
-                {"role": "user", "content": "explain quantum entanglement in depth"}],
+                {"role": "user", "content": "describe the moons of Jupiter in your own words"}],
             "max_tokens": 4, "temperature": 0.0,
             "generation_mode": "prompt_self_refinement"}),
         );
@@ -6582,11 +6812,7 @@ mod tests {
     fn api_experts_scan_and_single_best_selection() {
         // Temp library: one valid MLP-only .keimseed (header-built),
         // one native .keimnsd header, one corrupt seed, one ignored file.
-        let dir = std::env::temp_dir().join(format!(
-            "keimkern-api-lib-{}-{}",
-            std::process::id(),
-            now_unix()
-        ));
+        let dir = crate::test_support::unique_temp_path("keimkern-api-lib");
         std::fs::create_dir_all(&dir).unwrap();
         // v2 header: block16 basis3 cand256 coeff4 -> bytes/block =
         // ceil((8+8+3*4)/8)=4; tensors: norm raw 64, gate [128,64]

@@ -1,5 +1,23 @@
 # Synthexis KeimKern Studio — release notes
 
+## v0.3.9 validation release — Pseudo-AI brain, sweep, multimodal, benchmarks
+
+Central Executive Brain (CfC+DEQ bottleneck on every Pseudo-AI answer,
+Titans/ESN-RLS/hypernetwork/RSI/MCTS/skill-graph/MAP-Elites), exhaustive
+low-compute Pseudo-AI sweep (100+ mechanisms), grounded long-form/opinion/
+creative/multi-hop/codegen, Pseudo-AI multimodal (OCR-lite, image/audio/
+video analysis, document/table/chart QA), chatbar attachments, and
+CPU+GPU dispatch for Pseudo-AI + Chimera dense ops (llvmpipe parity only;
+no physical-GPU claim). Public benchmarks, Pseudo-AI tier only, 46 suites /
+19,221 questions, no benchmark training: 49 (0.25%) first run → 7,068
+(36.8%) structured-format fixes → 7,134 (37.1%) KB/math/code boost →
+7,604 (39.6%, 94.1% answered) Simple Wikipedia corpus retrieval (corpus
+built locally, not shipped in repo/release) + ensemble/calibration.
+Math/code/LAMBADA remain weak Pseudo-only; no frontier-parity claim.
+Validation-only, not production-ready. Windows unsigned; Android
+debug-signed arm64 APK, not store-ready. Seeds, seeded-model licenses,
+and corpus data are not included; seedify your own models.
+
 ## v0.3.8 validation release — integrated Pseudo-AI conditioning
 
 Routes the supported API, generic cascade, desktop fallback, pseudo-tool text,

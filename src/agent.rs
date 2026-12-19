@@ -210,7 +210,7 @@ mod tests {
     #[test]
     fn coding_prompt_is_bounded_and_does_not_claim_to_edit() {
         let root =
-            std::env::temp_dir().join(format!("localloop-agent-test-{}", std::process::id()));
+            crate::test_support::unique_temp_path("localloop-agent-test");
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("README.md"), "Example project").unwrap();
         workspace::write_project_notes(&root, "Keep the parser API backward-compatible.").unwrap();
@@ -235,7 +235,7 @@ mod tests {
         assert!(!plain.contains("PROJECT CONTEXT"));
 
         let root =
-            std::env::temp_dir().join(format!("localloop-question-test-{}", std::process::id()));
+            crate::test_support::unique_temp_path("localloop-question-test");
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("README.md"), "A little demo project").unwrap();
         workspace::write_project_notes(&root, "Keep the demo deliberately small.").unwrap();

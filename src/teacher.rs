@@ -1274,7 +1274,7 @@ mod tests {
             topk: vec![vec![("A".into(), 0.9)]],
             teacher: "t".into(),
         }];
-        let path = std::env::temp_dir().join("keimkern_teacher_test.jsonl");
+        let path = crate::test_support::unique_temp_path("keimkern_teacher_test.jsonl");
         write_teacher_jsonl(path.to_str().unwrap(), &recs).unwrap();
         let back = read_teacher_jsonl(path.to_str().unwrap()).unwrap();
         assert_eq!(back.len(), 1);

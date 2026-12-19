@@ -42,8 +42,9 @@ renders `TierRegistry::panel_text()` + markdown table.
 
 ## Measured
 
-- Tests: `pseudo_everywhere` standalone **5/5** (registry, code
-  transforms, memory facts, routing/seedify, training/agents).
+- Tests: `pseudo_everywhere` **5/5** in-tree (registry, code
+  transforms, memory facts, routing/seedify, training/agents), plus
+  the API cascade test exercising `GET /v1/orion-synthexis/everywhere`.
 - Bench (`examples/pseudo_everywhere_bench.rs`, synthetic mixed
   workload): 13 pseudo-resolved across all 11 surfaces, 2 expert wakes
   (open-ended chat/code), coverage table exported; dedupe 200→50 kept.
@@ -56,8 +57,10 @@ renders `TierRegistry::panel_text()` + markdown table.
   integration + usage data, not claimed here.
 - Natural-language intent routing into payload-shaped mechanisms is
   core/router work; pseudo tiers decline rather than force-fit.
-- `lib.rs` registration (`pub mod pseudo_everywhere;`) and GUI/API
-  rendering seams are one-line integration steps — lib.rs/api.rs were
-  owned by parallel rounds during this audit, so they were not edited.
+- Wired 2026-12-18 (prototype audit): `pub mod pseudo_everywhere;` in
+  lib.rs, live `TierRegistry` in API shared state recorded on every
+  `Shared::record`, `GET /v1/orion-synthexis/everywhere` (panel text,
+  markdown coverage table, per-surface stats, mechanism/tier counts),
+  GUI status line. See docs/prototype-audit-2026-12-18.md.
 - Pseudo tiers never execute code/tools; sandbox/MCP owns execution.
   Templates/macros expand only.

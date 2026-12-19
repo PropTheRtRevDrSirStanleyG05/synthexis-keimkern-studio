@@ -1,7 +1,7 @@
 # Synthexis KeimKern Studio
 
 **Repository slug:** `synthexis-keimkern-studio`  
-**Current package version:** `0.3.8` (validation-only; not production-ready)
+**Current package version:** `0.3.9` (validation-only; not production-ready)
 
 Synthexis KeimKern Studio is a GUI-first research project for a **standalone Procedurally Generated Seed AI** and the development harness it is intended to power. This repository contains an early, bounded prototype (CPU, with optional wgpu GPU kernels)—not a completed general-purpose language model, semantic coding agent, or finished harness. Pseudo-AI carries this release; seeded flagship AI is held back (below).
 
@@ -22,6 +22,12 @@ compact-IR seeded-fallback protocol, Gate1/2/3 confidence
 scoring; [docs/pseudo-ir.md](docs/pseudo-ir.md); symbolic round 2: HDC-JEPA predictor, non-neural TTT CTW/PPM+HDC loss-gated, MegaHAL, lexical ontology, reservoir spike; [docs/pseudo-symbolic2.md](docs/pseudo-symbolic2.md)) — resident
 in kilobytes,
 exact where they answer, declining honestly outside coverage.
+Central Executive Brain (`src/pseudo_brain.rs`, [docs/pseudo-brain.md](docs/pseudo-brain.md)): Titans neural memory in the Chimera stack, ESN+RLS, CfC liquid neurons, DEQ fixed-point thinking with compute scaling, hypernetwork routing, elastic widening, teacher distillation with anchor replay, verifier-gated RSI, negative memory, active inference, symbolic DEQ scratchpad, JEPA-MCTS, skill graph, multi-agent roles, HDC blending, MAP-Elites, denoising rewrite, analogical transfer — dense f32, resident under 2 MiB, wired into API/cascade/GUI.
+
+Gap-closure composition (`src/pseudo_longform.rs`, [docs/pseudo-longform.md](docs/pseudo-longform.md)): grounded long-form essays/reports with citations, multi-perspective opinion argument graphs, story/poem generation, multi-hop fact-chain reasoning, and broader code generation, BM25+MMR automatic retrieval grounding, hand-checked local KB, triple verbalization, analogy engine, factuality checker, and self-critique revision — all brain-finalized; ungrounded factual specifics are scaffolded honestly, not invented.
+
+Exhaustive sweep (`src/pseudo_sweep_ml.rs`, `src/pseudo_sweep_reason.rs`, `src/pseudo_sweep_nlp.rs`, [docs/pseudo-sweep-2026-12-18.md](docs/pseudo-sweep-2026-12-18.md)): 100+ additional full low-compute mechanisms — classical/online ML, conformal/GP/HMM/Kalman/particle, sketches/signal, argumentation/belief-revision/LTL/DL/causal/game-theory/graph algorithms, Porter/POS/NER/NLI/code-metrics/media-lite — wired cascade+API, brain-finalized, CPU+GPU dense dispatch.
+Public-benchmark runs (Pseudo-AI tier only, 46 public LLM benchmarks, 19,221 questions, no benchmark training): first run 49 correct (0.25%, mostly declines), structured-format root-cause fixes 7,068 (36.8%), KB/commonsense/math/code boost round 7,134 (37.1%, 92.2% answered), corpus-retrieval/ensemble/calibration maximize round 7,604 (39.6%, 94.1% answered; Simple Wikipedia BM25 grounding, Tier 2/3 GGUF escalation built but combined score not yet measured) — science MC now well above random (ARC-Easy 53.4%, SciQ 60.8%, QASC 33.4% on 8 choices), math/code/LAMBADA still weak Pseudo-only, no frontier-parity claim. Reports: [first](docs/benchmarks/pseudo-benchmarks-2026-12-19.md), [rerun](docs/benchmarks/pseudo-benchmarks-rerun-2026-12-19.md), [boost](docs/benchmarks/pseudo-benchmarks-boost-2026-12-19.md), [maximize](docs/benchmarks/pseudo-benchmarks-max-2026-12-19.md).
 The explicit-input reasoning suite also includes HMM/MDP inference, exact
 combinatorial optimization, Boolean minimization, graph and sequence solvers,
 computational geometry, and bounded positive Datalog
@@ -147,7 +153,7 @@ GPU kernels (wgpu Vulkan/DX12/Metal, `gpu` feature default-on for non-Android, C
 
 ## What is implemented in this repository
 
-This version is a bounded, clean-room research prototype with an editable recurrence architecture, a native desktop GUI, optional wgpu GPU kernels (software-adapter parity checked; physical hardware unvalidated, above), and an arm64 Android APK target (debug-signed validation build; see RELEASE-NOTES for artifact status). Fresh GUI sessions select this starter sequence:
+This version is a bounded, clean-room research build with an editable recurrence architecture, a native desktop GUI, optional wgpu GPU kernels (software-adapter parity checked; physical hardware unvalidated, above), and an arm64 Android APK target (debug-signed validation build; see RELEASE-NOTES for artifact status). Fresh GUI sessions select this starter sequence:
 
 **State Matrix → LIV convolution → TTT-E2E Hidden State → SuLoRA → ROSA recurrence → Gated DeltaNet → JEPA-inspired causal predictor → seeded ternary readout**
 
@@ -276,7 +282,7 @@ cargo test --locked --no-fail-fast
 cargo fmt --all -- --check
 ```
 
-These commands are for building and validating the application, not for the intended GUI-first training workflow. See [`RELEASE-NOTES.md`](RELEASE-NOTES.md) for v0.3.8 release notes and [`docs/release-workflow.md`](docs/release-workflow.md) for release details; the v0.3.0 package notes below are historical.
+These commands are for building and validating the application, not for the intended GUI-first training workflow. See [`RELEASE-NOTES.md`](RELEASE-NOTES.md) for v0.3.9 release notes and [`docs/release-workflow.md`](docs/release-workflow.md) for release details; the v0.3.0 package notes below are historical.
 
 ## Community knowledge contributions
 

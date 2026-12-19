@@ -75,6 +75,9 @@ pub struct CascadeAnswer {
     /// with the confidences known at exit.
     pub energy: f32,
     pub latency_ns: u128,
+    /// CfC+DEQ brain bottleneck attribution for Pseudo-AI tiers;
+    /// empty only for generated core/expert answers.
+    pub brain: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -871,8 +874,7 @@ pub mod natural_intent;
 // Fluency layer (src/pseudo_fluency.rs): paraphrase variation,
 // compositional facts, extractive long-form, constrained Markov,
 // fuzzy intent — anti-canned surface for pseudo answers.
-#[path = "pseudo_fluency.rs"]
-pub mod pseudo_fluency;
+pub use crate::pseudo_fluency;
 // IR round (src/pseudo_ir.rs): FM-index, Random Indexing,
 // e-graph, CEGIS, ATN, AIML, CBR, experience cache, compact
 // IR fallback, Gate1/2/3 scoring.
@@ -1011,6 +1013,8 @@ pub struct Thresholds {
     /// IR-round engine (pseudo_ir); explicit shapes only.
     pub ir_engine: pseudo_ir::IrEngine,
     pub sym2_engine: pseudo_symbolic2::Symbolic2Engine,
+    /// Central Executive CfC+DEQ brain: every Pseudo-AI answer finalizes here.
+    pub brain: std::sync::Arc<std::sync::Mutex<crate::pseudo_brain::CentralExecutive>>,
 }
 impl Default for Thresholds {
     fn default() -> Self {
@@ -1029,6 +1033,7 @@ impl Default for Thresholds {
             tools: ToolRouter::with_builtins(),
             ir_engine: pseudo_ir::IrEngine::new(),
             sym2_engine: pseudo_symbolic2::Symbolic2Engine::new(),
+            brain: std::sync::Arc::new(std::sync::Mutex::new(crate::pseudo_brain::CentralExecutive::new())),
         }
     }
 }
@@ -1068,6 +1073,11 @@ impl<C: Responder, E: Responder> Cascade<C, E> {
                     + natural_intent::resident_bytes()
                     + self.thresholds.ir_engine.resident_bytes()
                     + self.thresholds.sym2_engine.resident_bytes()
+                    + crate::pseudo_brain::resident_bytes()
+                    + crate::pseudo_longform::resident_bytes()
+                    + crate::pseudo_sweep_ml::resident_bytes()
+                    + crate::pseudo_sweep_reason::resident_bytes()
+                    + crate::pseudo_sweep_nlp::resident_bytes()
             }
             Tier::Ngram => self.suffix.bytes,
             Tier::Hdc => self.hdc.bytes(),
@@ -1161,12 +1171,20 @@ impl<C: Responder, E: Responder> Cascade<C, E> {
         let start = Instant::now();
         self.seed_gate();
         let (text, tier, conf, energy, sample) = self.resolve(q);
-        let text = if matches!(tier, Tier::Pseudo | Tier::Cache | Tier::Rules) {
-            self.thresholds
+        // Bottleneck: ALL Pseudo-AI tiers (cache/rules/pseudo/ngram/
+        // hdc/retrieval) pass symbolic2 conditioning + CfC+DEQ brain
+        // finalize before output. Generated core/expert do not.
+        let (text, brain_attr) = if matches!(tier,
+            Tier::Pseudo | Tier::Cache | Tier::Rules | Tier::Ngram | Tier::Hdc | Tier::Retrieval)
+        {
+            let conditioned = self.thresholds
                 .sym2_engine
-                .condition_response(q, &text, "cascade-pseudo")
+                .condition_response(q, &text, "cascade-pseudo");
+            let finalized = self.thresholds.brain.lock().unwrap()
+                .finalize_answer(q, &conditioned, tier.name(), conf);
+            (finalized.text, finalized.attribution)
         } else {
-            text
+            (text, String::new())
         };
         // Online gate update: core-accepted requests train the predictor
         // and recalibrate the threshold. Expert escalations never train it
@@ -1195,6 +1213,7 @@ impl<C: Responder, E: Responder> Cascade<C, E> {
             confidence: conf,
             energy,
             latency_ns,
+            brain: brain_attr,
         }
     }
     fn gate_sample(
@@ -1226,6 +1245,18 @@ impl<C: Responder, E: Responder> Cascade<C, E> {
         if let Some((a, c)) = rule_answer(q) {
             let (e, s) = self.gate_sample(q, ctx);
             return (a, Tier::Rules, c, e, s);
+        }
+        // Structured formats (MC letter, yes/no, entailment, numeric,
+        // code-only, extractive span) route to the structured solver
+        // before generic pseudo mechanisms, which otherwise answer in
+        // prose/scaffold form that does not fit the requested format.
+        if self.thresholds.pseudo_enabled {
+            if let Some((text, conf, _mech)) = crate::pseudo_structured::answer(q) {
+                if conf >= self.thresholds.pseudo_conf_min {
+                    let (e, s) = self.gate_sample(q, ctx);
+                    return (text, Tier::Pseudo, conf, e, s);
+                }
+            }
         }
         if self.thresholds.pseudo_enabled {
             // Explicit tool-scope requests (web search, weather,
@@ -1408,6 +1439,27 @@ impl<C: Responder, E: Responder> Cascade<C, E> {
                 }
             }
         }
+        // Gap-closure composition: long-form/opinion/creative/
+        // multi-hop/codegen, grounded in retrieval docs. Brain
+        // finalize in ask() still applies (Tier::Pseudo).
+        if self.thresholds.pseudo_enabled {
+            for sweep in [crate::pseudo_sweep_ml::answer(q), crate::pseudo_sweep_reason::answer(q), crate::pseudo_sweep_nlp::answer(q),
+                crate::pseudo_multimodal::answer(q).map(|a| (a.text, a.confidence, a.mechanism))] {
+                if let Some((text, conf, _mech)) = sweep {
+                    if conf >= self.thresholds.pseudo_conf_min {
+                        let (e, s) = self.gate_sample(q, ctx);
+                        return (text, Tier::Pseudo, conf, e, s);
+                    }
+                }
+            }
+            let sources: Vec<String> = self.retrieval.docs.iter().map(|(d, _)| d.clone()).collect();
+            if let Some((text, conf, _mech)) = crate::pseudo_longform::answer(q, &sources) {
+                if conf >= self.thresholds.pseudo_conf_min {
+                    let (e, s) = self.gate_sample(q, ctx);
+                    return (text, Tier::Pseudo, conf, e, s);
+                }
+            }
+        }
         // N-gram continuation only for non-question prompts: a question
         // ending in a known phrase ("what is the capital of france") must
         // not be "continued" with the next corpus token.
@@ -1567,6 +1619,15 @@ mod tests {
         assert!(answer.text.starts_with("solution: "), "{}", answer.text);
     }
     #[test]
+    fn sweep_mechanisms_resolve_pseudo_with_brain() {
+        let mut c = build(0.9);
+        for q in ["kalman: x0=0 p0=1 q=0.01 r=0.1 obs=1,1.2,0.9", "geo: from=0,0; to=0,1", "stem: running"] {
+            let a = c.ask(q);
+            assert_eq!(a.tier, Tier::Pseudo, "{q}: {}", a.text);
+            assert!(a.brain.as_str().contains("cfc-deq-brain"), "{q}");
+        }
+    }
+    #[test]
     fn cascade_exposes_bounded_pseudo_deq_compute_setting() {
         let mut cascade = build(0.9);
         assert_eq!(cascade.pseudo_deq_iterations(), 4);
@@ -1591,7 +1652,13 @@ mod tests {
         let mut cascade = build(0.9);
         let answer = cascade.ask(&query);
         assert_eq!(answer.tier, Tier::Pseudo);
-        assert_eq!(answer.text, expected);
+        // Brain bottleneck runs after symbolic2 conditioning: text may be
+        // fluency-varied, but attribution must prove the CfC+DEQ pass and
+        // semantic content must survive (HDC cosine gate inside brain).
+        assert!(answer.brain.contains("cfc-deq-brain"), "{}", answer.brain);
+        assert!(crate::pseudo_brain::cosine(
+            &crate::pseudo_brain::bundle(&expected),
+            &crate::pseudo_brain::bundle(&answer.text)) > 0.55);
     }
 
     #[test]
@@ -1642,6 +1709,20 @@ mod tests {
         let sat = c.ask("walksat: (a or b) and (not a); seed=9");
         assert_eq!(sat.tier, Tier::Pseudo);
         assert!(sat.text.contains("WalkSAT-style"), "{}", sat.text);
+    }
+    #[test]
+    fn gap_closure_composition_resolves_in_pseudo_tier() {
+        let mut c = build(0.9);
+        for q in ["write an essay about tidal energy",
+                  "should I switch to a standing desk?",
+                  "write a poem about the moon",
+                  "write a story about a clockmaker",
+                  "write a function that computes fibonacci in rust"] {
+            let a = c.ask(q);
+            assert_eq!(a.tier, Tier::Pseudo, "{q}: {}", a.text);
+            assert!(a.brain.contains("cfc-deq-brain"), "{q} brain: {}", a.brain);
+            assert!(a.text.len() > 80, "{q}");
+        }
     }
     #[test]
     fn tiers_resolve_cheap_first() {
@@ -1711,7 +1792,6 @@ mod tests {
             "what does spellcheck mean?",
             "explain how linting works",
             "don't spellcheck this: teh recieve",
-            "write a poem about the moon",
         ] {
             assert_ne!(c.ask(q).tier, Tier::Pseudo, "{q}");
         }

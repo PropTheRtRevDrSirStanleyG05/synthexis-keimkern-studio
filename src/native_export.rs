@@ -1874,8 +1874,18 @@ mod tests {
 
     #[test]
     fn seed_export_verify_exact_and_stock() {
-        let dir =
-            std::env::temp_dir().join(format!("keim-native-export-test-{}", std::process::id()));
+        // Standalone-compiled module (examples/native_export.rs), so no
+        // crate::test_support: inline pid+counter+nanos uniqueness.
+        static NEXT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "keim-native-export-test-{}-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("synthetic.gguf").to_string_lossy().into_owned();
         let seeded = dir.join("synthetic.keimnsd").to_string_lossy().into_owned();

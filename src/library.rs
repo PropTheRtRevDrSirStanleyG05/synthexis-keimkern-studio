@@ -383,7 +383,7 @@ mod tests {
     fn library_roundtrip() {
         let mut lib = Library::default();
         lib.upsert(entry("x", &["general", "coding"], 123, 0.9, 1000));
-        let path = std::env::temp_dir().join("keimkern_library_test.json");
+        let path = crate::test_support::unique_temp_path("keimkern_library_test.json");
         lib.save(path.to_str().unwrap()).unwrap();
         let loaded = Library::load(path.to_str().unwrap()).unwrap();
         assert_eq!(loaded.entries, lib.entries);

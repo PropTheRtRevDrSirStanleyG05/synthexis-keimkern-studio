@@ -8,7 +8,7 @@ pub const MAX_RUNNABLE_READOUT_RANK: usize = 8;
 pub const MAX_RUNNABLE_RECURRENCE_LAYERS: usize = 8;
 /// Default depthwise kernel width used by the documented LFM2 short-convolution mixer.
 pub const DEFAULT_LIV_CONVOLUTION_WIDTH: usize = 3;
-/// Bounded per-layer LIV kernel width exposed in the local CPU prototype.
+/// Bounded per-layer LIV kernel width exposed in the local CPU build.
 pub const MIN_LIV_CONVOLUTION_WIDTH: usize = 1;
 pub const MAX_LIV_CONVOLUTION_WIDTH: usize = 8;
 pub const MIN_TTT_HIDDEN_STATE_RATE_MICROS: u32 = 1_000;
@@ -174,7 +174,7 @@ impl LayerKind {
         }
     }
 
-    pub fn is_in_current_prototype(self) -> bool {
+    pub fn is_in_current_build(self) -> bool {
         matches!(
             self,
             Self::MultimodalInputProjection
@@ -621,7 +621,7 @@ impl ArchitectureDraft {
     }
 
     #[cfg(test)]
-    pub fn matches_current_prototype(&self) -> bool {
+    pub fn matches_current_build(&self) -> bool {
         self.runnable_architecture().is_some()
     }
 
@@ -644,7 +644,7 @@ mod tests {
     #[test]
     fn default_draft_matches_runnable_embedding_rnn_readout_stack() {
         let draft = ArchitectureDraft::default();
-        assert!(draft.matches_current_prototype());
+        assert!(draft.matches_current_build());
         assert_eq!(draft.runnable_shape(), Some((8, 16, 4)));
         let runnable = draft.runnable_architecture().unwrap();
         assert_eq!(runnable.mixer_kind, super::RunnableMixerKind::TanhRnn);
@@ -676,7 +676,7 @@ mod tests {
         );
         draft.layers[1].liv_convolution_width = super::MAX_LIV_CONVOLUTION_WIDTH + 1;
         assert_eq!(draft.runnable_architecture(), None);
-        assert!(LayerKind::LivConvolution.is_in_current_prototype());
+        assert!(LayerKind::LivConvolution.is_in_current_build());
     }
 
     #[test]
@@ -737,7 +737,7 @@ mod tests {
                 super::RunnableMixerKind::Rosa,
             ]
         );
-        assert!(LayerKind::Rosa.is_in_current_prototype());
+        assert!(LayerKind::Rosa.is_in_current_build());
         assert!(LayerKind::Rosa.description().contains("ordered position"));
 
         draft.layers[2].rosa_input_gradient_tau_micros =
@@ -773,7 +773,7 @@ mod tests {
             Some(MosLoraConfig { rank: 3, alpha: 6 })
         );
         assert!(!runnable.rosa_adapter);
-        assert!(LayerKind::MosLora.is_in_current_prototype());
+        assert!(LayerKind::MosLora.is_in_current_build());
         assert!(LayerKind::MosLora.description().contains("A, W and B"));
 
         draft.layers[2].lora_alpha = 0;
@@ -841,18 +841,18 @@ mod tests {
     fn design_only_layer_or_changed_order_is_not_runnable() {
         let mut draft = ArchitectureDraft::default();
         assert!(draft.move_layer(1, 1));
-        assert!(!draft.matches_current_prototype());
+        assert!(!draft.matches_current_build());
         assert!(draft.move_layer(2, -1));
-        assert!(draft.matches_current_prototype());
+        assert!(draft.matches_current_build());
         assert!(draft.add_layer(LayerKind::TttE2e));
-        assert!(!draft.matches_current_prototype());
+        assert!(!draft.matches_current_build());
         assert!(draft.remove_layer(5));
-        assert!(draft.matches_current_prototype());
+        assert!(draft.matches_current_build());
     }
 
     #[test]
     fn ttt_hidden_state_is_a_current_runnable_component() {
-        assert!(LayerKind::TttE2e.is_in_current_prototype());
+        assert!(LayerKind::TttE2e.is_in_current_build());
         assert_eq!(LayerKind::TttE2e.default_width(), MAX_RUNNABLE_HIDDEN_DIM);
         assert!(LayerKind::TttE2e.label().contains("RWKV-7-inspired"));
         assert!(LayerKind::TttE2e
@@ -873,7 +873,7 @@ mod tests {
             draft.runnable_architecture().unwrap().mixer_kind,
             super::RunnableMixerKind::GatedDeltaNet
         );
-        assert!(LayerKind::GatedDeltaNet.is_in_current_prototype());
+        assert!(LayerKind::GatedDeltaNet.is_in_current_build());
         assert!(LayerKind::GatedDeltaNet
             .description()
             .contains("manual BPTT"));
@@ -884,7 +884,7 @@ mod tests {
 
     #[test]
     fn state_matrix_is_a_project_defined_chimera_recurrence_not_a_mamba_model() {
-        assert!(LayerKind::StateMatrix.is_in_current_prototype());
+        assert!(LayerKind::StateMatrix.is_in_current_build());
         assert_eq!(LayerKind::StateMatrix.label(), "State Matrix");
         assert!(LayerKind::StateMatrix
             .description()
@@ -903,7 +903,7 @@ mod tests {
         let mut draft = ArchitectureDraft::default();
         assert!(draft.add_layer(LayerKind::MultimodalInputProjection));
         assert_eq!(draft.runnable_architecture(), None);
-        assert!(LayerKind::MultimodalInputProjection.is_in_current_prototype());
+        assert!(LayerKind::MultimodalInputProjection.is_in_current_build());
     }
 
     #[test]
@@ -918,7 +918,7 @@ mod tests {
         lora.included_in_design = true;
         lora.seed_count = 19;
         assert_eq!(draft.total_included_lora_seeds(), 19);
-        assert!(!draft.matches_current_prototype());
+        assert!(!draft.matches_current_build());
     }
 
     #[test]
@@ -1015,7 +1015,7 @@ mod tests {
         assert!(LayerKind::SuLora
             .description()
             .contains("sequence-mean instance router"));
-        assert!(LayerKind::SuLora.is_in_current_prototype());
+        assert!(LayerKind::SuLora.is_in_current_build());
         let mut draft = ArchitectureDraft::default();
         draft
             .layers
