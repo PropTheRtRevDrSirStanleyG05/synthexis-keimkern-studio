@@ -612,6 +612,45 @@ pub struct McComponents {
     pub bonus: f64,
 }
 
+/// Read one line storing at most `cap` bytes. Returns
+/// `(total_line_bytes_including_newline, over_cap)`, or `None` at
+/// EOF. The cap is enforced *while* reading — an over-cap line is
+/// drained in bounded chunks and never allocated whole, so a
+/// hostile multi-gigabyte single line cannot exhaust memory before
+/// the length check runs (the previous `read_line` + post-check
+/// allocated the entire line first).
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    cap: usize,
+) -> std::io::Result<Option<(usize, bool)>> {
+    buf.clear();
+    let mut total = 0usize;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return if total == 0 {
+                Ok(None)
+            } else {
+                Ok(Some((total, total > cap)))
+            };
+        }
+        let (take, done) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (chunk.len(), false),
+        };
+        if buf.len() < cap {
+            let keep = take.min(cap - buf.len());
+            buf.extend_from_slice(&chunk[..keep]);
+        }
+        total = total.saturating_add(take);
+        reader.consume(take);
+        if done {
+            return Ok(Some((total, total > cap)));
+        }
+    }
+}
+
 impl Corpus {
     /// An empty corpus: every query degrades to "unavailable".
     pub fn empty() -> Corpus {
@@ -626,7 +665,12 @@ impl Corpus {
         let mut builder = Builder::new();
         let mut blob: Vec<u8> = Vec::new();
         let mut offsets: Vec<u32> = vec![0];
-        for (title, text) in &docs {
+        for (title, text) in docs.iter().take(MAX_DOCS) {
+            // Same per-line byte cap as the file loader, checked
+            // before the text is copied into the resident blob.
+            if title.len().saturating_add(text.len()) > MAX_LINE_BYTES {
+                continue;
+            }
             builder.add_doc(title, text);
             blob.extend_from_slice(text.as_bytes());
             offsets.push(blob.len() as u32);
@@ -639,6 +683,12 @@ impl Corpus {
     pub fn from_tsv_str(tsv: &str) -> Corpus {
         let mut docs = Vec::new();
         for line in tsv.lines() {
+            if docs.len() >= MAX_DOCS {
+                break;
+            }
+            if line.len() > MAX_LINE_BYTES {
+                continue;
+            }
             if let Some((title, text)) = line.split_once('\t') {
                 docs.push((unescape(title).into_owned(), unescape(text).into_owned()));
             }
@@ -653,19 +703,23 @@ impl Corpus {
         let mut builder = Builder::new();
         let mut offsets: Vec<u64> = Vec::new();
         let mut lens: Vec<u32> = Vec::new();
-        let mut line = String::new();
+        let mut raw: Vec<u8> = Vec::new();
         let mut pos: u64 = 0;
         loop {
-            line.clear();
-            let read = reader.read_line(&mut line).ok()?;
-            if read == 0 {
+            if builder.doc_len.len() >= MAX_DOCS {
                 break;
             }
+            let Some((read, over_cap)) =
+                read_bounded_line(&mut reader, &mut raw, MAX_LINE_BYTES).ok()?
+            else {
+                break; // EOF
+            };
             let line_start = pos;
             pos += read as u64;
-            if read > MAX_LINE_BYTES || builder.doc_len.len() >= MAX_DOCS {
+            if over_cap {
                 continue;
             }
+            let line = std::str::from_utf8(&raw).ok()?;
             let trimmed = line.trim_end_matches(['\n', '\r']);
             let Some(tab) = trimmed.find('\t') else {
                 continue;
@@ -805,7 +859,7 @@ impl Corpus {
         // documents that repeat a term outrank the entity's own
         // article (searching "mars" must surface the Mars article),
         // so exact/partial title matches get a multiplicative boost.
-        let pool = (limit * 20).max(100).min(300).min(touched.len());
+        let pool = limit.saturating_mul(20).max(100).min(300).min(touched.len());
         if touched.len() > pool {
             touched.select_nth_unstable_by(pool - 1, cmp);
             touched.truncate(pool);
@@ -1564,6 +1618,57 @@ mod tests {
         let mut sorted = STOPWORDS.to_vec();
         sorted.sort_unstable();
         assert_eq!(sorted, STOPWORDS);
+    }
+
+    #[test]
+    fn bounded_line_reader_caps_storage_before_allocating_line() {
+        // A line far over cap is drained without ever storing it:
+        // the buffer stays at cap, total/over_cap are exact, and
+        // the following line reads cleanly.
+        let mut data = vec![b'x'; MAX_LINE_BYTES * 4];
+        data.push(b'\n');
+        data.extend_from_slice(b"next\n");
+        let mut reader = std::io::BufReader::with_capacity(1024, &data[..]);
+        let mut buf: Vec<u8> = Vec::new();
+        let (total, over) = read_bounded_line(&mut reader, &mut buf, MAX_LINE_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!(total, MAX_LINE_BYTES * 4 + 1);
+        assert!(over);
+        assert_eq!(buf.len(), MAX_LINE_BYTES);
+        let (total, over) = read_bounded_line(&mut reader, &mut buf, MAX_LINE_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!((total, over), (5, false));
+        assert_eq!(buf, b"next\n");
+        assert!(read_bounded_line(&mut reader, &mut buf, MAX_LINE_BYTES)
+            .unwrap()
+            .is_none());
+        // No trailing newline at EOF still yields the final line.
+        let mut reader = std::io::BufReader::new(&b"tail"[..]);
+        let (total, over) = read_bounded_line(&mut reader, &mut buf, MAX_LINE_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!((total, over), (4, false));
+    }
+
+    #[test]
+    fn oversize_lines_are_skipped_by_tsv_and_file_loaders() {
+        let big = "x".repeat(MAX_LINE_BYTES + 1);
+        let tsv = format!("Alpha\tAlpha particles and beta decay.\nBig\t{big}\nGamma\tGamma rays are high energy light.\n");
+        let c = Corpus::from_tsv_str(&tsv);
+        assert_eq!(c.doc_count(), 2);
+
+        let path = std::env::temp_dir().join(format!(
+            "keim-corpus-oversize-{}.tsv",
+            std::process::id()
+        ));
+        std::fs::write(&path, &tsv).unwrap();
+        let loaded = Corpus::load(&path).expect("valid docs around oversize line load");
+        assert_eq!(loaded.doc_count(), 2);
+        let hits = loaded.search("gamma rays high energy", 2);
+        assert_eq!(hits[0].0, "Gamma");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

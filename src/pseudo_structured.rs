@@ -229,12 +229,13 @@ pub fn eval_expr(s: &str) -> Option<f64> {
         .replace("\\cdot", "*").replace("\\times", "*").replace("\\div", "/")
         .replace('{', "(").replace('}', ")");
     let chars: Vec<char> = s.chars().collect();
-    let mut p = Parser { c: &chars, i: 0 };
+    if chars.len() > 8192 { return None; }
+    let mut p = Parser { c: &chars, i: 0, depth: 0 };
     let v = p.expr()?;
     p.ws();
     if p.i == chars.len() && v.is_finite() { Some(v) } else { None }
 }
-struct Parser<'a> { c: &'a [char], i: usize }
+struct Parser<'a> { c: &'a [char], i: usize, depth: usize }
 impl Parser<'_> {
     fn ws(&mut self) { while self.i < self.c.len() && self.c[self.i] == ' ' { self.i += 1; } }
     fn peek(&mut self) -> Option<char> { self.ws(); self.c.get(self.i).copied() }
@@ -257,14 +258,15 @@ impl Parser<'_> {
     }
     fn factor(&mut self) -> Option<f64> {
         let mut v = self.atom()?;
-        if self.peek() == Some('^') { self.i += 1; v = v.powf(self.factor()?); }
+        if self.peek() == Some('^') { self.i += 1; if self.depth > 64 { return None; } self.depth += 1; let e = self.factor(); self.depth -= 1; v = v.powf(e?); }
         Some(v)
     }
     fn atom(&mut self) -> Option<f64> {
+        if self.depth > 64 { return None; }
         match self.peek()? {
-            '-' => { self.i += 1; Some(-self.atom()?) }
-            '+' => { self.i += 1; self.atom() }
-            '(' => { self.i += 1; let v = self.expr()?;
+            '-' => { self.i += 1; self.depth += 1; let v = self.atom(); self.depth -= 1; Some(-v?) }
+            '+' => { self.i += 1; self.depth += 1; let v = self.atom(); self.depth -= 1; v }
+            '(' => { self.i += 1; self.depth += 1; let v = self.expr(); self.depth -= 1; let v = v?;
                 if self.peek() == Some(')') { self.i += 1; Some(v) } else { None } }
             c if c.is_ascii_digit() || c == '.' => {
                 let start = self.i;
@@ -279,7 +281,7 @@ impl Parser<'_> {
                 match name.as_str() {
                     "pi" => Some(std::f64::consts::PI),
                     "sqrt" | "abs" | "floor" | "ceil" => {
-                        let v = self.atom()?;
+                        self.depth += 1; let v = self.atom(); self.depth -= 1; let v = v?;
                         Some(match name.as_str() { "sqrt"=>v.sqrt(), "abs"=>v.abs(), "floor"=>v.floor(), _=>v.ceil() })
                     }
                     _ => None,
@@ -363,9 +365,10 @@ fn sentiment_score(text: &str) -> f64 {
     // Contrast clause dominates: "dull but ultimately moving" is positive.
     let lower = text.to_lowercase();
     if let Some(pos) = lower.rfind(" but ") {
-        let (before, after) = (&text[..pos], &text[pos + 5..]);
+        if let (Some(before), Some(after)) = (text.get(..pos), text.get(pos + 5..)) {
         if after.split_whitespace().count() >= 3 {
             return sentiment_score(after) * 1.6 + sentiment_score(before) * 0.35;
+        }
         }
     }
     let words = toks(text);
@@ -552,7 +555,7 @@ fn ballot(view: &[f64], weight: f64, dup_cluster: &[usize]) -> Vec<f64> {
     let mut out = vec![0.0; n];
     if n == 0 || weight == 0.0 { return out; }
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|a, b| view[*b].partial_cmp(&view[*a]).unwrap());
+    order.sort_by(|a, b| view[*b].total_cmp(&view[*a]));
     let (top, second) = (order[0], order.get(1).copied());
     let margin = view[top] - second.map(|i| view[i]).unwrap_or(view[top] - 1.0);
     if margin < 0.04 { return out; }
@@ -593,7 +596,7 @@ pub fn solve_mc(mc: &Mc) -> (usize, f64, &'static str) {
     }
     // median choice length for a relative (not absolute) length prior
     let mut lens: Vec<f64> = mc.choices.iter().map(|c| c.len().max(1) as f64).collect();
-    lens.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    lens.sort_by(|a, b| a.total_cmp(b));
     let median_len = lens.get(n / 2).copied().unwrap_or(1.0).max(1.0);
 
     // ---- independent scorer views, one vector per view ----
@@ -754,7 +757,7 @@ pub fn solve_mc(mc: &Mc) -> (usize, f64, &'static str) {
         let mut best = 0usize;
         for i in 1..n { if label[i] + priors[i] * 0.1 > label[best] + priors[best] * 0.1 { best = i; } }
         let mut sorted = label.clone();
-        sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
+        sorted.sort_by(|a, b| b.total_cmp(a));
         let margin = sorted[0] - sorted.get(1).copied().unwrap_or(0.0);
         return (best, (0.55 + margin * 0.08).clamp(0.55, 0.97),
             if mc.choices.iter().any(|c| c.trim().eq_ignore_ascii_case("positive")) { "mc-sentiment" }
@@ -800,7 +803,7 @@ pub fn solve_mc(mc: &Mc) -> (usize, f64, &'static str) {
     let base: Vec<f64> = (0..n).map(|i| flip * (lexical[i] + assoc[i] + passage[i]
         + coherence[i] + definition[i]) + priors[i] + label[i]).collect();
     let mut base_sorted = base.clone();
-    base_sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
+    base_sorted.sort_by(|a, b| b.total_cmp(a));
     let base_margin = base_sorted[0] - base_sorted.get(1).copied().unwrap_or(0.0);
     let kb_shrink = if base_margin > 2.0 { (2.0 / base_margin).sqrt().max(0.45) } else { 1.0 };
     let kb_scaled: Vec<f64> = kb_view.iter().map(|x| x * kb_shrink).collect();
@@ -836,7 +839,7 @@ pub fn solve_mc(mc: &Mc) -> (usize, f64, &'static str) {
     for b in &ballots {
         if b.iter().any(|v| *v > 0.0) {
             vote_cast += 1;
-            let winner = (0..n).max_by(|a, c| b[*a].partial_cmp(&b[*c]).unwrap()).unwrap_or(0);
+            let winner = (0..n).max_by(|a, c| b[*a].total_cmp(&b[*c])).unwrap_or(0);
             let _ = winner;
         }
         for i in 0..n { scores[i] += b[i]; }
@@ -864,12 +867,12 @@ pub fn solve_mc(mc: &Mc) -> (usize, f64, &'static str) {
     for i in 1..n { if scores[i] > scores[best] { best = i; } }
     for b in &ballots {
         if b.iter().any(|v| *v > 0.0)
-            && (0..n).max_by(|a, c| b[*a].partial_cmp(&b[*c]).unwrap()) == Some(best) {
+            && (0..n).max_by(|a, c| b[*a].total_cmp(&b[*c])) == Some(best) {
             vote_agree += 1;
         }
     }
     let mut sorted = scores.clone();
-    sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
+    sorted.sort_by(|a, b| b.total_cmp(a));
     let margin = if sorted.len() > 1 { sorted[0] - sorted[1] } else { 1.0 };
     let agree_frac = if vote_cast > 0 { vote_agree as f64 / vote_cast as f64 } else { 0.5 };
     let conf = (0.42 + margin * 0.10 + agree_frac * 0.12).clamp(0.42, 0.97);
@@ -896,7 +899,7 @@ pub fn eval_claim(q: &str) -> Option<bool> {
         }
     }
     if let Some(pos) = l.find('=') {
-        let (a, b) = (&q[..pos], &q[pos + 1..]);
+        let (Some(a), Some(b)) = (q.get(..pos), q.get(pos + 1..)) else { return None };
         let clean = |s: &str| s.chars().filter(|c| c.is_ascii_digit() || "+-*/(). ".contains(*c)).collect::<String>();
         if let (Some(x), Some(y)) = (eval_expr(clean(a).trim()), eval_expr(clean(b).trim())) {
             return Some((x - y).abs() < 1e-9);
@@ -913,21 +916,21 @@ pub fn eval_boolean_expr(s: &str) -> Option<bool> {
     let toks: Vec<String> = body.replace('(', " ( ").replace(')', " ) ")
         .split_whitespace().map(|t| t.trim_matches(|c: char| c == '.' || c == ',').to_string())
         .filter(|t| ["True","False","and","or","not","(",")"].contains(&t.as_str())).collect();
-    if toks.is_empty() { return None; }
-    fn parse(t: &[String], i: &mut usize) -> Option<bool> {
-        let mut v = parse_and(t, i)?;
-        while *i < t.len() && t[*i] == "or" { *i += 1; let r = parse_and(t, i)?; v = v || r; }
+    if toks.is_empty() || toks.len() > 4096 { return None; }
+    fn parse(t: &[String], i: &mut usize, d: usize) -> Option<bool> {
+        let mut v = parse_and(t, i, d)?;
+        while *i < t.len() && t[*i] == "or" { *i += 1; let r = parse_and(t, i, d)?; v = v || r; }
         Some(v)
     }
-    fn parse_and(t: &[String], i: &mut usize) -> Option<bool> {
-        let mut v = parse_atom(t, i)?;
-        while *i < t.len() && t[*i] == "and" { *i += 1; let r = parse_atom(t, i)?; v = v && r; }
+    fn parse_and(t: &[String], i: &mut usize, d: usize) -> Option<bool> {
+        let mut v = parse_atom(t, i, d)?;
+        while *i < t.len() && t[*i] == "and" { *i += 1; let r = parse_atom(t, i, d)?; v = v && r; }
         Some(v)
     }
-    fn parse_atom(t: &[String], i: &mut usize) -> Option<bool> {
+    fn parse_atom(t: &[String], i: &mut usize, d: usize) -> Option<bool> {
         match t.get(*i)?.as_str() {
-            "not" => { *i += 1; Some(!parse_atom(t, i)?) }
-            "(" => { *i += 1; let v = parse(t, i)?;
+            "not" => { *i += 1; if d > 64 { return None; } Some(!parse_atom(t, i, d + 1)?) }
+            "(" => { *i += 1; if d > 64 { return None; } let v = parse(t, i, d + 1)?;
                 if t.get(*i).map(|s| s.as_str()) == Some(")") { *i += 1; Some(v) } else { None } }
             "True" => { *i += 1; Some(true) }
             "False" => { *i += 1; Some(false) }
@@ -935,7 +938,7 @@ pub fn eval_boolean_expr(s: &str) -> Option<bool> {
         }
     }
     let mut i = 0;
-    let v = parse(&toks, &mut i)?;
+    let v = parse(&toks, &mut i, 0)?;
     if i == toks.len() { Some(v) } else { None }
 }
 
@@ -1239,7 +1242,7 @@ pub fn extract_span(context: &str, question: &str) -> Option<String> {
         if sl.contains("because") && ql.starts_with("why") { score += 1.5; }
         (score, sent)
     }).collect();
-    ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
     let (_, sent) = ranked.first()?;
     if ranked[0].0 == 0.0 { return None; }
     // typed extraction
@@ -1252,7 +1255,7 @@ pub fn extract_span(context: &str, question: &str) -> Option<String> {
         for m in ["january","february","march","april","may","june","july","august","september","october","november","december"] {
             if sent.to_lowercase().contains(m) {
                 let pos = sent.to_lowercase().find(m).unwrap();
-                return Some(sent[pos..].split(',').next().unwrap_or(m).trim().to_string());
+                return Some(sent.get(pos..).unwrap_or(m).split(',').next().unwrap_or(m).trim().to_string());
             }
         }
     }
@@ -1276,7 +1279,7 @@ pub fn extract_span(context: &str, question: &str) -> Option<String> {
     // noun-phrase-ish: clause after copula, else trimmed sentence core
     for marker in [" was ", " were ", " is ", " are ", " called ", " named "] {
         if let Some(pos) = sent.to_lowercase().find(marker) {
-            let tail = sent[pos + marker.len()..].trim();
+            let Some(tail) = sent.get(pos + marker.len()..) else { continue }; let tail = tail.trim();
             let tail = tail.split(',').next().unwrap_or(tail).trim();
             if tail.len() > 2 && tail.len() < 80 { return Some(tail.to_string()); }
         }
@@ -1444,7 +1447,7 @@ fn percent_solve(q: &str, nums: &[f64]) -> Option<f64> {
     }
     if pct.is_none() {
         if let Some(pos) = l.find("percent") {
-            pct = word_numbers_in(&q[..pos]).last().copied();
+            pct = q.get(..pos).and_then(|h| word_numbers_in(h).last().copied());
         }
     }
     let p = pct? / 100.0;
@@ -1546,7 +1549,7 @@ pub fn drop_solve(passage: &str, question: &str) -> Option<f64> {
         if ns.iter().any(|n| *n >= 1.0) { ns.retain(|n| *n != 0.5 && *n != 0.25); }
         (overlap(&qs, &ss) as f64, ns)
     }).filter(|(_, ns)| !ns.is_empty()).collect();
-    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
     let l = question.to_lowercase();
     let top: Vec<f64> = scored.iter().take(3).flat_map(|(_, ns)| ns.clone()).collect();
     if top.is_empty() { return None; }

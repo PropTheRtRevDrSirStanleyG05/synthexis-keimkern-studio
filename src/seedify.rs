@@ -1186,6 +1186,25 @@ mod tests {
 
 use std::io::{Read, Seek, SeekFrom, Write};
 
+/// Hard cap on seedify worker threads regardless of config/CLI
+/// value: each worker allocates its own screening buffers, so an
+/// unbounded `threads` is a memory-amplification knob, not just CPU.
+pub const MAX_SEEDIFY_THREADS: usize = 16;
+
+/// Effective worker count for `requested` threads over `n_blocks`
+/// blocks: at least 1, never more than the cap, the block count, or
+/// the machine's parallelism.
+pub fn capped_seedify_threads(requested: usize, n_blocks: usize) -> usize {
+    let machine = std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(1);
+    requested
+        .max(1)
+        .min(MAX_SEEDIFY_THREADS)
+        .min(machine.max(1))
+        .min(n_blocks.max(1))
+}
+
 #[derive(Clone, Debug)]
 pub struct SeedifyConfig2 {
     pub block: usize,
@@ -3517,7 +3536,7 @@ fn seedify_file_inner(
                     let _ = nf;
                     return Ok(());
                 }
-                let threads = cfg.threads.max(1).min(n_blocks.max(1));
+                let threads = capped_seedify_threads(cfg.threads, n_blocks);
                 let blocks_per = (n_blocks + threads - 1) / threads;
                 let basis_ref = &basis;
                 let partials: Vec<(f64, f64, f64, f64)> = std::thread::scope(|scope| {
@@ -4230,6 +4249,13 @@ mod tests_v2 {
         seedify_file(&src, &o1, &cfg1).unwrap();
         seedify_file(&src, &o4, &cfg4).unwrap();
         assert_eq!(std::fs::read(&o1).unwrap(), std::fs::read(&o4).unwrap());
+    }
+    #[test]
+    fn seedify_threads_are_capped() {
+        assert_eq!(capped_seedify_threads(0, 100), 1);
+        assert_eq!(capped_seedify_threads(4, 2), 2);
+        assert!(capped_seedify_threads(usize::MAX, usize::MAX) <= MAX_SEEDIFY_THREADS);
+        assert!(capped_seedify_threads(10_000, 10_000) <= MAX_SEEDIFY_THREADS);
     }
     #[test]
     fn v2_batch_matches_single_block() {

@@ -53,8 +53,7 @@ serve these combined routes.
 ## Generation controls
 
 `max_tokens` (or `max_completion_tokens`) accepts an integer from 1 to 4096
-or the string `"unlimited"`. The unlimited setting removes the generated-token
-cap; generation still ends when the backend reaches its normal stop condition.
+or the string `"unlimited"`. "unlimited" is accepted for compatibility and maps to the 4096-token hard cap.
 For GGUF, the API reports `finish_reason: "stop"` only when llama.cpp actually
 samples an end-of-generation token, and `"length"` when the output cap is
 exhausted. GGUF completion usage counts visible completion tokens; runtime

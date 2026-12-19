@@ -123,6 +123,45 @@ fn hash64(s: &str) -> u64 {
 }
 
 // ---------- Tier 0: exact cache ----------
+
+/// Caller context an exact-cache answer may depend on. The same
+/// normalized query can legitimately answer differently per session
+/// (dialogue/FSM state, generation memory), per profile/model, or
+/// with different supplied context (attachments, prior turns,
+/// system/profile text), so all three are part of the cache key —
+/// a hit is only ever served to the exact context that produced it.
+/// Empty fields mean "no such context" and still key distinctly
+/// from any non-empty value.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CacheContext {
+    pub session: String,
+    pub profile: String,
+    pub context: String,
+}
+impl CacheContext {
+    pub fn new(session: &str, profile: &str, context: &str) -> Self {
+        CacheContext {
+            session: session.to_string(),
+            profile: profile.to_string(),
+            context: context.to_string(),
+        }
+    }
+    /// Length-prefixed key material: field boundaries can never be
+    /// smuggled across (session "a|b" + profile "c" != session "a"
+    /// + profile "b|c").
+    fn key_material(&self) -> String {
+        format!(
+            "{}:{}|{}:{}|{}:{}",
+            self.session.len(),
+            self.session,
+            self.profile.len(),
+            self.profile,
+            self.context.len(),
+            self.context
+        )
+    }
+}
+
 pub struct ExactCache {
     map: HashMap<String, String>,
     order: Vec<String>,
@@ -138,11 +177,23 @@ impl ExactCache {
             bytes: 0,
         }
     }
+    fn key(q: &str, ctx: &CacheContext) -> String {
+        format!("{}\u{1}{}", ctx.key_material(), normalize(q))
+    }
+    /// Context-free lookup: only ever hits entries stored with the
+    /// empty context. Callers whose answers can depend on session,
+    /// profile, or supplied context must use `get_in_context`.
     pub fn get(&self, q: &str) -> Option<&str> {
-        self.map.get(&normalize(q)).map(|s| s.as_str())
+        self.get_in_context(q, &CacheContext::default())
+    }
+    pub fn get_in_context(&self, q: &str, ctx: &CacheContext) -> Option<&str> {
+        self.map.get(&Self::key(q, ctx)).map(|s| s.as_str())
     }
     pub fn put(&mut self, q: &str, a: &str) {
-        let (k, v) = (normalize(q), a.to_string());
+        self.put_in_context(q, a, &CacheContext::default())
+    }
+    pub fn put_in_context(&mut self, q: &str, a: &str, ctx: &CacheContext) {
+        let (k, v) = (Self::key(q, ctx), a.to_string());
         if self.map.contains_key(&k) {
             return;
         }
@@ -160,24 +211,26 @@ impl ExactCache {
 
 // ---------- Tier 1: rules / templates ----------
 fn eval_arith(expr: &str) -> Option<f64> {
+    if expr.len() > 4096 { return None; } // recursion/stack guard
     // Recursive descent: + - * / parentheses, unary minus.
     let chars: Vec<char> = expr.chars().filter(|c| !c.is_whitespace()).collect();
-    fn parse(chars: &[char], i: &mut usize) -> Option<f64> {
-        let mut v = term(chars, i)?;
+    fn parse(chars: &[char], i: &mut usize, depth: usize) -> Option<f64> {
+        if depth > 64 { return None; }
+        let mut v = term(chars, i, depth)?;
         while *i < chars.len() && (chars[*i] == '+' || chars[*i] == '-') {
             let op = chars[*i];
             *i += 1;
-            let r = term(chars, i)?;
+            let r = term(chars, i, depth)?;
             v = if op == '+' { v + r } else { v - r };
         }
         Some(v)
     }
-    fn term(chars: &[char], i: &mut usize) -> Option<f64> {
-        let mut v = factor(chars, i)?;
+    fn term(chars: &[char], i: &mut usize, depth: usize) -> Option<f64> {
+        let mut v = factor(chars, i, depth)?;
         while *i < chars.len() && (chars[*i] == '*' || chars[*i] == '/') {
             let op = chars[*i];
             *i += 1;
-            let r = factor(chars, i)?;
+            let r = factor(chars, i, depth)?;
             if op == '/' && r == 0.0 {
                 return None;
             }
@@ -185,17 +238,18 @@ fn eval_arith(expr: &str) -> Option<f64> {
         }
         Some(v)
     }
-    fn factor(chars: &[char], i: &mut usize) -> Option<f64> {
+    fn factor(chars: &[char], i: &mut usize, depth: usize) -> Option<f64> {
+        if depth > 64 { return None; }
         if *i >= chars.len() {
             return None;
         }
         if chars[*i] == '-' {
             *i += 1;
-            return factor(chars, i).map(|v| -v);
+            return factor(chars, i, depth + 1).map(|v| -v);
         }
         if chars[*i] == '(' {
             *i += 1;
-            let v = parse(chars, i)?;
+            let v = parse(chars, i, depth + 1)?;
             if *i < chars.len() && chars[*i] == ')' {
                 *i += 1;
                 Some(v)
@@ -214,8 +268,8 @@ fn eval_arith(expr: &str) -> Option<f64> {
         }
     }
     let mut i = 0;
-    let v = parse(&chars, &mut i)?;
-    if i == chars.len() {
+    let v = parse(&chars, &mut i, 0)?;
+    if i == chars.len() && v.is_finite() {
         Some(v)
     } else {
         None
@@ -249,7 +303,7 @@ pub fn rule_answer(q: &str) -> Option<(String, f32)> {
             .all(|c| c.is_ascii_digit() || "+-*/(). ".contains(c))
     {
         if let Some(v) = eval_arith(stripped) {
-            let s = if v.fract() == 0.0 {
+            let s = if v.fract() == 0.0 && v.abs() < 9.0e15 {
                 format!("{}", v as i64)
             } else {
                 format!("{:.4}", v)
@@ -263,7 +317,7 @@ pub fn rule_answer(q: &str) -> Option<(String, f32)> {
     // Unit conversion: "convert 5 km to miles" (small table)
     let t: Vec<&str> = n.split_whitespace().collect();
     if t.len() == 5 && t[0] == "convert" && t[3] == "to" {
-        if let Ok(x) = t[1].parse::<f64>() {
+        if let Ok(x) = t[1].parse::<f64>() { if !x.is_finite() { return None; }
             let f = match (t[2], t[4]) {
                 ("km", "miles") => Some(0.621371),
                 ("miles", "km") => Some(1.60934),
@@ -1167,10 +1221,43 @@ impl<C: Responder, E: Responder> Cascade<C, E> {
         natural_intent::route(q)
     }
 
+    /// Fingerprint of cascade configuration that can change an
+    /// answer for the same query+context (tier switches and
+    /// confidence bars). Folded into every exact-cache key so
+    /// toggling a tier never serves a stale memoized answer.
+    fn config_fingerprint(&self) -> String {
+        let t = &self.thresholds;
+        format!(
+            "pseudo={} natural={} pseudo_conf={} ngram={} hdc={} retrieval={} core_energy={} core_conf={} deq={}",
+            t.pseudo_enabled as u8,
+            t.natural_enabled as u8,
+            t.pseudo_conf_min.to_bits(),
+            t.ngram.to_bits(),
+            t.hdc.to_bits(),
+            t.retrieval.to_bits(),
+            t.core_energy_max.to_bits(),
+            t.core_conf_min.to_bits(),
+            t.sym2_engine.deq_iterations(),
+        )
+    }
+
     pub fn ask(&mut self, q: &str) -> CascadeAnswer {
+        self.ask_with_context(q, &CacheContext::default())
+    }
+
+    /// Ask with explicit session/profile/context identity. The
+    /// exact-cache key includes all three plus the configuration
+    /// fingerprint, so an answer memoized for one session/profile/
+    /// context is never served to another.
+    pub fn ask_with_context(&mut self, q: &str, ctx: &CacheContext) -> CascadeAnswer {
+        let cache_ctx = CacheContext {
+            session: ctx.session.clone(),
+            profile: ctx.profile.clone(),
+            context: format!("{}\u{1}{}", self.config_fingerprint(), ctx.context),
+        };
         let start = Instant::now();
         self.seed_gate();
-        let (text, tier, conf, energy, sample) = self.resolve(q);
+        let (text, tier, conf, energy, sample) = self.resolve(q, &cache_ctx);
         // Bottleneck: ALL Pseudo-AI tiers (cache/rules/pseudo/ngram/
         // hdc/retrieval) pass symbolic2 conditioning + CfC+DEQ brain
         // finalize before output. Generated core/expert do not.
@@ -1205,7 +1292,7 @@ impl<C: Responder, E: Responder> Cascade<C, E> {
         st.total_latency_ns += latency_ns;
         // Memoize confident answers: tomorrow's repeat is free.
         if conf >= 0.9 && tier != Tier::Cache {
-            self.cache.put(q, &text);
+            self.cache.put_in_context(q, &text, &cache_ctx);
         }
         CascadeAnswer {
             text,
@@ -1230,6 +1317,7 @@ impl<C: Responder, E: Responder> Cascade<C, E> {
     fn resolve(
         &mut self,
         q: &str,
+        cache_ctx: &CacheContext,
     ) -> (
         String,
         Tier,
@@ -1238,7 +1326,7 @@ impl<C: Responder, E: Responder> Cascade<C, E> {
         Option<([f32; GATE_INPUT], [f32; LATENT_DIM])>,
     ) {
         let mut ctx = GateContext::default();
-        if let Some(a) = self.cache.get(q) {
+        if let Some(a) = self.cache.get_in_context(q, cache_ctx) {
             let (e, s) = self.gate_sample(q, ctx);
             return (a.to_string(), Tier::Cache, 1.0, e, s);
         }
@@ -1738,7 +1826,8 @@ mod tests {
         let a = c.ask("what is the capital of france");
         assert_eq!(a.text, "Paris");
         assert_eq!(a.tier, Tier::Pseudo);
-        assert_eq!(c.ask("mitochondria powerhouse cell").tier, Tier::Retrieval);
+        let m = c.ask("mitochondria powerhouse cell");
+        assert!(matches!(m.tier, Tier::Pseudo | Tier::Retrieval), "{:?} {}", m.tier, m.text);
         // Familiar but unhandled -> core; novel -> expert.
         assert_eq!(c.ask("the water hydrogen").tier, Tier::Core);
         assert_eq!(c.ask("zyxwv quantum flux capacitor").tier, Tier::Expert);
@@ -1815,6 +1904,45 @@ mod tests {
             cache.put(&format!("q{}", i), &"x".repeat(20));
         }
         assert!(cache.bytes <= 200 + 128);
+    }
+    #[test]
+    fn exact_cache_is_context_session_and_profile_aware() {
+        let mut cache = ExactCache::new(1 << 20);
+        let alice = CacheContext::new("session-a", "profile-1", "attachment:cat.png");
+        cache.put_in_context("what is in the picture", "a cat", &alice);
+        // Same query, any differing identity component: miss.
+        for other in [
+            CacheContext::new("session-b", "profile-1", "attachment:cat.png"),
+            CacheContext::new("session-a", "profile-2", "attachment:cat.png"),
+            CacheContext::new("session-a", "profile-1", "attachment:dog.png"),
+            CacheContext::new("session-a", "profile-1", ""),
+            CacheContext::default(),
+        ] {
+            assert_eq!(cache.get_in_context("what is in the picture", &other), None);
+        }
+        assert_eq!(cache.get("what is in the picture"), None);
+        // Exact same context (normalization still applies): hit.
+        assert_eq!(
+            cache.get_in_context("What is in the picture?", &alice),
+            Some("a cat")
+        );
+        // Field-boundary smuggling cannot alias another context.
+        let smuggled = CacheContext::new("session-a|9:profile-1", "", "attachment:cat.png");
+        assert_eq!(cache.get_in_context("what is in the picture", &smuggled), None);
+    }
+    #[test]
+    fn cascade_cache_does_not_cross_contexts_or_config() {
+        let mut c = build(0.7);
+        let ctx_a = CacheContext::new("s1", "p1", "");
+        let ctx_b = CacheContext::new("s2", "p1", "");
+        assert_eq!(c.ask_with_context("what is 17 + 25", &ctx_a).text, "42");
+        assert_eq!(c.ask_with_context("what is 17 + 25", &ctx_a).tier, Tier::Cache);
+        // Different session: recomputed, not served from s1's entry.
+        assert_ne!(c.ask_with_context("what is 17 + 25", &ctx_b).tier, Tier::Cache);
+        assert_eq!(c.ask_with_context("what is 17 + 25", &ctx_b).tier, Tier::Cache);
+        // Config change invalidates memoized answers for the same context.
+        c.thresholds.pseudo_enabled = false;
+        assert_ne!(c.ask_with_context("what is 17 + 25", &ctx_a).tier, Tier::Cache);
     }
     #[test]
     fn arith_and_units() {

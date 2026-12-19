@@ -1,5 +1,35 @@
 # Synthexis KeimKern Studio — release notes
 
+## v0.3.10 validation release — clustering, fleet profiles, bug-hunt hardening
+
+General clustering logic with universal device support: discovery registry
+(ADB forwarding / USB NCM / mDNS / WireGuard / LAN), capability probe
+(RAM/VRAM/bandwidth/ISA kernel-path selection), tensor-split allocator
+weighted by RAM/bandwidth/benchmark/ISA with MoE-aware placement and
+weak-node specialist roles, hot-swap at turn boundary with hysteresis and
+checksummed checkpoint/restore, pool tiers, Q4 KV default, no-swap /
+RAM-Boost guard (virtual RAM never counted usable), and pre-cache planning.
+Exact hardware profiles for Stanley's fleet — HP Stream N4000, Lenovo
+Phaser 360, i9-9900K + RTX 3070, Dell OptiPlex 3010 (i3-3220, MoE vault),
+Lenovo Duet 5, Pixel 7 Pro, moto g stylus 2025, OnePlus Nord N200,
+Samsung Tab A7 Lite, Honor P20 Lite — plus a generic profile for unknown
+devices from probe data alone. Cluster tests 17/17 simulated fleet;
+distributed shard RPC execution still needs real-hardware proof.
+
+App-wide bug hunt fixes: allocator NaN/backtracking/fragmentation,
+checkpoint corruption fuzz, duplicate/overflow guards, cached local probe,
+unicode panic fixes (brain denoising/coreference), arithmetic/boolean
+recursion caps, arbitrary local-file read via prompt `file:` removed,
+verifier whole-token containment, non-finite answer guards, API hardening
+(max_tokens cap, non-loopback bind requires token, CORS/Host validation,
+bounded workers, request/session limits), isolated public-profile brain,
+context-keyed exact cache, training single-job/thread caps, video/corpus
+memory caps, attachments honored by Pseudo-AI, GUI per-frame clone removal.
+Targeted suites 219/219; cargo check --all-targets exit 0.
+Validation-only, not production-ready. Windows unsigned; Android
+debug-signed arm64 APK (release/stripped), not store-ready. Seeds,
+seeded-model licenses, and corpus data are not included.
+
 ## v0.3.9 validation release — Pseudo-AI brain, sweep, multimodal, benchmarks
 
 Central Executive Brain (CfC+DEQ bottleneck on every Pseudo-AI answer,

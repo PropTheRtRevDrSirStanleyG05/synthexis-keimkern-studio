@@ -5,9 +5,13 @@
 //!
 //! Std-only HTTP/1.1 server (no new dependencies): `GET /health`,
 //! `GET /v1/models`, `POST /v1/chat/completions` (JSON + SSE streaming),
-//! `POST /v1/completions`. The local API binds to loopback by default;
-//! choose a non-loopback address and supply `--token` before network exposure.
-//! The separate public/tunnel profile is isolated and rate-limited.
+//! `POST /v1/completions`. The local API binds to loopback by default.
+//! A non-loopback bind fails closed unless a bearer token of at least
+//! 16 characters is configured (`--token`); there is no auto-generated
+//! token (it would have to be printed to be usable). The separate
+//! public/tunnel profile is loopback-only (tunnel origin), isolated,
+//! rate-limited, and uses a fresh per-request brain/symbolic state so
+//! anonymous callers cannot poison or read each other's discourse.
 //! The single public model ID is
 //! `orion-synthexis`; an explicit `"role"` field can select a generation role.
 //! Chimera state is shared per (model id, session id) across pseudo
@@ -24,7 +28,7 @@ pub mod pseudo_more_media;
 pub mod pseudo_more_ml;
 #[path = "pseudo_more_symbolic.rs"]
 pub mod pseudo_more_symbolic;
-use crate::cascade::{rule_answer, ExactCache};
+use crate::cascade::{rule_answer, CacheContext, ExactCache};
 pub use crate::conversational;
 use crate::core_multimodal::{
     base64_decode, generate_with_media, project_audio_bytes, project_image_bytes, CoreMediaToken,
@@ -37,19 +41,48 @@ pub use crate::natural_intent;
 use crate::pseudo_ai_generation_learning::GenerationSource;
 use crate::pseudo_self_consistency::{self, AnswerKind, VoteResult};
 pub use crate::pseudo_tools;
-use crate::session_state::{apply_snapshot, snapshot_engine, SessionStore, UnifiedSession};
+use crate::session_state::{
+    apply_snapshot, snapshot_engine, DialogueSnapshot, SessionStore, UnifiedSession,
+    MAX_FACTS, MAX_HISTORY, MAX_SESSIONS, MAX_VERIFIED_QA,
+};
 use conversational::ConversationalEngine;
 use pseudo_ai::PseudoEngine;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const COMBINED_MODEL_ID: &str = "orion-synthexis";
-static PUBLIC_SESSION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+/// Hard cap on generated tokens per generation pass. The legacy
+/// `"max_tokens": "unlimited"` spelling is accepted for compatibility
+/// but maps to this cap instead of disabling the limit.
+pub const MAX_OUTPUT_TOKENS: usize = 4_096;
+/// Bounded HTTP worker pool: connections beyond this get an immediate
+/// 503 instead of spawning unbounded threads.
+const MAX_WORKERS: usize = 32;
+const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADERS: usize = 64;
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_PUBLIC_HEADER_BYTES: usize = 8 * 1024;
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PUBLIC_BODY_BYTES: usize = 16 * 1024;
+/// Overall deadline for reading the request line + headers + body
+/// (per-read inactivity timeouts alone allow slow-drip stalls).
+const PRIVATE_REQUEST_READ_DEADLINE: Duration = Duration::from_secs(120);
+const PUBLIC_REQUEST_READ_DEADLINE: Duration = Duration::from_secs(15);
+const MIN_NETWORK_TOKEN_CHARS: usize = 16;
+const MAX_SESSION_ID_BYTES: usize = 128;
+const MAX_FACT_KEY_BYTES: usize = 128;
+const MAX_FACT_VALUE_BYTES: usize = 4 * 1024;
+const MAX_GRAPH_FIELD_BYTES: usize = 512;
+const MAX_MEDIA_PARTS: usize = 8;
+const MAX_STOP_SEQUENCES: usize = 16;
+const MAX_STOP_SEQUENCE_BYTES: usize = 256;
 
 #[cfg(not(target_os = "android"))]
 use crate::gguf_runtime::{
@@ -192,6 +225,75 @@ struct Shared {
     pseudo_hypernetwork: bool,
     public_api: bool,
     public_request_times: Mutex<VecDeque<Instant>>,
+    /// Actual bound address; drives Host/Origin policy (loopback
+    /// private profile vs token-authenticated network profile).
+    bind_addr: SocketAddr,
+}
+
+/// Per-request isolated brain state for the public/tunnel profile.
+/// The Central Executive (discourse, calibration, Titans/ESN) and the
+/// symbolic engines learn/mutate as they answer; anonymous public
+/// callers must neither poison that state for later callers nor read
+/// another caller's discourse through it, so each public request gets
+/// a fresh instance that is dropped with the request. The private
+/// profile keeps the shared, learning brain (single trusted user).
+struct RequestBrain {
+    brain: crate::pseudo_brain::CentralExecutive,
+    symbolic: pseudo_more_symbolic::SymbolicEngine,
+    symbolic2: crate::pseudo_symbolic2::Symbolic2Engine,
+}
+
+impl RequestBrain {
+    fn new() -> Self {
+        let mut symbolic2 = crate::pseudo_symbolic2::Symbolic2Engine::new();
+        if let Err(error) = symbolic2.configure_deq_from_env() {
+            eprintln!("ignoring invalid Pseudo-AI DEQ setting: {error}");
+        }
+        Self {
+            brain: crate::pseudo_brain::CentralExecutive::new(),
+            symbolic: pseudo_more_symbolic::SymbolicEngine::new(),
+            symbolic2,
+        }
+    }
+}
+
+/// Counting semaphore for the bounded worker pool (std-only).
+struct WorkerSlots {
+    active: std::sync::atomic::AtomicUsize,
+}
+
+struct WorkerGuard {
+    slots: Arc<WorkerSlots>,
+}
+
+impl WorkerSlots {
+    fn try_acquire(self: &Arc<Self>) -> Option<WorkerGuard> {
+        let mut current = self.active.load(Ordering::SeqCst);
+        loop {
+            if current >= MAX_WORKERS {
+                return None;
+            }
+            match self.active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    return Some(WorkerGuard {
+                        slots: self.clone(),
+                    })
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.slots.active.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 impl Shared {
     fn allow_public_request(&self) -> bool {
@@ -245,6 +347,20 @@ impl Shared {
     }
 
     fn answer_symbolic2(&self, query: &str) -> Option<(String, f32)> {
+        self.answer_symbolic2_isolated(query, &mut None)
+    }
+
+    fn answer_symbolic2_isolated(
+        &self,
+        query: &str,
+        isolated: &mut Option<RequestBrain>,
+    ) -> Option<(String, f32)> {
+        if let Some(request_brain) = isolated.as_mut() {
+            // Public profile: answer from the per-request engine; its
+            // learning is dropped with the request, never persisted
+            // and never visible to another caller.
+            return request_brain.symbolic2.answer(query);
+        }
         let answer = self.pseudo_symbolic2.lock().unwrap().answer(query);
         if answer.is_some() {
             self.persist_symbolic2_reservoir();
@@ -252,10 +368,45 @@ impl Shared {
         answer
     }
 
+    fn answer_symbolic_isolated(
+        &self,
+        query: &str,
+        isolated: &mut Option<RequestBrain>,
+    ) -> Option<pseudo_more_symbolic::MoreAnswer> {
+        if let Some(request_brain) = isolated.as_mut() {
+            return request_brain.symbolic.answer(query);
+        }
+        self.pseudo_symbolic.lock().unwrap().answer(query)
+    }
+
     /// THE Pseudo-AI bottleneck (Stanley 2026-12-18): symbolic2 CfC/DEQ
     /// conditioning, then Central Executive CfC+DEQ finalize_answer —
     /// every tier (cache/rules/pseudo-ai/conversational), no bypass.
     fn condition_pseudo_hit(&self, query: &str, hit: &mut CascadeHit) {
+        self.condition_pseudo_hit_isolated(query, hit, &mut None);
+    }
+
+    fn condition_pseudo_hit_isolated(
+        &self,
+        query: &str,
+        hit: &mut CascadeHit,
+        isolated: &mut Option<RequestBrain>,
+    ) {
+        if let Some(request_brain) = isolated.as_mut() {
+            condition_pseudo_hit_with_engine(&request_brain.symbolic2, query, hit);
+            let finalized = request_brain.brain.finalize_answer(
+                query,
+                &hit.text,
+                &hit.mechanism,
+                hit.confidence,
+            );
+            hit.text = finalized.text;
+            hit.brain = format!(
+                "{} calibrated_confidence={:.3}",
+                finalized.attribution, finalized.calibrated_confidence
+            );
+            return;
+        }
         condition_pseudo_hit_with_engine(
             &self.pseudo_symbolic2.lock().unwrap(),
             query,
@@ -318,15 +469,33 @@ impl Shared {
     /// Round-2 pseudo mechanisms (symbolic, CSP/Bayesian/equality,
     /// abstract/formal, ML/media); spam/abuse filters excluded per Stanley 2026-12-12.
     fn pseudo_more(&self, query: &str) -> Option<(String, f32, &'static str)> {
+        self.pseudo_more_isolated(query, &mut None)
+    }
+
+    fn pseudo_more_isolated(
+        &self,
+        query: &str,
+        isolated: &mut Option<RequestBrain>,
+    ) -> Option<(String, f32, &'static str)> {
         // Central Executive: exact symbolic scratchpad + verified teacher
         // paraphrase recall first; routing/uncertainty recorded in brain.
+        // With an isolated (public) brain the teacher is empty by
+        // construction and process() mutations die with the request.
         {
-            let mut brain = self.brain.lock().unwrap();
-            let decision = brain.process(query, false);
-            if let Some(exact) = decision.scratchpad {
+            let (scratchpad, recalled) = if let Some(request_brain) = isolated.as_mut() {
+                let decision = request_brain.brain.process(query, false);
+                let recalled = request_brain.brain.teacher.recall(query, 0.85);
+                (decision.scratchpad, recalled)
+            } else {
+                let mut brain = self.brain.lock().unwrap();
+                let decision = brain.process(query, false);
+                let recalled = brain.teacher.recall(query, 0.85);
+                (decision.scratchpad, recalled)
+            };
+            if let Some(exact) = scratchpad {
                 return Some((exact, 1.0, "pseudo-brain-scratchpad"));
             }
-            if let Some((text, score)) = brain.teacher.recall(query, 0.85) {
+            if let Some((text, score)) = recalled {
                 return Some((text, score, "pseudo-brain-teacher"));
             }
         }
@@ -335,10 +504,10 @@ impl Shared {
             let intent = natural_intent::route(query).map(|route| route.intent);
             let mix = generate_expert_mix(query, intent);
             let mut candidates = Vec::new();
-            if let Some(a) = self.pseudo_symbolic.lock().unwrap().answer(query) {
+            if let Some(a) = self.answer_symbolic_isolated(query, isolated) {
                 candidates.push((a.text, a.confidence, a.mechanism, Specialist::Symbolic));
             }
-            if let Some((text, confidence)) = self.answer_symbolic2(query) {
+            if let Some((text, confidence)) = self.answer_symbolic2_isolated(query, isolated) {
                 candidates.push((text, confidence, "symbolic2", Specialist::Symbolic));
             }
             if let Some(a) = crate::pseudo_csp::answer(query) {
@@ -376,10 +545,10 @@ impl Shared {
                 .max_by(|left, right| mix.compare_candidates((left.3, left.1), (right.3, right.1)))
                 .map(|(text, confidence, mechanism, _)| (text, confidence, mechanism));
         }
-        if let Some(a) = self.pseudo_symbolic.lock().unwrap().answer(query) {
+        if let Some(a) = self.answer_symbolic_isolated(query, isolated) {
             return Some((a.text, a.confidence, a.mechanism));
         }
-        if let Some((text, confidence)) = self.answer_symbolic2(query) {
+        if let Some((text, confidence)) = self.answer_symbolic2_isolated(query, isolated) {
             return Some((text, confidence, "symbolic2"));
         }
         if let Some(a) = crate::pseudo_csp::answer(query) {
@@ -948,8 +1117,76 @@ fn ensure_gguf_runtime(shared: &Shared) -> Result<Arc<GgufRuntime>, String> {
     Ok(runtime)
 }
 
+/// Effective bearer token: surrounding whitespace is trimmed and an
+/// empty/whitespace-only value means "no token" (never a token that
+/// an empty Authorization header could match).
+fn effective_token(config: &ApiConfig) -> Option<String> {
+    config
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+}
+
+/// Fail-closed bind policy, checked before any checkpoint is loaded:
+/// - the public/tunnel profile must bind loopback only (it is an
+///   unauthenticated origin behind the tunnel, never a LAN service);
+/// - any non-loopback bind requires a bearer token of at least
+///   MIN_NETWORK_TOKEN_CHARS characters. No token is auto-generated:
+///   a generated secret would have to be printed/logged to be usable.
+/// Every address the bind string resolves to must satisfy the policy,
+/// so a hostname resolving to both loopback and LAN addresses cannot
+/// slip a network listener past the check.
+fn validate_bind_policy(config: &ApiConfig) -> Result<(), String> {
+    if let Some(token) = effective_token(config) {
+        if token.chars().any(|c| c.is_control() || c == ' ') {
+            return Err(
+                "API token must not contain spaces or control characters".into(),
+            );
+        }
+    }
+    let resolved: Vec<SocketAddr> = config
+        .addr
+        .to_socket_addrs()
+        .map_err(|e| format!("could not resolve bind address {}: {e}", config.addr))?
+        .collect();
+    if resolved.is_empty() {
+        return Err(format!(
+            "could not resolve bind address {}: no addresses",
+            config.addr
+        ));
+    }
+    let token = effective_token(config);
+    for addr in &resolved {
+        if addr.ip().is_loopback() {
+            continue;
+        }
+        if config.public_api {
+            return Err(format!(
+                "public API profile must bind a loopback address (tunnel origin only); refusing non-loopback bind {addr}"
+            ));
+        }
+        match &token {
+            None => {
+                return Err(format!(
+                    "refusing to bind non-loopback address {addr} without authentication: set a bearer token of at least {MIN_NETWORK_TOKEN_CHARS} characters (--token) or bind 127.0.0.1"
+                ));
+            }
+            Some(token) if token.chars().count() < MIN_NETWORK_TOKEN_CHARS => {
+                return Err(format!(
+                    "refusing to bind non-loopback address {addr} with a short bearer token: use at least {MIN_NETWORK_TOKEN_CHARS} characters"
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
 /// Load the checkpoint and start serving on a background thread.
 pub fn start_server(config: &ApiConfig) -> Result<ApiServer, String> {
+    validate_bind_policy(config)?;
     let public_api = config.public_api;
     if public_api
         && !matches!(
@@ -1106,7 +1343,7 @@ pub fn start_server(config: &ApiConfig) -> Result<ApiServer, String> {
         gguf_runtime: Mutex::new(gguf_runtime),
         #[cfg(not(target_os = "android"))]
         gguf_model_path,
-        token: config.token.clone(),
+        token: effective_token(config),
         pseudo: Mutex::new(pseudo),
         generation_memory_path,
         pseudo_symbolic2_state_path,
@@ -1137,10 +1374,14 @@ pub fn start_server(config: &ApiConfig) -> Result<ApiServer, String> {
         pseudo_hypernetwork: config.pseudo_hypernetwork,
         public_api,
         public_request_times: Mutex::new(VecDeque::new()),
+        bind_addr: addr,
     });
     integrate_verified_teacher_records(&shared, config);
     let shutdown = Arc::new(AtomicBool::new(false));
     let flag = shutdown.clone();
+    let worker_slots = Arc::new(WorkerSlots {
+        active: std::sync::atomic::AtomicUsize::new(0),
+    });
     let handle = std::thread::Builder::new()
         .name("keimkern-api".to_string())
         .spawn(move || {
@@ -1149,13 +1390,65 @@ pub fn start_server(config: &ApiConfig) -> Result<ApiServer, String> {
                     break;
                 }
                 match stream {
-                    Ok(stream) => {
+                    Ok(mut stream) => {
+                        let Some(guard) = worker_slots.try_acquire() else {
+                            // Pool full: answer 503 immediately rather
+                            // than queueing or spawning unbounded
+                            // threads. Short write timeout so a dead
+                            // client cannot stall the accept loop.
+                            let _ = stream
+                                .set_write_timeout(Some(Duration::from_secs(5)));
+                            set_cors_origin(None);
+                            let _ = error_json(
+                                &mut stream,
+                                503,
+                                "server busy: too many concurrent connections",
+                            );
+                            // Half-close and briefly drain whatever
+                            // the client already sent: closing a
+                            // socket with unread received data sends
+                            // RST, which can discard the 503 in the
+                            // client's buffer. Bounded (<=64 KiB,
+                            // 20 ms idle) so the accept loop cannot
+                            // be stalled by rejected clients.
+                            let _ = stream.shutdown(std::net::Shutdown::Write);
+                            let _ = stream
+                                .set_read_timeout(Some(Duration::from_millis(20)));
+                            let mut drained = 0usize;
+                            let mut sink = [0u8; 4096];
+                            while drained < 64 * 1024 {
+                                match stream.read(&mut sink) {
+                                    Ok(0) => break,
+                                    Ok(read) => drained += read,
+                                    Err(_) => break,
+                                }
+                            }
+                            continue;
+                        };
                         let shared = shared.clone();
-                        std::thread::spawn(move || {
-                            let _ = handle_conn(stream, &shared);
-                        });
+                        let spawned = std::thread::Builder::new()
+                            .name("keimkern-api-worker".to_string())
+                            .spawn(move || {
+                                let _guard = guard;
+                                let _ = handle_conn(stream, &shared);
+                            });
+                        if spawned.is_err() {
+                            // Guard was moved into the closure; if the
+                            // spawn failed the closure (and guard) was
+                            // dropped, releasing the slot.
+                            eprintln!("could not spawn API worker thread");
+                        }
                     }
-                    Err(_) => break,
+                    Err(error) => {
+                        // A transient accept error (e.g. EMFILE under
+                        // a connection flood) must not kill the API;
+                        // back off briefly and keep serving.
+                        if flag.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        eprintln!("API accept error (continuing): {error}");
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                 }
             }
         })
@@ -1222,11 +1515,10 @@ pub fn serve(config: &ApiConfig) -> Result<(), String> {
         "Orion-Synthexis combined API ({backend}) at http://{} (OpenAI-compatible: /v1/models, /v1/chat/completions, /v1/completions)",
         server.addr
     );
-    if !server.addr.ip().is_loopback() && config.token.as_deref().unwrap_or("").is_empty() {
-        eprintln!(
-            "WARNING: bound to non-loopback address {}; any device that can reach this host can call this API without authentication.",
-            server.addr
-        );
+    if !server.addr.ip().is_loopback() {
+        // validate_bind_policy already refused unauthenticated or
+        // short-token network binds before the listener existed.
+        println!("Network bind: bearer-token authentication is required on every request.");
     }
     // Park until killed (Ctrl-C / SIGTERM).
     loop {
@@ -1304,25 +1596,27 @@ fn sampling_from(body: &Value) -> Result<SamplingParams, String> {
         match value {
             Value::Number(number) => {
                 let tokens = number.as_u64().ok_or_else(|| {
-                    "max_tokens must be an integer between 1 and 4096 or the string \"unlimited\""
-                        .to_string()
+                    format!(
+                        "max_tokens must be an integer between 1 and {MAX_OUTPUT_TOKENS}"
+                    )
                 })?;
-                if !(1..=4_096).contains(&tokens) {
-                    return Err(
-                        "max_tokens must be an integer between 1 and 4096 or the string \"unlimited\""
-                            .into(),
-                    );
+                if !(1..=MAX_OUTPUT_TOKENS as u64).contains(&tokens) {
+                    return Err(format!(
+                        "max_tokens must be an integer between 1 and {MAX_OUTPUT_TOKENS}"
+                    ));
                 }
                 p.max_tokens = tokens as usize;
             }
+            // Legacy spelling kept for client compatibility, but it no
+            // longer disables the limit: it maps to the hard cap so a
+            // single request cannot generate without bound.
             Value::String(mode) if mode.eq_ignore_ascii_case("unlimited") => {
-                p.max_tokens = 0;
+                p.max_tokens = MAX_OUTPUT_TOKENS;
             }
             _ => {
-                return Err(
-                    "max_tokens must be an integer between 1 and 4096 or the string \"unlimited\""
-                        .into(),
-                );
+                return Err(format!(
+                    "max_tokens must be an integer between 1 and {MAX_OUTPUT_TOKENS}"
+                ));
             }
         }
     }
@@ -1332,12 +1626,31 @@ fn sampling_from(body: &Value) -> Result<SamplingParams, String> {
     if let Some(stop) = body.get("stop") {
         let stops: Vec<String> = match stop {
             Value::String(s) => vec![s.clone()],
-            Value::Array(a) => a
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect(),
-            _ => Vec::new(),
+            Value::Array(a) => {
+                if a.len() > MAX_STOP_SEQUENCES {
+                    return Err(format!(
+                        "stop accepts at most {MAX_STOP_SEQUENCES} sequences"
+                    ));
+                }
+                let mut stops = Vec::with_capacity(a.len());
+                for value in a {
+                    let Some(text) = value.as_str() else {
+                        return Err("stop sequences must be strings".into());
+                    };
+                    stops.push(text.to_string());
+                }
+                stops
+            }
+            _ => return Err("stop must be a string or an array of strings".into()),
         };
+        if stops
+            .iter()
+            .any(|text| text.len() > MAX_STOP_SEQUENCE_BYTES)
+        {
+            return Err(format!(
+                "stop sequences are limited to {MAX_STOP_SEQUENCE_BYTES} bytes each"
+            ));
+        }
         if !stops.is_empty() {
             p.stop = stops;
         }
@@ -1470,6 +1783,9 @@ fn chat_prompt(body: &Value) -> Result<String, String> {
         .get("messages")
         .and_then(Value::as_array)
         .ok_or("request body needs a \"messages\" array")?;
+    if messages.len() > 256 {
+        return Err("messages array exceeds the 256-message limit".into());
+    }
     let mut prompt = String::new();
     for msg in messages {
         let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
@@ -1499,6 +1815,7 @@ fn chat_prompt(body: &Value) -> Result<String, String> {
 /// `data`. Remote URLs are refused (no fetching in the API path).
 fn media_tokens(body: &Value, seed: u64, hidden: usize) -> Result<Vec<CoreMediaToken>, String> {
     let mut tokens = Vec::new();
+    let mut media_parts = 0usize;
     let Some(messages) = body.get("messages").and_then(Value::as_array) else {
         return Ok(tokens);
     };
@@ -1509,6 +1826,12 @@ fn media_tokens(body: &Value, seed: u64, hidden: usize) -> Result<Vec<CoreMediaT
         for part in parts {
             match part.get("type").and_then(Value::as_str) {
                 Some("image_url") => {
+                        media_parts += 1;
+                        if media_parts > MAX_MEDIA_PARTS {
+                            return Err(format!(
+                                "at most {MAX_MEDIA_PARTS} media parts per request"
+                            ));
+                        }
                     let url = part
                         .get("image_url")
                         .and_then(|v| v.get("url"))
@@ -1519,15 +1842,27 @@ fn media_tokens(body: &Value, seed: u64, hidden: usize) -> Result<Vec<CoreMediaT
                         .map(|(_, b)| b)
                         .ok_or("only data:image/...;base64 URLs are accepted (no remote fetch)")?;
                     let bytes = base64_decode(b64)?;
+                        if bytes.len() > 2 * 1024 * 1024 {
+                            return Err("decoded image exceeds the 2 MiB limit".into());
+                        }
                     tokens.extend(project_image_bytes(&bytes, seed, hidden)?);
                 }
                 Some("input_audio") => {
+                        media_parts += 1;
+                        if media_parts > MAX_MEDIA_PARTS {
+                            return Err(format!(
+                                "at most {MAX_MEDIA_PARTS} media parts per request"
+                            ));
+                        }
                     let data = part
                         .get("input_audio")
                         .and_then(|v| v.get("data"))
                         .and_then(Value::as_str)
                         .ok_or("input_audio part needs input_audio.data (base64 WAV)")?;
                     let bytes = base64_decode(data)?;
+                        if bytes.len() > 2 * 1024 * 1024 {
+                            return Err("decoded audio exceeds the 2 MiB limit".into());
+                        }
                     tokens.extend(project_audio_bytes(&bytes, seed, hidden)?);
                 }
                 _ => {}
@@ -1646,12 +1981,119 @@ fn has_media(body: &Value) -> bool {
         .unwrap_or(false)
 }
 
-fn session_id(body: &Value) -> String {
-    body.get("session_id")
-        .and_then(Value::as_str)
-        .or_else(|| body.get("user").and_then(Value::as_str))
-        .unwrap_or("default")
-        .to_string()
+/// Session ids become map keys and persistence identities, so they
+/// are bounded and charset-restricted instead of accepting up to a
+/// whole request body as an id. Absent id keeps the historical
+/// "default" session; a present-but-invalid id fails closed rather
+/// than silently colliding with another session.
+fn validate_session_id(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.len() > MAX_SESSION_ID_BYTES {
+        return Err(format!(
+            "session_id must be 1..={MAX_SESSION_ID_BYTES} bytes"
+        ));
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'@' | b'+'))
+    {
+        return Err(
+            "session_id may contain only ASCII letters, digits, '-', '_', '.', ':', '@', '+'".into(),
+        );
+    }
+    Ok(raw.to_string())
+}
+
+fn session_id(body: &Value) -> Result<String, String> {
+    if let Some(value) = body.get("session_id") {
+        let raw = value
+            .as_str()
+            .ok_or_else(|| "session_id must be a string".to_string())?;
+        return validate_session_id(raw);
+    }
+    if let Some(raw) = body.get("user").and_then(Value::as_str) {
+        return validate_session_id(raw);
+    }
+    Ok("default".to_string())
+}
+
+/// Tool-argument session id with the same bounds as the HTTP field.
+fn tool_session_id(args: &Value) -> Result<String, String> {
+    match args.get("session_id") {
+        None => Ok("default".to_string()),
+        Some(value) => validate_session_id(
+            value
+                .as_str()
+                .ok_or_else(|| "session_id must be a string".to_string())?,
+        ),
+    }
+}
+
+fn truncate_bytes(text: &mut String, max_bytes: usize) {
+    if text.len() > max_bytes {
+        let mut cut = max_bytes;
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+    }
+}
+
+fn keep_last<T>(items: &mut Vec<T>, max: usize) {
+    if items.len() > max {
+        items.drain(..items.len() - max);
+    }
+}
+
+/// Bound every caller-influenced collection in a dialogue snapshot
+/// before it enters the session store: counts (history, verified
+/// Q&A, slots, topic stack) and individual string sizes. The store
+/// LRU bounds session count; this bounds per-session size, which a
+/// single 4 MiB request body could otherwise inflate without limit
+/// across turns.
+fn bound_dialogue_snapshot(snap: &mut DialogueSnapshot) {
+    const MAX_TEXT: usize = 4 * 1024;
+    keep_last(&mut snap.user_history, MAX_HISTORY);
+    for entry in &mut snap.user_history {
+        truncate_bytes(entry, MAX_TEXT);
+    }
+    keep_last(&mut snap.verified_qa, MAX_VERIFIED_QA);
+    for (question, answer) in &mut snap.verified_qa {
+        truncate_bytes(question, MAX_TEXT);
+        truncate_bytes(answer, MAX_TEXT);
+    }
+    keep_last(&mut snap.slots, MAX_FACTS);
+    for (key, value) in &mut snap.slots {
+        truncate_bytes(key, MAX_FACT_KEY_BYTES);
+        truncate_bytes(value, MAX_TEXT);
+    }
+    keep_last(&mut snap.topic_stack, 32);
+    for topic in &mut snap.topic_stack {
+        truncate_bytes(topic, 256);
+    }
+    if let Some(name) = &mut snap.user_name {
+        truncate_bytes(name, 256);
+    }
+    if let Some(answer) = &mut snap.last_answer {
+        truncate_bytes(answer, MAX_TEXT);
+    }
+    if let Some((form, filled)) = &mut snap.pending_form {
+        truncate_bytes(form, 256);
+        keep_last(filled, MAX_FACTS);
+        for (key, value) in filled.iter_mut() {
+            truncate_bytes(key, MAX_FACT_KEY_BYTES);
+            truncate_bytes(value, MAX_TEXT);
+        }
+    }
+}
+
+/// Bound facts + dialogue after a turn records into a session.
+fn bound_unified_session(session: &mut UnifiedSession) {
+    keep_last(&mut session.facts, MAX_FACTS);
+    for (key, value) in &mut session.facts {
+        truncate_bytes(key, MAX_FACT_KEY_BYTES);
+        truncate_bytes(value, MAX_FACT_VALUE_BYTES);
+    }
+    bound_dialogue_snapshot(&mut session.dialogue);
 }
 
 /// Engine map key: dialogue engines are per (model id, session id),
@@ -1671,8 +2113,14 @@ fn engine_for<'a>(
     session: &str,
 ) -> &'a mut ConversationalEngine {
     let key = engine_key(model_id, session);
-    if sessions.len() >= 64 && !sessions.contains_key(&key) {
-        sessions.clear(); // bounded; unified store is LRU + persisted
+    if sessions.len() >= MAX_SESSIONS && !sessions.contains_key(&key) {
+        // Bounded like the unified store. Evict one engine (its
+        // dialogue snapshot survives in the store and is reapplied
+        // on return) instead of clearing every live session, which
+        // let one new session id flush all others.
+        if let Some(victim) = sessions.keys().next().cloned() {
+            sessions.remove(&victim);
+        }
     }
     let engine = sessions
         .entry(key)
@@ -1714,7 +2162,9 @@ fn sync_engine_to_store(
             merged.verified_qa.push(qa.clone());
         }
     }
+    bound_dialogue_snapshot(&mut merged);
     unified.dialogue = merged;
+    bound_unified_session(unified);
     let snapshot = unified.clone();
     store.persist(&snapshot);
 }
@@ -1754,6 +2204,7 @@ fn absorb_pseudo_turn(
         let unified = store.get_or_insert(model_id, session);
         unified.mark_absorbed(transcript_after, 0);
         unified.record_pseudo(query, &hit.text, hit.tier, &hit.mechanism);
+        bound_unified_session(unified);
         let snapshot = unified.clone();
         store.persist(&snapshot);
         return (0, 0);
@@ -1775,9 +2226,34 @@ fn absorb_pseudo_turn(
     unified.chimera = Some(bytes);
     unified.mark_absorbed(transcript_after, tokens);
     unified.record_pseudo(query, &hit.text, hit.tier, &hit.mechanism);
+    bound_unified_session(unified);
     let snapshot = unified.clone();
     store.persist(&snapshot);
     (jepa_steps_this_turn, ttt_steps_this_turn)
+}
+
+/// Public-profile Chimera exercise: absorb into a fresh recurrence
+/// that is dropped with the request. Unlike absorb_pseudo_turn this
+/// touches no session store, records no verified Q&A, and persists
+/// nothing, so anonymous callers share no state at all. Returns the
+/// (JEPA, TTT-E2E) steps executed, for attribution only.
+fn absorb_pseudo_turn_ephemeral(
+    shared: &Shared,
+    role: usize,
+    transcript: &str,
+) -> (u64, u64) {
+    let model_guard = shared.model.lock().unwrap();
+    let Some(model) = model_guard.as_ref() else {
+        return (0, 0);
+    };
+    let mut state = model.new_state(role);
+    let jepa_steps_before = state.jepa_steps();
+    let ttt_steps_before = state.ttt_e2e_steps();
+    model.absorb_text(&mut state, transcript);
+    (
+        state.jepa_steps().saturating_sub(jepa_steps_before),
+        state.ttt_e2e_steps().saturating_sub(ttt_steps_before),
+    )
 }
 
 /// Generated turn -> unified session: store recurrence, verifier
@@ -1798,6 +2274,7 @@ fn finalize_generated(
     unified.chimera = Some(chimera_bytes);
     unified.mark_absorbed(transcript_after, tokens);
     let learned = unified.record_generated(query, answer, score);
+    bound_unified_session(unified);
     let snapshot = unified.clone();
     store.persist(&snapshot);
     learned
@@ -1990,14 +2467,24 @@ fn session_attribution(shared: &Shared, model_id: &str, session: &str) -> Value 
 }
 
 /// Public stateless cascade: no session, cache, generation memory, or
-/// generation escalation. None is returned to the caller as an honest miss.
-fn public_cascade_try(shared: &Shared, query: &str) -> Option<CascadeHit> {
-    let mut hit = public_cascade_try_raw(shared, query)?;
-    shared.condition_pseudo_hit(query, &mut hit);
+/// generation escalation, and no shared brain/symbolic state — the
+/// caller supplies a fresh per-request RequestBrain. None is returned
+/// to the caller as an honest miss.
+fn public_cascade_try(
+    shared: &Shared,
+    query: &str,
+    isolated: &mut Option<RequestBrain>,
+) -> Option<CascadeHit> {
+    let mut hit = public_cascade_try_raw(shared, query, isolated)?;
+    shared.condition_pseudo_hit_isolated(query, &mut hit, isolated);
     Some(hit)
 }
 
-fn public_cascade_try_raw(shared: &Shared, query: &str) -> Option<CascadeHit> {
+fn public_cascade_try_raw(
+    shared: &Shared,
+    query: &str,
+    isolated: &mut Option<RequestBrain>,
+) -> Option<CascadeHit> {
     if let Err(error) = shared
         .pseudo
         .lock()
@@ -2033,7 +2520,7 @@ fn public_cascade_try_raw(shared: &Shared, query: &str) -> Option<CascadeHit> {
         });
     }
     shared
-        .pseudo_more(query)
+        .pseudo_more_isolated(query, isolated)
         .filter(|(_, confidence, _)| *confidence >= 0.8)
         .map(|(text, confidence, mechanism)| CascadeHit {
             text,
@@ -2075,7 +2562,12 @@ fn cascade_try_raw(
         eprintln!("could not refresh installed Pseudo-AI community knowledge: {error}");
     }
     let bytes = shared.pseudo_bytes();
-    if let Some(a) = shared.cache.lock().unwrap().get(query) {
+    let cache_ctx = CacheContext {
+        session: session.to_string(),
+        profile: model_id.to_string(),
+        context: if generation_memory_on { "generation-memory".into() } else { String::new() },
+    };
+    if let Some(a) = shared.cache.lock().unwrap().get_in_context(query, &cache_ctx) {
         return Some(CascadeHit {
             text: a.to_string(),
             tier: "cache",
@@ -2103,7 +2595,7 @@ fn cascade_try_raw(
             if plan.ready() {
                 let steps: Vec<String> = plan.steps.iter().map(|st| st.to_json()).collect();
                 let text = format!("tool plan (not executed): {}", steps.join("; "));
-                shared.cache.lock().unwrap().put(query, &text);
+                shared.cache.lock().unwrap().put_in_context(query, &text, &cache_ctx);
                 return Some(CascadeHit {
                     text,
                     tier: "pseudo-ai",
@@ -2131,7 +2623,7 @@ fn cascade_try_raw(
                 && a.mechanism != "community-knowledge"
                 && a.mechanism != "symbolic2"
             {
-                shared.cache.lock().unwrap().put(query, &a.text);
+                shared.cache.lock().unwrap().put_in_context(query, &a.text, &cache_ctx);
             }
             return Some(CascadeHit {
                 text: a.text,
@@ -2146,7 +2638,7 @@ fn cascade_try_raw(
     if let Some((text, confidence, mechanism)) = shared.pseudo_more(query) {
         if confidence >= 0.8 {
             if mechanism != "symbolic2" {
-                shared.cache.lock().unwrap().put(query, &text);
+                shared.cache.lock().unwrap().put_in_context(query, &text, &cache_ctx);
             }
             return Some(CascadeHit {
                 text,
@@ -2209,7 +2701,7 @@ fn cascade_try_raw(
                 if !mechanism.contains("generation-memory-")
                     && !mechanism.contains("community-knowledge")
                 {
-                    shared.cache.lock().unwrap().put(query, &text);
+                    shared.cache.lock().unwrap().put_in_context(query, &text, &cache_ctx);
                 }
                 return Some(CascadeHit {
                     text,
@@ -2304,7 +2796,17 @@ fn verify_candidate(shared: &Shared, query: &str, cand: &str) -> (f32, String) {
         if norm(cand) == norm(&a.text) {
             return (1.0, format!("exact-{}", a.mechanism));
         }
-        if cand.contains(&a.text) {
+        // Whole-token containment only: "44" must not verify against "4".
+        let bounded = {
+            let hay = norm(cand); let needle = norm(&a.text);
+            !needle.is_empty() && hay.match_indices(&needle).any(|(i, _)| {
+                let before_ok = i == 0 || !hay[..i].chars().last().unwrap().is_alphanumeric();
+                let after = i + needle.len();
+                let after_ok = after >= hay.len() || !hay[after..].chars().next().unwrap().is_alphanumeric();
+                before_ok && after_ok
+            })
+        };
+        if bounded {
             return (0.9, format!("contains-{}", a.mechanism));
         }
         return (0.1, format!("mismatch-{}", a.mechanism));
@@ -2656,11 +3158,7 @@ fn call_tool_raw(
         }
         "dialogue" => {
             let message = s("message")?;
-            let session = args
-                .get("session_id")
-                .and_then(Value::as_str)
-                .unwrap_or("default")
-                .to_string();
+            let session = tool_session_id(args)?;
             let model_id = validate_model_id(args, "model_id")?.to_string();
             let mut sessions = shared.sessions.lock().unwrap();
             let engine = engine_for(shared, &mut sessions, &model_id, &session);
@@ -2824,11 +3322,7 @@ fn call_tool_raw(
         "session_graph" => {
             use crate::entity_graph::{Assertion, InsertOutcome, Polarity};
             let action = s("action")?;
-            let session = args
-                .get("session_id")
-                .and_then(Value::as_str)
-                .unwrap_or("default")
-                .to_string();
+            let session = tool_session_id(args)?;
             let model_id = validate_model_id(args, "model_id")?.to_string();
             let assertion = if action == "assert" {
                 let polarity = match s("polarity")?.as_str() {
@@ -2848,6 +3342,25 @@ fn call_tool_raw(
                     source: s("source")?,
                     recorded_at_unix: now_unix(),
                 };
+                for field in [
+                    &assertion.subject,
+                    &assertion.relation,
+                    &assertion.object,
+                    &assertion.source,
+                ] {
+                    if field.len() > MAX_GRAPH_FIELD_BYTES {
+                        return Err(format!(
+                            "graph assertion fields are limited to {MAX_GRAPH_FIELD_BYTES} bytes"
+                        ));
+                    }
+                }
+                if assertion
+                    .valid_at
+                    .as_deref()
+                    .is_some_and(|value| value.len() > 64)
+                {
+                    return Err("graph valid_at is limited to 64 bytes".into());
+                }
                 assertion.validate()?;
                 Some(assertion)
             } else {
@@ -2961,11 +3474,7 @@ fn call_tool_raw(
             }
         }
         "session_state" | "session_fact" | "session_reset" => {
-            let session = args
-                .get("session_id")
-                .and_then(Value::as_str)
-                .unwrap_or("default")
-                .to_string();
+            let session = tool_session_id(args)?;
             let model_id = validate_model_id(args, "model_id")?.to_string();
             let mut store = shared.store.lock().unwrap();
             if name == "session_reset" {
@@ -2990,7 +3499,20 @@ fn call_tool_raw(
             }
             let unified = store.get_or_insert(&model_id, &session);
             if name == "session_fact" {
-                unified.remember_fact(&s("key")?, &s("value")?);
+                let key = s("key")?;
+                let value = s("value")?;
+                if key.is_empty() || key.len() > MAX_FACT_KEY_BYTES {
+                    return Err(format!(
+                        "fact key must be 1..={MAX_FACT_KEY_BYTES} bytes"
+                    ));
+                }
+                if value.len() > MAX_FACT_VALUE_BYTES {
+                    return Err(format!(
+                        "fact value exceeds the {MAX_FACT_VALUE_BYTES}-byte limit"
+                    ));
+                }
+                unified.remember_fact(&key, &value);
+                bound_unified_session(unified);
                 let snapshot = unified.clone();
                 store.persist(&snapshot);
             }
@@ -3052,6 +3574,37 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+thread_local! {
+    /// CORS origin approved for the request this worker thread is
+    /// currently handling (`"*"` for the anonymous public profile, an
+    /// echoed loopback origin for the private loopback profile, an
+    /// echoed origin for the token-authenticated network profile, or
+    /// None for non-browser clients). Set at the start of every
+    /// connection — workers are reused from the bounded pool, so it
+    /// must never leak from one request into the next. Thread-local
+    /// because the many response sites in handle_conn share the
+    /// write_json/error_json helpers.
+    static CORS_ORIGIN: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn set_cors_origin(origin: Option<String>) {
+    CORS_ORIGIN.with(|slot| *slot.borrow_mut() = origin);
+}
+
+/// CORS response headers for the current request, each line CRLF
+/// terminated; empty when no origin was approved. The private API
+/// never emits `Access-Control-Allow-Origin: *`: that let any web
+/// page read loopback API responses.
+fn cors_header_block() -> String {
+    CORS_ORIGIN.with(|slot| match &*slot.borrow() {
+        Some(origin) => format!(
+            "Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Max-Age: 600\r\n"
+        ),
+        None => String::new(),
+    })
+}
+
 fn write_response(
     stream: &mut TcpStream,
     status: u16,
@@ -3062,9 +3615,12 @@ fn write_response(
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
-        413 => "Payload Too Large",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        413 => "Payload Too Large",
+        414 => "URI Too Long",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
@@ -3072,11 +3628,233 @@ fn write_response(
     };
     write!(
         stream,
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n\r\n",
-        body.len()
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n{}\r\n",
+        body.len(),
+        cors_header_block()
     )?;
     stream.write_all(body)?;
     stream.flush()
+}
+
+/// True when a Host header value names this machine: `localhost`
+/// (optional trailing dot/port), a loopback IPv4, or `[::1]`.
+fn host_header_is_loopback(host: &str) -> bool {
+    let host = host.trim();
+    if host.is_empty() || host.len() > 255 {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((inside, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if !(tail.is_empty()
+            || tail
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())))
+        {
+            return false;
+        }
+        return inside
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+    let name = match host.rsplit_once(':') {
+        Some((name, port))
+            if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            name
+        }
+        Some(_) => return false,
+        None => host,
+    };
+    if name.eq_ignore_ascii_case("localhost") || name.eq_ignore_ascii_case("localhost.") {
+        return true;
+    }
+    name.parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Origin header (`scheme://authority`, no path) naming a loopback
+/// page, e.g. a local dev UI. Anything else is a foreign web page.
+fn origin_is_loopback(origin: &str) -> bool {
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    if authority.is_empty()
+        || authority.contains(['/', '@', ' ', '\\'])
+        || authority.chars().any(|c| c.is_control())
+    {
+        return false;
+    }
+    host_header_is_loopback(authority)
+}
+
+fn origin_is_well_formed(origin: &str) -> bool {
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        && !authority.is_empty()
+        && authority.len() <= 255
+        && !authority.contains(['/', '@', ' ', '\\'])
+        && !authority.chars().any(|c| c.is_control())
+}
+
+/// Decide the CORS origin to approve for this request, or Err(()) to
+/// reject it before any handler runs (a foreign page must not even
+/// trigger side effects on the loopback API; CORS response headers
+/// alone would not stop a simple cross-origin POST).
+fn cors_decision(shared: &Shared, origin: Option<&str>) -> Result<Option<String>, ()> {
+    if shared.public_api {
+        // Anonymous public profile: deliberately world-readable.
+        return Ok(Some("*".to_string()));
+    }
+    let Some(origin) = origin else {
+        // Non-browser client (curl, OpenAI SDK): no CORS needed.
+        return Ok(None);
+    };
+    if shared.bind_addr.ip().is_loopback() {
+        if origin_is_loopback(origin) {
+            Ok(Some(origin.to_string()))
+        } else {
+            Err(())
+        }
+    } else if origin_is_well_formed(origin) {
+        // Network bind is token-authenticated (enforced at startup);
+        // echoing the origin only lets a page that already holds the
+        // token read its own responses (e.g. a LAN dev UI).
+        Ok(Some(origin.to_string()))
+    } else {
+        Err(())
+    }
+}
+
+/// Host-header policy. The private loopback profile accepts only
+/// loopback Host values, which defeats DNS-rebinding pages (their
+/// Host is the attacker's domain). The public tunnel profile must
+/// accept the tunnel hostname, and the token-authenticated network
+/// profile accepts LAN hostnames/IPs; both still require a single
+/// syntactically sane Host on HTTP/1.1.
+fn host_header_allowed(shared: &Shared, host: Option<&str>, http11: bool) -> bool {
+    match host {
+        None => !http11,
+        Some(host) => {
+            if host.is_empty()
+                || host.len() > 255
+                || host.contains([' ', '@', '/', '\\'])
+                || host.chars().any(|c| c.is_control())
+            {
+                return false;
+            }
+            if shared.public_api || !shared.bind_addr.ip().is_loopback() {
+                true
+            } else {
+                host_header_is_loopback(host)
+            }
+        }
+    }
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let mut diff = (left.len() ^ right.len()) as u32;
+    for index in 0..left.len().max(right.len()) {
+        let a = left.get(index).copied().unwrap_or(0) as u32;
+        let b = right.get(index).copied().unwrap_or(0) as u32;
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn authorization_matches(authorization: Option<&str>, token: &str) -> bool {
+    let Some(value) = authorization else {
+        return false;
+    };
+    // Bearer scheme (case-insensitive per RFC 9110) or, for existing
+    // clients, the raw token. Comparison is constant-time.
+    let presented = match value.split_once(' ') {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("bearer") => rest.trim(),
+        _ => value.trim(),
+    };
+    constant_time_eq(presented.as_bytes(), token.as_bytes())
+}
+
+enum BoundedLine {
+    Line(String),
+    Eof,
+    TooLong,
+    InvalidUtf8,
+    TimedOut,
+}
+
+/// Read one CRLF/LF-terminated line with a hard byte cap and an
+/// overall deadline. `read_line` alone buffers without bound, and a
+/// per-read inactivity timeout alone lets a slow-drip client hold a
+/// worker indefinitely; here the socket timeout is sliced so the
+/// deadline is re-checked while a line is still arriving.
+fn read_line_bounded(
+    reader: &mut BufReader<TcpStream>,
+    stream: &TcpStream,
+    max_bytes: usize,
+    deadline: Instant,
+) -> std::io::Result<BoundedLine> {
+    let mut bytes: Vec<u8> = Vec::new();
+    loop {
+        if let Some(position) = bytes.iter().position(|b| *b == b'\n') {
+            if position + 1 > max_bytes {
+                return Ok(BoundedLine::TooLong);
+            }
+            bytes.truncate(position + 1);
+            return Ok(match String::from_utf8(bytes) {
+                Ok(line) => BoundedLine::Line(line),
+                Err(_) => BoundedLine::InvalidUtf8,
+            });
+        }
+        if bytes.len() > max_bytes {
+            return Ok(BoundedLine::TooLong);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(BoundedLine::TimedOut);
+        }
+        let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_secs(1))));
+        match reader.fill_buf() {
+            Ok([]) => {
+                return Ok(if bytes.is_empty() {
+                    BoundedLine::Eof
+                } else {
+                    match String::from_utf8(bytes) {
+                        Ok(line) => BoundedLine::Line(line),
+                        Err(_) => BoundedLine::InvalidUtf8,
+                    }
+                });
+            }
+            Ok(chunk) => {
+                // Consume only up to and including the newline: the
+                // buffer may already hold later headers or body
+                // bytes, which belong to the next read.
+                let room = (max_bytes + 2).saturating_sub(bytes.len());
+                let mut take = chunk.len().min(room);
+                if let Some(position) = chunk[..take].iter().position(|b| *b == b'\n') {
+                    take = position + 1;
+                }
+                let copied: Vec<u8> = chunk[..take].to_vec();
+                reader.consume(take);
+                bytes.extend_from_slice(&copied);
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn compute_status_json() -> Value {
@@ -3152,7 +3930,10 @@ fn public_chat_response(shared: &Shared, body: &Value, model_id: &str) -> Result
         return Err("message content exceeds the 4096-byte limit".into());
     }
 
-    let hit = public_cascade_try(shared, query);
+    // Fresh brain/symbolic state for this anonymous request only;
+    // dropped at the end of the call (see RequestBrain).
+    let mut isolated = Some(RequestBrain::new());
+    let hit = public_cascade_try(shared, query, &mut isolated);
     let (content, tier, mechanism, confidence, brain_attr) = match hit.as_ref() {
         Some(hit) => (
             hit.text.clone(),
@@ -3162,11 +3943,18 @@ fn public_chat_response(shared: &Shared, body: &Value, model_id: &str) -> Result
             hit.brain.clone(),
         ),
         None => {
-            // Even the honest no-match answer passes the brain bottleneck.
-            let finalized = shared.brain.lock().unwrap().finalize_answer(
-                query,
-                "I don't have a verified Pseudo-AI answer for that yet, so I won't guess.",
-                "no-verified-match", 0.0);
+            // Even the honest no-match answer passes the brain
+            // bottleneck — the per-request one, not a shared brain.
+            let finalized = isolated
+                .as_mut()
+                .expect("isolated public brain")
+                .brain
+                .finalize_answer(
+                    query,
+                    "I don't have a verified Pseudo-AI answer for that yet, so I won't guess.",
+                    "no-verified-match",
+                    0.0,
+                );
             (finalized.text, "no-match", "no-verified-match".to_string(), 0.0,
              finalized.attribution)
         }
@@ -3174,23 +3962,12 @@ fn public_chat_response(shared: &Shared, body: &Value, model_id: &str) -> Result
     let (chimera_jepa_steps, chimera_ttt_steps) =
         if shared.backend == BackendMode::ChimeraPseudoOnly {
             if let Some(hit) = hit.as_ref() {
-                // Public requests deliberately receive an unshareable,
-                // one-turn session key: the recurrence is exercised without
-                // cross-caller history or durable chat/session storage.
-                let session = format!(
-                    "public-anonymous-{}",
-                    PUBLIC_SESSION_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-                );
+                // The recurrence is exercised on a fresh, ephemeral
+                // state: no session-store entry, no verified-Q&A
+                // record, nothing another caller can observe.
+                let _ = model_id;
                 let transcript = format!("User: {query}\nAssistant: {}\n", hit.text);
-                absorb_pseudo_turn(
-                    shared,
-                    model_id,
-                    &session,
-                    ROLE_CHAT,
-                    &transcript,
-                    query,
-                    hit,
-                )
+                absorb_pseudo_turn_ephemeral(shared, ROLE_CHAT, &transcript)
             } else {
                 (0, 0)
             }
@@ -3224,65 +4001,178 @@ fn public_chat_response(shared: &Shared, body: &Value, model_id: &str) -> Result
 }
 
 fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<()> {
-    let read_timeout = if shared.public_api { 15 } else { 120 };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(read_timeout)));
+    // Workers are pooled/reused: never inherit a previous request's
+    // approved CORS origin.
+    set_cors_origin(None);
+    let deadline = Instant::now()
+        + if shared.public_api {
+            PUBLIC_REQUEST_READ_DEADLINE
+        } else {
+            PRIVATE_REQUEST_READ_DEADLINE
+        };
+    let write_timeout = if shared.public_api { 15 } else { 60 };
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(write_timeout)));
+    let _ = stream.set_nodelay(true);
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
-        return Ok(());
-    }
+    let request_line = match read_line_bounded(
+        &mut reader,
+        &stream,
+        MAX_REQUEST_LINE_BYTES,
+        deadline,
+    )? {
+        BoundedLine::Line(line) => line,
+        BoundedLine::Eof => return Ok(()),
+        BoundedLine::TooLong => {
+            return error_json(&mut stream, 414, "request line exceeds the 8 KiB limit")
+        }
+        BoundedLine::InvalidUtf8 => {
+            return error_json(&mut stream, 400, "request line is not valid UTF-8")
+        }
+        BoundedLine::TimedOut => {
+            return error_json(&mut stream, 408, "request read timed out")
+        }
+    };
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
-    let path = parts.next().unwrap_or("/").to_string();
-    let path = path.split('?').next().unwrap_or("/").to_string();
+    let raw_path = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("");
+    if parts.next().is_some()
+        || method.is_empty()
+        || !method.bytes().all(|b| b.is_ascii_uppercase() || b == b'-')
+        || !raw_path.starts_with('/')
+        || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+    {
+        return error_json(&mut stream, 400, "malformed request line");
+    }
+    let http11 = version == "HTTP/1.1";
+    let path = raw_path.split('?').next().unwrap_or("/").to_string();
 
     let mut content_length = 0usize;
     let mut content_length_seen = false;
     let mut authorization: Option<String> = None;
     let mut authorization_seen = false;
+    let mut host: Option<String> = None;
+    let mut origin: Option<String> = None;
     let mut header_bytes = 0usize;
+    let mut header_count = 0usize;
+    let header_limit = if shared.public_api {
+        MAX_PUBLIC_HEADER_BYTES
+    } else {
+        MAX_HEADER_BYTES
+    };
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
+        let line = match read_line_bounded(
+            &mut reader,
+            &stream,
+            MAX_HEADER_LINE_BYTES,
+            deadline,
+        )? {
+            BoundedLine::Line(line) => line,
+            BoundedLine::Eof => return Ok(()),
+            BoundedLine::TooLong => {
+                return error_json(
+                    &mut stream,
+                    431,
+                    "request header line exceeds the 8 KiB limit",
+                )
+            }
+            BoundedLine::InvalidUtf8 => {
+                return error_json(&mut stream, 400, "request headers are not valid UTF-8")
+            }
+            BoundedLine::TimedOut => {
+                return error_json(&mut stream, 408, "request read timed out")
+            }
+        };
+        if line == "\r\n" || line == "\n" {
             break;
         }
+        header_count += 1;
         header_bytes = header_bytes.saturating_add(line.len());
-        if shared.public_api && header_bytes > 8 * 1024 {
-            return error_json(&mut stream, 431, "request headers exceed the 8 KiB limit");
+        if header_count > MAX_HEADERS || header_bytes > header_limit {
+            return error_json(
+                &mut stream,
+                431,
+                "request headers exceed the size/count limit",
+            );
         }
-        if let Some((name, value)) = line.split_once(':') {
-            match name.trim().to_ascii_lowercase().as_str() {
-                "content-length" => {
-                    if content_length_seen {
-                        return error_json(&mut stream, 400, "duplicate Content-Length header");
+        // No obs-fold, no colon-less lines, token header names only.
+        let Some((name, value)) = line.split_once(':') else {
+            return error_json(&mut stream, 400, "malformed request header");
+        };
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return error_json(&mut stream, 400, "malformed request header name");
+        }
+        let value = value.trim();
+        match name.to_ascii_lowercase().as_str() {
+            "content-length" => {
+                if content_length_seen {
+                    return error_json(&mut stream, 400, "duplicate Content-Length header");
+                }
+                content_length_seen = true;
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return error_json(&mut stream, 400, "invalid Content-Length header");
+                }
+                content_length = match value.parse() {
+                    Ok(length) => length,
+                    Err(_) => {
+                        return error_json(&mut stream, 400, "invalid Content-Length header")
                     }
-                    content_length_seen = true;
-                    content_length = match value.trim().parse() {
-                        Ok(length) => length,
-                        Err(_) => {
-                            return error_json(&mut stream, 400, "invalid Content-Length header")
-                        }
-                    };
-                }
-                "transfer-encoding" => {
-                    return error_json(&mut stream, 400, "Transfer-Encoding is not supported");
-                }
-                "authorization" => {
-                    if authorization_seen {
-                        return error_json(&mut stream, 400, "duplicate Authorization header");
-                    }
-                    authorization_seen = true;
-                    authorization = Some(value.trim().to_string());
-                }
-                _ => {}
+                };
             }
+            "transfer-encoding" => {
+                return error_json(&mut stream, 400, "Transfer-Encoding is not supported");
+            }
+            "authorization" => {
+                if authorization_seen {
+                    return error_json(&mut stream, 400, "duplicate Authorization header");
+                }
+                authorization_seen = true;
+                authorization = Some(value.to_string());
+            }
+            "host" => {
+                if host.is_some() {
+                    return error_json(&mut stream, 400, "duplicate Host header");
+                }
+                host = Some(value.to_string());
+            }
+            "origin" => {
+                if origin.is_some() {
+                    return error_json(&mut stream, 400, "duplicate Origin header");
+                }
+                origin = Some(value.to_string());
+            }
+            _ => {}
         }
+    }
+
+    if !host_header_allowed(shared, host.as_deref(), http11) {
+        return error_json(&mut stream, 403, "Host header not allowed for this API");
+    }
+    match cors_decision(shared, origin.as_deref()) {
+        Ok(approved) => set_cors_origin(approved),
+        Err(()) => {
+            return error_json(
+                &mut stream,
+                403,
+                "Origin not allowed for this API; use a loopback page or a non-browser client",
+            )
+        }
+    }
+
+    // CORS preflight carries no credentials and returns no data, so
+    // it is answered before auth (previously a configured token made
+    // browser preflight fail with 401).
+    if method == "OPTIONS" {
+        return write_response(&mut stream, 200, "text/plain", b"");
     }
     if shared.public_api
         && !matches!(
             (method.as_str(), path.as_str()),
-            ("OPTIONS", _)
-                | ("GET", "/health")
+            ("GET", "/health")
                 | ("GET", "/")
                 | ("GET", "/v1/models")
                 | ("POST", "/v1/chat/completions")
@@ -3290,17 +4180,24 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
     {
         return error_json(&mut stream, 404, "route is not available on the public API");
     }
-    if shared.public_api && method != "OPTIONS" && !shared.allow_public_request() {
+    if shared.public_api && !shared.allow_public_request() {
         return error_json(
             &mut stream,
             429,
             "public API rate limit exceeded; try again shortly",
         );
     }
+    // Authenticate before reading the body: an unauthenticated client
+    // cannot make the server buffer up to the body cap.
+    if let Some(token) = &shared.token {
+        if !authorization_matches(authorization.as_deref(), token) {
+            return error_json(&mut stream, 401, "missing or invalid bearer token");
+        }
+    }
     let body_limit = if shared.public_api {
-        16 * 1024
+        MAX_PUBLIC_BODY_BYTES
     } else {
-        4 * 1024 * 1024
+        MAX_BODY_BYTES
     };
     if content_length > body_limit {
         let message = if shared.public_api {
@@ -3311,17 +4208,33 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
         return error_json(&mut stream, 413, message);
     }
     let mut body_bytes = vec![0u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body_bytes)?;
-    }
-
-    if let Some(token) = &shared.token {
-        let ok = authorization
-            .as_deref()
-            .map(|a| a == format!("Bearer {token}") || a == token.as_str())
-            .unwrap_or(false);
-        if !ok {
-            return error_json(&mut stream, 401, "missing or invalid bearer token");
+    {
+        let mut filled = 0usize;
+        while filled < content_length {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return error_json(&mut stream, 408, "request body read timed out");
+            }
+            let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_secs(1))));
+            match reader.read(&mut body_bytes[filled..]) {
+                Ok(0) => {
+                    return error_json(
+                        &mut stream,
+                        400,
+                        "request body ended before Content-Length bytes",
+                    )
+                }
+                Ok(read) => filled += read,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
         }
     }
 
@@ -3487,11 +4400,19 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
             } else {
                 match body.get("prompt") {
                     Some(Value::String(s)) => s.clone(),
-                    Some(Value::Array(a)) => a
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(""),
+                    Some(Value::Array(a)) => {
+                        if a.len() > 256 {
+                            return error_json(
+                                &mut stream,
+                                400,
+                                "prompt array exceeds the 256-part limit",
+                            );
+                        }
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join("")
+                    }
                     _ => {
                         return error_json(
                             &mut stream,
@@ -3502,6 +4423,10 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                 }
             };
             let role = role_from(&model_id, &body);
+            let sid = match session_id(&body) {
+                Ok(sid) => sid,
+                Err(error) => return error_json(&mut stream, 400, &error),
+            };
             let params = match sampling_from(&body) {
                 Ok(params) => params,
                 Err(error) => return error_json(&mut stream, 400, &error),
@@ -3556,7 +4481,6 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                 .unwrap_or(true);
             if let Some(query) = cascade_query.as_deref() {
                 let t0 = std::time::Instant::now();
-                let sid = session_id(&body);
                 if let Some(hit) = cascade_try(shared, query, &model_id, &sid, generation_memory_on)
                 {
                     if prompt_self_refinement {
@@ -3650,7 +4574,7 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                         meta["post_answer_training"] =
                             enqueue_completed_turn_training(shared, query, &hit.text, role);
                         if stream_mode {
-                            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n")?;
+                            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n{}\r\n", cors_header_block())?;
                             let chunk = if chat {
                                 json!({"id": id, "object": "chat.completion.chunk",
                                 "created": created, "model": model_id,
@@ -3727,8 +4651,7 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                 };
                 let context_limit_tokens =
                     requested_context_limit.unwrap_or_else(|| runtime.max_context_tokens());
-                let output_token_cap = (params.max_tokens != 0).then_some(params.max_tokens);
-                let sid = session_id(&body);
+                let output_token_cap = Some(params.max_tokens.min(MAX_OUTPUT_TOKENS));
                 let session_state_on = chat
                     && body
                         .get("session_state")
@@ -4014,11 +4937,7 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                         .map(|hit| hit.tier),
                     "prompt_self_refinement_draft_prompt_tokens": refinement_draft_prompt_tokens,
                     "prompt_self_refinement_draft_completion_tokens": refinement_draft_tokens,
-                    "output_token_limit": if let Some(limit) = output_token_cap {
-                        json!(limit)
-                    } else {
-                        json!("unlimited")
-                    },
+                    "output_token_limit": output_token_cap,
                     "gguf_file": runtime.model_name(),
                     "gguf_source": runtime.source(),
                     "gguf_quantization": runtime.quantization().unwrap_or("unknown"),
@@ -4116,7 +5035,7 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                 };
                 let learning_answer = generated.text.clone();
                 if stream_mode {
-                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n")?;
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n{}\r\n", cors_header_block())?;
                     let chunk = if chat {
                         json!({"id": id, "object": "chat.completion.chunk", "created": created,
                             "model": model_id,
@@ -4199,7 +5118,6 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
             // recurrence, step only the unabsorbed prompt delta, and
             // prepend the pseudo-gathered context digest on a fresh
             // recurrence. Opt out with "session_state": false.
-            let sid = session_id(&body);
             let session_state_on = chat
                 && body
                     .get("session_state")
@@ -4348,11 +5266,7 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                 "self_consistency_selected_sample": null,
                 "self_consistency_total_prompt_tokens": 0,
                 "self_consistency_total_completion_tokens": 0,
-                "output_token_limit": if params.max_tokens == 0 {
-                    Value::String("unlimited".into())
-                } else {
-                    json!(params.max_tokens)
-                },
+                "output_token_limit": params.max_tokens.min(MAX_OUTPUT_TOKENS),
             });
             let jepa_steps_before = state.jepa_steps();
             let ttt_steps_before = state.ttt_e2e_steps();
@@ -4369,7 +5283,8 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
             if stream_mode {
                 write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\n\r\n"
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n{}\r\n",
+                    cors_header_block()
                 )?;
                 // Role chunk first, OpenAI-style.
                 let first = if chat {
@@ -4748,6 +5663,61 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                     }))
                 }
                 None => error_json(&mut stream, 400, "device must be auto, cpu, or gpu"),
+            }
+        }
+        ("GET", "/v1/orion-synthexis/cluster") => {
+            let fleet = crate::cluster::simulated_fleet();
+            let pool: u64 = fleet.iter().map(|n| n.caps.total_usable()).sum();
+            let local = crate::cluster::local_node_cached();
+            write_json(&mut stream, 200, &json!({
+                "object": "orion_synthexis.cluster",
+                "transports": ["adb-forward", "usb-ncm", "mdns", "wireguard", "lan-tcp", "local"],
+                "pool_usable_bytes": pool,
+                "tier": crate::cluster::tier_for_pool(pool).name(),
+                "kv_default_bits": 4,
+                "swap_guard": "swap and RAM-Boost virtual RAM excluded from pool",
+                "fleet": fleet.iter().map(|n| json!({
+                    "id": n.id, "name": n.name, "profile": n.profile,
+                    "transport": n.transport.name(),
+                    "usable_bytes": n.caps.total_usable(),
+                    "kernel_path": n.caps.isa.kernel_path(),
+                    "bench_score": n.caps.bench_score,
+                    "weak": n.caps.is_weak(),
+                })).collect::<Vec<_>>(),
+                "local": {
+                    "ram_bytes": local.caps.ram_bytes,
+                    "kernel_path": local.caps.isa.kernel_path(),
+                    "mem_bandwidth_gbps": local.caps.mem_bandwidth_gbps,
+                    "bench_score": local.caps.bench_score,
+                    "profile": local.profile,
+                },
+                "note": "universal: unknown devices join from probe data via generic profile; POST /v1/orion-synthexis/cluster/plan with shards for tensor-split allocation",
+            }))
+        }
+        ("POST", "/v1/orion-synthexis/cluster/plan") => {
+            let body: Value = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(e) => return error_json(&mut stream, 400, &format!("invalid JSON: {e}")),
+            };
+            let shards: Vec<crate::cluster::Shard> = match body.get("shards")
+                .ok_or_else(|| "shards required".to_string())
+                .and_then(|v| serde_json::from_value(v.clone()).map_err(|e| e.to_string()))
+            {
+                Ok(s) => s,
+                Err(e) => return error_json(&mut stream, 400, &e),
+            };
+            let fleet = crate::cluster::simulated_fleet();
+            let nodes: Vec<&crate::cluster::ClusterNode> = fleet.iter().collect();
+            match crate::cluster::allocate(&nodes, &shards, 48, 2048) {
+                Ok(plan) => {
+                    let pre = crate::cluster::precache_plan(&plan, &nodes);
+                    write_json(&mut stream, 200, &json!({
+                        "object": "orion_synthexis.cluster.plan",
+                        "plan": plan,
+                        "precache": pre,
+                    }))
+                }
+                Err(e) => error_json(&mut stream, 400, &e),
             }
         }
         ("GET", "/v1/orion-synthexis/everywhere") => {
@@ -5141,11 +6111,19 @@ mod tests {
                 .max_tokens,
             256
         );
+        // Legacy "unlimited" spelling maps to the hard cap; it must
+        // never disable the output limit again.
         assert_eq!(
             sampling_from(&json!({"max_tokens": "unlimited"}))
                 .unwrap()
                 .max_tokens,
-            0
+            MAX_OUTPUT_TOKENS
+        );
+        assert_eq!(
+            sampling_from(&json!({"max_completion_tokens": "UNLIMITED"}))
+                .unwrap()
+                .max_tokens,
+            MAX_OUTPUT_TOKENS
         );
         assert!(sampling_from(&json!({"max_tokens": 0})).is_err());
         assert!(sampling_from(&json!({"max_tokens": 4_097})).is_err());
@@ -5424,14 +6402,14 @@ mod tests {
         })
         .expect("PseudoOnly must start without a checkpoint");
 
-        let models = http(server.addr, "GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n");
+        let models = http(server.addr, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         let models_json: Value =
             serde_json::from_str(models.split_once("\r\n\r\n").unwrap().1).unwrap();
         let listed = models_json["data"].as_array().unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0]["id"], COMBINED_MODEL_ID);
 
-        let health = http(server.addr, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+        let health = http(server.addr, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         let health_body = health.split_once("\r\n\r\n").unwrap().1;
         assert!(health.contains("200 OK"), "{health}");
         assert!(
@@ -5491,12 +6469,12 @@ mod tests {
 
         let hidden_route = http(
             server.addr,
-            "GET /v1/orion-synthexis/tools HTTP/1.1\r\nHost: x\r\n\r\n",
+            "GET /v1/orion-synthexis/tools HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
         );
         assert!(hidden_route.contains("404 Not Found"), "{hidden_route}");
         let generation_route = http(
             server.addr,
-            "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n",
+            "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n",
         );
         assert!(
             generation_route.contains("404 Not Found"),
@@ -5522,7 +6500,7 @@ mod tests {
         .expect("start server");
         let addr = server.addr;
 
-        let health = http(addr, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+        let health = http(addr, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         assert!(health.contains("JEPA StatePredictor"), "{health}");
         assert!(health.contains("\"chimera_jepa_active\":true"), "{health}");
         assert!(
@@ -5538,7 +6516,7 @@ mod tests {
             "{health}"
         );
 
-        let models = http(addr, "GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n");
+        let models = http(addr, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         assert!(models.contains("200 OK"), "{models}");
         assert!(models.contains(COMBINED_MODEL_ID), "{models}");
         assert!(!models.contains("keimkern-code"), "{models}");
@@ -5580,7 +6558,7 @@ mod tests {
         let resp = http(
             addr,
             &format!(
-                "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                 body.len(),
                 body
             ),
@@ -5617,7 +6595,7 @@ mod tests {
         let resp = http(
             addr,
             &format!(
-                "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                 body.len(),
                 body
             ),
@@ -5788,7 +6766,7 @@ mod tests {
         ] {
             let response = http(
                 server.addr,
-                &format!("GET /health HTTP/1.1\r\nHost: x\r\n{headers}\r\n"),
+                &format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n{headers}\r\n"),
             );
             assert!(response.contains("400 Bad Request"), "{response}");
         }
@@ -5862,15 +6840,15 @@ mod tests {
         let addr = server.addr;
         let health = http(
             addr,
-            "GET /health HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret-token\r\n\r\n",
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token\r\n\r\n",
         );
         assert!(health.contains("\"backend\":\"seeded\""), "{health}");
         assert!(health.contains("\"gguf_runtime_loaded\":false"), "{health}");
-        let denied = http(addr, "GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n");
+        let denied = http(addr, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         assert!(denied.contains("401"), "{denied}");
         let allowed = http(
             addr,
-            "GET /v1/models HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret-token\r\n\r\n",
+            "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token\r\n\r\n",
         );
         assert!(allowed.contains("200 OK"), "{allowed}");
         server.stop();
@@ -5892,7 +6870,7 @@ mod tests {
         })
         .expect("selected GGUF backend should start without eagerly opening its local model");
         let addr = server.addr;
-        let health = http(addr, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+        let health = http(addr, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         assert!(health.contains("\"backend\":\"gguf\""), "{health}");
         assert!(health.contains("\"gguf_runtime_loaded\":false"), "{health}");
 
@@ -5907,7 +6885,7 @@ mod tests {
         );
         assert!(pseudo.contains("200 OK"), "{pseudo}");
         assert!(pseudo.contains("\"expert_wakes\":0"), "{pseudo}");
-        let health = http(addr, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+        let health = http(addr, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         assert!(health.contains("\"gguf_runtime_loaded\":false"), "{health}");
 
         let escalated = post(
@@ -5925,7 +6903,7 @@ mod tests {
             escalated.contains("could not resolve GGUF path"),
             "{escalated}"
         );
-        let health = http(addr, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+        let health = http(addr, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         assert!(health.contains("\"gguf_runtime_loaded\":false"), "{health}");
         server.stop();
         let _ = std::fs::remove_file(ckpt);
@@ -5975,7 +6953,7 @@ mod tests {
         let resp = http(
             addr,
             &format!(
-                "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                 body.len(),
                 body
             ),
@@ -6003,7 +6981,7 @@ mod tests {
     fn post(addr: SocketAddr, path: &str, body: Value) -> String {
         let body = body.to_string();
         http(addr, &format!(
-            "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             body.len(), body))
     }
 
@@ -6160,7 +7138,7 @@ mod tests {
         .expect("start server");
         let addr = server.addr;
 
-        let models = http(addr, "GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n");
+        let models = http(addr, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         assert!(models.contains("orion-synthexis"), "{models}");
 
         // Symbolic math resolves pseudo, zero expert wakes.
@@ -6362,7 +7340,7 @@ mod tests {
         assert!(resp.contains("17 * 6 = 102"), "{resp}");
         assert!(resp.contains("pseudo-brain"), "{resp}");
         assert!(resp.contains("compute"), "brain decision carries compute status: {resp}");
-        let resp = http(addr, "GET /v1/orion-synthexis/device HTTP/1.1\r\nHost: x\r\n\r\n");
+        let resp = http(addr, "GET /v1/orion-synthexis/device HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         assert!(resp.contains("orion_synthexis.device"), "{resp}");
         assert!(resp.contains("vram_estimate_bytes"), "{resp}");
         let resp = post(addr, "/v1/orion-synthexis/device", json!({"device": "cpu"}));
@@ -6377,7 +7355,14 @@ mod tests {
         assert!(resp.contains("brain_attribution"), "dialogue bypass: {resp}");
         let denied = post(addr, "/v1/orion-synthexis/brain", json!({"query": ""}));
         assert!(denied.contains("400 Bad Request"), "{denied}");
-        let resp = http(addr, "GET /v1/orion-synthexis/everywhere HTTP/1.1\r\nHost: x\r\n\r\n");
+        let resp = http(addr, "GET /v1/orion-synthexis/cluster HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(resp.contains("orion_synthexis.cluster"), "{resp}");
+        assert!(resp.contains("hp-stream-n4000"), "{resp}");
+        let resp = post(addr, "/v1/orion-synthexis/cluster/plan",
+            json!({"shards": [{"name": "dense", "bytes": 4000000000u64, "kind": "Dense", "hotness": 0.0}]}));
+        assert!(resp.contains("orion_synthexis.cluster.plan"), "{resp}");
+        assert!(resp.contains("precache"), "{resp}");
+        let resp = http(addr, "GET /v1/orion-synthexis/everywhere HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         assert!(resp.contains("orion_synthexis.everywhere"), "{resp}");
         assert!(resp.contains("total_wakes_saved"), "{resp}");
         assert!(resp.contains("\"surface\":\"api\""), "{resp}");
@@ -6410,13 +7395,13 @@ mod tests {
         );
         let tools = http(
             addr,
-            "GET /v1/orion-synthexis/tools HTTP/1.1\r\nHost: x\r\n\r\n",
+            "GET /v1/orion-synthexis/tools HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
         );
         assert!(tools.contains("pseudo_answer"), "{tools}");
         assert!(tools.contains("classify_intent"), "{tools}");
         let tiers = http(
             addr,
-            "GET /v1/orion-synthexis/tiers HTTP/1.1\r\nHost: x\r\n\r\n",
+            "GET /v1/orion-synthexis/tiers HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
         );
         assert!(tiers.contains("\"expert_wakes\":1"), "{tiers}"); // long-form gap closure saved one wake
         assert!(tiers.contains("conversational"), "{tiers}");
@@ -6538,7 +7523,7 @@ mod tests {
         assert!(denied.contains("401"), "{denied}");
         let body = json!({"query": "15% of 200"}).to_string();
         let allowed = http(addr, &format!(
-            "POST /v1/orion-synthexis/pseudo HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            "POST /v1/orion-synthexis/pseudo HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             body.len(), body));
         assert!(allowed.contains("\"text\":\"30\""), "{allowed}");
         server.stop();
@@ -6878,7 +7863,7 @@ mod tests {
         let addr = server.addr;
         let list = http(
             addr,
-            "GET /v1/orion-synthexis/experts HTTP/1.1\r\nHost: x\r\n\r\n",
+            "GET /v1/orion-synthexis/experts HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
         );
         assert!(list.contains("\"count\":3"), "{list}");
         assert!(list.contains("\"id\":\"Tiny-mlp\""), "{list}");
@@ -6919,4 +7904,461 @@ mod tests {
         let _ = std::fs::remove_file(ckpt);
         let _ = std::fs::remove_dir_all(dir);
     }
+    #[test]
+    fn bind_policy_fails_closed_for_network_and_public_profiles() {
+        let config = |addr: &str, token: Option<&str>, public_api: bool| ApiConfig {
+            addr: addr.to_string(),
+            token: token.map(str::to_string),
+            backend: BackendMode::PseudoOnly,
+            public_api,
+            ..Default::default()
+        };
+        // Loopback without a token stays the zero-config default.
+        assert!(validate_bind_policy(&config("127.0.0.1:8765", None, false)).is_ok());
+        assert!(validate_bind_policy(&config("[::1]:8765", None, false)).is_ok());
+        assert!(validate_bind_policy(&config("127.0.0.1:8765", None, true)).is_ok());
+        // Non-loopback without / with a short token fails closed.
+        let err = validate_bind_policy(&config("0.0.0.0:8765", None, false))
+            .expect_err("unauthenticated network bind must be refused");
+        assert!(err.contains("refusing to bind non-loopback"), "{err}");
+        let err = validate_bind_policy(&config("0.0.0.0:8765", Some("short"), false))
+            .expect_err("short-token network bind must be refused");
+        assert!(err.contains("short bearer token"), "{err}");
+        assert!(validate_bind_policy(&config(
+            "0.0.0.0:8765",
+            Some("  a-long-enough-token  "),
+            false
+        ))
+        .is_ok());
+        // Whitespace-only token is no token.
+        assert!(validate_bind_policy(&config("0.0.0.0:8765", Some("   "), false)).is_err());
+        // Public/tunnel profile is loopback-only even with a token.
+        let err = validate_bind_policy(&config(
+            "0.0.0.0:8766",
+            Some("a-long-enough-token"),
+            true,
+        ))
+        .expect_err("public profile must not bind the network");
+        assert!(err.contains("loopback"), "{err}");
+        // Wiring: start_server refuses before binding/loading.
+        let err = start_server(&config("0.0.0.0:0", None, false))
+            .err()
+            .expect("start_server must refuse unauthenticated network bind");
+        assert!(err.contains("refusing to bind non-loopback"), "{err}");
+    }
+
+    #[test]
+    fn host_origin_and_authorization_policy_units() {
+        for host in ["127.0.0.1", "127.0.0.1:8765", "127.5.0.9", "localhost", "LOCALHOST:3000", "localhost.", "[::1]", "[::1]:8765"] {
+            assert!(host_header_is_loopback(host), "{host}");
+        }
+        for host in ["evil.example", "evil.example:8765", "192.168.1.5", "0.0.0.0", "localhost.evil.example", "127.0.0.1.evil.example", "[::]", "", "127.0.0.1:abc", "::1"] {
+            assert!(!host_header_is_loopback(host), "{host}");
+        }
+        assert!(origin_is_loopback("http://localhost:5173"));
+        assert!(origin_is_loopback("https://127.0.0.1:8765"));
+        assert!(!origin_is_loopback("https://evil.example"));
+        assert!(!origin_is_loopback("http://localhost.evil.example"));
+        assert!(!origin_is_loopback("http://user@localhost:5173"));
+        assert!(!origin_is_loopback("null"));
+        assert!(authorization_matches(Some("Bearer abc123"), "abc123"));
+        assert!(authorization_matches(Some("bearer abc123"), "abc123"));
+        assert!(authorization_matches(Some("abc123"), "abc123"));
+        assert!(!authorization_matches(Some("Bearer abc124"), "abc123"));
+        assert!(!authorization_matches(Some("Bearer abc12"), "abc123"));
+        assert!(!authorization_matches(None, "abc123"));
+    }
+
+    fn pseudo_only_server(token: Option<&str>, public_api: bool) -> ApiServer {
+        start_server(&ApiConfig {
+            addr: "127.0.0.1:0".to_string(),
+            checkpoint: "missing-hardening-checkpoint.ckpt".into(),
+            backend: BackendMode::PseudoOnly,
+            public_api,
+            token: token.map(str::to_string),
+            ..Default::default()
+        })
+        .expect("PseudoOnly server starts without a checkpoint")
+    }
+
+    #[test]
+    fn private_loopback_http_rejects_foreign_host_and_origin() {
+        let server = pseudo_only_server(None, false);
+        let addr = server.addr;
+
+        // Non-browser client: no Origin, loopback Host, no CORS grant.
+        let resp = http(addr, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(resp.contains("200 OK"), "{resp}");
+        assert!(!resp.contains("Access-Control-Allow-Origin"), "{resp}");
+
+        // Loopback page: origin echoed exactly, never '*'.
+        let resp = http(
+            addr,
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:5173\r\n\r\n",
+        );
+        assert!(resp.contains("200 OK"), "{resp}");
+        assert!(
+            resp.contains("Access-Control-Allow-Origin: http://localhost:5173"),
+            "{resp}"
+        );
+        assert!(!resp.contains("Access-Control-Allow-Origin: *"), "{resp}");
+
+        // Foreign page (CSRF / response-reading) and DNS-rebinding
+        // Host are rejected before any handler runs.
+        let resp = http(
+            addr,
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n",
+        );
+        assert!(resp.contains("403 Forbidden"), "{resp}");
+        let resp = http(addr, "GET /health HTTP/1.1\r\nHost: evil.example\r\n\r\n");
+        assert!(resp.contains("403 Forbidden"), "{resp}");
+        let resp = http(addr, "GET /health HTTP/1.1\r\n\r\n");
+        assert!(resp.contains("403 Forbidden"), "{resp}");
+        let resp = http(
+            addr,
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(resp.contains("400 Bad Request"), "{resp}");
+
+        // Preflight: loopback origin approved, foreign rejected.
+        let resp = http(
+            addr,
+            "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1:3000\r\nAccess-Control-Request-Method: POST\r\n\r\n",
+        );
+        assert!(resp.contains("200 OK"), "{resp}");
+        assert!(
+            resp.contains("Access-Control-Allow-Origin: http://127.0.0.1:3000"),
+            "{resp}"
+        );
+        let resp = http(
+            addr,
+            "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nAccess-Control-Request-Method: POST\r\n\r\n",
+        );
+        assert!(resp.contains("403 Forbidden"), "{resp}");
+        server.stop();
+    }
+
+    #[test]
+    fn http_request_framing_limits_are_enforced() {
+        let server = pseudo_only_server(None, false);
+        let addr = server.addr;
+
+        // Oversized request line / header line / header count.
+        let resp = http(
+            addr,
+            &format!("GET /{} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "a".repeat(9_000)),
+        );
+        assert!(resp.contains("414"), "{resp}");
+        let resp = http(
+            addr,
+            &format!(
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: {}\r\n\r\n",
+                "a".repeat(9_000)
+            ),
+        );
+        assert!(resp.contains("431"), "{resp}");
+        let mut many = String::from("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+        for index in 0..70 {
+            many.push_str(&format!("X-H{index}: v\r\n"));
+        }
+        many.push_str("\r\n");
+        let resp = http(addr, &many);
+        assert!(resp.contains("431"), "{resp}");
+
+        // Malformed framing fails closed.
+        for request in [
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nnot-a-header\r\n\r\n",
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost\r\nOrigin: http://localhost\r\n\r\n",
+            "GET http://evil.example/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            "GET /health HTTP/9.9\r\nHost: 127.0.0.1\r\n\r\n",
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: +5\r\n\r\n",
+        ] {
+            let resp = http(addr, request);
+            assert!(resp.contains("400 Bad Request"), "{request:?} -> {resp}");
+        }
+
+        // Declared body over the cap is refused from the header alone.
+        let resp = http(
+            addr,
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n",
+                MAX_BODY_BYTES + 1
+            ),
+        );
+        assert!(resp.contains("413"), "{resp}");
+
+        // Body that ends early is a 400, not a hang or a panic.
+        let mut stream = TcpStream::connect(addr).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .write_all(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10\r\n\r\nabc")
+            .unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        assert!(resp.contains("400 Bad Request"), "{resp}");
+        server.stop();
+    }
+
+    #[test]
+    fn token_auth_precedes_body_and_preflight_is_credential_free() {
+        let server = pseudo_only_server(Some("a-long-enough-token"), false);
+        let addr = server.addr;
+
+        // Browser preflight has no Authorization header by design.
+        let resp = http(
+            addr,
+            "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:5173\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization, content-type\r\n\r\n",
+        );
+        assert!(resp.contains("200 OK"), "{resp}");
+
+        let resp = http(addr, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(resp.contains("401"), "{resp}");
+        let resp = http(
+            addr,
+            "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer a-long-enough-token\r\n\r\n",
+        );
+        assert!(resp.contains("200 OK"), "{resp}");
+        let resp = http(
+            addr,
+            "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong-token-value\r\n\r\n",
+        );
+        assert!(resp.contains("401"), "{resp}");
+
+        // Unauthenticated + large declared body: 401 immediately,
+        // without the server waiting to buffer the body. The short
+        // read timeout makes a regression fail instead of hang.
+        let mut stream = TcpStream::connect(addr).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .write_all(
+                format!(
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n",
+                    MAX_BODY_BYTES
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).expect("401 without body");
+        assert!(resp.contains("401"), "{resp}");
+        server.stop();
+    }
+
+    #[test]
+    fn worker_pool_is_bounded_and_recovers() {
+        // Unit bound.
+        let slots = Arc::new(WorkerSlots {
+            active: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut guards = Vec::new();
+        for _ in 0..MAX_WORKERS {
+            guards.push(slots.try_acquire().expect("slot within bound"));
+        }
+        assert!(slots.try_acquire().is_none(), "pool must be bounded");
+        guards.pop();
+        assert!(slots.try_acquire().is_some(), "released slot is reusable");
+        drop(guards);
+
+        // Integration: MAX_WORKERS stalled connections (partial
+        // headers) saturate the pool; the next request gets 503, and
+        // closing the stalled sockets restores service.
+        let server = pseudo_only_server(None, false);
+        let addr = server.addr;
+        let mut stalled = Vec::new();
+        for _ in 0..MAX_WORKERS {
+            let mut stream = TcpStream::connect(addr).expect("connect stalled");
+            stream
+                .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1")
+                .unwrap();
+            stalled.push(stream);
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut saturated = false;
+        while Instant::now() < deadline {
+            let resp = http(addr, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            if resp.contains("503") {
+                saturated = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(saturated, "saturated pool must answer 503");
+        drop(stalled);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut recovered = false;
+        while Instant::now() < deadline {
+            let resp = http(addr, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            if resp.contains("200 OK") {
+                recovered = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(recovered, "pool must recover after stalled clients leave");
+        server.stop();
+    }
+
+    #[test]
+    fn session_ids_and_session_sizes_are_bounded() {
+        assert_eq!(validate_session_id("uni1").unwrap(), "uni1");
+        assert_eq!(validate_session_id("a.b:c-d_e").unwrap(), "a.b:c-d_e");
+        for bad in ["", "../evil", "a/b", "a b", "a\\b", "caf\u{e9}"] {
+            assert!(validate_session_id(bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_session_id(&"a".repeat(MAX_SESSION_ID_BYTES)).is_ok());
+        assert!(validate_session_id(&"a".repeat(MAX_SESSION_ID_BYTES + 1)).is_err());
+        assert_eq!(session_id(&json!({})).unwrap(), "default");
+        assert_eq!(session_id(&json!({"user": "u1"})).unwrap(), "u1");
+        assert!(session_id(&json!({"session_id": 42})).is_err());
+        assert!(session_id(&json!({"session_id": "a/b"})).is_err());
+        assert!(tool_session_id(&json!({"session_id": "a b"})).is_err());
+
+        // Per-session collections and strings are capped at the store
+        // boundary even if a turn produced more.
+        let mut session = UnifiedSession::new("s", COMBINED_MODEL_ID);
+        for index in 0..(MAX_FACTS + 10) {
+            session
+                .facts
+                .push((format!("k{index}"), "v".repeat(MAX_FACT_VALUE_BYTES + 100)));
+        }
+        session.dialogue.user_history = (0..MAX_HISTORY + 10)
+            .map(|index| format!("h{index}-{}", "x".repeat(5_000)))
+            .collect();
+        session.dialogue.verified_qa = (0..MAX_VERIFIED_QA + 10)
+            .map(|index| (format!("q{index}"), "a".repeat(5_000)))
+            .collect();
+        bound_unified_session(&mut session);
+        assert_eq!(session.facts.len(), MAX_FACTS);
+        assert!(session
+            .facts
+            .iter()
+            .all(|(_, value)| value.len() <= MAX_FACT_VALUE_BYTES));
+        assert_eq!(session.dialogue.user_history.len(), MAX_HISTORY);
+        assert_eq!(session.dialogue.verified_qa.len(), MAX_VERIFIED_QA);
+        assert!(session
+            .dialogue
+            .verified_qa
+            .iter()
+            .all(|(_, answer)| answer.len() <= 4 * 1024));
+
+        // HTTP boundary: invalid session ids and oversized
+        // fact/graph fields are refused, valid ones still work.
+        let server = pseudo_only_server(None, false);
+        let resp = post(
+            server.addr,
+            "/v1/orion-synthexis/session/fact",
+            json!({"session_id": "../evil", "key": "k", "value": "v"}),
+        );
+        assert!(resp.contains("400"), "{resp}");
+        assert!(resp.contains("session_id"), "{resp}");
+        let resp = post(
+            server.addr,
+            "/v1/orion-synthexis/session/fact",
+            json!({"session_id": "s1", "key": "k",
+                   "value": "v".repeat(MAX_FACT_VALUE_BYTES + 1)}),
+        );
+        assert!(resp.contains("400"), "{resp}");
+        assert!(resp.contains("fact value"), "{resp}");
+        let resp = post(
+            server.addr,
+            "/v1/orion-synthexis/session/graph",
+            json!({"session_id": "s1", "action": "assert",
+                   "subject": "x".repeat(MAX_GRAPH_FIELD_BYTES + 1),
+                   "relation": "is", "object": "y", "polarity": "supports",
+                   "source": "test"}),
+        );
+        assert!(resp.contains("400"), "{resp}");
+        let resp = post(
+            server.addr,
+            "/v1/orion-synthexis/session/fact",
+            json!({"session_id": "s1", "key": "project", "value": "KeimKern"}),
+        );
+        assert!(resp.contains("200 OK"), "{resp}");
+        server.stop();
+
+        // Stop sequences are count/size bounded too.
+        assert!(sampling_from(&json!({"stop": ["a", "b"]})).is_ok());
+        assert!(sampling_from(&json!({"stop": vec!["x"; MAX_STOP_SEQUENCES + 1]})).is_err());
+        assert!(sampling_from(&json!({"stop": "x".repeat(MAX_STOP_SEQUENCE_BYTES + 1)})).is_err());
+        assert!(sampling_from(&json!({"stop": [42]})).is_err());
+    }
+
+    #[test]
+    fn public_profile_brain_is_isolated_per_request() {
+        // Unit: two request brains share nothing.
+        let mut first = RequestBrain::new();
+        let second = RequestBrain::new();
+        let _ = first.brain.finalize_answer("hello there", "hi", "test", 0.9);
+        assert_eq!(first.brain.finalized_answers, 1);
+        assert_eq!(second.brain.finalized_answers, 0);
+        assert_eq!(second.brain.discourse.turns, 0);
+
+        // HTTP: identical anonymous requests get identical answers
+        // (content + brain attribution), even after intervening
+        // requests that would teach/poison a shared brain or the
+        // symbolic engines.
+        let server = pseudo_only_server(None, true);
+        let addr = server.addr;
+        let ask = |content: &str| -> Value {
+            let resp = post(
+                addr,
+                "/v1/chat/completions",
+                json!({
+                    "model": COMBINED_MODEL_ID,
+                    "messages": [{"role": "user", "content": content}]
+                }),
+            );
+            assert!(resp.contains("200 OK"), "{resp}");
+            // Public profile stays world-readable by design.
+            assert!(
+                resp.contains("Access-Control-Allow-Origin: *"),
+                "{resp}"
+            );
+            serde_json::from_str(resp.split_once("\r\n\r\n").unwrap().1).unwrap()
+        };
+        let before = ask("what does spellcheck mean?");
+        let _ = ask("ttt learn: alpha beta gamma delta");
+        let _ = ask("My name is Zebra and I live in Atlantis, remember that");
+        let after = ask("what does spellcheck mean?");
+        for field in ["content"] {
+            assert_eq!(
+                before["choices"][0]["message"][field],
+                after["choices"][0]["message"][field],
+                "public answers must not drift with other callers' traffic"
+            );
+        }
+        // Attribution embeds process-global compute counters
+        // (gpu_ops/cpu_ops) that legitimately move between requests;
+        // compare everything before that suffix.
+        let brain_core = |value: &Value| {
+            value["orion_synthexis"]["brain"]
+                .as_str()
+                .unwrap()
+                .split(" compute[")
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            brain_core(&before),
+            brain_core(&after),
+            "public brain attribution must be per-request, not shared"
+        );
+        assert_eq!(
+            before["orion_synthexis"]["tier"], after["orion_synthexis"]["tier"]
+        );
+        // Tunnel hostname Host is accepted on the public profile.
+        let resp = http(
+            addr,
+            "GET /health HTTP/1.1\r\nHost: example.trycloudflare.com\r\n\r\n",
+        );
+        assert!(resp.contains("200 OK"), "{resp}");
+        server.stop();
+    }
+
 }

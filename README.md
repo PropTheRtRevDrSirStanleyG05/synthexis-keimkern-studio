@@ -1,7 +1,7 @@
 # Synthexis KeimKern Studio
 
 **Repository slug:** `synthexis-keimkern-studio`  
-**Current package version:** `0.3.9` (validation-only; not production-ready)
+**Current package version:** `0.3.10` (validation-only; not production-ready)
 
 Synthexis KeimKern Studio is a GUI-first research project for a **standalone Procedurally Generated Seed AI** and the development harness it is intended to power. This repository contains an early, bounded prototype (CPU, with optional wgpu GPU kernels)—not a completed general-purpose language model, semantic coding agent, or finished harness. Pseudo-AI carries this release; seeded flagship AI is held back (below).
 
@@ -282,7 +282,7 @@ cargo test --locked --no-fail-fast
 cargo fmt --all -- --check
 ```
 
-These commands are for building and validating the application, not for the intended GUI-first training workflow. See [`RELEASE-NOTES.md`](RELEASE-NOTES.md) for v0.3.9 release notes and [`docs/release-workflow.md`](docs/release-workflow.md) for release details; the v0.3.0 package notes below are historical.
+These commands are for building and validating the application, not for the intended GUI-first training workflow. See [`RELEASE-NOTES.md`](RELEASE-NOTES.md) for v0.3.10 release notes and [`docs/release-workflow.md`](docs/release-workflow.md) for release details; the v0.3.0 package notes below are historical.
 
 ## Community knowledge contributions
 
@@ -342,3 +342,6 @@ clear these product-readiness gates. See the
 
 Craft Anything integration is planned for a later round — plan only in
 this release, no code shipped: [docs/craft-anything-plan.md](docs/craft-anything-plan.md).
+
+- Clustering (v0.3.10): general universal device pool (ADB/USB-NCM/mDNS/WireGuard/LAN), capability probe (RAM/VRAM/bandwidth/ISA), tensor-split/MoE allocator, weak-node specialists, hot-swap hysteresis/checkpoint, pool tiers, Q4 KV, swap/RAM-Boost guard, pre-cache planning; exact profiles for Stanley's fleet (N4000 HP Stream + Phaser 360, i9+RTX 3070, OptiPlex 3010 i3-3220 MoE vault, Duet 5, Pixel 7 Pro, moto g stylus 2025, Nord N200, Tab A7 Lite, Honor P20 Lite) plus generic unknown-device profile — see [docs/clustering.md](docs/clustering.md). Simulated-fleet tested; real-node RPC execution needs hardware proof.
+- Bug-hunt hardening (v0.3.10): cluster fuzz/backtracking/NaN/checkpoint guards, unicode/recursion panic fixes, prompt `file:` local-read removal, API bind-token/CORS/Host/worker/session limits, isolated public-profile brain, context-keyed exact cache, training/video/corpus caps, attachment routing.

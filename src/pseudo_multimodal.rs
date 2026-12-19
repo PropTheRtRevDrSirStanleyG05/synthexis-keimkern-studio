@@ -80,6 +80,14 @@ const MAX_IMAGE_PIXELS: usize = 4_000_000;
 const MAX_IMAGE_SIDE: usize = 4096;
 const MAX_AUDIO_SAMPLES: usize = 48_000 * 120;
 const MAX_FRAMES: usize = 64;
+/// Aggregate video budgets. Per-frame caps alone amplify: 64 frames
+/// at the 8 MiB payload / 4 Mpixel image caps would retain ~512 MiB
+/// of encoded payload and ~768 MiB of decoded RGB. The whole
+/// sequence is therefore capped before any frame is decoded
+/// (encoded total) and while decoding (pixel total), and frames
+/// are reduced to a 32x32 grid + stats and dropped one at a time.
+const MAX_VIDEO_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+const MAX_VIDEO_TOTAL_PIXELS: usize = 8_000_000;
 const MAX_TABLE_ROWS: usize = 5_000;
 const MAX_TABLE_COLS: usize = 64;
 
@@ -131,15 +139,25 @@ fn strip_prefix<'a>(q: &'a str, prefixes: &[&str]) -> Option<&'a str> {
 /// are refused by extension).
 pub fn decode_payload(payload: &str) -> Option<Vec<u8>> {
     let p = payload.trim();
-    if let Some(rest) = strip_prefix(p, &["file:"]) {
-        return read_media_file(rest.trim());
+    if strip_prefix(p, &["file:"]).is_some() {
+        // SECURITY: prompt text is remote-input reachable (API chat);
+        // file: payloads would be arbitrary local-file read. Attachments
+        // go through the GUI picker / media parts, never prompt text.
+        return None;
     }
     let b64 = if p.to_lowercase().starts_with("data:") {
         p.split_once(";base64,")?.1
     } else {
         p
     };
-    let bytes = crate::core_multimodal::base64_decode(b64.trim()).ok()?;
+    let b64 = b64.trim();
+    // Reject before decoding: base64 expands ~4:3, so an encoded
+    // payload longer than the decoded cap can never be accepted;
+    // decoding it first would allocate the full oversize buffer.
+    if b64.len() > MAX_PAYLOAD_BYTES / 3 * 4 + 4 {
+        return None;
+    }
+    let bytes = crate::core_multimodal::base64_decode(b64).ok()?;
     if bytes.is_empty() || bytes.len() > MAX_PAYLOAD_BYTES {
         return None;
     }
@@ -168,10 +186,7 @@ fn read_media_file(path: &str) -> Option<Vec<u8>> {
 /// escapes are expanded (query-form convention from sweep_nlp).
 fn decode_text_payload(payload: &str) -> Option<String> {
     let p = payload.trim();
-    if let Some(rest) = strip_prefix(p, &["file:"]) {
-        let bytes = read_media_file(rest.trim())?;
-        return String::from_utf8(bytes).ok();
-    }
+    if strip_prefix(p, &["file:"]).is_some() { return None; } // see decode_payload
     if !p.contains('\n') && !p.contains(',') && !p.contains('|') && p.len() > 40 {
         if let Some(bytes) = decode_payload(p) {
             if let Ok(s) = String::from_utf8(bytes) {
@@ -1849,7 +1864,21 @@ pub fn analyze_frames(frames: &[Image]) -> Option<VideoAnalysis> {
     if frames.len() < 2 || frames.len() > MAX_FRAMES {
         return None;
     }
+    let total_pixels: usize = frames
+        .iter()
+        .map(|f| f.width.saturating_mul(f.height))
+        .sum();
+    if total_pixels > MAX_VIDEO_TOTAL_PIXELS {
+        return None;
+    }
     let grids: Vec<Vec<f64>> = frames.iter().map(|f| downsample_gray(f, 32, 32)).collect();
+    analyze_grids(&grids)
+}
+
+fn analyze_grids(grids: &[Vec<f64>]) -> Option<VideoAnalysis> {
+    if grids.len() < 2 || grids.len() > MAX_FRAMES {
+        return None;
+    }
     let brightness: Vec<f64> = grids
         .iter()
         .map(|g| g.iter().sum::<f64>() / g.len() as f64)
@@ -1894,7 +1923,7 @@ pub fn analyze_frames(frames: &[Image]) -> Option<VideoAnalysis> {
         0.0
     };
     Some(VideoAnalysis {
-        frames: frames.len(),
+        frames: grids.len(),
         frame_diffs: diffs,
         scene_cuts,
         mean_motion: mean_diff,
@@ -1913,25 +1942,38 @@ fn video_answer(payload: &str) -> Option<MultimodalAnswer> {
     if parts.len() < 2 || parts.len() > MAX_FRAMES {
         return None;
     }
-    let mut frames = Vec::new();
+    // Aggregate encoded-size cap checked before decoding any frame.
+    let encoded_total: usize = parts.iter().map(|p| p.len()).sum();
+    if encoded_total > MAX_VIDEO_PAYLOAD_BYTES {
+        return None;
+    }
+    // Stream: decode one frame, reduce it to grid + keyframe stats,
+    // drop it. Retained state is 64 tiny grids, never 64 images.
+    let mut grids: Vec<Vec<f64>> = Vec::with_capacity(parts.len());
+    let mut frame_summaries: Vec<(&'static str, f64)> = Vec::with_capacity(parts.len());
+    let mut total_pixels = 0usize;
     for part in &parts {
         let bytes = decode_payload(part)?;
-        frames.push(decode_image(&bytes)?);
+        let frame = decode_image(&bytes)?;
+        total_pixels = total_pixels.saturating_add(frame.width.saturating_mul(frame.height));
+        if total_pixels > MAX_VIDEO_TOTAL_PIXELS {
+            return None;
+        }
+        grids.push(downsample_gray(&frame, 32, 32));
+        let st = image_stats(&frame);
+        let color = st
+            .dominant_colors
+            .first()
+            .map(|(name, _, _)| *name)
+            .unwrap_or("gray");
+        frame_summaries.push((color, st.mean_luminance));
     }
-    let a = analyze_frames(&frames)?;
+    let a = analyze_grids(&grids)?;
     let keyframes: Vec<String> = std::iter::once(1usize)
         .chain(a.scene_cuts.iter().copied())
         .map(|idx| {
-            let st = image_stats(&frames[idx - 1]);
-            let color = st
-                .dominant_colors
-                .first()
-                .map(|(name, _, _)| *name)
-                .unwrap_or("gray");
-            format!(
-                "frame {idx} mostly {color}, luminance {:.0}",
-                st.mean_luminance
-            )
+            let (color, luminance) = frame_summaries[idx - 1];
+            format!("frame {idx} mostly {color}, luminance {luminance:.0}")
         })
         .collect();
     let cuts = if a.scene_cuts.is_empty() {
@@ -2982,6 +3024,31 @@ mod tests {
         let a = answer(&still).unwrap();
         assert!(a.text.contains("no scene cuts"), "{}", a.text);
         assert!(a.text.contains("100% static"), "{}", a.text);
+    }
+
+    #[test]
+    fn video_aggregate_budgets_cap_frame_amplification() {
+        // Each frame is individually legal (2000x2000 = 4 Mpixel, at
+        // the per-image cap) but three of them exceed the aggregate
+        // pixel budget: declined instead of retaining ~36 MiB+ RGB.
+        let big = Image {
+            width: 2000,
+            height: 2000,
+            rgb: vec![[0, 0, 0]; 2000 * 2000],
+        };
+        assert!(analyze_frames(&[big.clone(), big.clone()]).is_some());
+        assert!(analyze_frames(&[big.clone(), big.clone(), big]).is_none());
+
+        // Encoded-total cap fires before any frame is decoded: two
+        // individually-legal-size payloads over the aggregate cap.
+        let frame = b64(&ppm(8, 8, |_, _| [10, 10, 10]));
+        let padded = format!("{frame}{}", "A".repeat(MAX_VIDEO_PAYLOAD_BYTES / 2));
+        let payload = format!("{padded} ||| {padded}");
+        assert!(video_answer(&payload).is_none());
+
+        // Oversize single payload is rejected pre-decode by length.
+        let huge = "A".repeat(MAX_PAYLOAD_BYTES / 3 * 4 + 8);
+        assert!(decode_payload(&huge).is_none());
     }
 
     #[test]

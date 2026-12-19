@@ -6,7 +6,7 @@ Separately, the public Pseudo-AI service worker polls the repository's `main` br
 
 The release workflow runs on a `v*` tag or from **Actions → Release → Run workflow**. A manual run defaults to `publish=false`, building and uploading verified artifacts without creating a release; manual publication requires `publish=true`. A tag push is the normal release path. Publication waits for the Linux, Windows, and Android jobs, verifies the `.deb`, AppImage, standalone `.exe`, APK, package versions, and checksums, then attaches the artifacts. Its `contents: write` permission is needed to attach release files.
 
-v0.3.9 is the current validation release: Pseudo-AI Central Executive Brain (CfC+DEQ bottleneck), exhaustive low-compute sweep, multimodal Pseudo-AI, chatbar attachments, CPU+GPU dispatch, and public-benchmark results (Pseudo-only 7,604/19,221 = 39.6%, 94.1% answered; see docs/benchmarks/). A passing package build is not production readiness: v0.3.9 remains validation-only, not production-ready, and makes no frontier-parity claim. Earlier release details below are historical.
+v0.3.10 is the current validation release: general clustering with universal device support and exact fleet hardware profiles, plus app-wide bug-hunt hardening (API bind/CORS/Host/worker/session limits, brain isolation, cache context, memory caps), on top of v0.3.9 Pseudo-AI brain/sweep/multimodal/benchmarks (Pseudo-only 7,604/19,221 = 39.6%). A passing package build is not production readiness: v0.3.10 remains validation-only, not production-ready, and makes no frontier-parity claim. Earlier release details below are historical.
 
 ## Pre-release gates
 

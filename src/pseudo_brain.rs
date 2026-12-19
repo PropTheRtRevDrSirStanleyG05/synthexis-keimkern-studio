@@ -398,8 +398,10 @@ pub fn scratchpad_microcall(query: &str) -> Option<(String, f32)> {
     let toks: Vec<&str> = query.split_whitespace().collect();
     for w in toks.windows(3) {
         if let (Ok(a), Ok(b)) = (w[0].parse::<f64>(), w[2].parse::<f64>()) {
+            if !a.is_finite() || !b.is_finite() { continue; }
             let r = match w[1] { "+" => a + b, "-" => a - b, "*" | "x" => a * b,
                 "/" if b != 0.0 => a / b, _ => continue };
+            if !r.is_finite() { continue; }
             return Some((format!("{} {} {} = {}", w[0], w[1], w[2], r), r as f32));
         }
     }
@@ -530,13 +532,29 @@ pub fn denoising_rewrite(text: &str, passes: usize) -> String {
     for _ in 0..passes.clamp(1, 8) {
         let mut changed = false;
         for (bad, good) in CLICHE {
-            if out.to_lowercase().contains(bad) {
-                // Case-insensitive replace via lowercase scan.
-                let lower = out.to_lowercase();
-                if let Some(pos) = lower.find(bad) {
-                    out.replace_range(pos..pos + bad.len(), good);
-                    changed = true;
+            // Unicode-safe case-insensitive search on the ORIGINAL string:
+            // lowercasing can change byte lengths (e.g. İ -> i̇), so a
+            // lowercase offset must never index the original (panic).
+            let mut start = 0;
+            while start < out.len() {
+                let Some(rel) = out[start..].to_lowercase().find(bad) else { break };
+                // Map lowercase offset back by scanning char boundaries.
+                let mut mapped = None;
+                for (off, _) in out[start..].char_indices() {
+                    if out[start + off..].to_lowercase().starts_with(bad) { mapped = Some(start + off); break; }
+                    if off > rel + bad.len() * 4 { break; }
                 }
+                let Some(pos) = mapped else { break };
+                // Find original end: consume chars until lowercase length covers bad.
+                let mut end = pos; let mut acc = String::new();
+                for ch in out[pos..].chars() {
+                    acc.extend(ch.to_lowercase()); end += ch.len_utf8();
+                    if acc.len() >= bad.len() { break; }
+                }
+                if acc != *bad { break; }
+                out.replace_range(pos..end, good);
+                changed = true;
+                start = pos + good.len();
             }
         }
         out = out.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -722,8 +740,16 @@ impl DiscourseState {
     pub fn resolve_coreference(&self, query: &str) -> Option<(String, String)> {
         let entity = self.entities.first()?.clone();
         for pronoun in [" it ", " that ", " this ", " them ", " those "] {
-            if query.to_lowercase().contains(pronoun) {
-                return Some((query.replacen(pronoun.trim(), &entity, 1), entity));
+            if let Some(pos) = query.to_lowercase().find(pronoun) {
+                // Replace only the whole pronoun word, never a substring
+                // inside another word ("with it" must not corrupt "with").
+                // Pronouns are ASCII; verify boundary offsets are char-safe.
+                let wstart = pos + 1; let wend = wstart + pronoun.trim().len();
+                if query.is_char_boundary(wstart) && query.is_char_boundary(wend)
+                    && query[wstart..wend].eq_ignore_ascii_case(pronoun.trim()) {
+                    let mut r = query.to_string(); r.replace_range(wstart..wend, &entity);
+                    return Some((r, entity));
+                }
             }
         }
         if query.to_lowercase().starts_with("what about it") {

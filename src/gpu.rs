@@ -2746,6 +2746,18 @@ pub struct GpuPanelState {
     pub report: Option<SelfTestReport>,
     pub seedify_report: Option<String>,
     pub status: String,
+    // Per-frame render caches. The panel used to construct a whole
+    // KeimModel and re-format every summary on every egui frame;
+    // these are computed once (budget/estimate are constants of the
+    // fixed fixture config) or only when their source changes
+    // (info/report), and the pseudo-GPU status line refreshes at
+    // most once per second instead of cloning adapter strings and
+    // re-formatting per frame.
+    cached_budget_label: Option<String>,
+    cached_estimate_label: Option<String>,
+    cached_info_summary: Option<String>,
+    cached_report_summary: Option<String>,
+    cached_pseudo_status: Option<(std::time::Instant, String)>,
 }
 impl Default for GpuPanelState {
     fn default() -> Self {
@@ -2755,7 +2767,62 @@ impl Default for GpuPanelState {
             report: None,
             seedify_report: None,
             status: String::new(),
+            cached_budget_label: None,
+            cached_estimate_label: None,
+            cached_info_summary: None,
+            cached_report_summary: None,
+            cached_pseudo_status: None,
         }
+    }
+}
+impl GpuPanelState {
+    fn set_info(&mut self, info: GpuInfo) {
+        self.cached_info_summary = Some(info.summary());
+        self.info = Some(info);
+    }
+    fn set_report(&mut self, report: SelfTestReport) {
+        self.cached_report_summary = Some(report.summary());
+        self.report = Some(report);
+    }
+    /// Fixture VRAM-budget + RTX 3070 estimate labels, built once.
+    fn fixture_labels(&mut self) -> (&str, &str) {
+        if self.cached_budget_label.is_none() {
+            let model = KeimModel::new(KeimConfig {
+                vocab: 2048,
+                hidden: 192,
+                basis_k: 3,
+                rank: 12,
+                emb_dim: 24,
+                ..KeimConfig::default()
+            });
+            self.cached_budget_label = Some(VramBudget::estimate(&model, 8, 32).summary());
+            let (flops, est) = rtx3070_estimate(&model.cfg);
+            self.cached_estimate_label = Some(format!(
+                "RTX 3070 training estimate (not measured): {:.2} MFLOP/token, ~{:.0} tok/s compute-bound ceiling",
+                flops / 1e6,
+                est
+            ));
+        }
+        (
+            self.cached_budget_label.as_deref().unwrap_or_default(),
+            self.cached_estimate_label.as_deref().unwrap_or_default(),
+        )
+    }
+    fn pseudo_status_label(&mut self) -> &str {
+        let stale = self
+            .cached_pseudo_status
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_secs(1));
+        if stale {
+            self.cached_pseudo_status = Some((
+                std::time::Instant::now(),
+                crate::gpu_pseudo::status().summary(),
+            ));
+        }
+        self.cached_pseudo_status
+            .as_ref()
+            .map(|(_, label)| label.as_str())
+            .unwrap_or_default()
     }
 }
 
@@ -2766,7 +2833,10 @@ pub fn gpu_panel(ui: &mut eframe::egui::Ui, st: &mut GpuPanelState) {
     ui.heading("GPU / VRAM · wgpu kernels (8 GB budget, RTX 3070-class)");
     ui.label("Dense and procedural projections plus supported Chimera inference kernels use GPU with CPU fallback.");
     ui.label("Pseudo-AI Tier brain (Titans/CfC/DEQ/ESN-RLS/hypernetwork/HDC) uses fused wgpu kernels with identical CPU fallback; Auto prefers a physical adapter and stays on CPU for software adapters.");
-    ui.label(crate::gpu_pseudo::status().summary());
+    {
+        let label = st.pseudo_status_label();
+        ui.label(label);
+    }
     ui.label("Training offloads selected backward stages, gradient averaging/clipping, and prepared-gradient Adam; most gradient production remains CPU-side. Hidden-state TTT BPTT stays CPU-only until exact GPU parity is established.");
     ui.horizontal(|ui| {
         ui.label("Device:");
@@ -2775,10 +2845,10 @@ pub fn gpu_panel(ui: &mut eframe::egui::Ui, st: &mut GpuPanelState) {
         ui.radio_value(&mut st.choice, DeviceChoice::Gpu, "GPU");
         crate::gpu_pseudo::set_device_choice(st.choice);
         if ui.button("Detect GPU").clicked() {
-            st.info = Some(probe());
+            st.set_info(probe());
         }
         if ui.button("Run GPU self-test").clicked() {
-            st.report = Some(self_test());
+            st.set_report(self_test());
             st.status = "self-test done".into();
         }
         if ui.button("Run GPU seedify self-test").clicked() {
@@ -2787,25 +2857,16 @@ pub fn gpu_panel(ui: &mut eframe::egui::Ui, st: &mut GpuPanelState) {
         }
     });
     ui.label("Device choice applies to Chimera Layers, the Pseudo-AI brain, and seedification (keimseed --gpu auto/cpu/gpu): candidate screening + least-squares + quantization on GPU, ~16 MiB VRAM streaming chunks, clean CPU fallback. Explicit CPU forces every CPU reference path.");
-    if let Some(info) = &st.info {
-        ui.label(info.summary());
+    if let Some(summary) = &st.cached_info_summary {
+        ui.label(summary);
     }
-    let model = KeimModel::new(KeimConfig {
-        vocab: 2048,
-        hidden: 192,
-        basis_k: 3,
-        rank: 12,
-        emb_dim: 24,
-        ..KeimConfig::default()
-    });
-    ui.label(VramBudget::estimate(&model, 8, 32).summary());
-    let (flops, est) = rtx3070_estimate(&model.cfg);
-    ui.label(format!(
-        "RTX 3070 training estimate (not measured): {:.2} MFLOP/token, ~{:.0} tok/s compute-bound ceiling",
-        flops / 1e6, est
-    ));
-    if let Some(r) = &st.report {
-        ui.label(r.summary());
+    {
+        let (budget, estimate) = st.fixture_labels();
+        ui.label(budget);
+        ui.label(estimate);
+    }
+    if let Some(summary) = &st.cached_report_summary {
+        ui.label(summary);
     }
     if let Some(r) = &st.seedify_report {
         ui.label(r);
@@ -2819,6 +2880,30 @@ pub fn gpu_panel(ui: &mut eframe::egui::Ui, st: &mut GpuPanelState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_panel_labels_are_cached_not_rebuilt_per_frame() {
+        let mut st = GpuPanelState::default();
+        let (budget1, estimate1) = st.fixture_labels();
+        let (budget1, estimate1) = (budget1.to_string(), estimate1.to_string());
+        assert!(budget1.contains("VRAM est"), "{budget1}");
+        assert!(estimate1.contains("RTX 3070 training estimate"), "{estimate1}");
+        // Second frame: same cached strings, no model reconstruction.
+        let budget_ptr = st.cached_budget_label.as_ref().unwrap().as_ptr();
+        let (budget2, estimate2) = st.fixture_labels();
+        assert_eq!((budget2, estimate2), (budget1.as_str(), estimate1.as_str()));
+        assert_eq!(st.cached_budget_label.as_ref().unwrap().as_ptr(), budget_ptr);
+
+        st.set_info(GpuInfo::unavailable("no adapter in test"));
+        let summary = st.cached_info_summary.clone().unwrap();
+        assert!(summary.contains("no adapter in test"), "{summary}");
+        st.set_info(GpuInfo::unavailable("different reason"));
+        assert!(st
+            .cached_info_summary
+            .as_deref()
+            .unwrap()
+            .contains("different reason"));
+    }
 
     #[test]
     fn wgsl_mul64_mirror_matches_wrapping_u64() {

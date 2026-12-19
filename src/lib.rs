@@ -11,6 +11,7 @@ mod atomic_file;
 mod auto_learn;
 pub mod calibration;
 pub mod cascade;
+pub mod cluster;
 #[cfg(not(target_os = "android"))]
 pub mod cloudflare_tunnel;
 pub mod combined;
@@ -200,6 +201,61 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
+
+// --- training concurrency cap -------------------------------------
+// Training spawns were bounded only by disabled buttons: the spawn
+// functions themselves never checked, so a second call (double
+// click in one frame, another panel, future callers) started a
+// second concurrent trainer overwriting the shared cancel flag and
+// progress state. Every spawn_* training entry point now claims
+// the single corpus-training slot up front, and the core-lab
+// background trainers (which have no running flag) claim this
+// process-wide slot for the thread's lifetime.
+static CORE_LAB_TRAINING_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct TrainingJobGuard;
+impl Drop for TrainingJobGuard {
+    fn drop(&mut self) {
+        CORE_LAB_TRAINING_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+/// Claim the core-lab training slot. On success the spawned thread
+/// must bind `let _guard = TrainingJobGuard;` so the slot releases
+/// when it finishes (including early returns).
+fn try_claim_core_lab_training() -> bool {
+    CORE_LAB_TRAINING_ACTIVE
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
+/// A text-only Pseudo-AI answer must never short-circuit a request
+/// that carries an attachment: the attachment would be silently
+/// ignored (and cleared from the composer as if used). With an
+/// attachment present the request routes to the media-conditioned
+/// Seeded path, or to the explicit attachment error for backends
+/// that cannot process media (PseudoOnly / GGUF).
+fn pseudo_short_circuit_allowed(has_attachment: bool) -> bool {
+    !has_attachment
+}
+
+/// Cheap change fingerprint for the append-mostly chat transcript:
+/// length plus FNV-1a over the first/last 128 bytes. Detects
+/// appends, clears, and replacements without hashing or cloning
+/// the whole transcript per frame.
+fn transcript_fingerprint(text: &str) -> u64 {
+    let bytes = text.as_bytes();
+    let mut h = 0xcbf29ce484222325u64 ^ (bytes.len() as u64).wrapping_mul(0x100000001b3);
+    let head = &bytes[..bytes.len().min(128)];
+    let tail = &bytes[bytes.len().saturating_sub(128)..];
+    for &b in head.iter().chain(tail.iter()) {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+const TRAINING_ALREADY_RUNNING: &str =
+    "A training job is already running; wait for it to finish or cancel it before starting another.";
+
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -250,7 +306,7 @@ pub fn desktop_main() -> Result<(), Box<dyn std::error::Error>> {
                 "--mcp starts bounded project-context tools over stdio (no network listener)."
             );
             println!(
-                "--serve starts the OpenAI-compatible API (default loopback 127.0.0.1:8765; pass an explicit addr such as 0.0.0.0:8765 to expose it on a network; --token enables bearer-token auth; checkpoint keimkern-scaled.ckpt; --library DIR of .keimseed/.keimnsd experts, else KEIMKERN_LIBRARY_DIR / ./seedify-library / ~/workspace/seedify-library)."
+                "--serve starts the OpenAI-compatible API (default loopback 127.0.0.1:8765; a non-loopback addr such as 0.0.0.0:8765 requires --token with at least 16 characters; checkpoint keimkern-scaled.ckpt; --library DIR of .keimseed/.keimnsd experts, else KEIMKERN_LIBRARY_DIR / ./seedify-library / ~/workspace/seedify-library)."
             );
             Ok(())
         }
@@ -592,6 +648,11 @@ struct SeedCoreApp {
     chat_temperature: f32,
     chat_top_p: f32,
     chat_transcript: Arc<std::sync::Mutex<String>>,
+    /// Render cache for the transcript: (fingerprint, text). The
+    /// panel used to clone the whole transcript String every egui
+    /// frame (plus an unconditional repaint); now it clones only
+    /// when the fingerprint changes.
+    chat_transcript_cache: (u64, String),
     chat_session: Arc<std::sync::Mutex<Option<(keimkern::KeimModel, keimkern::KeimState)>>>,
     assistant_backend: api::BackendMode,
     #[cfg(not(target_os = "android"))]
@@ -875,6 +936,7 @@ impl Default for SeedCoreApp {
             chat_temperature: 0.7,
             chat_top_p: 0.95,
             chat_transcript: Arc::new(std::sync::Mutex::new(String::new())),
+            chat_transcript_cache: (0, String::new()),
             chat_session: Arc::new(std::sync::Mutex::new(None)),
             assistant_backend: api::BackendMode::PseudoOnly,
             #[cfg(not(target_os = "android"))]
@@ -1859,7 +1921,9 @@ impl SeedCoreApp {
         if let Err(error) = thread::Builder::new()
             .name("seedcore-local-generation".to_string())
             .spawn(move || {
-                let pseudo_answer = if image_text.trim().is_empty() {
+                let pseudo_answer = if image_text.trim().is_empty()
+                    || !pseudo_short_circuit_allowed(conditioned_media.is_some())
+                {
                     None
                 } else {
                     let mut pseudo = crate::pseudo_ai::PseudoEngine::with_builtins();
@@ -2604,6 +2668,10 @@ impl SeedCoreApp {
     }
 
     fn spawn_seed_search(&mut self) {
+        if self.seed_search_running || self.corpus_training_running {
+            self.core_status = TRAINING_ALREADY_RUNNING.to_string();
+            return;
+        }
         self.seed_search_running = true;
         self.core_status = "Searching seed space on the four XOR examples…".to_string();
         let sender = self.event_sender.clone();
@@ -2620,6 +2688,10 @@ impl SeedCoreApp {
     }
 
     fn spawn_corpus_training(&mut self) {
+        if self.corpus_training_running {
+            self.corpus_training_status = TRAINING_ALREADY_RUNNING.to_string();
+            return;
+        }
         let path = self.corpus_path.trim();
         if path.is_empty() {
             self.corpus_training_status = "Enter the local corpus path first.".to_string();
@@ -2680,6 +2752,10 @@ impl SeedCoreApp {
     }
 
     fn spawn_token_corpus_training(&mut self) {
+        if self.corpus_training_running {
+            self.token_training_status = TRAINING_ALREADY_RUNNING.to_string();
+            return;
+        }
         let path = self.corpus_path.trim();
         if path.is_empty() {
             self.token_training_status = "Enter the local corpus path first.".to_string();
@@ -2756,6 +2832,10 @@ impl SeedCoreApp {
     }
 
     fn spawn_token_corpus_continuation(&mut self) {
+        if self.corpus_training_running {
+            self.token_training_status = TRAINING_ALREADY_RUNNING.to_string();
+            return;
+        }
         let Some(model) = self.trained_model.clone() else {
             self.token_training_status =
                 "Train or load a BPE token model before continuing.".to_string();
@@ -2999,6 +3079,10 @@ impl SeedCoreApp {
     }
 
     fn spawn_supervised_token_corpus_training(&mut self) {
+        if self.corpus_training_running {
+            self.supervised_training_status = TRAINING_ALREADY_RUNNING.to_string();
+            return;
+        }
         let path = self.supervised_jsonl_path.trim();
         if path.is_empty() {
             self.supervised_training_status =
@@ -3086,6 +3170,10 @@ impl SeedCoreApp {
     }
 
     fn spawn_supervised_token_corpus_continuation(&mut self) {
+        if self.corpus_training_running {
+            self.supervised_training_status = TRAINING_ALREADY_RUNNING.to_string();
+            return;
+        }
         let Some(model) = self.trained_model.clone() else {
             self.supervised_training_status =
                 "Train or load a BPE checkpoint before supervised continuation.".to_string();
@@ -3245,6 +3333,10 @@ impl SeedCoreApp {
     }
 
     fn spawn_two_phase_training(&mut self) {
+        if self.corpus_training_running {
+            self.corpus_training_status = TRAINING_ALREADY_RUNNING.to_string();
+            return;
+        }
         let path = self.corpus_path.trim();
         if path.is_empty() {
             self.corpus_training_status = "Enter the corpus path first.".to_string();
@@ -3419,6 +3511,10 @@ impl SeedCoreApp {
     }
 
     fn spawn_corpus_continuation(&mut self) {
+        if self.corpus_training_running {
+            self.corpus_training_status = TRAINING_ALREADY_RUNNING.to_string();
+            return;
+        }
         let Some(model) = self.trained_model.clone() else {
             self.corpus_training_status =
                 "Train or load a procedural model before continuing.".to_string();
@@ -3952,11 +4048,19 @@ impl SeedCoreApp {
 
     #[cfg(target_os = "android")]
     fn spawn_paired_media_dataset_training(&mut self) {
+        if self.corpus_training_running {
+            self.paired_media_training_status = TRAINING_ALREADY_RUNNING.to_string();
+            return;
+        }
         self.paired_media_training_status = "Paired-media training is not available on Android in this build because the media decoder depends on desktop ffmpeg/ffprobe.".into();
     }
 
     #[cfg(not(target_os = "android"))]
     fn spawn_paired_media_dataset_training(&mut self) {
+        if self.corpus_training_running {
+            self.paired_media_training_status = TRAINING_ALREADY_RUNNING.to_string();
+            return;
+        }
         let Some(model) = self.trained_model.clone() else {
             self.paired_media_training_status =
                 "Train or load a recurrent model in Training Studio first.".into();
@@ -4026,6 +4130,10 @@ impl SeedCoreApp {
 
     #[cfg(not(target_os = "android"))]
     fn spawn_paired_media_training(&mut self) {
+        if self.corpus_training_running {
+            self.paired_media_training_status = TRAINING_ALREADY_RUNNING.to_string();
+            return;
+        }
         let Some(model) = self.trained_model.clone() else {
             self.paired_media_training_status =
                 "Train or load a recurrent model in Training Studio first.".to_string();
@@ -4079,6 +4187,10 @@ impl SeedCoreApp {
     }
 
     fn spawn_seed_optimizer_comparison(&mut self) {
+        if self.corpus_training_running {
+            self.seed_optimizer_status = TRAINING_ALREADY_RUNNING.to_string();
+            return;
+        }
         let path = self.corpus_path.trim();
         if path.is_empty() {
             self.seed_optimizer_status = "Enter the local corpus path first.".to_string();
@@ -7835,6 +7947,19 @@ impl SeedCoreApp {
         self.settings_open = is_open;
     }
 
+    /// Claim the core-lab training slot, surfacing why a click did
+    /// nothing when another job already holds it.
+    fn claim_core_lab_training_or_note(&mut self) -> bool {
+        if try_claim_core_lab_training() {
+            true
+        } else {
+            if let Ok(mut status) = self.keimkern_status.lock() {
+                *status = TRAINING_ALREADY_RUNNING.to_string();
+            }
+            false
+        }
+    }
+
     fn render_core_lab(&mut self, ui: &mut egui::Ui) {
         ui.heading("Procedural core · weights generated from seeds");
         ui.label("The central experiment regenerates deterministic ternary weights from a compact seed. This screen now compares that path with compact stored trits and a dense f32 reference.");
@@ -7845,6 +7970,10 @@ impl SeedCoreApp {
         ui.add_space(8.0);
         ui.group(|ui| {
             gpu::gpu_panel(ui, &mut self.gpu_panel);
+        });
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            cluster::cluster_panel(ui);
         });
         ui.add_space(8.0);
         ui.group(|ui| {
@@ -7876,11 +8005,15 @@ impl SeedCoreApp {
             ui.heading("0 · KeimKern core — procedural seed AI (common byte/event input, native-BPE output)");
             ui.label("Every Chimera projection is W = sum of learned coefficients x seeded ternary basis tiles + learned low-rank residual. Basis tiles are generated inside the inference matvec and discarded; checkpoint = seeds + BPE tokenizer + learned coefficients. Training data here is procedurally generated tasks; see docs/keimkern-core.md for measured held-out results and limits.");
             ui.label("Role conditioning: gate-only by default; checkpoints with alpha_hyper_rank>0 use the alpha-hypernetwork — role latent generates per-projection/per-basis FiLM (gamma,beta) over alpha coefficients over the shared seed basis (chat/code/tool/text mixtures, zero-init identity). See docs/alpha-hypernetwork.md.");
-            let status = self.keimkern_status.lock().map(|g| g.clone()).unwrap_or_default();
-            ui.monospace(status);
-            if ui.button("Train KeimKern core in background (300 steps) + save keimkern.ckpt").clicked() {
+            if let Ok(status) = self.keimkern_status.lock() {
+                ui.monospace(status.as_str());
+            }
+            if ui.button("Train KeimKern core in background (300 steps) + save keimkern.ckpt").clicked()
+                && self.claim_core_lab_training_or_note()
+            {
                 let slot = self.keimkern_status.clone();
                 std::thread::spawn(move || {
+                    let _training_guard = TrainingJobGuard;
                     let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
                     set("Training KeimKern core...".to_string());
                     let tasks = keimkern::gen_tasks(8000, false, 111);
@@ -7972,13 +8105,16 @@ impl SeedCoreApp {
                         }
                     });
                 }
-                if ui.button("Upgrade checkpoint + train JEPA & TTT-E2E (300 steps)").clicked() {
+                if ui.button("Upgrade checkpoint + train JEPA & TTT-E2E (300 steps)").clicked()
+                    && self.claim_core_lab_training_or_note()
+                {
                     let slot = self.keimkern_status.clone();
                     let session = self.chat_session.clone();
                     let source_path = self.chat_ckpt_path.clone();
                     let output_path = format!("{source_path}.jepa-ttt-e2e.ckpt");
                     self.chat_ckpt_path = output_path.clone();
                     std::thread::spawn(move || {
+                        let _training_guard = TrainingJobGuard;
                         let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
                         set(format!("Loading {source_path}; upgrading and jointly training JEPA + TTT-E2E for 300 steps..."));
                         match keimkern::upgrade_checkpoint_and_train_joint(&source_path, &output_path) {
@@ -7999,7 +8135,7 @@ impl SeedCoreApp {
                 }
             });
             ui.text_edit_multiline(&mut self.chat_prompt);
-            if ui.button("Send (streaming)").clicked() {
+            if ui.button("Send (streaming)").clicked() && self.claim_core_lab_training_or_note() {
                 let slot = self.keimkern_status.clone();
                 let session = self.chat_session.clone();
                 let transcript = self.chat_transcript.clone();
@@ -8010,6 +8146,9 @@ impl SeedCoreApp {
                 let temperature = self.chat_temperature;
                 let top_p = self.chat_top_p;
                 std::thread::spawn(move || {
+                    // Slot claimed on click; guard moves into the
+                    // post-answer training thread below.
+                    let training_guard = TrainingJobGuard;
                     let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
                     let role = match role_name.as_str() {
                         "code" => keimkern::ROLE_CODE,
@@ -8064,6 +8203,7 @@ impl SeedCoreApp {
                         rep.tokens, rep.seconds, rep.tok_per_sec, rep.state_bytes, rep.stopped_by));
                     drop(guard);
                     std::thread::spawn(move || {
+                        let _training_guard = training_guard;
                         let set_training = |msg: String| {
                             if let Ok(mut guard) = training_slot.lock() {
                                 *guard = msg;
@@ -8114,17 +8254,34 @@ impl SeedCoreApp {
                 });
             }
             {
-                let transcript = self.chat_transcript.lock().map(|g| g.clone()).unwrap_or_default();
-                ui.monospace(if transcript.is_empty() { "(transcript empty)".to_string() } else { transcript });
-                ui.ctx().request_repaint();
+                // Clone only on change; render from the cache.
+                if let Ok(guard) = self.chat_transcript.lock() {
+                    let fingerprint = transcript_fingerprint(&guard);
+                    if fingerprint != self.chat_transcript_cache.0 {
+                        self.chat_transcript_cache = (fingerprint, guard.clone());
+                    }
+                }
+                let transcript = &self.chat_transcript_cache.1;
+                ui.monospace(if transcript.is_empty() {
+                    "(transcript empty)"
+                } else {
+                    transcript.as_str()
+                });
+                // Streaming pieces arrive from a worker thread; poll
+                // at 5 Hz instead of busy-repainting every frame.
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(200));
             }
 
             ui.separator();
             ui.heading("Seedified teacher · library model trains the core");
             ui.label("A seedified library model (sidecar dir with teacher.json + config.json + tokenizer.json) reconstructs and generates teacher answers natively; multi-teacher distillation then trains the core vs a no-teacher control. Teacher JSONL + report land in the working directory.");
-            if ui.button("Run seedified-teacher pipeline (SmolLM2-135M sidecar)").clicked() {
+            if ui.button("Run seedified-teacher pipeline (SmolLM2-135M sidecar)").clicked()
+                && self.claim_core_lab_training_or_note()
+            {
                 let slot = self.keimkern_status.clone();
                 std::thread::spawn(move || {
+                    let _training_guard = TrainingJobGuard;
                     let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
                     set("Seedified teacher generating + distilling...".to_string());
                     let cfg = teacher::PipelineConfig {
@@ -8153,10 +8310,11 @@ impl SeedCoreApp {
                 ui.text_edit_singleline(&mut self.seedify_path);
             });
             ui.label("Tier default (Stanley 2026-12-12): flagship/teacher = entropy-4bit + G128 (generation-usable, ~3.24 effective bpw target); bulk archive = seed 3bpw v2; native binary/ternary = seeded at native bpw.");
-            if ui.button("Seedify FLAGSHIP tier (entropy-4bit + G128) -> seedified.keimf4g").clicked() {
+            if ui.button("Seedify FLAGSHIP tier (entropy-4bit + G128) -> seedified.keimf4g").clicked() && self.claim_core_lab_training_or_note() {
                 let slot = self.keimkern_status.clone();
                 let path = self.seedify_path.clone();
                 std::thread::spawn(move || {
+                    let _training_guard = TrainingJobGuard;
                     let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
                     match seedify::parse_model_file(&path) {
                         Ok(tensors) => {
@@ -8173,10 +8331,11 @@ impl SeedCoreApp {
                     }
                 });
             }
-            if ui.button("Seedify archive tier (seed 3bpw) -> seedified.keimseed").clicked() {
+            if ui.button("Seedify archive tier (seed 3bpw) -> seedified.keimseed").clicked() && self.claim_core_lab_training_or_note() {
                 let slot = self.keimkern_status.clone();
                 let path = self.seedify_path.clone();
                 std::thread::spawn(move || {
+                    let _training_guard = TrainingJobGuard;
                     let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
                     let source_bytes = std::fs::metadata(&path).map(|m| m.len() as usize).unwrap_or(0);
                     match seedify::parse_model_file(&path) {
@@ -8261,11 +8420,12 @@ impl SeedCoreApp {
                     }
                 });
             }
-            if ui.button("Multi-teacher distill (teacher JSONL + merge-partner JSONL) -> keimkern-multi.ckpt").clicked() {
+            if ui.button("Multi-teacher distill (teacher JSONL + merge-partner JSONL) -> keimkern-multi.ckpt").clicked() && self.claim_core_lab_training_or_note() {
                 let slot = self.keimkern_status.clone();
                 let p1 = self.teacher_path.clone();
                 let p2 = self.merge_path.clone();
                 std::thread::spawn(move || {
+                    let _training_guard = TrainingJobGuard;
                     let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
                     let read_records = |p: &str| -> Vec<(String, String)> {
                         std::fs::read_to_string(p).unwrap_or_default().lines()
@@ -8319,10 +8479,11 @@ impl SeedCoreApp {
                 ui.label("Teacher JSONL:");
                 ui.text_edit_singleline(&mut self.teacher_path);
             });
-            if ui.button("Distill from teacher JSONL (300 steps) -> keimkern-distilled.ckpt").clicked() {
+            if ui.button("Distill from teacher JSONL (300 steps) -> keimkern-distilled.ckpt").clicked() && self.claim_core_lab_training_or_note() {
                 let slot = self.keimkern_status.clone();
                 let path = self.teacher_path.clone();
                 std::thread::spawn(move || {
+                    let _training_guard = TrainingJobGuard;
                     let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
                     let text = match std::fs::read_to_string(&path) {
                         Ok(t) => t,
@@ -8356,11 +8517,12 @@ impl SeedCoreApp {
                     }
                 });
             }
-            if ui.button("Middle path: fit projections from model file + distill fine-tune").clicked() {
+            if ui.button("Middle path: fit projections from model file + distill fine-tune").clicked() && self.claim_core_lab_training_or_note() {
                 let slot = self.keimkern_status.clone();
                 let model_path = self.seedify_path.clone();
                 let teacher_path = self.teacher_path.clone();
                 std::thread::spawn(move || {
+                    let _training_guard = TrainingJobGuard;
                     let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
                     let tensors = match seedify::parse_model_file(&model_path) {
                         Ok(t) => t,
@@ -10255,6 +10417,57 @@ mod tests {
             vec![architecture::RunnableMixerKind::TanhRnn]
         );
         assert!(legacy.adapter_order.is_empty());
+    }
+
+    #[test]
+    fn pseudo_answer_never_short_circuits_an_attachment() {
+        assert!(pseudo_short_circuit_allowed(false));
+        assert!(!pseudo_short_circuit_allowed(true));
+    }
+
+    #[test]
+    fn training_spawn_refuses_second_concurrent_job() {
+        let mut app = SeedCoreApp::default();
+        app.corpus_path = "/tmp/corpus.txt".to_string();
+        app.corpus_training_running = true;
+        let cancel_before = app.corpus_training_cancel.is_some();
+        app.spawn_corpus_training();
+        app.spawn_token_corpus_training();
+        app.spawn_two_phase_training();
+        app.spawn_seed_optimizer_comparison();
+        assert_eq!(app.corpus_training_status, TRAINING_ALREADY_RUNNING);
+        assert_eq!(app.token_training_status, TRAINING_ALREADY_RUNNING);
+        assert_eq!(app.seed_optimizer_status, TRAINING_ALREADY_RUNNING);
+        // The running job's cancel flag was not overwritten.
+        assert_eq!(app.corpus_training_cancel.is_some(), cancel_before);
+        assert!(app.corpus_training_running);
+    }
+
+    #[test]
+    fn core_lab_training_slot_is_single_claim() {
+        // Serialize against other tests touching the static slot by
+        // claiming first; if another test holds it, skip assertions
+        // that require ownership.
+        if !try_claim_core_lab_training() {
+            return;
+        }
+        assert!(!try_claim_core_lab_training());
+        drop(TrainingJobGuard);
+        assert!(try_claim_core_lab_training());
+        drop(TrainingJobGuard);
+    }
+
+    #[test]
+    fn transcript_fingerprint_detects_append_and_clear() {
+        let a = transcript_fingerprint("hello");
+        assert_eq!(a, transcript_fingerprint("hello"));
+        assert_ne!(a, transcript_fingerprint("hello world"));
+        assert_ne!(a, transcript_fingerprint(""));
+        let long = "x".repeat(10_000);
+        assert_ne!(
+            transcript_fingerprint(&long),
+            transcript_fingerprint(&format!("{long}y"))
+        );
     }
 
     #[test]
