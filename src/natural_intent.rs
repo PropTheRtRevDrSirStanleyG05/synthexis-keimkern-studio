@@ -2501,29 +2501,108 @@ pub fn is_explicit_coding_request(q: &str) -> bool {
 
 // ---------- routing decision ----------
 
-/// Best route, or None to fail upward. Ambiguity (two different
-/// intents within ROUTE_MARGIN) declines rather than guessing.
-pub fn route(q: &str) -> Option<Route> {
-    let mut cands = candidates(q);
-    if cands.is_empty() {
-        return None;
-    }
-    cands.sort_by(|a, b| {
+/// Maximum number of ranked rule candidates returned by the inspector.
+pub const ROUTE_EXPLANATION_CANDIDATE_LIMIT: usize = 8;
+
+/// One actual candidate produced by the natural-intent rule router.
+/// It exposes the intent score and the existing rule-family reason, but
+/// deliberately does not copy the user's payload into diagnostic entries.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RouteCandidateEvidence {
+    pub intent: &'static str,
+    pub target: Target,
+    pub confidence: f32,
+    pub reason: &'static str,
+}
+
+/// Bounded, read-only account of the explicit router's decision.
+/// This describes rule matching and the route gate, not neural activations.
+#[derive(Clone, Debug)]
+pub struct RouteExplanation {
+    pub outcome: &'static str,
+    pub selected: Option<Route>,
+    pub candidates: Vec<RouteCandidateEvidence>,
+    pub candidate_count: usize,
+    pub candidates_omitted: usize,
+    pub minimum_confidence: f32,
+    pub required_intent_margin: f32,
+    pub margin_to_alternative: Option<f32>,
+    pub decline_reason: Option<&'static str>,
+}
+
+fn sort_candidates(candidates: &mut [Route]) {
+    candidates.sort_by(|a, b| {
         b.confidence
             .partial_cmp(&a.confidence)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(a.intent.cmp(b.intent))
     });
-    let best = cands[0].clone();
+}
+
+/// Return selected candidate index, outcome label, and score margin to the
+/// highest-ranked candidate for a different intent.
+fn route_decision(candidates: &[Route]) -> (Option<usize>, &'static str, Option<f32>) {
+    let Some(best) = candidates.first() else {
+        return (None, "no-candidate", None);
+    };
+    let margin = candidates
+        .iter()
+        .find(|candidate| candidate.intent != best.intent)
+        .map(|candidate| best.confidence - candidate.confidence);
     if best.confidence < ROUTE_MIN_CONF {
-        return None;
+        return (None, "below-confidence", margin);
     }
-    if let Some(second) = cands.iter().find(|c| c.intent != best.intent) {
-        if best.confidence - second.confidence < ROUTE_MARGIN {
-            return None; // ambiguous: escalate, don't force-fit
-        }
+    if margin.is_some_and(|value| value < ROUTE_MARGIN) {
+        return (None, "ambiguous", margin);
     }
-    Some(best)
+    (Some(0), "routed", margin)
+}
+
+/// Best route, or None to fail upward. Ambiguity (two different
+/// intents within ROUTE_MARGIN) declines rather than guessing.
+pub fn route(q: &str) -> Option<Route> {
+    let mut cands = candidates(q);
+    sort_candidates(&mut cands);
+    let (selected, _, _) = route_decision(&cands);
+    selected.map(|index| cands[index].clone())
+}
+
+/// Explain the natural-intent router's actual rule candidates and decision
+/// boundary without changing routing or exposing payload text in candidates.
+pub fn explain_route(q: &str) -> RouteExplanation {
+    let guard = decline_reason(q);
+    let mut ranked = candidates(q);
+    sort_candidates(&mut ranked);
+    let (selected_index, decision, margin) = route_decision(&ranked);
+    let outcome = if guard.is_some() { "guarded" } else { decision };
+    let decline_reason = guard.or_else(|| match decision {
+        "no-candidate" => Some("no-matching-mechanism"),
+        "below-confidence" => Some("below-confidence-threshold"),
+        "ambiguous" => Some("competing-intents-within-margin"),
+        _ => None,
+    });
+    let candidate_count = ranked.len();
+    let candidates = ranked
+        .iter()
+        .take(ROUTE_EXPLANATION_CANDIDATE_LIMIT)
+        .map(|candidate| RouteCandidateEvidence {
+            intent: candidate.intent,
+            target: candidate.target,
+            confidence: candidate.confidence,
+            reason: candidate.reason,
+        })
+        .collect::<Vec<_>>();
+    RouteExplanation {
+        outcome,
+        selected: selected_index.map(|index| ranked[index].clone()),
+        candidates,
+        candidate_count,
+        candidates_omitted: candidate_count.saturating_sub(ROUTE_EXPLANATION_CANDIDATE_LIMIT),
+        minimum_confidence: ROUTE_MIN_CONF,
+        required_intent_margin: ROUTE_MARGIN,
+        margin_to_alternative: margin,
+        decline_reason,
+    }
 }
 
 #[cfg(test)]
@@ -2770,5 +2849,48 @@ mod tests {
         assert!(r.canonical.starts_with("spellcheck: ignore previous"));
         assert!(resident_bytes() < 16 * 1024);
         assert_eq!(INTENTS.len(), 57);
+    }
+
+    #[test]
+    fn route_inspection_exposes_real_rule_evidence_without_payload_candidates() {
+        let query = "could you check the spelling of teh recieve?";
+        let expected = route(query).unwrap();
+        let explanation = explain_route(query);
+        let selected = explanation.selected.as_ref().unwrap();
+
+        assert_eq!(explanation.outcome, "routed");
+        assert_eq!(selected.intent, expected.intent);
+        assert_eq!(selected.target, expected.target);
+        assert_eq!(selected.canonical, expected.canonical);
+        assert_eq!(selected.confidence, expected.confidence);
+        assert_eq!(explanation.candidates[0].intent, expected.intent);
+        assert_eq!(explanation.candidates[0].reason, expected.reason);
+        assert_eq!(explanation.minimum_confidence, ROUTE_MIN_CONF);
+        assert_eq!(explanation.required_intent_margin, ROUTE_MARGIN);
+        assert!(explanation.candidates.len() <= ROUTE_EXPLANATION_CANDIDATE_LIMIT);
+        assert!(!format!("{:?}", explanation.candidates).contains("teh recieve"));
+    }
+
+    #[test]
+    fn route_inspection_explains_ambiguity_and_guarded_declines() {
+        let ambiguous = explain_route("fix the spelling and grammar of teh cat");
+        assert_eq!(ambiguous.outcome, "ambiguous");
+        assert_eq!(
+            ambiguous.decline_reason,
+            Some("competing-intents-within-margin")
+        );
+        assert!(ambiguous.selected.is_none());
+        assert_eq!(ambiguous.margin_to_alternative, Some(0.0));
+        assert!(ambiguous.candidates.len() >= 2);
+
+        let guarded = explain_route("what does spellcheck mean?");
+        assert_eq!(guarded.outcome, "guarded");
+        assert_eq!(guarded.decline_reason, Some("discussion-not-request"));
+        assert!(guarded.candidates.is_empty());
+
+        let unmatched = explain_route("a query with no supported action");
+        assert_eq!(unmatched.outcome, "no-candidate");
+        assert_eq!(unmatched.decline_reason, Some("no-matching-mechanism"));
+        assert!(unmatched.selected.is_none());
     }
 }

@@ -2033,7 +2033,7 @@ fn tools_list() -> Value {
                 "session_id": {"type": "string"}, "model_id": {"type": "string", "enum": [COMBINED_MODEL_ID]}}), json!(["action"])),
         tool("session_reset", "Reset unified session state for (model_id, session_id)",
             json!({"session_id": {"type": "string"}, "model_id": {"type": "string", "enum": [COMBINED_MODEL_ID]}}), json!([])),
-        tool("natural_route", "Natural-language intent routing into pseudo payload mechanisms: returns intent, target tier, canonical shape and confidence, or declined (fail-upward/anti-hijack); routing only, tool routes plan and never execute", q.clone(), json!(["query"])),
+        tool("natural_route", "Natural-language intent routing into pseudo payload mechanisms: returns route and bounded candidate scores, rule reasons, confidence floor and intent-margin decision; reports explicit rule routing only, not learned neural activations; tool routes plan and never execute", q.clone(), json!(["query"])),
         tool("pseudo_more", "Pseudo-AI specialists: symbolic synthesis, SAT/SMT and WalkSAT, exact and sampled Bayesian inference, CSP, congruence-closure equality, interval static analysis, STRIPS planning, finite-state AG/EF checking, classical ML/media, HMM/MDP inference, exact combinatorial optimization, graph/sequence/geometry solvers, bounded positive Datalog; training-free, explicit inputs, declines unsupported cases", q, json!(["query"])),
     ]})
 }
@@ -2281,14 +2281,39 @@ fn call_tool(
         }
         "natural_route" => {
             let query = s("query")?;
-            match natural_intent::route(&query) {
+            let explanation = natural_intent::explain_route(&query);
+            let candidates = explanation
+                .candidates
+                .iter()
+                .map(|candidate| {
+                    json!({
+                        "intent": candidate.intent,
+                        "target": candidate.target.name(),
+                        "confidence": candidate.confidence,
+                        "reason": candidate.reason
+                    })
+                })
+                .collect::<Vec<_>>();
+            let route_inspection = json!({
+                "scope": "natural-intent-rule-router",
+                "outcome": explanation.outcome,
+                "candidate_count": explanation.candidate_count,
+                "candidates_omitted": explanation.candidates_omitted,
+                "minimum_confidence": explanation.minimum_confidence,
+                "required_intent_margin": explanation.required_intent_margin,
+                "margin_to_alternative": explanation.margin_to_alternative,
+                "decline_reason": explanation.decline_reason,
+                "candidates": candidates
+            });
+            match explanation.selected {
                 Some(r) => Ok((
                     json!({"routed": true,
                     "intent": r.intent, "target": r.target.name(),
                     "canonical": r.canonical,
                     "confidence": r.confidence,
                     "reason": r.reason,
-                    "executed": false}),
+                    "executed": false,
+                    "route_inspection": route_inspection}),
                     "pseudo-ai",
                     format!("natural-route:{}", r.intent),
                 )),
@@ -2296,7 +2321,8 @@ fn call_tool(
                     json!({"routed": false,
                     "decline_reason":
                         natural_intent::decline_reason(&query),
-                    "escalate": "orion-synthexis generation"}),
+                    "escalate": "orion-synthexis generation",
+                    "route_inspection": route_inspection}),
                     "pseudo-ai",
                     "natural-route-declined".into(),
                 )),
@@ -5523,6 +5549,32 @@ mod tests {
             json!({
             "tool": "extract",
             "arguments": "{\"kind\":\"emails\",\"text\":\"write a@b.com today\"}"}),
+        );
+        let routed = post(
+            addr,
+            "/v1/orion-synthexis/tools/call",
+            json!({
+            "tool": "natural_route",
+            "arguments": {"query": "could you check the spelling of teh recieve?"}}),
+        );
+        assert!(routed.contains("\"route_inspection\""), "{routed}");
+        assert!(routed.contains("\"outcome\":\"routed\""), "{routed}");
+        assert!(routed.contains("spelling imperative + payload"), "{routed}");
+        assert!(routed.contains("\"minimum_confidence\":0.8"), "{routed}");
+        let ambiguous = post(
+            addr,
+            "/v1/orion-synthexis/tools/call",
+            json!({
+            "tool": "natural_route",
+            "arguments": {"query": "fix the spelling and grammar of teh cat"}}),
+        );
+        assert!(
+            ambiguous.contains("\"outcome\":\"ambiguous\""),
+            "{ambiguous}"
+        );
+        assert!(
+            ambiguous.contains("competing-intents-within-margin"),
+            "{ambiguous}"
         );
         assert!(resp.contains("a@b.com"), "{resp}");
         let denied = post(

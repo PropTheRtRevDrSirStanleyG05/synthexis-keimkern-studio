@@ -80,12 +80,12 @@ benchmark figures above.
 
 ## Additional reasoning suite
 
-`src/pseudo_more_reasoning.rs` adds twelve bounded, training-free solvers:
+`src/pseudo_more_reasoning.rs` adds thirteen bounded, training-free solvers:
 HMM Viterbi decoding, finite-MDP value iteration, exact 0/1 knapsack,
 minimum-cost assignment, Quine–McCluskey Boolean minimization, weighted
 Dijkstra paths, global sequence alignment, two-variable linear programming,
-convex hull, point-in-polygon, critical-path scheduling, and positive
-function-free Datalog. The public API and cascade both dispatch these explicit
+convex hull, point-in-polygon, exact integer segment intersection, critical-path
+scheduling, and positive function-free Datalog. The public API and cascade both dispatch these explicit
 prefixes through the existing Pseudo-AI tier; unsupported, malformed,
 oversized, cyclic, or unbounded cases decline upward. Formats and limits are
 in [pseudo-reasoning.md](pseudo-reasoning.md).

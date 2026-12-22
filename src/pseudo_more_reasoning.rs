@@ -9,8 +9,8 @@
 //! Mechanisms: HMM Viterbi decoding, finite-MDP value iteration, 0/1 knapsack,
 //! minimum-cost assignment, Quine–McCluskey Boolean minimization, Dijkstra
 //! shortest path, global sequence alignment, 2-D linear programming,
-//! convex hull, point-in-polygon, critical-path scheduling, and positive
-//! function-free Datalog.
+//! convex hull, point-in-polygon, exact integer segment intersection,
+//! critical-path scheduling, and positive function-free Datalog.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -40,6 +40,7 @@ pub const MECHANISMS: &[&str] = &[
     "linear-programming-2d",
     "convex-hull",
     "point-in-polygon",
+    "segment-intersection-exact",
     "critical-path",
     "backward-datalog",
 ];
@@ -1492,6 +1493,124 @@ pub fn datalog(payload: &str) -> Option<ReasoningAnswer> {
     )
 }
 
+// ---------- Exact integer segment intersection + inspectable trace ----------
+/// Format: `segments: a=0,0; b=4,4; c=0,4; d=4,0; explain=true`.
+/// Coordinates are bounded integers so orientation tests are exact. The
+/// optional trace reports the determinants and classification rule used; it
+/// describes this symbolic algorithm, not learned neural activations.
+fn integer_point(s: &str) -> Option<(i128, i128)> {
+    const LIMIT: i128 = 1_000_000_000;
+    let mut parts = s.split(',');
+    let x: i128 = parts.next()?.trim().parse().ok()?;
+    let y: i128 = parts.next()?.trim().parse().ok()?;
+    if parts.next().is_some() || x < -LIMIT || x > LIMIT || y < -LIMIT || y > LIMIT {
+        return None;
+    }
+    Some((x, y))
+}
+
+fn orient_i128(a: (i128, i128), b: (i128, i128), c: (i128, i128)) -> i128 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+fn on_segment_i128(a: (i128, i128), b: (i128, i128), p: (i128, i128)) -> bool {
+    orient_i128(a, b, p) == 0
+        && p.0 >= a.0.min(b.0)
+        && p.0 <= a.0.max(b.0)
+        && p.1 >= a.1.min(b.1)
+        && p.1 <= a.1.max(b.1)
+}
+
+pub fn segment_intersection(payload: &str) -> Option<ReasoningAnswer> {
+    let f = fields(payload)?;
+    if f.keys()
+        .any(|key| !matches!(key.as_str(), "a" | "b" | "c" | "d" | "explain"))
+        || !(4..=5).contains(&f.len())
+    {
+        return None;
+    }
+    let a = integer_point(get(&f, "a")?)?;
+    let b = integer_point(get(&f, "b")?)?;
+    let c = integer_point(get(&f, "c")?)?;
+    let d = integer_point(get(&f, "d")?)?;
+    let explain = match get(&f, "explain") {
+        None | Some("false") => false,
+        Some("true") => true,
+        _ => return None,
+    };
+
+    let o1 = orient_i128(a, b, c);
+    let o2 = orient_i128(a, b, d);
+    let o3 = orient_i128(c, d, a);
+    let o4 = orient_i128(c, d, b);
+    let (relation, rule) = if a == b && c == d {
+        if a == c {
+            ("touch", "both segments are points at the same coordinate")
+        } else {
+            ("disjoint", "distinct point-segments")
+        }
+    } else if a == b {
+        if on_segment_i128(c, d, a) {
+            ("touch", "point-segment lies on the other closed segment")
+        } else {
+            ("disjoint", "point-segment lies outside the other segment")
+        }
+    } else if c == d {
+        if on_segment_i128(a, b, c) {
+            ("touch", "point-segment lies on the other closed segment")
+        } else {
+            ("disjoint", "point-segment lies outside the other segment")
+        }
+    } else if o1 == 0 && o2 == 0 && o3 == 0 && o4 == 0 {
+        let (a0, a1, c0, c1) = if a.0 != b.0 || c.0 != d.0 {
+            (a.0.min(b.0), a.0.max(b.0), c.0.min(d.0), c.0.max(d.0))
+        } else {
+            (a.1.min(b.1), a.1.max(b.1), c.1.min(d.1), c.1.max(d.1))
+        };
+        let low = a0.max(c0);
+        let high = a1.min(c1);
+        if low < high {
+            (
+                "overlap",
+                "collinear intervals overlap with positive length",
+            )
+        } else if low == high {
+            ("touch", "collinear intervals share one endpoint")
+        } else {
+            ("disjoint", "collinear intervals do not overlap")
+        }
+    } else if ((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0))
+        && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))
+    {
+        (
+            "proper-crossing",
+            "both endpoint pairs lie on opposite sides",
+        )
+    } else if (o1 == 0 && on_segment_i128(a, b, c))
+        || (o2 == 0 && on_segment_i128(a, b, d))
+        || (o3 == 0 && on_segment_i128(c, d, a))
+        || (o4 == 0 && on_segment_i128(c, d, b))
+    {
+        (
+            "touch",
+            "a collinear endpoint lies within the other closed segment",
+        )
+    } else {
+        (
+            "disjoint",
+            "orientation tests do not straddle and no endpoint lies on the other segment",
+        )
+    };
+    let text = if explain {
+        format!(
+            "segment relation: {relation}; trace: orient(a,b,c)={o1}; orient(a,b,d)={o2}; orient(c,d,a)={o3}; orient(c,d,b)={o4}; rule={rule}"
+        )
+    } else {
+        format!("segment relation: {relation}")
+    };
+    ans(text, "segment-intersection-exact")
+}
+
 /// Explicit-prefix dispatcher used by both the cascade and local API.
 pub fn answer(query: &str) -> Option<ReasoningAnswer> {
     if query.len() > MAX_QUERY {
@@ -1510,6 +1629,7 @@ pub fn answer(query: &str) -> Option<ReasoningAnswer> {
         "lp" => linear_program_2d(payload.trim()),
         "hull" => convex_hull(payload.trim()),
         "inside" => point_in_polygon(payload.trim()),
+        "segments" => segment_intersection(payload.trim()),
         "critical" => critical_path(payload.trim()),
         "datalog" => datalog(payload.trim()),
         _ => None,
@@ -1592,6 +1712,42 @@ mod tests {
     }
 
     #[test]
+    fn exact_segment_geometry_and_trace() {
+        let crossing = answer("segments: a=0,0; b=4,4; c=0,4; d=4,0; explain=true").unwrap();
+        assert_eq!(crossing.mechanism, "segment-intersection-exact");
+        assert!(
+            crossing.text.contains("proper-crossing"),
+            "{}",
+            crossing.text
+        );
+        assert!(
+            crossing.text.contains("orient(a,b,c)=16"),
+            "{}",
+            crossing.text
+        );
+
+        assert!(answer("segments: a=0,0; b=4,0; c=4,0; d=4,4")
+            .unwrap()
+            .text
+            .contains("touch"));
+        assert!(answer("segments: a=0,0; b=5,0; c=2,0; d=7,0")
+            .unwrap()
+            .text
+            .contains("overlap"));
+        assert!(answer("segments: a=0,0; b=1,0; c=2,0; d=3,0")
+            .unwrap()
+            .text
+            .contains("disjoint"));
+        assert!(answer("segments: a=2,2; b=2,2; c=0,0; d=4,4")
+            .unwrap()
+            .text
+            .contains("touch"));
+        assert!(answer("segments: a=1000000001,0; b=1,1; c=0,0; d=1,0").is_none());
+        assert!(answer("segments: a=0,0; b=1,1; c=0,1; d=1,0; explain=maybe").is_none());
+        assert!(answer("segments: a=0,0; b=1,1; c=0,1; d=1,0; extra=x").is_none());
+    }
+
+    #[test]
     fn critical_path_computes_dag_and_declines_cycle() {
         let a = answer("critical: durations=A:3,B:2,C:4,D:1; deps=A>B,A>C,B>D,C>D").unwrap();
         assert!(a.text.contains("duration=8.000000"), "{}", a.text);
@@ -1622,6 +1778,6 @@ mod tests {
         assert!(answer("hmm: not a model").is_none());
         assert!(answer("open ended question").is_none());
         assert!(answer(&"x".repeat(MAX_QUERY + 1)).is_none());
-        assert_eq!(MECHANISMS.len(), 12);
+        assert_eq!(MECHANISMS.len(), 13);
     }
 }

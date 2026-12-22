@@ -100,6 +100,14 @@ inside: polygon=0,0|4,0|4,4|0,4; point=2,2
 
 The polygon can contain up to 1,000 vertices and must have at least three.
 
+**Exact segment intersection** classifies two closed segments as `proper-crossing`, `touch`, `overlap`, or `disjoint`. All four endpoints must use integer coordinates in `[-1,000,000,000, 1,000,000,000]`; orientation determinants are evaluated exactly with `i128` arithmetic.
+
+```text
+segments: a=0,0; b=4,4; c=0,4; d=4,0; explain=true
+```
+
+The optional `explain=true` returns the four orientation determinants and the classification rule used. This is an inspectable trace of the deterministic symbolic algorithm, not an interpretation of learned neural activations. Degenerate point-segments are supported. Unknown or repeated fields, non-integer/out-of-range coordinates, and unsupported explanation values decline.
+
 ## Knowledge inference
 
 **Positive function-free Datalog** answers a supplied query by bounded backward chaining over explicit ground facts and positive Horn rules. It supports neither negation, arithmetic, nor function symbols. Queries return only fully proved results: an unproved query declines upward instead of asserting that it is false.
