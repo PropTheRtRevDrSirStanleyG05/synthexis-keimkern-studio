@@ -1,5 +1,9 @@
 # Synthexis KeimKern Studio — release notes
 
+## v0.3.11 validation candidate — bounded reasoning work
+
+Adds premise-support explanations and single-fact counterfactual checks; bounded symbolic traces for rule applications, derived facts, and answer support; HDC variable binding/unbinding and orthogonal updates; and supported-question decomposition with bounded re-query/scoring and abstention when evidence is unresolved. These are bounded procedural mechanisms, not neural activation interpretability. The recurrent-core feasibility study is not included. Validation-only; no production-readiness or model-parity claim.
+
 ## v0.3.10 validation release — clustering, fleet profiles, bug-hunt hardening
 
 General clustering logic with universal device support: discovery registry

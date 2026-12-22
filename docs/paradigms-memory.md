@@ -120,6 +120,25 @@ anywhere ROSA-style codes are stored. Cost: codebook decode is a linear
 scan (256 × 64-word XOR+popcount here — trivial), and HDC vectors are
 not differentiable. Keep: yes.
 
+### Stage 3 retrieval controls
+
+The seeded benchmark now records each correct candidate score, the strongest
+incorrect codebook candidate, and an absent-role query. At 32 bindings per
+record (200 trials; 6,400 known-role queries; 256 candidates), packed HDC
+retrieved all correct fillers. Its mean true score was 0.14000, mean strongest
+incorrect score 0.04403, and minimum per-query margin 0.03223. The 128-float
+matched-byte baseline reached 22.91% top-1; its mean true score was 0.17820
+against a 0.24724 mean strongest incorrect score. Absent-role top-score mean
+and maximum were 0.04467 / 0.06787 for HDC and 0.24957 / 0.34362 for FloatVsa.
+
+For this fixed fixture only, the HDC test uses a 0.07 similarity floor: the
+measured lowest true score was 0.07715 and highest absent-role score 0.06787.
+That calibrated test assertion is not a general retrieval-policy cutoff; the
+separate `AgentMemory` thresholds were not changed. Tests also cover seeded
+bind/unbind round trips across packed-word boundaries, bundled role swaps, and
+retrieval as orthogonal role/filler bindings are added. Product binding itself
+is commutative, so role identity is asserted only in a multi-binding record.
+
 ## 4. Echo-state reservoir — LOSE narrowly, accounting caveat
 
 Jaeger 2001; Maass et al. 2002. Fixed sparse random recurrence scaled to

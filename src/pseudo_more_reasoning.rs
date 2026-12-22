@@ -1314,16 +1314,35 @@ fn fresh_rule(rule: &DatalogRule, serial: u64) -> DatalogRule {
     }
 }
 
+#[derive(Clone)]
+enum DatalogTraceEvent {
+    Fact(usize, Atom),
+    Rule(usize, Atom),
+}
+
+type DatalogProof = (Substitution, BTreeSet<usize>, Vec<DatalogTraceEvent>);
+
+struct DatalogAnswerEvidence {
+    support: BTreeSet<usize>,
+    trace: Vec<String>,
+}
+
+const DATALOG_TRACE_MAX_EVENTS: usize = 128;
+const DATALOG_TRACE_MAX_BYTES: usize = 4096;
+
 fn solve_datalog(
     goals: &[Atom],
     facts: &[Atom],
     rules: &[DatalogRule],
     subst: &Substitution,
+    dependencies: &BTreeSet<usize>,
+    trace: &[DatalogTraceEvent],
+    trace_enabled: bool,
     depth: usize,
     serial: &mut u64,
     budget: &mut usize,
     exceeded: &mut bool,
-    results: &mut Vec<Substitution>,
+    results: &mut Vec<DatalogProof>,
 ) {
     if *budget == 0 || depth > 32 {
         *exceeded = true;
@@ -1334,7 +1353,7 @@ fn solve_datalog(
         if results.len() >= 50 {
             *exceeded = true;
         } else {
-            results.push(subst.clone());
+            results.push((subst.clone(), dependencies.clone(), trace.to_vec()));
         }
         return;
     }
@@ -1343,17 +1362,27 @@ fn solve_datalog(
         return;
     };
     let rest = &goals[1..];
-    for fact in facts
+    for (fact_index, fact) in facts
         .iter()
-        .filter(|f| f.0 == goal.0 && f.1.len() == goal.1.len())
+        .enumerate()
+        .filter(|(_, f)| f.0 == goal.0 && f.1.len() == goal.1.len())
     {
         let mut next = subst.clone();
         if unify_atom(&goal, fact, &mut next) {
+            let mut next_dependencies = dependencies.clone();
+            next_dependencies.insert(fact_index);
+            let mut next_trace = trace.to_vec();
+            if trace_enabled {
+                next_trace.push(DatalogTraceEvent::Fact(fact_index, fact.clone()));
+            }
             solve_datalog(
                 rest,
                 facts,
                 rules,
                 &next,
+                &next_dependencies,
+                &next_trace,
+                trace_enabled,
                 depth + 1,
                 serial,
                 budget,
@@ -1365,9 +1394,10 @@ fn solve_datalog(
             }
         }
     }
-    for rule in rules
+    for (rule_index, rule) in rules
         .iter()
-        .filter(|r| r.head.0 == goal.0 && r.head.1.len() == goal.1.len())
+        .enumerate()
+        .filter(|(_, r)| r.head.0 == goal.0 && r.head.1.len() == goal.1.len())
     {
         *serial = (*serial).wrapping_add(1);
         let rule = fresh_rule(rule, *serial);
@@ -1377,11 +1407,18 @@ fn solve_datalog(
         }
         let mut next_goals = rule.body;
         next_goals.extend_from_slice(rest);
+        let mut next_trace = trace.to_vec();
+        if trace_enabled {
+            next_trace.push(DatalogTraceEvent::Rule(rule_index, goal.clone()));
+        }
         solve_datalog(
             &next_goals,
             facts,
             rules,
             &next,
+            dependencies,
+            &next_trace,
+            trace_enabled,
             depth + 1,
             serial,
             budget,
@@ -1394,8 +1431,115 @@ fn solve_datalog(
     }
 }
 
-/// Query-directed positive Datalog (no negation, arithmetic, or function
+fn datalog_solve_results(
+    query: &Atom,
+    facts: &[Atom],
+    rules: &[DatalogRule],
+    trace_enabled: bool,
+) -> Option<Vec<DatalogProof>> {
+    let mut budget = 20_000usize;
+    let mut serial = 0u64;
+    let mut exceeded = false;
+    let mut results = Vec::new();
+    solve_datalog(
+        std::slice::from_ref(query),
+        facts,
+        rules,
+        &Substitution::new(),
+        &BTreeSet::new(),
+        &[],
+        trace_enabled,
+        0,
+        &mut serial,
+        &mut budget,
+        &mut exceeded,
+        &mut results,
+    );
+    (!exceeded).then_some(results)
+}
+
+fn datalog_render_atom(atom: &Atom) -> String {
+    fn render_term(term: &Term) -> String {
+        match term {
+            Term::Const(value) => value.clone(),
+            Term::Var(name) => format!("?{name}"),
+        }
+    }
+    format!(
+        "{}({})",
+        atom.0,
+        atom.1.iter().map(render_term).collect::<Vec<_>>().join(",")
+    )
+}
+
+fn datalog_render_trace_event(event: &DatalogTraceEvent, subst: &Substitution) -> String {
+    match event {
+        DatalogTraceEvent::Fact(index, atom) => {
+            format!("fact#{} matches {}", index + 1, datalog_render_atom(atom))
+        }
+        DatalogTraceEvent::Rule(index, goal) => {
+            let derived = apply_atom(goal, subst).unwrap_or_else(|| goal.clone());
+            format!(
+                "rule#{} derives {}",
+                index + 1,
+                datalog_render_atom(&derived)
+            )
+        }
+    }
+}
+
+fn datalog_answer_bindings(
+    vars: &BTreeSet<String>,
+    results: &[DatalogProof],
+) -> BTreeMap<String, DatalogAnswerEvidence> {
+    let mut answers: BTreeMap<String, DatalogAnswerEvidence> = BTreeMap::new();
+    for (result, dependencies, trace) in results {
+        let answer = if vars.is_empty() {
+            Some("proved".to_string())
+        } else {
+            let mut fields = Vec::new();
+            let mut complete = true;
+            for var in vars {
+                match apply_term(&Term::Var(var.clone()), result) {
+                    Some(Term::Const(value)) => fields.push(format!("{var}={value}")),
+                    _ => {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            complete.then(|| fields.join(", "))
+        };
+        let Some(answer) = answer else { continue };
+        let replace = match answers.get(&answer) {
+            Some(current) => {
+                dependencies.len() < current.support.len()
+                    || (dependencies.len() == current.support.len()
+                        && dependencies < &current.support)
+            }
+            None => true,
+        };
+        if replace {
+            answers.insert(
+                answer,
+                DatalogAnswerEvidence {
+                    support: dependencies.clone(),
+                    trace: trace
+                        .iter()
+                        .map(|event| datalog_render_trace_event(event, result))
+                        .collect(),
+                },
+            );
+        }
+    }
+    answers
+}
+
 /// symbols). Requires ground facts and returns only complete proof results.
+/// Optional `explain=true` reports a shortest supplied-fact support and tests
+/// each premise deletion for whether that particular answer disappears.
+/// Optional `trace=true` includes the selected successful backward-proof path.
+/// The trace is output-bounded and reports truncation explicitly.
 /// Format: `datalog: facts=parent(alice,bob)|parent(bob,carol);
 /// rules=ancestor(X,Y):-parent(X,Y)|ancestor(X,Y):-parent(X,Z),ancestor(Z,Y);
 /// query=ancestor(alice,Y)`.
@@ -1435,61 +1579,111 @@ pub fn datalog(payload: &str) -> Option<ReasoningAnswer> {
         return None;
     }
     let query = parse_atom(get(&f, "query")?)?;
+    let explain = match get(&f, "explain") {
+        None | Some("false") => false,
+        Some("true") => true,
+        _ => return None,
+    };
+    let trace_enabled = match get(&f, "trace") {
+        None | Some("false") => false,
+        Some("true") => true,
+        _ => return None,
+    };
+    if explain && facts.len() > 32 {
+        return None;
+    }
     let mut vars = BTreeSet::new();
     for term in &query.1 {
         if let Term::Var(v) = term {
             vars.insert(v.clone());
         }
     }
-    let mut budget = 20_000usize;
-    let mut serial = 0u64;
-    let mut exceeded = false;
-    let mut results = Vec::new();
-    solve_datalog(
-        &[query],
-        &facts,
-        &rules,
-        &Substitution::new(),
-        0,
-        &mut serial,
-        &mut budget,
-        &mut exceeded,
-        &mut results,
-    );
-    if exceeded {
-        return None;
-    }
-    let mut answers = BTreeSet::new();
-    for result in results {
-        if vars.is_empty() {
-            answers.insert("proved".to_string());
-            continue;
-        }
-        let mut fields = Vec::new();
-        let mut complete = true;
-        for v in &vars {
-            match apply_term(&Term::Var(v.clone()), &result) {
-                Some(Term::Const(c)) => fields.push(format!("{v}={c}")),
-                _ => {
-                    complete = false;
-                    break;
-                }
-            }
-        }
-        if complete {
-            answers.insert(fields.join(", "));
-        }
-    }
+    let results = datalog_solve_results(&query, &facts, &rules, trace_enabled)?;
+    let answers = datalog_answer_bindings(&vars, &results);
     if answers.is_empty() {
         return None;
     }
-    ans(
-        format!(
-            "Datalog proofs: {}",
-            answers.into_iter().collect::<Vec<_>>().join("; ")
-        ),
-        "backward-datalog",
-    )
+    let mut flips: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    if explain {
+        for removed in 0..facts.len() {
+            let remaining: Vec<Atom> = facts
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != removed)
+                .map(|(_, fact)| fact.clone())
+                .collect();
+            let counterfactual = datalog_solve_results(&query, &remaining, &rules, false)?;
+            let counterfactual_answers = datalog_answer_bindings(&vars, &counterfactual);
+            for answer in answers.keys() {
+                if !counterfactual_answers.contains_key(answer) {
+                    flips.entry(answer.clone()).or_default().insert(removed);
+                }
+            }
+        }
+    }
+    let mut trace_event_count = 0usize;
+    let mut trace_byte_count = 0usize;
+    let mut trace_truncated = false;
+    let mut rendered = Vec::new();
+    for (answer, evidence) in &answers {
+        let mut details = Vec::new();
+        if explain || trace_enabled {
+            let premises = evidence
+                .support
+                .iter()
+                .map(|index| format!("fact#{}", index + 1))
+                .collect::<Vec<_>>()
+                .join(",");
+            if explain {
+                let flipped = flips
+                    .get(answer)
+                    .into_iter()
+                    .flatten()
+                    .map(|index| format!("fact#{}", index + 1))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                details.push(format!(
+                    "premises={premises}; counterfactual-flips={}",
+                    if flipped.is_empty() { "none" } else { &flipped }
+                ));
+            } else {
+                details.push(format!("premises={premises}"));
+            }
+        }
+        if trace_enabled {
+            let mut events = Vec::new();
+            for event in &evidence.trace {
+                let separator_bytes = if events.is_empty() { 0 } else { 4 };
+                if trace_event_count >= DATALOG_TRACE_MAX_EVENTS
+                    || trace_byte_count + separator_bytes + event.len() > DATALOG_TRACE_MAX_BYTES
+                {
+                    trace_truncated = true;
+                    break;
+                }
+                trace_byte_count += separator_bytes + event.len();
+                trace_event_count += 1;
+                events.push(event.as_str());
+            }
+            let trace_text = if events.is_empty() && trace_truncated {
+                "truncated".to_string()
+            } else if events.is_empty() {
+                "none".to_string()
+            } else {
+                events.join(" -> ")
+            };
+            details.push(format!("trace={trace_text}"));
+        }
+        rendered.push(if details.is_empty() {
+            answer.clone()
+        } else {
+            format!("{answer} [{}]", details.join("; "))
+        });
+    }
+    let mut text = format!("Datalog proofs: {}", rendered.join("; "));
+    if trace_truncated {
+        text.push_str("; trace-truncated=true (caps: 128 events / 4096 bytes)");
+    }
+    ans(text, "backward-datalog")
 }
 
 /// Explicit-prefix dispatcher used by both the cascade and local API.
@@ -1614,6 +1808,45 @@ mod tests {
         );
         assert!(
             answer("datalog: facts=parent(alice,bob); rules=; query=parent(alice,carol)").is_none()
+        );
+    }
+
+    #[test]
+    fn datalog_tracks_premises_and_counterfactual_answer_flips() {
+        let q = "datalog: facts=parent(alice,bob)|parent(bob,carol)|parent(alice,bob)|parent(alice,dana); rules=ancestor(X,Y):-parent(X,Y)|ancestor(X,Y):-parent(X,Z),ancestor(Z,Y); query=ancestor(alice,Y); explain=true";
+        let result = answer(q).unwrap();
+        assert_eq!(
+            result.text,
+            "Datalog proofs: Y=bob [premises=fact#1; counterfactual-flips=none]; Y=carol [premises=fact#1,fact#2; counterfactual-flips=fact#2]; Y=dana [premises=fact#4; counterfactual-flips=fact#4]"
+        );
+        assert!(answer(
+            "datalog: facts=parent(alice,bob); rules=; query=parent(alice,bob); explain=maybe"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn datalog_traces_successful_derivations_and_marks_truncation() {
+        let base = "datalog: facts=parent(alice,bob)|parent(bob,carol); rules=ancestor(X,Y):-parent(X,Y)|ancestor(X,Y):-parent(X,Z),ancestor(Z,Y); query=ancestor(alice,Y)";
+        assert_eq!(answer(base).unwrap().text, "Datalog proofs: Y=bob; Y=carol");
+        assert_eq!(
+            answer(&format!("{base}; trace=true")).unwrap().text,
+            "Datalog proofs: Y=bob [premises=fact#1; trace=rule#1 derives ancestor(alice,bob) -> fact#1 matches parent(alice,bob)]; Y=carol [premises=fact#1,fact#2; trace=rule#2 derives ancestor(alice,carol) -> fact#1 matches parent(alice,bob) -> rule#1 derives ancestor(bob,carol) -> fact#2 matches parent(bob,carol)]"
+        );
+        assert!(answer(&format!("{base}; trace=maybe")).is_none());
+
+        let facts = (0..50)
+            .map(|index| format!("seed(v{index})"))
+            .collect::<Vec<_>>()
+            .join("|");
+        let many = format!(
+            "datalog: facts={facts}; rules=mid(X):-seed(X)|out(X):-mid(X); query=out(X); trace=true"
+        );
+        let traced_many = answer(&many).unwrap().text;
+        assert!(traced_many.contains("X=v0"), "{traced_many}");
+        assert!(
+            traced_many.contains("trace-truncated=true (caps: 128 events / 4096 bytes)"),
+            "{traced_many}"
         );
     }
 

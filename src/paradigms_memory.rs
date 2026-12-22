@@ -503,6 +503,10 @@ impl HyperVec {
                 .collect(),
         }
     }
+    /// Unbind a role from a bound vector. XOR binding is self-inverse.
+    pub fn unbind(&self, role: &HyperVec) -> HyperVec {
+        self.bind(role)
+    }
     /// Bundle (superpose) a set: majority vote per dimension, ties broken
     /// by the first vector's bit (deterministic).
     pub fn bundle(vs: &[HyperVec]) -> HyperVec {
@@ -944,7 +948,7 @@ mod tests {
         let other = HyperVec::random(dim, &mut rng);
         // Bind is its own inverse; unbinding recovers the filler exactly.
         let bound = role.bind(&filler);
-        assert_eq!(bound.bind(&role), filler);
+        assert_eq!(bound.unbind(&role), filler);
         // Random vectors are near-orthogonal; bundle stays close to members.
         assert!(role.similarity(&other).abs() < 0.1);
         let bundle = HyperVec::bundle(&[bound.clone(), other.clone()]);
@@ -953,6 +957,206 @@ mod tests {
         assert_eq!(filler.permute(5).permute(dim - 5), filler);
         assert!(filler.similarity(&filler.permute(5)).abs() < 0.1);
         assert_eq!(filler.payload_bytes(), 512);
+    }
+
+    #[test]
+    fn hdc_seeded_bind_unbind_round_trips_across_word_boundaries() {
+        for dim in [1usize, 63, 64, 65, 127, 128, 4096] {
+            for seed in 0..8u64 {
+                let mut rng = Rng::new(0x5eed_0000 + dim as u64 * 17 + seed);
+                let role = HyperVec::random(dim, &mut rng);
+                let filler = HyperVec::random(dim, &mut rng);
+                assert_eq!(role.bind(&filler).unbind(&role), filler, "dim={dim}, seed={seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn hdc_role_swaps_and_orthogonal_bundle_updates_retrieve_with_distractors() {
+        let mut rng = Rng::new(0x0dd0_1234);
+        let dim = 4096;
+        let roles: Vec<HyperVec> = (0..8).map(|_| HyperVec::random(dim, &mut rng)).collect();
+        let codebook: Vec<HyperVec> = (0..64).map(|_| HyperVec::random(dim, &mut rng)).collect();
+        let chosen: Vec<usize> = (0..8).collect();
+        let bound: Vec<HyperVec> = roles
+            .iter()
+            .zip(&chosen)
+            .map(|(role, &filler)| role.bind(&codebook[filler]))
+            .collect();
+        let top1 = |probe: &HyperVec| {
+            codebook
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| {
+                    probe.similarity(a).partial_cmp(&probe.similarity(b)).unwrap()
+                })
+                .map(|(index, _)| index)
+                .unwrap()
+        };
+
+        // A one-pair product is commutative; role identity emerges from
+        // retrieval against a multi-binding record, not primitive bind order.
+        assert_eq!(roles[0].bind(&codebook[0]), codebook[0].bind(&roles[0]));
+        for count in [4usize, 8] {
+            let record = HyperVec::bundle(&bound[..count]);
+            for role_index in 0..count {
+                assert_eq!(
+                    top1(&record.unbind(&roles[role_index])),
+                    chosen[role_index],
+                    "prefix={count}, role={role_index}"
+                );
+            }
+        }
+
+        let record = HyperVec::bundle(&bound);
+        assert_eq!(top1(&record.unbind(&roles[0])), 0);
+        assert_eq!(top1(&record.unbind(&roles[1])), 1);
+        let mut swapped = chosen.clone();
+        swapped.swap(0, 1);
+        let swapped_bindings: Vec<HyperVec> = roles
+            .iter()
+            .zip(&swapped)
+            .map(|(role, &filler)| role.bind(&codebook[filler]))
+            .collect();
+        let swapped_record = HyperVec::bundle(&swapped_bindings);
+        assert_eq!(top1(&swapped_record.unbind(&roles[0])), 1);
+        assert_eq!(top1(&swapped_record.unbind(&roles[1])), 0);
+    }
+
+    #[test]
+    fn hdc_seeded_correct_and_incorrect_retrieval_matches_measured_baseline() {
+        const DIM_BITS: usize = 4096;
+        const CODEBOOK: usize = 256;
+        const PAIRS: usize = 32;
+        const TRIALS: usize = 200;
+        // Test-fixture-only similarity cutoff calibrated from the measured
+        // HDC positive minimum (0.07715) and absent-role maximum (0.06787).
+        // This is not AgentMemory's production recall policy.
+        const FIXTURE_SIMILARITY_FLOOR: f32 = 0.07;
+
+        let (mut hdc_hits, mut float_hits) = (0usize, 0usize);
+        let (mut hdc_true, mut hdc_wrong, mut hdc_margins, mut hdc_unknown) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut float_true, mut float_wrong, mut float_unknown) =
+            (Vec::new(), Vec::new(), Vec::new());
+
+        for trial in 0..TRIALS {
+            let mut rng = Rng::new(7000 + 17 * trial as u64 + PAIRS as u64);
+            let roles: Vec<HyperVec> = (0..PAIRS)
+                .map(|_| HyperVec::random(DIM_BITS, &mut rng))
+                .collect();
+            let fillers: Vec<HyperVec> = (0..CODEBOOK)
+                .map(|_| HyperVec::random(DIM_BITS, &mut rng))
+                .collect();
+            let chosen: Vec<usize> = (0..PAIRS).map(|_| rng.below(CODEBOOK)).collect();
+            let bound: Vec<HyperVec> = roles
+                .iter()
+                .zip(&chosen)
+                .map(|(role, &index)| role.bind(&fillers[index]))
+                .collect();
+            let record = HyperVec::bundle(&bound);
+
+            let mut negative_rng = Rng::new(0x51a7_0000 + trial as u64);
+            let absent_role = HyperVec::random(DIM_BITS, &mut negative_rng);
+            let absent_probe = record.unbind(&absent_role);
+            hdc_unknown.push(
+                fillers
+                    .iter()
+                    .map(|candidate| absent_probe.similarity(candidate))
+                    .fold(f32::NEG_INFINITY, f32::max),
+            );
+
+            for role_index in 0..PAIRS {
+                let probe = record.unbind(&roles[role_index]);
+                let scores: Vec<f32> = fillers
+                    .iter()
+                    .map(|candidate| probe.similarity(candidate))
+                    .collect();
+                let best = scores
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                    .unwrap();
+                hdc_hits += usize::from(best.0 == chosen[role_index]);
+                let correct = scores[chosen[role_index]];
+                let incorrect = scores
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| *index != chosen[role_index])
+                    .map(|(_, score)| *score)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                hdc_true.push(correct);
+                hdc_wrong.push(incorrect);
+                hdc_margins.push(correct - incorrect);
+            }
+
+            // Matched-byte FloatVsa baseline; shared chosen filler indices.
+            let float = FloatVsa { dim: DIM_BITS / 32 };
+            let float_roles: Vec<Vec<f32>> = (0..PAIRS)
+                .map(|_| float.random_vec(&mut rng))
+                .collect();
+            let float_fillers: Vec<Vec<f32>> = (0..CODEBOOK)
+                .map(|_| float.random_vec(&mut rng))
+                .collect();
+            let float_bound: Vec<Vec<f32>> = float_roles
+                .iter()
+                .zip(&chosen)
+                .map(|(role, &index)| FloatVsa::bind(role, &float_fillers[index]))
+                .collect();
+            let float_record = FloatVsa::bundle(&float_bound);
+            let mut float_negative_rng = Rng::new(0x19a7_0000 + trial as u64);
+            let absent_float_role = float.random_vec(&mut float_negative_rng);
+            let absent_float_probe = FloatVsa::bind(&float_record, &absent_float_role);
+            float_unknown.push(
+                float_fillers
+                    .iter()
+                    .map(|candidate| FloatVsa::similarity(&absent_float_probe, candidate))
+                    .fold(f32::NEG_INFINITY, f32::max),
+            );
+
+            for role_index in 0..PAIRS {
+                let probe = FloatVsa::bind(&float_record, &float_roles[role_index]);
+                let scores: Vec<f32> = float_fillers
+                    .iter()
+                    .map(|candidate| FloatVsa::similarity(&probe, candidate))
+                    .collect();
+                let best = scores
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                    .unwrap();
+                float_hits += usize::from(best.0 == chosen[role_index]);
+                float_true.push(scores[chosen[role_index]]);
+                float_wrong.push(
+                    scores
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| *index != chosen[role_index])
+                        .map(|(_, score)| *score)
+                        .fold(f32::NEG_INFINITY, f32::max),
+                );
+            }
+        }
+
+        let mean = |values: &[f32]| values.iter().sum::<f32>() / values.len() as f32;
+        let min = |values: &[f32]| values.iter().copied().fold(f32::INFINITY, f32::min);
+        let max = |values: &[f32]| values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let query_count = (TRIALS * PAIRS) as f32;
+        eprintln!(
+            "Stage 3 32-pair retrieval: HDC top1={}/{} ({:.2}%), true_mean={:.5}, max_incorrect_mean={:.5}, min_margin={:.5}, absent_role_mean/max={:.5}/{:.5}; FloatVsa top1={}/{} ({:.2}%), true_mean={:.5}, max_incorrect_mean={:.5}, absent_role_mean/max={:.5}/{:.5}",
+            hdc_hits, query_count as usize, 100.0 * hdc_hits as f32 / query_count,
+            mean(&hdc_true), mean(&hdc_wrong), min(&hdc_margins), mean(&hdc_unknown), max(&hdc_unknown),
+            float_hits, query_count as usize, 100.0 * float_hits as f32 / query_count,
+            mean(&float_true), mean(&float_wrong), mean(&float_unknown), max(&float_unknown),
+        );
+
+        assert!(hdc_hits as f32 / query_count >= 0.99);
+        assert!(min(&hdc_true) >= FIXTURE_SIMILARITY_FLOOR);
+        assert!(max(&hdc_unknown) < FIXTURE_SIMILARITY_FLOOR);
+        assert!(mean(&hdc_wrong) < 0.06);
+        assert!(min(&hdc_margins) > 0.02);
+        assert!(float_hits as f32 / query_count <= 0.30);
+        assert!(mean(&float_wrong) > mean(&float_true));
     }
 
     #[test]

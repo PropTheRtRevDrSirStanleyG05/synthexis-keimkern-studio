@@ -110,6 +110,22 @@ datalog: facts=parent(alice,bob)|parent(bob,carol)|parent(carol,dana); rules=anc
 
 This returns the proven bindings for `Y`. Limits: 512 facts, 128 rules, at most 32 body atoms per rule, 8 arguments per atom, and 1,024 combined facts/rule atoms. Proof search is capped at depth 32, 20,000 steps, and 50 results; hitting a bound declines upward. Requests share the 8 KiB input cap.
 
+Add `explain=true` to inspect premise dependence:
+
+```text
+datalog: facts=parent(alice,bob)|parent(bob,carol); rules=ancestor(X,Y):-parent(X,Y)|ancestor(X,Y):-parent(X,Z),ancestor(Z,Y); query=ancestor(alice,Y); explain=true
+```
+
+For each returned binding, the answer includes a smallest supplied-fact support found within the bounded proof results, then removes each base fact once and reruns the query. `counterfactual-flips` lists facts whose individual removal makes that binding unprovable; alternate proofs can make a premise non-essential. This is symbolic proof provenance under the supplied facts and rules, not evidence that the supplied premises are true or that they cause a real-world event. Explanation mode is capped at 32 base facts, and it declines if any rerun reaches the ordinary depth, step, or result limit.
+
+Add `trace=true` to show one selected successful backward-proof path per answer:
+
+```text
+datalog: facts=parent(alice,bob)|parent(bob,carol); rules=ancestor(X,Y):-parent(X,Y)|ancestor(X,Y):-parent(X,Z),ancestor(Z,Y); query=ancestor(alice,Y); trace=true
+```
+
+The trace lists numbered rule applications as derived atoms, matched base facts, and the supplied-fact support for each answer. Failed branches are omitted, so this is not a full search log, neural activation trace, or causal analysis. Trace details are capped across the whole response at 128 events and 4,096 event-text bytes; if another event would exceed either cap, the answer ends with `trace-truncated=true (caps: 128 events / 4096 bytes)`. The proof results themselves remain unchanged.
+
 ## Boundaries and interpretation
 
 Inputs are intentionally machine-readable rather than open-ended natural language. Identifiers are short alphanumeric names with `_` and `-`; each request is capped at 8 KiB. The solvers do not execute tools, retrieve external data, infer missing model parameters, or certify that a supplied model is true. In particular, HMM and MDP outputs depend on the caller-provided model; optimization outputs depend on the stated objective and constraints.

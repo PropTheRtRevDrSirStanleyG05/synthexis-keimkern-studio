@@ -93,32 +93,312 @@ fn fact_lookup(input: &str, question: &str) -> Option<String> {
         .map(|(_, _, value)| value)
 }
 
-fn multi_hop(input: &str, question: &str) -> Option<String> {
-    let rest = after_ci(question, "Which city is the project led by ")?;
-    let rest = bare(rest);
-    let person = rest.strip_suffix(" ultimately associated with")?.trim();
-    if person.is_empty() {
-        return None;
+const DEEPQA_MAX_DEPTH: usize = 3;
+const DEEPQA_MAX_CANDIDATES: usize = 16;
+const DEEPQA_MAX_SUBQUESTIONS: usize = 48;
+const DEEPQA_MAX_PROOF_PATHS: usize = 16;
+
+#[derive(Clone, Copy)]
+struct DeepQaLimits {
+    max_depth: usize,
+    max_candidates: usize,
+    max_subquestions: usize,
+    max_proof_paths: usize,
+}
+
+impl Default for DeepQaLimits {
+    fn default() -> Self {
+        Self {
+            max_depth: DEEPQA_MAX_DEPTH,
+            max_candidates: DEEPQA_MAX_CANDIDATES,
+            max_subquestions: DEEPQA_MAX_SUBQUESTIONS,
+            max_proof_paths: DEEPQA_MAX_PROOF_PATHS,
+        }
     }
-    let lead_prefix = format!("{} leads the ", person);
-    let project = input.lines().find_map(|line| {
-        let rest = after_ci(line.trim(), &lead_prefix)?;
-        let rest = bare(rest);
-        let project = rest.strip_suffix(" project")?.trim();
-        (!project.is_empty()).then(|| project.to_string())
-    })?;
-    let report_prefix = format!("The {} project reports to ", project);
-    let manager = input.lines().find_map(|line| {
-        let rest = after_ci(line.trim(), &report_prefix)?;
-        let manager = bare(rest).trim();
-        (!manager.is_empty()).then(|| manager.to_string())
-    })?;
-    let office_prefix = format!("{}'s office is in ", manager);
-    input.lines().find_map(|line| {
-        let city = after_ci(line.trim(), &office_prefix)?;
-        let city = bare(city).trim();
-        (!city.is_empty()).then(|| city.to_string())
-    })
+}
+
+#[derive(Clone)]
+struct DeepQaValue {
+    value: String,
+    line: usize,
+    evidence: String,
+}
+
+enum DeepQaLookup {
+    Supported(Vec<DeepQaValue>),
+    Unsupported,
+    LimitHit,
+}
+
+enum DeepQaOutcome {
+    Answer(String),
+    NoAnswer,
+    LimitHit,
+}
+
+#[derive(Clone)]
+struct DeepQaPath {
+    project: DeepQaValue,
+    manager: DeepQaValue,
+    city: DeepQaValue,
+}
+
+struct DeepQaCandidate {
+    answer: String,
+    paths: Vec<DeepQaPath>,
+}
+
+fn deepqa_normalize(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn strip_suffix_ci<'a>(value: &'a str, suffix: &str) -> Option<&'a str> {
+    let start = value.len().checked_sub(suffix.len())?;
+    let tail = value.get(start..)?;
+    tail.eq_ignore_ascii_case(suffix)
+        .then(|| value.get(..start))
+        .flatten()
+}
+
+fn deepqa_unique_values(
+    input: &str,
+    prefix: &str,
+    suffix: Option<&str>,
+    max_candidates: usize,
+) -> Result<Vec<DeepQaValue>, ()> {
+    let mut seen = std::collections::HashSet::new();
+    let mut values = Vec::new();
+    for (index, line) in input.lines().enumerate() {
+        let Some(rest) = after_ci(line.trim(), prefix) else {
+            continue;
+        };
+        let mut value = bare(rest).trim();
+        if let Some(suffix) = suffix {
+            let Some(without_suffix) = strip_suffix_ci(value, suffix) else {
+                continue;
+            };
+            value = without_suffix.trim();
+        }
+        if value.is_empty() || !seen.insert(deepqa_normalize(value)) {
+            continue;
+        }
+        if values.len() >= max_candidates {
+            return Err(());
+        }
+        values.push(DeepQaValue {
+            value: value.to_string(),
+            line: index + 1,
+            evidence: line.trim().to_string(),
+        });
+    }
+    Ok(values)
+}
+
+fn deepqa_subquestion(input: &str, question: &str, max_candidates: usize) -> DeepQaLookup {
+    let question = bare(question);
+    if let Some(rest) = after_ci(question, "Which project does ") {
+        let Some(person) = strip_suffix_ci(rest, " lead") else {
+            return DeepQaLookup::Unsupported;
+        };
+        let person = person.trim();
+        if person.is_empty() {
+            return DeepQaLookup::Unsupported;
+        }
+        let prefix = format!("{} leads the ", person);
+        return match deepqa_unique_values(input, &prefix, Some(" project"), max_candidates) {
+            Ok(values) => DeepQaLookup::Supported(values),
+            Err(()) => DeepQaLookup::LimitHit,
+        };
+    }
+    if let Some(rest) = after_ci(question, "Who does the ") {
+        let Some(project) = strip_suffix_ci(rest, " project report to") else {
+            return DeepQaLookup::Unsupported;
+        };
+        let project = project.trim();
+        if project.is_empty() {
+            return DeepQaLookup::Unsupported;
+        }
+        let prefix = format!("The {} project reports to ", project);
+        return match deepqa_unique_values(input, &prefix, None, max_candidates) {
+            Ok(values) => DeepQaLookup::Supported(values),
+            Err(()) => DeepQaLookup::LimitHit,
+        };
+    }
+    if let Some(rest) = after_ci(question, "Which city is ") {
+        let Some(manager) = strip_suffix_ci(rest, "'s office in") else {
+            return DeepQaLookup::Unsupported;
+        };
+        let manager = manager.trim();
+        if manager.is_empty() {
+            return DeepQaLookup::Unsupported;
+        }
+        let prefix = format!("{}'s office is in ", manager);
+        return match deepqa_unique_values(input, &prefix, None, max_candidates) {
+            Ok(values) => DeepQaLookup::Supported(values),
+            Err(()) => DeepQaLookup::LimitHit,
+        };
+    }
+    DeepQaLookup::Unsupported
+}
+
+fn deepqa_ask(
+    input: &str,
+    question: &str,
+    limits: DeepQaLimits,
+    subquestions_used: &mut usize,
+) -> Result<Vec<DeepQaValue>, DeepQaOutcome> {
+    if *subquestions_used >= limits.max_subquestions {
+        return Err(DeepQaOutcome::LimitHit);
+    }
+    *subquestions_used += 1;
+    match deepqa_subquestion(input, question, limits.max_candidates) {
+        DeepQaLookup::Supported(values) => Ok(values),
+        DeepQaLookup::Unsupported => Err(DeepQaOutcome::NoAnswer),
+        DeepQaLookup::LimitHit => Err(DeepQaOutcome::LimitHit),
+    }
+}
+
+fn proof_excerpt(evidence: &str) -> String {
+    let mut chars = evidence.chars();
+    let excerpt: String = chars.by_ref().take(120).collect();
+    if chars.next().is_some() {
+        format!("{}…", excerpt)
+    } else {
+        excerpt
+    }
+}
+
+fn deep_qa_with_limits(input: &str, question: &str, limits: DeepQaLimits) -> DeepQaOutcome {
+    let Some(rest) = after_ci(question, "Which city is the project led by ") else {
+        return DeepQaOutcome::NoAnswer;
+    };
+    let Some(person) = strip_suffix_ci(bare(rest), " ultimately associated with") else {
+        return DeepQaOutcome::NoAnswer;
+    };
+    let person = person.trim();
+    if person.is_empty() {
+        return DeepQaOutcome::NoAnswer;
+    }
+    if limits.max_depth < DEEPQA_MAX_DEPTH
+        || limits.max_candidates == 0
+        || limits.max_proof_paths == 0
+    {
+        return DeepQaOutcome::LimitHit;
+    }
+
+    let mut subquestions_used = 0;
+    let project_question = format!("Which project does {} lead?", person);
+    let projects = match deepqa_ask(input, &project_question, limits, &mut subquestions_used) {
+        Ok(values) => values,
+        Err(outcome) => return outcome,
+    };
+    let mut candidates: Vec<DeepQaCandidate> = Vec::new();
+    let mut path_keys = std::collections::HashSet::new();
+
+    for project in projects {
+        let manager_question = format!("Who does the {} project report to?", project.value);
+        let managers = match deepqa_ask(input, &manager_question, limits, &mut subquestions_used) {
+            Ok(values) => values,
+            Err(DeepQaOutcome::NoAnswer) => continue,
+            Err(outcome) => return outcome,
+        };
+        for manager in managers {
+            let city_question = format!("Which city is {}'s office in?", manager.value);
+            let cities = match deepqa_ask(input, &city_question, limits, &mut subquestions_used) {
+                Ok(values) => values,
+                Err(DeepQaOutcome::NoAnswer) => continue,
+                Err(outcome) => return outcome,
+            };
+            for city in cities {
+                let path_key = format!(
+                    "{}\0{}\0{}",
+                    deepqa_normalize(&project.value),
+                    deepqa_normalize(&manager.value),
+                    deepqa_normalize(&city.value)
+                );
+                if !path_keys.insert(path_key) {
+                    continue;
+                }
+                if path_keys.len() > limits.max_proof_paths {
+                    return DeepQaOutcome::LimitHit;
+                }
+                let path = DeepQaPath {
+                    project: project.clone(),
+                    manager: manager.clone(),
+                    city: city.clone(),
+                };
+                let city_key = deepqa_normalize(&city.value);
+                if let Some(candidate) = candidates
+                    .iter_mut()
+                    .find(|candidate| deepqa_normalize(&candidate.answer) == city_key)
+                {
+                    candidate.paths.push(path);
+                } else {
+                    candidates.push(DeepQaCandidate {
+                        answer: city.value.clone(),
+                        paths: vec![path],
+                    });
+                }
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        return DeepQaOutcome::NoAnswer;
+    }
+    let competing_answers = candidates.len().saturating_sub(1) as i32;
+    let score = |candidate: &DeepQaCandidate| 2 * candidate.paths.len() as i32 - competing_answers;
+    let best_score = candidates.iter().map(score).max().unwrap_or(i32::MIN);
+    let mut winners = candidates
+        .iter()
+        .filter(|candidate| score(candidate) == best_score);
+    let Some(winner) = winners.next() else {
+        return DeepQaOutcome::NoAnswer;
+    };
+    if winners.next().is_some() {
+        return DeepQaOutcome::NoAnswer;
+    }
+
+    let consistency = if candidates.len() == 1 {
+        "consistent"
+    } else {
+        "contested"
+    };
+    let proofs = winner
+        .paths
+        .iter()
+        .map(|path| {
+            format!(
+                "#{} \"{}\" -> #{} \"{}\" -> #{} \"{}\"",
+                path.project.line,
+                proof_excerpt(&path.project.evidence),
+                path.manager.line,
+                proof_excerpt(&path.manager.evidence),
+                path.city.line,
+                proof_excerpt(&path.city.evidence)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" | ");
+    DeepQaOutcome::Answer(format!(
+        "{} [DeepQA score={}; support_paths={}; consistency={}; proof={}]",
+        winner.answer,
+        best_score,
+        winner.paths.len(),
+        consistency,
+        proofs
+    ))
+}
+
+fn multi_hop(input: &str, question: &str) -> Option<String> {
+    match deep_qa_with_limits(input, question, DeepQaLimits::default()) {
+        DeepQaOutcome::Answer(answer) => Some(answer),
+        DeepQaOutcome::NoAnswer | DeepQaOutcome::LimitHit => None,
+    }
 }
 
 fn temporal(input: &str, question: &str) -> Option<String> {
@@ -406,15 +686,100 @@ fn quoted_values(s: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::answer;
+    use super::{answer, deep_qa_with_limits, DeepQaLimits, DeepQaOutcome};
+
+    const MULTI_HOP_QUESTION: &str =
+        "Which city is the project led by Emil ultimately associated with?";
+
+    fn multi_hop_input(facts: &str) -> String {
+        format!("{}\nQuestion: {}\nAnswer:", facts, MULTI_HOP_QUESTION)
+    }
 
     #[test]
     fn solves_grounded_recall_hops_conflicts_time_and_abstention() {
         assert_eq!(answer("Mina's favorite color is lavender.\nQuestion: What is Mina's favorite color?\nAnswer:"), Some("lavender".into()));
-        assert_eq!(answer("Emil leads the abacus project.\nThe abacus project reports to Tobias.\nTobias's office is in Fukuoka.\nQuestion: Which city is the project led by Emil ultimately associated with?\nAnswer:"), Some("Fukuoka".into()));
+        assert_eq!(answer(&multi_hop_input("Emil leads the abacus project.\nThe abacus project reports to Tobias.\nTobias's office is in Fukuoka.")), Some("Fukuoka [DeepQA score=2; support_paths=1; consistency=consistent; proof=#1 \"Emil leads the abacus project.\" -> #2 \"The abacus project reports to Tobias.\" -> #3 \"Tobias's office is in Fukuoka.\"]".into()));
         assert_eq!(answer("Record A, dated 2027-02-03: Mina's abacus status is lavender.\nRecord B, dated 2027-02-03: Mina's abacus status is bronze.\nQuestion: Do the records agree about Mina's abacus status on 2027-02-03?\nAnswer exactly `conflict` or `consistent`:"), Some("conflict".into()));
         assert_eq!(answer("On 2026-03-01, Mina's project status changed to mint.\nOn 2026-03-06, Mina's project status changed to bronze.\nQuestion: What was Mina's project status as of 2026-03-03?\nAnswer:"), Some("mint".into()));
         assert_eq!(answer("Mina's item is metronome.\nQuestion: What is Mina's home city?\nIf the evidence does not provide the answer, reply exactly `INSUFFICIENT_EVIDENCE`.\nAnswer:"), Some("INSUFFICIENT_EVIDENCE".into()));
+    }
+
+    #[test]
+    fn deepqa_deduplicates_duplicate_premises_and_scores_distinct_proofs() {
+        let duplicate = multi_hop_input(
+            "Emil leads the abacus project.\nEmil leads the abacus project.\nThe abacus project reports to Tobias.\nThe abacus project reports to Tobias.\nTobias's office is in Fukuoka.\nTobias's office is in Fukuoka.",
+        );
+        let duplicate_answer = answer(&duplicate).unwrap();
+        assert!(duplicate_answer.contains("DeepQA score=2; support_paths=1"));
+        assert!(duplicate_answer.contains("consistency=consistent"));
+
+        let supported = multi_hop_input(
+            "Emil leads the abacus project.\nEmil leads the compass project.\nEmil leads the catalyst project.\nThe abacus project reports to Tobias.\nThe compass project reports to Mina.\nThe catalyst project reports to Ada.\nTobias's office is in Fukuoka.\nMina's office is in Fukuoka.\nAda's office is in Kyoto.",
+        );
+        let supported_answer = answer(&supported).unwrap();
+        assert!(supported_answer
+            .starts_with("Fukuoka [DeepQA score=3; support_paths=2; consistency=contested;"));
+        assert!(supported_answer.contains("Emil leads the compass project."));
+    }
+
+    #[test]
+    fn deepqa_abstains_on_conflicting_or_tied_answer_candidates() {
+        let conflicting = multi_hop_input(
+            "Emil leads the abacus project.\nThe abacus project reports to Tobias.\nTobias's office is in Fukuoka.\nTobias's office is in Kyoto.",
+        );
+        assert!(matches!(
+            deep_qa_with_limits(&conflicting, MULTI_HOP_QUESTION, DeepQaLimits::default()),
+            DeepQaOutcome::NoAnswer
+        ));
+        assert_eq!(answer(&conflicting), None);
+
+        let tied = multi_hop_input(
+            "Emil leads the abacus project.\nEmil leads the compass project.\nThe abacus project reports to Tobias.\nThe compass project reports to Mina.\nTobias's office is in Fukuoka.\nMina's office is in Kyoto.",
+        );
+        assert_eq!(answer(&tied), None);
+    }
+
+    #[test]
+    fn deepqa_abstains_on_unsupported_questions_and_all_limit_hits() {
+        assert_eq!(
+            answer("Question: Which city is the project led by Emil ultimately connected with?"),
+            None
+        );
+
+        let many_projects = (0..17)
+            .map(|index| format!("Emil leads the project{} project.", index))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let candidate_limited = multi_hop_input(&many_projects);
+        assert!(matches!(
+            deep_qa_with_limits(
+                &candidate_limited,
+                MULTI_HOP_QUESTION,
+                DeepQaLimits::default()
+            ),
+            DeepQaOutcome::LimitHit
+        ));
+        assert_eq!(answer(&candidate_limited), None);
+
+        let full_chain = multi_hop_input(
+            "Emil leads the abacus project.\nThe abacus project reports to Tobias.\nTobias's office is in Fukuoka.",
+        );
+        let shallow_limits = DeepQaLimits {
+            max_depth: 2,
+            ..DeepQaLimits::default()
+        };
+        assert!(matches!(
+            deep_qa_with_limits(&full_chain, MULTI_HOP_QUESTION, shallow_limits),
+            DeepQaOutcome::LimitHit
+        ));
+        let one_solver_call = DeepQaLimits {
+            max_subquestions: 1,
+            ..DeepQaLimits::default()
+        };
+        assert!(matches!(
+            deep_qa_with_limits(&full_chain, MULTI_HOP_QUESTION, one_solver_call),
+            DeepQaOutcome::LimitHit
+        ));
     }
 
     #[test]

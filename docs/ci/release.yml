@@ -8,7 +8,7 @@ on:
       tag:
         description: "Release tag to validate or publish (vMAJOR.MINOR.PATCH)"
         required: true
-        default: "v0.3.10"
+        default: "v0.3.11"
       publish:
         description: "Publish after validation; leave false for a build-only preflight"
         required: true
@@ -259,11 +259,12 @@ jobs:
           if-no-files-found: error
 
   android:
-    name: Android APK (debug-signed, arm64)
+    name: Android APK (production-key-signed, arm64; debug build profile)
     needs: prepare
     runs-on: ubuntu-22.04
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
+      SYNTHEXIS_ANDROID_PRODUCTION_CERT_SHA256: ${{ vars.SYNTHEXIS_ANDROID_PRODUCTION_CERT_SHA256 }}
     steps:
       - name: Checkout release source
         uses: actions/checkout@v4
@@ -332,20 +333,41 @@ jobs:
             safe_line="${safe_line//','/'%2C'}"
             echo "::error title=Rust build diagnostic::$safe_line"
           done < <(grep -Ei -B 4 -A 8 'error(\[[^]]+\])?:|could not compile|failed to run|did not execute successfully|panicked at' "$RUNNER_TEMP/keimkern-build.log" | tail -n 35)
-      - name: Compile SAF activity, add DEX, and sign APK
+      - name: Compile SAF activity, add DEX, and sign APK with required production keystore
+        env:
+          SYNTHEXIS_ANDROID_PRODUCTION_KEYSTORE_BASE64: ${{ secrets.SYNTHEXIS_ANDROID_PRODUCTION_KEYSTORE_BASE64 }}
+          SYNTHEXIS_ANDROID_PRODUCTION_KEYSTORE_PASSWORD: ${{ secrets.SYNTHEXIS_ANDROID_PRODUCTION_KEYSTORE_PASSWORD }}
+          SYNTHEXIS_ANDROID_PRODUCTION_KEY_ALIAS: ${{ secrets.SYNTHEXIS_ANDROID_PRODUCTION_KEY_ALIAS }}
+          SYNTHEXIS_ANDROID_PRODUCTION_KEY_PASSWORD: ${{ secrets.SYNTHEXIS_ANDROID_PRODUCTION_KEY_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
           apk="target/debug/apk/Synthexis-KeimKern-Studio-${VERSION}.apk"
           android_jar="$ANDROID_SDK_ROOT/platforms/android-34/android.jar"
           build_tools="$ANDROID_SDK_ROOT/build-tools/34.0.0"
-          keystore="$HOME/.android/debug.keystore"
-          if [[ ! -s "$apk" || ! -s "$android_jar" || ! -s "$keystore" ]]; then
-            echo "::error::cargo-apk output, Android API 34, or the temporary debug keystore is missing."
+          keystore="$RUNNER_TEMP/synthexis-production.keystore"
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work" "$keystore"' EXIT
+          if [[ -z "${SYNTHEXIS_ANDROID_PRODUCTION_KEYSTORE_BASE64:-}" || -z "${SYNTHEXIS_ANDROID_PRODUCTION_KEYSTORE_PASSWORD:-}" || -z "${SYNTHEXIS_ANDROID_PRODUCTION_KEY_ALIAS:-}" || -z "${SYNTHEXIS_ANDROID_PRODUCTION_KEY_PASSWORD:-}" ]]; then
+            echo "::error::All four SYNTHEXIS_ANDROID_PRODUCTION_* signing secrets are required; refusing to use a debug or runner-generated key."
             exit 1
           fi
-          work="$(mktemp -d)"
-          trap 'rm -rf "$work"' EXIT
+          expected_cert_sha256="${SYNTHEXIS_ANDROID_PRODUCTION_CERT_SHA256//:/}"
+          expected_cert_sha256="${expected_cert_sha256,,}"
+          if [[ ! "$expected_cert_sha256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Set repository variable SYNTHEXIS_ANDROID_PRODUCTION_CERT_SHA256 to the new certificate's 64-character SHA-256 fingerprint."
+            exit 1
+          fi
+          if [[ ! -s "$apk" || ! -s "$android_jar" ]]; then
+            echo "::error::cargo-apk output or Android API 34 is missing."
+            exit 1
+          fi
+          printf '%s' "$SYNTHEXIS_ANDROID_PRODUCTION_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          chmod 600 "$keystore"
+          if [[ ! -s "$keystore" ]]; then
+            echo "::error::The production Android keystore secret decoded to an empty file."
+            exit 1
+          fi
           mkdir -p "$work/classes" "$work/dex"
           javac --release 8 -classpath "$android_jar" -d "$work/classes" \
             android/src/com/synthexis/keimkernstudio/SafActivity.java
@@ -379,13 +401,16 @@ jobs:
               output.writestr("classes.dex", dex_path.read_bytes(), compress_type=zipfile.ZIP_STORED)
           PY
           "$build_tools/zipalign" -f -p 4 "$work/unsigned.apk" "$work/aligned.apk"
-          keytool -list -keystore "$keystore" -storepass android -alias androiddebugkey >/dev/null
+          export SYNTHEXIS_STOREPASS="$SYNTHEXIS_ANDROID_PRODUCTION_KEYSTORE_PASSWORD"
+          export APKSIGNER_STORE_PASSWORD="$SYNTHEXIS_ANDROID_PRODUCTION_KEYSTORE_PASSWORD"
+          export APKSIGNER_KEY_PASSWORD="$SYNTHEXIS_ANDROID_PRODUCTION_KEY_PASSWORD"
+          keytool -list -keystore "$keystore" -storepass:env SYNTHEXIS_STOREPASS -alias "$SYNTHEXIS_ANDROID_PRODUCTION_KEY_ALIAS" >/dev/null
           rm -f "$apk"
           "$build_tools/apksigner" sign \
             --ks "$keystore" \
-            --ks-key-alias androiddebugkey \
-            --ks-pass pass:android \
-            --key-pass pass:android \
+            --ks-key-alias "$SYNTHEXIS_ANDROID_PRODUCTION_KEY_ALIAS" \
+            --ks-pass env:APKSIGNER_STORE_PASSWORD \
+            --key-pass env:APKSIGNER_KEY_PASSWORD \
             --out "$apk" "$work/aligned.apk"
       - name: Stage and verify Android APK
         shell: bash
@@ -397,10 +422,17 @@ jobs:
             exit 1
           fi
           mkdir -p dist
-          output="dist/Synthexis-KeimKern-Studio-${VERSION}-android-arm64-debug.apk"
+          output="dist/Synthexis-KeimKern-Studio-${VERSION}-android-arm64-production-key.apk"
           cp "$apk" "$output"
           unzip -t "$output" >/dev/null
-          "$ANDROID_SDK_ROOT/build-tools/34.0.0/apksigner" verify --verbose "$output"
+          signer_sha256="$("$ANDROID_SDK_ROOT/build-tools/34.0.0/apksigner" verify --verbose --print-certs "$output" | awk -F ': ' '/Signer #1 certificate SHA-256 digest:/{print tolower($NF); exit}' | tr -d ':')"
+          expected_signer_sha256="${SYNTHEXIS_ANDROID_PRODUCTION_CERT_SHA256//:/}"
+          expected_signer_sha256="${expected_signer_sha256,,}"
+          if [[ "$signer_sha256" != "$expected_signer_sha256" ]]; then
+            echo "::error::APK signer does not match SYNTHEXIS_ANDROID_PRODUCTION_CERT_SHA256; refusing to upload a differently signed APK."
+            exit 1
+          fi
+          echo "Verified configured production Android certificate SHA-256: $signer_sha256"
           "$ANDROID_SDK_ROOT/build-tools/34.0.0/aapt" dump badging "$output" | grep -F "package: name='com.synthexis.keimkernstudio'"
           apk_entries="$(unzip -Z1 "$output")"
           grep -Fxq classes.dex <<< "$apk_entries"
@@ -416,6 +448,9 @@ jobs:
     name: Verify artifacts and publish GitHub Release
     needs: [prepare, linux, windows, android]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
     steps:
       - name: Checkout release source
         uses: actions/checkout@v4
@@ -489,7 +524,7 @@ jobs:
               raise SystemExit("Linux package filenames do not match the release tag version")
           if {path.name for path in windows.iterdir() if path.is_file()} != expected_windows:
               raise SystemExit("Windows package filename does not match the release tag version")
-          expected_apk = f"Synthexis-KeimKern-Studio-{version}-android-arm64-debug.apk"
+          expected_apk = f"Synthexis-KeimKern-Studio-{version}-android-arm64-production-key.apk"
           if len(android_apks) != 1 or android_apks[0].name != expected_apk:
               raise SystemExit("Android APK filename does not match the release tag version")
           with tarfile.open(tarballs[0], "r:gz") as archive:
@@ -535,6 +570,22 @@ jobs:
           checksum_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
           print(f"Verified {len(files)} release files; wrote {checksum_path}.")
           PY
+      - name: Install Cosign for keyless artifact signing
+        uses: sigstore/cosign-installer@v4.0.0
+      - name: Sign and verify release artifacts with GitHub OIDC
+        env:
+          COSIGN_CERTIFICATE_IDENTITY: ${{ github.server_url }}/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -d '' artifacts < <(find release-assets -type f ! -name '*.sigstore.json' -print0 | sort -z)
+          for artifact in "${artifacts[@]}"; do
+            bundle="${artifact}.sigstore.json"
+            cosign sign-blob "$artifact" --bundle "$bundle" --yes
+            cosign verify-blob "$artifact" --bundle "$bundle" \
+              --certificate-identity "$COSIGN_CERTIFICATE_IDENTITY" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          done
       - name: Upload verified assets for preflight review
         uses: actions/upload-artifact@v4
         with:
@@ -558,8 +609,9 @@ jobs:
 
             Downloads:
             - Linux: .tar.gz + .deb + AppImage (amd64/x86_64)
-            - Windows: unsigned .exe + .zip (x86_64)
-            - Android: arm64 debug-signed .apk (not store-ready)
+            - Windows: .exe + .zip (x86_64); Authenticode is not configured
+            - Android: arm64 APK signed with the configured production certificate; current Cargo APK build profile remains debug
+            - Sigstore: detached .sigstore.json bundles for each release asset and SHA256SUMS.txt; verify with Cosign
             - OTA: signed catalog and curated assets only when listed in ota-assets/assets.json; omitted when the manifest is empty
             - SHA256SUMS.txt: checksums for the verified release files
 

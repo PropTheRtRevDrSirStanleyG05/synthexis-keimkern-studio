@@ -140,39 +140,70 @@ fn hdc() {
     let codebook_n = 256usize;
     for &r in &[4usize, 8, 16, 32] {
         let trials: usize = 200;
-        let (mut acc_hdc, mut acc_float) = (0f32, 0f32);
+        let (mut hits_hdc, mut hits_float) = (0usize, 0usize);
+        let (mut hdc_true, mut hdc_wrong, mut hdc_margin, mut hdc_unknown) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut float_true, mut float_wrong, mut float_unknown) =
+            (Vec::new(), Vec::new(), Vec::new());
         for t in 0..trials {
             let mut rng = Rng::new(7000 + 17 * t as u64 + r as u64);
             let roles: Vec<HyperVec> = (0..r).map(|_| HyperVec::random(dim_bits, &mut rng)).collect();
             let fillers: Vec<HyperVec> = (0..codebook_n).map(|_| HyperVec::random(dim_bits, &mut rng)).collect();
             let chosen: Vec<usize> = (0..r).map(|_| rng.below(codebook_n)).collect();
-            let record = HyperVec::bundle(
-                &roles.iter().zip(&chosen).map(|(role, &c)| role.bind(&fillers[c])).collect::<Vec<_>>());
+            let bound: Vec<HyperVec> = roles.iter().zip(&chosen)
+                .map(|(role, &c)| role.bind(&fillers[c])).collect();
+            let record = HyperVec::bundle(&bound);
+            let mut neg_rng = Rng::new(0x51a7_0000 + t as u64);
+            let unknown_role = HyperVec::random(dim_bits, &mut neg_rng);
+            let unknown_probe = record.unbind(&unknown_role);
+            hdc_unknown.push(fillers.iter().map(|f| unknown_probe.similarity(f))
+                .fold(f32::NEG_INFINITY, f32::max));
             for i in 0..r {
-                let probe = record.bind(&roles[i]);
-                let best = (0..codebook_n)
-                    .max_by(|&x, &y| probe.similarity(&fillers[x]).partial_cmp(&probe.similarity(&fillers[y])).unwrap())
-                    .unwrap();
-                if best == chosen[i] { acc_hdc += 1.0; }
+                let probe = record.unbind(&roles[i]);
+                let scores: Vec<f32> = fillers.iter().map(|f| probe.similarity(f)).collect();
+                let best = scores.iter().enumerate()
+                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap();
+                hits_hdc += usize::from(best.0 == chosen[i]);
+                let correct = scores[chosen[i]];
+                let incorrect = scores.iter().enumerate().filter(|(j, _)| *j != chosen[i])
+                    .map(|(_, score)| *score).fold(f32::NEG_INFINITY, f32::max);
+                hdc_true.push(correct);
+                hdc_wrong.push(incorrect);
+                hdc_margin.push(correct - incorrect);
             }
             // Float baseline, same bytes per vector, same task shape.
             let fv = FloatVsa { dim: float_dim };
             let froles: Vec<Vec<f32>> = (0..r).map(|_| fv.random_vec(&mut rng)).collect();
             let ffillers: Vec<Vec<f32>> = (0..codebook_n).map(|_| fv.random_vec(&mut rng)).collect();
-            let frecord = FloatVsa::bundle(
-                &froles.iter().zip(&chosen).map(|(role, &c)| FloatVsa::bind(role, &ffillers[c])).collect::<Vec<_>>());
+            let fbound: Vec<Vec<f32>> = froles.iter().zip(&chosen)
+                .map(|(role, &c)| FloatVsa::bind(role, &ffillers[c])).collect();
+            let frecord = FloatVsa::bundle(&fbound);
+            let mut fneg_rng = Rng::new(0x19a7_0000 + t as u64);
+            let funknown_role = fv.random_vec(&mut fneg_rng);
+            let funknown_probe = FloatVsa::bind(&frecord, &funknown_role);
+            float_unknown.push(ffillers.iter().map(|f| FloatVsa::similarity(&funknown_probe, f))
+                .fold(f32::NEG_INFINITY, f32::max));
             for i in 0..r {
                 let probe = FloatVsa::bind(&frecord, &froles[i]);
-                let best = (0..codebook_n)
-                    .max_by(|&x, &y| FloatVsa::similarity(&probe, &ffillers[x])
-                        .partial_cmp(&FloatVsa::similarity(&probe, &ffillers[y])).unwrap())
-                    .unwrap();
-                if best == chosen[i] { acc_float += 1.0; }
+                let scores: Vec<f32> = ffillers.iter()
+                    .map(|f| FloatVsa::similarity(&probe, f)).collect();
+                let best = scores.iter().enumerate()
+                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap();
+                hits_float += usize::from(best.0 == chosen[i]);
+                float_true.push(scores[chosen[i]]);
+                float_wrong.push(scores.iter().enumerate().filter(|(j, _)| *j != chosen[i])
+                    .map(|(_, score)| *score).fold(f32::NEG_INFINITY, f32::max));
             }
         }
-        let total = (trials * r) as f32;
-        println!("record of {r} role-filler pairs, decode vs {codebook_n}-filler codebook: HDC {:.1}% | float-VSA {:.1}%",
-            100.0 * acc_hdc / total, 100.0 * acc_float / total);
+        let total = trials * r;
+        let mean = |xs: &[f32]| xs.iter().sum::<f32>() / xs.len() as f32;
+        let min = |xs: &[f32]| xs.iter().copied().fold(f32::INFINITY, f32::min);
+        let max = |xs: &[f32]| xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        println!("record of {r} pairs, {codebook_n}-candidate codebook: HDC top1 {:.1}% (true mean {:.4}, max-incorrect mean {:.4}, min margin {:.4}, absent-role top mean/max {:.4}/{:.4}) | float-VSA top1 {:.1}% (true mean {:.4}, max-incorrect mean {:.4}, absent-role top mean/max {:.4}/{:.4})",
+            100.0 * hits_hdc as f32 / total as f32,
+            mean(&hdc_true), mean(&hdc_wrong), min(&hdc_margin), mean(&hdc_unknown), max(&hdc_unknown),
+            100.0 * hits_float as f32 / total as f32,
+            mean(&float_true), mean(&float_wrong), mean(&float_unknown), max(&float_unknown));
     }
     println!("bytes per vector: HDC {} B ({} bits) | float-VSA {} B ({} f32 dims)",
         dim_bits / 8, dim_bits, float_dim * 4, float_dim);
