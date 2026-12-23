@@ -26,13 +26,18 @@ payload — every route carries the user's own payload text verbatim.
   pseudo, because local BM25 answering "search the web for X" with
   "no matches" is a scope error. Bare session follow-ups never
   route, so FSM/form sessions are not hijacked by ordinary replies.
-- API (`src/api.rs`): same order in the chat cascade (dialogue
-  routes go to the session conversational engine with the canonical
-  shape), mechanism attribution `natural:<intent>:<mechanism>`,
+- API (`src/api.rs`): a separate chat cascade, not a call through
+  standalone `Cascade::ask` and not identical in ordering. It checks
+  cache/rules, can preempt direct Pseudo-AI for a high-confidence
+  explicit tool plan, then tries direct Pseudo-AI and `pseudo_more`
+  before natural rewrite/re-dispatch (dialogue routes go to the
+  session conversational engine). A miss continues to ordinary
+  conversation and the configured generation/backend path. Successful
+  route metadata uses `natural:<intent>:<mechanism>`;
   `POST /v1/orion-synthexis/route {query}` and tool `natural_route`
   return intent/target/canonical/confidence or the decline reason.
-  `pseudo_answer` and the verifier also resolve natural requests
-  through their canonical mechanism.
+  The source audit did not establish the older claim that `pseudo_answer`
+  and the verifier always resolve natural requests through this router.
 - `lib.rs`: `pub mod natural_intent;`
 
 Separately, the API uses `is_explicit_coding_request` as a generation-role hint when the request omits `role`. Explicit `chat`, `code`, `tool`, and `text` values remain authoritative. A clear code-producing/editing action paired with a code artifact or language context can select the code role; general programming questions, generic help, and ambiguous requests stay on chat. This hint selects a generation role only: it does not answer the request or force the Pseudo-AI mechanism router to accept it.

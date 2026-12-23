@@ -5,64 +5,53 @@
 
 Synthexis KeimKern Studio is a GUI-first research project for a **standalone Procedurally Generated Seed AI** and the development harness it is intended to power. This repository contains an early, bounded prototype (CPU, with optional wgpu GPU kernels)—not a completed general-purpose language model, semantic coding agent, or finished harness. Pseudo-AI carries this release; seeded flagship AI is held back (below).
 
-## Orion-Synthexis: pseudo-AI first, seeded AI on escalation
+## Orion-Synthexis and Pseudo-AI
 
-The combined intelligence is **Orion-Synthexis**: a hybrid
-Pseudo-AI/Real-AI engine. Deterministic pseudo-AI tiers answer
-first — cache, rules, symbolic math/units/dates, conversational
-dialogue with entity memory, adaptive tool-calling (incl. MCP),
-extractive web-search summaries with citations, code templates /
-explain / debug / refactor across languages, classical ML/media
-mechanisms, planners, expert systems, exact Bayesian-network
-inference from supplied probabilities, and an IR round
-(mmap FM-index retrieval, Random Indexing semantics, e-graph
-simplification, CEGIS sketch synthesis, ATN command parsing,
-AIML patterns, case-based reasoning, HDC experience cache,
-compact-IR seeded-fallback protocol, Gate1/2/3 confidence
-scoring; [docs/pseudo-ir.md](docs/pseudo-ir.md); symbolic round 2: HDC-JEPA predictor, non-neural TTT CTW/PPM+HDC loss-gated, MegaHAL, lexical ontology, reservoir spike; [docs/pseudo-symbolic2.md](docs/pseudo-symbolic2.md)) — resident
-in kilobytes,
-exact where they answer, declining honestly outside coverage.
-Central Executive Brain (`src/pseudo_brain.rs`, [docs/pseudo-brain.md](docs/pseudo-brain.md)): Titans neural memory in the Chimera stack, ESN+RLS, CfC liquid neurons, DEQ fixed-point thinking with compute scaling, hypernetwork routing, elastic widening, teacher distillation with anchor replay, verifier-gated RSI, negative memory, active inference, symbolic DEQ scratchpad, JEPA-MCTS, skill graph, multi-agent roles, HDC blending, MAP-Elites, denoising rewrite, analogical transfer — dense f32, resident under 2 MiB, wired into API/cascade/GUI.
+**Orion-Synthexis** is the combined OpenAI-compatible service exposed under the
+single model ID `orion-synthexis`. Its Pseudo-AI tier is a routed collection of
+deterministic responders, bounded symbolic/statistical specialists, heuristic
+structured-answer scoring, retrieval, templates and local exact-query stores;
+it is not one trained language model. Unsupported or low-confidence requests
+may decline or continue to another configured route.
 
-Gap-closure composition (`src/pseudo_longform.rs`, [docs/pseudo-longform.md](docs/pseudo-longform.md)): grounded long-form essays/reports with citations, multi-perspective opinion argument graphs, story/poem generation, multi-hop fact-chain reasoning, and broader code generation, BM25+MMR automatic retrieval grounding, hand-checked local KB, triple verbalization, analogy engine, factuality checker, and self-critique revision — all brain-finalized; ungrounded factual specifics are scaffolded honestly, not invented.
+The standalone cascade (`src/cascade.rs`) and API cascade (`src/api.rs`) are
+separate implementations with different ordering and coverage. Natural intent
+is a deterministic English pattern-rewrite layer, not general semantic intent
+understanding. Natural tool requests produce plans, not completed external
+actions. The Central Executive processes selected Pseudo-AI output but does not
+independently verify its factual correctness. The current source-audited map of
+the components, request flows, memory stores and limits is
+[Pseudo-AI: components and how they work together](docs/pseudo-ai-architecture.md).
 
-Exhaustive sweep (`src/pseudo_sweep_ml.rs`, `src/pseudo_sweep_reason.rs`, `src/pseudo_sweep_nlp.rs`, [docs/pseudo-sweep-2026-12-18.md](docs/pseudo-sweep-2026-12-18.md)): 100+ additional full low-compute mechanisms — classical/online ML, conformal/GP/HMM/Kalman/particle, sketches/signal, argumentation/belief-revision/LTL/DL/causal/game-theory/graph algorithms, Porter/POS/NER/NLI/code-metrics/media-lite — wired cascade+API, brain-finalized, CPU+GPU dense dispatch.
-Public-benchmark runs (Pseudo-AI tier only, 46 public LLM benchmarks, 19,221 questions, no benchmark training): first run 49 correct (0.25%, mostly declines), structured-format root-cause fixes 7,068 (36.8%), KB/commonsense/math/code boost round 7,134 (37.1%, 92.2% answered), corpus-retrieval/ensemble/calibration maximize round 7,604 (39.6%, 94.1% answered; Simple Wikipedia BM25 grounding, Tier 2/3 GGUF escalation built but combined score not yet measured) — science MC now well above random (ARC-Easy 53.4%, SciQ 60.8%, QASC 33.4% on 8 choices), math/code/LAMBADA still weak Pseudo-only, no frontier-parity claim. Reports: [first](docs/benchmarks/pseudo-benchmarks-2026-12-19.md), [rerun](docs/benchmarks/pseudo-benchmarks-rerun-2026-12-19.md), [boost](docs/benchmarks/pseudo-benchmarks-boost-2026-12-19.md), [maximize](docs/benchmarks/pseudo-benchmarks-max-2026-12-19.md).
-The explicit-input reasoning suite also includes HMM/MDP inference, exact
-combinatorial optimization, Boolean minimization, graph and sequence solvers,
-computational geometry, and bounded positive Datalog
-([docs/pseudo-reasoning.md](docs/pseudo-reasoning.md)).
-Additional no-training specialists provide integer interval static analysis,
-grounded STRIPS planning, finite-state `AG`/`EF` verification with explicit
-counterexample or witness paths ([docs/pseudo-formal.md](docs/pseudo-formal.md)),
-and ground congruence-closure equality reasoning
-([docs/pseudo-equality.md](docs/pseudo-equality.md)).
-Training-free generation also includes weighted probabilistic grammars and
-finite-state transducers, using rules supplied inline and an optional fixed
-RNG seed for repeatable pseudorandom sampling. These Pseudo-AI generators do
-not use Seed AI or Seed AI weights; see
-[the generative-method guide](docs/pseudo-generative-methods.md).
-Only genuinely open-ended work escalates to the KeimKern core /
-seeded experts (active 1–2B cap; inactive experts cost no
-RAM/VRAM). Every answer carries tier attribution. The same cascade is
-exposed over an OpenAI-compatible local API under the single ID
-`orion-synthexis`; all requests try Pseudo-AI first, and there is no
-pseudo-only model ID. Chimera/session state is shared across pseudo and
-generated tiers under that same ID.
+### Current public-suite comparison
 
-Natural intent routing is a deterministic, English-only rewrite layer: high-
-confidence, request-shaped inputs are sent to existing pseudo mechanisms;
-ambiguous requests and incidental mentions decline upward. Tool intents return
-plans, not executed actions. See [routing coverage and limits](docs/natural-intent.md).
-For local API GGUF mode, a configured model path is loaded only when a request
-reaches GGUF inference after the Pseudo-AI stage. The desktop GUI can instead
-pass an already-loaded runtime after an explicit model-load action; the API
-reuses that runtime. See [API backend and lazy-load behavior](docs/orion-synthexis-api.md).
+The Pseudo-AI-only 46-suite reconstruction was run against Synthexis revision
+`e4350feebffa401fa0ef7a8395049b01be6f1c56`. The baseline and the same-question
+exact-reference-memory-assisted repeat are reported separately in the
+[benchmark report](docs/benchmarks/pseudo-benchmarks-2026-12-23.md). The repeat
+is not an independent held-out result or evidence of learned-weight
+performance. Only aggregate scores are intended for publication; raw benchmark
+questions, labels and memory files remain local. The report states source
+revisions, configuration, overlaps and limitations.
 
-The normal API defaults to an unauthenticated LAN bind; an optional Cloudflare
-Tunnel API is separately opt-in and restricted to Pseudo-AI + Chimera. See
-[the API guide](docs/orion-synthexis-api.md#local-api-binding-and-auth) for
-security details and tunnel setup.
+Baseline accuracy was **37.38%** (7,185/19,221; 92.25% answered); the repeat was
+**86.12%** (16,554/19,221; 98.46% answered). The repeat used 15,344 exact-memory
+hits over the same public questions, and its no-hit cases scored 37.58%; this
+increase is reference-memory exposure, not a learned-weight gain.
+
+Bounded reasoning includes HMM/MDP inference, graph/sequence/geometry and
+optimization solvers, positive Datalog, interval analysis, grounded STRIPS,
+finite-state `AG`/`EF` checks, and ground equality reasoning. See the
+[reasoning](docs/pseudo-reasoning.md), [formal methods](docs/pseudo-formal.md)
+and [equality](docs/pseudo-equality.md) guides for accepted inputs and limits.
+Request-supplied PCFG/FST generators are rule-driven and do not use Seed AI;
+see [generation methods](docs/pseudo-generative-methods.md).
+
+The local API defaults to an unauthenticated LAN bind; an optional Cloudflare
+Tunnel API is separately opt-in and restricted to Pseudo-AI + Chimera. In local
+GGUF mode, a configured model is loaded only after a request reaches GGUF
+inference; the desktop GUI can reuse an explicitly loaded runtime. See the
+[API guide](docs/orion-synthexis-api.md) for routing, backend and binding details.
 
 ## Merged community knowledge
 

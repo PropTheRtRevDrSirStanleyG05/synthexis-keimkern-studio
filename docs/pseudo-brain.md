@@ -1,108 +1,44 @@
-# Pseudo-AI Central Executive Brain
+# Pseudo-AI Central Executive
 
-`src/pseudo_brain.rs` finishes the Pseudo-AI feature stack: one dense-f32
-cortex (no seeded/PRNG weights in Tier 1, no attention, no KV cache,
-resident under 2 MiB — measured by `CentralExecutive::resident_bytes()`)
-that symbolic solvers, memories and search loops report latent facts to.
-Exact symbolic tiers (Gate 0) stay authoritative; the brain routes,
-remembers, searches and refines. It does not claim LLM parity.
+**Source audited:** Synthexis revision `e4350feebffa401fa0ef7a8395049b01be6f1c56`. The Central Executive in `src/pseudo_brain.rs` is a small deterministic dense-f32 state and answer-processing module. It is not a trained language model, general factual solver, or independent answer verifier. The complete Pseudo-AI component map is in [Pseudo-AI architecture](pseudo-ai-architecture.md); benchmark results are in the [completed 46-suite report](benchmarks/pseudo-benchmarks-2026-12-23.md).
 
-## Components
+## What runs in the central processing path
 
-| Mechanism | Implementation |
+`CentralExecutive::process` encodes the query with HDC, derives route/gate/compute-budget signals from the hypernetwork, runs compact CfC, Titans-read and ESN signals through a DEQ-style fixed-point calculation, and may inject a simple arithmetic scratch value. Active inference maps ensemble uncertainty to a small set of actions. The process path also updates selected state such as Titans memory and observes surprise for widening logic. These are formula-initialized, bounded computations; their names do not imply model-scale learned reasoning or LLM capability.
+
+The file includes additional helpers, but not all are part of `process` or `finalize_answer`:
+
+| Helper | Current scope |
 |---|---|
-| Titans neural memory | Attention-free Memory-as-a-Layer SwiGLU MLP (64 hidden) after Gated DeltaNet, before JEPA; surprise-gated test-time write, momentum `S = ηS − θ∇ℓ`, forgetting `M = (1−α)M + S`; predictable inputs skip the gradient step |
-| ESN + online RLS | Fixed sparse 64-unit reservoir, only readout trains; RLS forgetting λ=0.99, diagonal regularisation |
-| CfC/LTC liquid | Closed-form continuous-time neurons, input-dependent time constants, no ODE solver |
-| DEQ + compute scaling | One shared dense block, damped fixed point `z = 0.5z + 0.5f(z,x)`; budgets 3/8/24 by hypernetwork (cap 32) |
-| Hypernetwork | Task embedding → CfC gate, DEQ budget, Titans gate, 4-way route (symbolic / pseudo-brain / seeded / GGUF); modulation only, never full matrices |
-| Elastic widening | Orthogonal neurons added only after 3 consecutive verified high-surprise records, capped |
-| Forward-Forward / predictive coding | Local prediction-error updates, negative phase for failed traces, no backprop graph |
-| Teacher distillation | Verified traces only compile into RLS + Titans; 1:1 anchor replay (≤100 anchors); paraphrase recall by HDC bundle cosine |
-| Verifier RSI / self-play | Propose → verify → promote only on pass + held-out regression guard; unverified updates prohibited |
-| Contrastive negative memory | (context, failed action) repulsion buffer, capped 512 |
-| Active inference | Ensemble-variance uncertainty → AnswerFast / RetrieveInternal / QueryTools / EscalateTier |
-| Symbolic scratchpad | Exact arithmetic micro-calls injected into DEQ iteration 0 |
-| JEPA-guided MCTS | UCB tree search over short branches, caller-supplied value head |
-| Skill graph | Verified sequences abstracted into named macro-operators, recursive expansion, cycle-guarded |
-| Multi-agent | Planner/Coder/Verifier/Ideator/Critic = fresh ChimeraState + role vector, shared weights |
-| HDC blending | Bind + superpose distant concepts into a blended seed vector |
-| MAP-Elites | Quality-diversity archive over (tone, structure) cells |
-| Denoising rewrite | Iterative cliché masking/re-synthesis, ≤8 passes |
-| Analogical transfer | Hook/claim/analogy/synthesis skeleton extraction + repopulation |
+| Predictive-coding update | A separately tested helper; not called by the central process/finalization path audited here. |
+| Teacher distiller | Rejects records not marked verified, applies local state updates and anchor replay. Its caller supplies the verification status; this utility does not prove the verifier is correct. |
+| Negative memory | Bounded store and similarity scoring for failed actions. |
+| RSI/self-play loop | Promotion requires caller-supplied verification and regression callbacks; it is not autonomous self-improvement. |
+| MCTS | Shallow search over caller-supplied expansion and value functions, not an integrated learned JEPA planner. |
+| Skill graph and role allocation | String macro expansion and fresh role/state allocation; not evidence of an executing multi-agent system. |
+| HDC blending, MAP-Elites, analogical transfer | Helper-level vector/text operations. MAP-Elites uses simple descriptors; analogical transfer uses simple rhetorical slots. The finalizer does not call these helpers. |
+| Widening | Stores projected directions after its configured trigger; this audit did not find it generating new answer behavior in the request path. |
 
-## Wiring
+## Answer finalization
 
-- API: `Shared::pseudo_more` consults the brain first (exact scratchpad,
-  verified teacher paraphrase recall); brain bytes counted in
-  `pseudo_bytes()`; attribution names the mechanism.
-- Cascade: brain resident bytes counted in the Pseudo tier.
-- GUI: Central Executive status line with measured resident KiB.
-- Bench: `cargo run --release --example pseudo_brain_bench`.
+A pseudo mechanism first produces candidate text. Depending on the caller, symbolic-response conditioning can run before `CentralExecutive::finalize_answer`. The finalizer then tracks a small discourse state, selects a response plan/style, computes state-derived uncertainty, and scores a limited set of variants such as raw text, a denoised variant, a fluency variant, or a leading-answer variant. Exact, short and structured answers keep the raw text as the selected candidate.
 
-## Honest limits
+Before a rewritten candidate is eligible, the code checks selected protected spans and HDC-bundle cosine similarity against the original (threshold 0.55), then applies query-coverage, length, repetition and variation heuristics. The raw answer remains the fallback. The fixed-table denoising rewrite is used only for eligible non-exact prose.
 
-Small deterministic mechanisms with unit-measured behaviour (16 tests in
-module). Novel long-form generation, open-ended reasoning and opinion
-still escalate to seeded/GGUF tiers. Gap-closure percentages from design
-discussions are hypothetical, not benchmark evidence.
+These checks limit text drift; they do **not** verify correctness. `finalize_answer` does not call an answer verifier, prove entailment, fact-check against an external source, or regenerate missing answer content. The protected-span scanner is heuristic rather than a universal parser. Coreference handling contributes attribution/state metadata, not new facts. Calibration is recorded through a separate method; finalization itself does not observe benchmark correctness. Periodic consolidation operates on the selected internal stores, not a full model checkpoint.
 
-## Production hardening
+## Where it is wired
 
-- Persistence: `save_state`/`load_state` (magic `KEIMBRN1`, FNV checksum,
-  atomic tmp+rename, fail-closed on corruption/truncation/non-finite/
-  dimension mismatch; round-trip + corruption tests).
-- Input guards: `process_checked` rejects empty, >64 KiB, and NUL queries.
-- API: `GET /v1/orion-synthexis/brain` (status/mechanisms) and
-  `POST /v1/orion-synthexis/brain` `{"query": ...}` (routing decision,
-  uncertainty, action, scratchpad, attribution; 400 on invalid input).
-- Tests: 18 in-module tests; bench example prints decisions/sec,
-  resident bytes, Titans update/skip counts.
+The audited standalone resolver (`src/cascade.rs`) conditions and finalizes pseudo-tier results from its selected cache/rule/pseudo/retrieval routes. The combined OpenAI-compatible API (`src/api.rs`) has its own cascade and applies the pseudo-response pipeline to its pseudo hits. Generated core/expert output is outside this Pseudo-AI finalizer. These are source-audited paths, not a proof that every possible GUI, tool, public, or future branch is covered by one universal bottleneck; test/source-string assertions are narrower than exhaustive runtime branch coverage.
 
-## Answer bottleneck (2026-12-18)
+The API also exposes brain status/query diagnostics. Those diagnostics report internal routing/state information, not a correctness certificate.
 
-Every Pseudo-AI Tier answer passes `CentralExecutive::finalize_answer`
-before output — API cascade (cache/rules/pseudo-ai/conversational),
-public cascade including the honest no-match answer, tool calls
-(pseudo + conversational, structured payloads unaltered), the
-standalone cascade (cache/rules/pseudo/ngram/HDC/retrieval), GUI
-Assistant Pseudo-AI answers, and the eval predictor. Generated
-core/expert answers are not Pseudo-AI and do not pass through it.
-Attribution (`cfc-deq-brain: plan=… deq=… uncertainty=… style=…
-protected=… candidates=…`) rides in API metadata / tool
-`brain_attribution` / `CascadeAnswer.brain`; a source-audit test
-asserts every surface still calls `finalize_answer`.
+## State, persistence and compute
 
-Finalize runs CfC over query+answer and a DEQ fixed-point solve
-(budget by answer complexity), Titans/ESN ensemble uncertainty,
-discourse planning (answer-first/explain/steps/compare/empathize/
-clarify/exact), style conditioning mirrored from the user's register
-(formality/warmth/verbosity/technical), coreference against salient
-discourse entities, and candidate self-consistency scoring (raw vs
-denoised vs fluency variants). Protected spans — code fences/inline
-code, URLs, citations, quotes, numbers — must survive verbatim or the
-candidate is rejected; a semantic-similarity gate rejects paraphrase
-drift. Exact/short/structured answers pass through unchanged in text
-but still through the brain.
+`process_checked` applies input bounds. `save_state`/`load_state` use a versioned magic value, checksum, dimension/value validation and atomic replacement. Persistence covers a selected subset (including Titans weights, ESN readout, teacher/negative/skill data and selected calibration/discourse counters); it is **not** a complete snapshot of all process state. In particular, the audited persistence does not restore all CfC/DEQ/hypernetwork, widening, MCTS or MAP-Elites state.
 
-Gap-closing additions in the same pass: uncertainty calibration
-(binned observed accuracy, ECE, persisted), memory consolidation
-(teacher/negative dedupe, anchor refresh, elite cap, every 32
-answers), curriculum-ordered teacher replay (difficulty = length +
-token rarity), and a small hand-checked paraphrase anchor corpus.
-Honest limit: this makes answers varied, register-aware and
-calibrated; it does not invent content — novel long-form still
-escalates.
+Dense operations can dispatch through `src/gpu_pseudo.rs`. CPU and software-adapter paths have selected parity coverage; physical GPU validation, including an RTX 3070, has not been established in this audit. No benchmark claim about an Intel N4000 device follows from these tests.
 
-## CPU/GPU dispatch (2026-12-18)
+## Evidence and limits
 
-Brain dense ops (Titans read, ESN step/readout + RLS matvecs, CfC,
-DEQ, hypernetwork head, HDC bundle/bind/dot) dispatch through
-`src/gpu_pseudo.rs`: fused wgpu kernels on a physical adapter under
-Auto, forced under explicit GPU, identical CPU equations under
-explicit CPU / software adapter / Android / no-`gpu`-feature builds.
-Selection: GUI GPU panel, `GET/POST /v1/orion-synthexis/device`, or
-`device` on `POST /v1/orion-synthexis/brain`; status + VRAM estimate
-ride in brain attribution and the API `compute` object. See
-docs/gpu-vram.md. No physical-GPU (RTX 3070) validation yet; parity
-evidence is llvmpipe software-adapter dispatch vs CPU references.
+Unit tests cover selected state updates, answer-variant protection, persistence guards and helper behavior. A benchmark harness exists, but this guide does not claim a measured throughput or accuracy improvement for the Central Executive. The public Pseudo-AI suite results measure the complete tested Synthexis stack under a stated configuration; they do not isolate the brain's contribution. See [the full Pseudo-AI architecture map](pseudo-ai-architecture.md) for the memory, retrieval, solver and routing boundaries, and the [benchmark report](benchmarks/pseudo-benchmarks-2026-12-23.md) for measured suite outcomes.
