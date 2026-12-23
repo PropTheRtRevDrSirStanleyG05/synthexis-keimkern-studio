@@ -108,7 +108,7 @@ valid scalar can be emitted. Unseen text is representable, not guaranteed
 coherent. The dense BPE head and token IDs remain unchanged. Legacy BPE
 supervised training remains supported.
 Default hidden 128 / vocab 1024 (scaled checkpoint config: hidden 192 / vocab 2048, basis_k 3, rank 12, 582,436 B learned payload, 122,944 B state/agent, measured 45.5 tok/s at 4,696 KiB peak RSS on the build host), current bounded Chimera subset (State Matrix, LIV, TTT-E2E Hidden
-State, ROSA, Gated DeltaNet, SuLoRA; heterogeneously scheduled) looped
+State, TITANS, ROSA, Gated DeltaNet, SuLoRA; heterogeneously scheduled) looped
 inside the procedural core. Every projection is learned coefficients x seeded ternary
 basis tiles + learned low-rank residual; basis tiles are generated inside
 the inference matvec and discarded. Checkpoint = seeds + BPE tokenizer +
@@ -138,6 +138,7 @@ The core model is intended to power the Studio's own in-app coding and research 
 - Project-defined State Matrix, inspired at a high level by Mamba 1/2/3 (not a Mamba model)
 - LFM2-style LIV convolution
 - TTT-E2E Hidden State, with RWKV-7 as inspiration only
+- TITANS
 - 1-bit ROSA recurrence, with RWKV-8 as inspiration only
 - Gated DeltaNet
 - Subspace-LoRA (SuLoRA)
@@ -155,7 +156,7 @@ GPU kernels (wgpu Vulkan/DX12/Metal, `gpu` feature default-on for non-Android, C
 
 This version is a bounded, clean-room research build with an editable recurrence architecture, a native desktop GUI, optional wgpu GPU kernels (software-adapter parity checked; physical hardware unvalidated, above), and an arm64 Android APK target (debug-signed validation build; see RELEASE-NOTES for artifact status). Fresh GUI sessions select this starter sequence:
 
-**State Matrix → LIV convolution → TTT-E2E Hidden State → SuLoRA → ROSA recurrence → Gated DeltaNet → JEPA-inspired causal predictor → seeded ternary readout**
+**State Matrix → LIV convolution → TTT-E2E Hidden State → TITANS → SuLoRA → ROSA recurrence → Gated DeltaNet → JEPA-inspired causal predictor → seeded ternary readout**
 
 SuLoRA is inserted after the third recurrence block, so later blocks consume its residual.
 
