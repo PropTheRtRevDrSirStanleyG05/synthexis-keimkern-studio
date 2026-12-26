@@ -1,7 +1,7 @@
 # Synthexis KeimKern Studio
 
 **Repository slug:** `synthexis-keimkern-studio`  
-**Current package version:** `0.3.11` (validation-only; not production-ready)
+**Current package version:** `0.3.12` (validation-only; not production-ready)
 
 Synthexis KeimKern Studio is a GUI-first research project for **Pseudo-AI + Chimera + a recurrent reasoning core**, with escalation to No-Auth/BYOK APIs and local GGUF. **Seed AI / seedification was removed on 2026-12-25** (Stanley: "the seed stuff has turned out to be more effort than it is worth"); weights are stored (packed ternary/int8 + residuals), never regenerated from seeds. This repository contains an early, bounded prototype (CPU, with optional wgpu GPU kernels)—not a completed general-purpose language model, semantic coding agent, or finished harness.
 
