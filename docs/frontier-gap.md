@@ -5,7 +5,15 @@ benchmarking**. **Benchmark protocol (binding): do not benchmark before
 Stanley says so. When he orders it: pre-memory run with reasoning
 looping preset OFF (100M pure), post-memory run with looping preset
 9B.** No 46-suite or benchmark run was performed in this round;
-error-taxonomy tests use fixtures only.
+error-taxonomy tests use fixtures only. Update 2026-12-26: Stanley
+ordered full benchmarks, then deferred updated benchmarks ("leave out
+updated benchmarks for now") after pass 1 (Off) completed at
+7,183/19,221 vs old 7,185/19,221, exposing bench-runner
+perception/attribution gaps that were then fixed (calculator gate on
+Core/Expert tiers, preset env, word-problem perception). No updated
+benchmark doc was published; Dec 23 results stand and are not hidden.
+Rerun only when Stanley orders it, same Off/9B protocol, new-vs-old
+side by side.
 
 All items are local-only work; nothing was pushed, tagged, or
 released. No frontier/parity claim is made anywhere below — gains are

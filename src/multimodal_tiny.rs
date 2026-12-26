@@ -43,30 +43,52 @@ use crate::pseudo_multimodal::{decode_image, extract_chart_series, ocr_lite, par
 
 // ================= ink mask / crops =================
 
+/// True when width/height are non-zero and `rgb` actually holds
+/// width*height pixels (a hand-built short/empty Image must not
+/// panic any entry point in this module).
+fn image_valid(img: &Image) -> bool {
+    img.width > 0
+        && img.height > 0
+        && img
+            .width
+            .checked_mul(img.height)
+            .map(|n| img.rgb.len() >= n)
+            .unwrap_or(false)
+}
+
 /// Background colour estimated from border pixels (mean).
+/// Empty/short images report white.
 fn background(img: &Image) -> [f64; 3] {
     let (w, h) = (img.width, img.height);
+    if !image_valid(img) {
+        return [255.0, 255.0, 255.0];
+    }
     let mut sum = [0f64; 3];
     let mut n = 0usize;
     for x in 0..w {
         for y in [0, h - 1] {
-            let p = img.rgb[y * w + x];
-            for c in 0..3 {
-                sum[c] += p[c] as f64;
+            if let Some(p) = img.rgb.get(y * w + x) {
+                for c in 0..3 {
+                    sum[c] += p[c] as f64;
+                }
+                n += 1;
             }
-            n += 1;
         }
     }
     for y in 0..h {
         for x in [0, w - 1] {
-            let p = img.rgb[y * w + x];
-            for c in 0..3 {
-                sum[c] += p[c] as f64;
+            if let Some(p) = img.rgb.get(y * w + x) {
+                for c in 0..3 {
+                    sum[c] += p[c] as f64;
+                }
+                n += 1;
             }
-            n += 1;
         }
     }
-    let n = n.max(1) as f64;
+    if n == 0 {
+        return [255.0, 255.0, 255.0];
+    }
+    let n = n as f64;
     [sum[0] / n, sum[1] / n, sum[2] / n]
 }
 
@@ -89,19 +111,28 @@ pub fn ink_mask(img: &Image) -> Vec<bool> {
 pub fn crop(img: &Image, x: usize, y: usize, w: usize, h: usize, pad: usize) -> Image {
     let bg = background(img);
     let bg_px = [bg[0] as u8, bg[1] as u8, bg[2] as u8];
-    let (ow, oh) = (w + 2 * pad, h + 2 * pad);
-    let mut rgb = vec![bg_px; ow * oh];
-    for row in 0..h {
-        let sy = y + row;
-        if sy >= img.height {
-            break;
-        }
-        for col in 0..w {
-            let sx = x + col;
-            if sx >= img.width {
+    // Cap output dimensions: absurd w/h/pad must not overflow or
+    // attempt a giant allocation.
+    const MAX_CROP_EDGE: usize = 8192;
+    let pad = pad.min(MAX_CROP_EDGE);
+    let ow = w.saturating_add(2 * pad).min(MAX_CROP_EDGE);
+    let oh = h.saturating_add(2 * pad).min(MAX_CROP_EDGE);
+    let mut rgb = vec![bg_px; ow.saturating_mul(oh)];
+    if image_valid(img) {
+        for row in 0..h {
+            let Some(sy) = y.checked_add(row) else { break };
+            if sy >= img.height || row + pad >= oh {
                 break;
             }
-            rgb[(row + pad) * ow + col + pad] = img.rgb[sy * img.width + sx];
+            for col in 0..w {
+                let Some(sx) = x.checked_add(col) else { break };
+                if sx >= img.width || col + pad >= ow {
+                    break;
+                }
+                if let Some(px) = img.rgb.get(sy * img.width + sx) {
+                    rgb[(row + pad) * ow + col + pad] = *px;
+                }
+            }
         }
     }
     Image {
@@ -221,6 +252,11 @@ fn count_clusters(flags: &[bool]) -> usize {
 
 fn analyze_bands(img: &Image, ink: &[bool]) -> Vec<Band> {
     let (w, h) = (img.width, img.height);
+    if !image_valid(img)
+        || w.checked_mul(h).map(|n| ink.len() < n).unwrap_or(true)
+    {
+        return Vec::new();
+    }
     let row_ink: Vec<usize> = (0..h)
         .map(|y| (0..w).filter(|&x| ink[y * w + x]).count())
         .collect();
@@ -439,7 +475,7 @@ pub fn extract_bar_chart(
     labels: Option<&[&str]>,
 ) -> Option<ChartExtraction> {
     let (w, h) = (img.width, img.height);
-    if w < 16 || h < 16 {
+    if w < 16 || h < 16 || !image_valid(img) {
         return None;
     }
     let mut ink = ink_mask(img);
@@ -680,6 +716,9 @@ fn parse_decimal_exact(cell: &str) -> Option<(f64, Rational, String)> {
         negative = true;
         s = s[1..s.len() - 1].trim().to_string();
     }
+    // A trailing % means the value is a percentage: 50% == 0.5,
+    // in the float, the exact rational, and the calc expression.
+    let percent = s.trim_end().ends_with('%');
     s = s
         .trim_start_matches('$')
         .trim_end_matches('%')
@@ -709,9 +748,18 @@ fn parse_decimal_exact(cell: &str) -> Option<(f64, Rational, String)> {
     }
     let digits = format!("{int_part}{frac_part}");
     let num: i128 = digits.parse().ok()?;
-    let den = 10i128.checked_pow(frac_part.len() as u32)?;
+    let mut den = 10i128.checked_pow(frac_part.len() as u32)?;
+    if percent {
+        den = den.checked_mul(100)?;
+    }
     let rational = Rational::new(if negative { -num } else { num }, den)?;
-    let cleaned = format!("{}{}", if negative { "-" } else { "" }, s);
+    let cleaned = if percent {
+        // Exact fraction term so calculator verification sums 0.5,
+        // not 50, for a 50% cell.
+        format!("({}/{})", rational.num, rational.den)
+    } else {
+        format!("{}{}", if negative { "-" } else { "" }, s)
+    };
     Some((rational.to_f64(), rational, cleaned))
 }
 
@@ -808,6 +856,9 @@ pub fn extract_table_rows(headers: Vec<String>, rows: Vec<Vec<String>>) -> Optio
 /// OCR-lite each cell interior, first row is the header.
 pub fn extract_table_image(img: &Image) -> Option<ExtractedTable> {
     let (w, h) = (img.width, img.height);
+    if !image_valid(img) {
+        return None;
+    }
     let ink = ink_mask(img);
     let (mut x0, mut x1, mut y0, mut y1) = (w, 0usize, h, 0usize);
     for yy in 0..h {
@@ -893,6 +944,9 @@ pub const ENCODER_MAX_DIM: usize = 1024;
 /// Box-downsample to the 16x16 RGB grid, normalised to [-1, 1].
 pub fn downsample_features(img: &Image) -> Vec<f32> {
     let mut feat = vec![0.0f32; ENCODER_FEATURES];
+    if !image_valid(img) {
+        return feat;
+    }
     for gy in 0..ENCODER_GRID {
         let y_start = gy * img.height / ENCODER_GRID;
         let y_end = ((gy + 1) * img.height / ENCODER_GRID)
@@ -907,7 +961,9 @@ pub fn downsample_features(img: &Image) -> Vec<f32> {
             let mut n = 0usize;
             for yy in y_start..y_end {
                 for xx in x_start..x_end {
-                    let p = img.rgb[yy * img.width + xx];
+                    let Some(p) = img.rgb.get(yy * img.width + xx) else {
+                        continue;
+                    };
                     for c in 0..3 {
                         sum[c] += p[c] as f64;
                     }
@@ -1383,4 +1439,54 @@ mod tests {
         assert_eq!(doc.latent.len(), 768);
         assert!(doc.encoder_resident_bytes < 1024 * 1024);
     }
+    #[test]
+    fn empty_and_short_images_do_not_panic() {
+        for img in [
+            Image { width: 0, height: 0, rgb: vec![] },
+            Image { width: 0, height: 5, rgb: vec![] },
+            Image { width: 5, height: 0, rgb: vec![] },
+            Image { width: 10, height: 10, rgb: vec![[0, 0, 0]; 3] },
+            Image { width: usize::MAX, height: 2, rgb: vec![[0, 0, 0]] },
+            Image { width: 1, height: 1, rgb: vec![[10, 20, 30]] },
+        ] {
+            let _ = ink_mask(&img);
+            let cropped = crop(&img, 0, 0, 4, 4, 2);
+            assert_eq!(cropped.rgb.len(), cropped.width * cropped.height);
+            let layout = analyze_document_layout(&img);
+            assert!(layout.blocks.is_empty() || img.width == 1);
+            assert!(extract_bar_chart(&img, None, None).is_none());
+            assert!(extract_table_image(&img).is_none());
+            let feat = downsample_features(&img);
+            assert_eq!(feat.len(), ENCODER_FEATURES);
+            assert!(feat.iter().all(|v| v.is_finite()));
+            let understanding = understand_document(&img);
+            assert_eq!(understanding.latent.len(), 768);
+        }
+        // Absurd crop request is capped, not an overflow/giant alloc.
+        let img = blank(8, 8);
+        let cropped = crop(&img, 0, 0, usize::MAX, usize::MAX, usize::MAX);
+        assert!(cropped.width <= 8192 && cropped.height <= 8192);
+    }
+
+    #[test]
+    fn percent_cells_are_fractions() {
+        let table = extract_table_rows(
+            vec!["item".into(), "share".into()],
+            vec![
+                vec!["a".into(), "50%".into()],
+                vec!["b".into(), "25%".into()],
+                vec!["c".into(), "-10%".into()],
+            ],
+        )
+        .expect("table");
+        let values: Vec<f64> = table.numeric_cells.iter().map(|c| c.value).collect();
+        assert_eq!(values, vec![0.5, 0.25, -0.1]);
+        let exact = table.numeric_cells[0].exact.expect("exact rational");
+        assert_eq!((exact.num, exact.den), (1, 2));
+        let sum = table.column_sum(1).expect("column sum");
+        assert!((sum.value - 0.65).abs() < 1e-12, "sum={}", sum.value);
+        let col = table.columns.iter().find(|c| c.col == 1).unwrap();
+        assert!(col.calc_verified, "expression={}", col.expression);
+    }
+
 }

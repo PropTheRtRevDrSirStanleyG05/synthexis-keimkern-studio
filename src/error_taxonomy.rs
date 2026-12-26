@@ -241,7 +241,7 @@ fn record_from_json(v: &serde_json::Value) -> Result<BenchRecord, String> {
             ],
         )
         .and_then(|v| match v {
-            serde_json::Value::Number(n) => n.as_f64().filter(|x| *x >= 0.0),
+            serde_json::Value::Number(n) => n.as_f64().filter(|x| x.is_finite() && *x >= 0.0),
             serde_json::Value::String(s) => parse_latency_str(s),
             _ => None,
         }),
@@ -448,9 +448,40 @@ pub fn parse_auto(text: &str) -> ParseOutcome {
     }
 }
 
+/// Hard cap for `parse_file` input (bench result files are small;
+/// refuse to load an unbounded file into memory).
+pub const MAX_PARSE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
 pub fn parse_file(path: &Path) -> Result<ParseOutcome, String> {
-    let text =
-        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    use std::io::Read as _;
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("read {}: not a regular file", path.display()));
+    }
+    if meta.len() > MAX_PARSE_FILE_BYTES {
+        return Err(format!(
+            "read {}: {} bytes over {} byte cap",
+            path.display(),
+            meta.len(),
+            MAX_PARSE_FILE_BYTES
+        ));
+    }
+    // Bounded read as well, in case the file grows after stat.
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PARSE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_PARSE_FILE_BYTES {
+        return Err(format!(
+            "read {}: over {} byte cap",
+            path.display(),
+            MAX_PARSE_FILE_BYTES
+        ));
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     Ok(parse_auto(&text))
 }
 
@@ -461,7 +492,7 @@ pub fn to_jsonl(records: &[BenchRecord]) -> String {
         let v = serde_json::json!({
             "suite": r.suite, "question": r.question, "expected": r.expected,
             "predicted": r.predicted, "correct": r.correct,
-            "latency_ms": r.latency_ms, "mechanism": r.mechanism,
+            "latency_ms": r.latency_ms.filter(|x| x.is_finite()), "mechanism": r.mechanism,
             "timed_out": r.timed_out, "error": r.error,
         });
         out.push_str(&v.to_string());
@@ -618,8 +649,8 @@ pub fn classify_with_reason(r: &BenchRecord, cfg: &ClassifyConfig) -> Option<Cla
     if contains_any(&err, &["timeout", "timed out", "deadline"]) {
         return mk(Timeout, "error text mentions timeout/deadline");
     }
-    if let Some(lat) = r.latency_ms {
-        if lat > cfg.latency_cap_ms {
+    if let Some(lat) = r.latency_ms.filter(|x| x.is_finite()) {
+        if cfg.latency_cap_ms.is_finite() && lat > cfg.latency_cap_ms {
             return mk(Timeout, "latency_ms above configured cap");
         }
     }
@@ -925,7 +956,9 @@ pub fn analyze(records: &[BenchRecord], cfg: &ClassifyConfig) -> TaxonomyReport 
                 stats.unscored += 1;
             }
         }
-        if let Some(lat) = r.latency_ms {
+        // Non-finite / negative latencies (NaN from a hand-built
+        // record) are excluded, never sorted or summed.
+        if let Some(lat) = r.latency_ms.filter(|x| x.is_finite() && *x >= 0.0) {
             latencies.push(lat);
             stats.latency_count += 1;
             stats.latency_sum_ms += lat;
@@ -951,13 +984,13 @@ pub fn analyze(records: &[BenchRecord], cfg: &ClassifyConfig) -> TaxonomyReport 
                 expected: preview(&r.expected, 60),
                 predicted: preview(&r.predicted, 60),
                 mechanism: r.mechanism.clone(),
-                latency_ms: r.latency_ms,
+                latency_ms: r.latency_ms.filter(|x| x.is_finite() && *x >= 0.0),
             });
         }
     }
     report.latency_count = latencies.len();
     if !latencies.is_empty() {
-        latencies.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        latencies.sort_by(|a, b| a.total_cmp(b));
         report.latency_mean_ms = Some(latencies.iter().sum::<f64>() / latencies.len() as f64);
         let p95_idx =
             ((latencies.len() as f64 * 0.95).ceil() as usize).clamp(1, latencies.len()) - 1;
@@ -1558,4 +1591,69 @@ mod tests {
         );
         assert!(extract_numbers("no numbers").is_empty());
     }
+    #[test]
+    fn nan_and_inf_latency_no_panic_and_excluded() {
+        let mut records = vec![
+            rec("s", "q1", "5", "6"),
+            rec("s", "q2", "5", "6"),
+            rec("s", "q3", "5", "6"),
+            rec("s", "q4", "5", "5"),
+        ];
+        records[0].latency_ms = Some(f64::NAN);
+        records[1].latency_ms = Some(f64::INFINITY);
+        records[2].latency_ms = Some(-50.0);
+        records[3].latency_ms = Some(120.0);
+        records[3].correct = Some(true);
+        let report = analyze(&records, &ClassifyConfig::default());
+        assert_eq!(report.latency_count, 1);
+        assert_eq!(report.latency_mean_ms, Some(120.0));
+        assert_eq!(report.latency_max_ms, Some(120.0));
+        assert_eq!(report.latency_p95_ms, Some(120.0));
+        // NaN latency alone: no timeout classification, no panic.
+        let mut r = rec("s", "q", "5", "6");
+        r.latency_ms = Some(f64::NAN);
+        assert_ne!(
+            classify(&r, &ClassifyConfig::default()),
+            Some(FailureCategory::Timeout)
+        );
+        // JSON number latency that overflows to inf is dropped.
+        let out = parse_jsonl(
+            "{\"suite\":\"s\",\"question\":\"q\",\"expected\":\"5\",\"predicted\":\"6\",\"latency_ms\":1e999}\n",
+        );
+        if let Some(first) = out.records.first() {
+            assert!(first.latency_ms.map(|x| x.is_finite()).unwrap_or(true));
+        }
+        let _ = report.to_markdown();
+        let _ = report.to_plain();
+    }
+
+    #[test]
+    fn parse_file_size_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "keimkern-errtax-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = dir.join("small.jsonl");
+        std::fs::write(
+            &small,
+            "{\"suite\":\"s\",\"question\":\"q\",\"expected\":\"5\",\"predicted\":\"5\"}\n",
+        )
+        .unwrap();
+        assert_eq!(parse_file(&small).unwrap().records.len(), 1);
+        // Sparse oversized file: rejected by size, not loaded.
+        let big = dir.join("big.jsonl");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(MAX_PARSE_FILE_BYTES + 1).unwrap();
+        drop(f);
+        let err = parse_file(&big).unwrap_err();
+        assert!(err.contains("cap"), "err={err}");
+        assert!(parse_file(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

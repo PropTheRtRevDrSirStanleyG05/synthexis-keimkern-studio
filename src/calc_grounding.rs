@@ -18,7 +18,7 @@
 //! numeric draft with an explicit cannot-compute-exactly statement
 //! rather than letting a guessed numeral through.
 
-use crate::calc::{eval_expression, format_calc_value_full};
+use crate::calc::{eval_expression, format_calc_value, format_calc_value_full, format_f64_result};
 use crate::calc_nl;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -40,6 +40,10 @@ pub struct GroundingReport {
     pub corrected: Vec<(String, String)>,
     /// Untraced numerals hedged/removed, or cannot-compute statements.
     pub hedged: Vec<String>,
+    /// Draft numerals traced to neither query input nor calculator
+    /// results (counted honestly even when prose is left unchanged,
+    /// e.g. legitimate knowledge-pack numerals).
+    pub untraced: Vec<String>,
 }
 
 impl GroundingReport {
@@ -48,11 +52,12 @@ impl GroundingReport {
             return "calculator-grounding=off".to_string();
         }
         format!(
-            "calculator-grounding=on calculations={} verified_numerals={} corrected={} hedged={}",
+            "calculator-grounding=on calculations={} verified_numerals={} corrected={} hedged={} untraced={}",
             self.calculations.len(),
             self.verified_numerals,
             self.corrected.len(),
-            self.hedged.len()
+            self.hedged.len(),
+            self.untraced.len()
         )
     }
     /// Squashed first computed value for DEQ latent injection.
@@ -69,18 +74,32 @@ impl GroundingReport {
     }
 }
 
-/// Extract numeral tokens (with sign/decimal/percent) from text.
+/// Extract numeral tokens (with sign/decimal/percent/scientific
+/// notation) from text. `.5` is one token (not `5`), `1e3` and
+/// `1.5e-3` are single tokens, thousands separators stay attached
+/// (`1,000`).
 pub fn numerals_in(text: &str) -> Vec<String> {
+    numeral_spans(text).into_iter().map(|(_, _, tok)| tok).collect()
+}
+
+/// Numeral tokens with byte spans (see [`numerals_in`]).
+fn numeral_spans(text: &str) -> Vec<(usize, usize, String)> {
     let mut out = Vec::new();
     let bytes: Vec<char> = text.chars().collect();
+    let byte_at: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
     let mut i = 0;
     while i < bytes.len() {
         let c = bytes[i];
+        let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_digit() || bytes[i - 1] == '.');
         let starts = c.is_ascii_digit()
+            || (c == '.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() && prev_ok)
             || ((c == '-' || c == '+')
+                && prev_ok
                 && i + 1 < bytes.len()
-                && bytes[i + 1].is_ascii_digit()
-                && (i == 0 || !(bytes[i - 1].is_ascii_digit() || bytes[i - 1] == '.')));
+                && (bytes[i + 1].is_ascii_digit()
+                    || (bytes[i + 1] == '.'
+                        && i + 2 < bytes.len()
+                        && bytes[i + 2].is_ascii_digit())));
         if starts {
             let start = i;
             if c == '-' || c == '+' {
@@ -98,13 +117,27 @@ pub fn numerals_in(text: &str) -> Vec<String> {
                     break;
                 }
             }
+            // Scientific notation: e/E with optional sign and digits.
+            if i < bytes.len() && (bytes[i] == 'e' || bytes[i] == 'E') {
+                let mut k = i + 1;
+                if k < bytes.len() && (bytes[k] == '+' || bytes[k] == '-') {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k].is_ascii_digit() {
+                    i = k;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+            }
             if i < bytes.len() && bytes[i] == '%' {
                 i += 1;
             }
             let tok: String = bytes[start..i].iter().collect();
-            let tok = tok.trim_end_matches('.').to_string();
+            let tok = tok.trim_end_matches(['.', ',']).to_string();
             if tok.chars().any(|c| c.is_ascii_digit()) {
-                out.push(tok);
+                let start_byte = byte_at[start];
+                out.push((start_byte, start_byte + tok.len(), tok));
             }
         } else {
             i += 1;
@@ -125,29 +158,216 @@ fn values_match(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-9 * scale
 }
 
+/// Remove thousands separators (`1,000+1` -> `1000+1`,
+/// `1,000,000` -> `1000000`) so the expression engine can evaluate
+/// them. A comma only counts as a separator between a digit and
+/// exactly three digits followed by a non-digit (or another
+/// separator group); other commas are left alone.
+fn normalize_thousands(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    for (i, &c) in chars.iter().enumerate() {
+        if c == ','
+            && i > 0
+            && chars[i - 1].is_ascii_digit()
+            && i + 3 < chars.len()
+            && chars[i + 1..i + 4].iter().all(|d| d.is_ascii_digit())
+            && (i + 4 == chars.len()
+                || !chars[i + 4].is_ascii_digit())
+        {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// True when the candidate contains a calendar date
+/// (`2024-01-15`, `01/15/2024`, `15-01-2024`): perception must not
+/// invent an arithmetic trace from a date.
+fn contains_date(candidate: &str) -> bool {
+    let chars: Vec<char> = candidate.chars().filter(|c| !c.is_whitespace()).collect();
+    // Digit-run lengths and separators of the whole candidate scan.
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        // Parse three numeric components joined by '-' or '/'.
+        let mut parts: Vec<(usize, u32)> = Vec::new(); // (len, value)
+        let mut j = i;
+        let mut sep: Option<char> = None;
+        loop {
+            let start = j;
+            let mut value: u32 = 0;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                value = value.saturating_mul(10).saturating_add(chars[j] as u32 - '0' as u32);
+                j += 1;
+            }
+            if j == start {
+                break;
+            }
+            parts.push((j - start, value));
+            if parts.len() == 3 {
+                break;
+            }
+            if j < chars.len() && (chars[j] == '-' || chars[j] == '/') {
+                match sep {
+                    None => sep = Some(chars[j]),
+                    Some(prev) if prev != chars[j] => break,
+                    _ => {}
+                }
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        if parts.len() == 3 {
+            let (a, b, c) = (parts[0], parts[1], parts[2]);
+            let year_first = a.0 == 4 && b.0 <= 2 && c.0 <= 2 && b.1 <= 12 && c.1 <= 31;
+            let year_last = c.0 == 4
+                && a.0 <= 2
+                && b.0 <= 2
+                && a.1 <= 31
+                && b.1 <= 31
+                && (a.1 <= 12 || b.1 <= 12);
+            // Boundary: not glued to more digits on either side.
+            let before_ok = i == 0 || !chars[i - 1].is_ascii_digit();
+            let after_ok = j >= chars.len() || !chars[j].is_ascii_digit();
+            if (year_first || year_last) && before_ok && after_ok {
+                return true;
+            }
+        }
+        i = j.max(i + 1);
+    }
+    false
+}
+
+/// True when a simple `A-B` candidate is a range in context
+/// (`children aged 3-5`, `3-5 years old`, `pages 3-5`) rather than
+/// a subtraction the user asked to compute (`what is 3-5?`).
+fn is_range_in_context(query: &str, start: usize, end: usize, candidate: &str) -> bool {
+    let compact: String = candidate.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut split = compact.splitn(2, '-');
+    let (Some(a), Some(b)) = (split.next(), split.next()) else {
+        return false;
+    };
+    let numeric = |t: &str| {
+        !t.is_empty()
+            && t.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && t.chars().any(|c| c.is_ascii_digit())
+    };
+    if !numeric(a) || !numeric(b) || b.contains('-') {
+        return false;
+    }
+    let before: String = query[..start]
+        .chars()
+        .rev()
+        .take(32)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let before_words: Vec<&str> = before
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if before_words.iter().any(|w| {
+        matches!(
+            *w,
+            "aged" | "age" | "ages" | "between" | "pages" | "page" | "chapters"
+                | "chapter" | "grades" | "grade" | "levels" | "level" | "range"
+        )
+    }) {
+        return true;
+    }
+    let after: String = query[end..]
+        .chars()
+        .take(24)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let after_word = after
+        .trim_start()
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or("");
+    matches!(
+        after_word,
+        "years" | "year" | "yrs" | "months" | "month" | "days" | "day" | "old"
+            | "olds" | "people" | "children" | "kids" | "students" | "pages"
+    )
+}
+
+/// True when a candidate is a bare percent (`20%`, `20 %`) with no
+/// operation: inside a story it is a percent slot, not an expression
+/// to evaluate as `0.2`.
+fn is_bare_percent(candidate: &str) -> bool {
+    let t = candidate.trim();
+    let Some(head) = t.strip_suffix('%') else {
+        return false;
+    };
+    let head = head.trim();
+    !head.is_empty()
+        && head.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',')
+        && head.chars().any(|c| c.is_ascii_digit())
+}
+
+/// True when a candidate is phone-shaped: three or more digit groups
+/// joined by single hyphens (`555-123-4567`), in a query that does not
+/// frame it as an arithmetic ask (`what is 100-200-300?`).
+fn is_phone_shaped(text: &str, candidate: &str) -> bool {
+    let groups: Vec<&str> = candidate.trim().split('-').collect();
+    if groups.len() < 3
+        || !groups
+            .iter()
+            .all(|g| !g.is_empty() && g.len() <= 4 && g.chars().all(|c| c.is_ascii_digit()))
+        || groups.iter().map(|g| g.len()).sum::<usize>() < 7
+    {
+        return false;
+    }
+    let lower = text.trim().to_ascii_lowercase();
+    !["what is", "compute", "calculate", "evaluate"]
+        .iter()
+        .any(|p| lower.starts_with(p))
+}
+
 /// Scan text for arithmetic substrings worth evaluating: maximal runs
 /// of expression characters containing a digit and an operator.
-fn expression_candidates(text: &str) -> Vec<String> {
+/// Returns (byte_start, byte_end, candidate). Date, range, phone, and
+/// bare-percent candidates are filtered out (they are not arithmetic
+/// asks).
+fn expression_candidates(text: &str) -> Vec<(usize, usize, String)> {
     let mut out = Vec::new();
     let mut cur = String::new();
-    let flush = |cur: &mut String, out: &mut Vec<String>| {
-        let t = cur.trim().trim_matches(|c| c == '.' || c == ',').trim().to_string();
+    let mut cur_start = 0usize;
+    let flush = |cur: &mut String, start: usize, end: usize, out: &mut Vec<(usize, usize, String)>| {
+        let raw = cur.clone();
+        let t = raw.trim().trim_matches(|c| c == '.' || c == ',').trim().to_string();
         if t.chars().any(|c| c.is_ascii_digit())
             && t.chars().any(|c| "+-*/^%!".contains(c))
             && t.len() >= 3
+            && !contains_date(&t)
+            && !is_bare_percent(&t)
+            && !is_phone_shaped(text, &t)
+            && !is_range_in_context(text, start, end, &t)
         {
-            out.push(t);
+            out.push((start, end, t));
         }
         cur.clear();
     };
-    for c in text.chars() {
+    for (idx, c) in text.char_indices() {
         if c.is_ascii_digit() || "+-*/^%().,! ".contains(c) {
+            if cur.is_empty() {
+                cur_start = idx;
+            }
             cur.push(c);
         } else {
-            flush(&mut cur, &mut out);
+            flush(&mut cur, cur_start, idx, &mut out);
         }
     }
-    flush(&mut cur, &mut out);
+    flush(&mut cur, cur_start, text.len(), &mut out);
     out
 }
 
@@ -156,7 +376,14 @@ fn expression_candidates(text: &str) -> Vec<String> {
 /// conversion, symbolic), then explicit expression substrings.
 pub fn perceive(query: &str) -> Vec<CalcTrace> {
     let mut traces: Vec<CalcTrace> = Vec::new();
+    let mut nl_value: Option<f64> = None;
+    // A verified word-problem trace already accounts for every numeral
+    // in the story (the extractor abstains otherwise), so expression
+    // substrings inside the story must not add spurious traces (a
+    // percent slot, a price, a range) alongside it.
+    let word_problem = calc_nl::word_problem(query).is_some();
     if let Ok(ans) = calc_nl::ask(query) {
+        nl_value = ans.value;
         traces.push(CalcTrace {
             source: query.trim().to_string(),
             result_text: ans
@@ -166,13 +393,46 @@ pub fn perceive(query: &str) -> Vec<CalcTrace> {
             value: ans.value,
         });
     }
-    for cand in expression_candidates(query) {
-        // Skip candidates already covered by the NL trace source.
-        if traces.iter().any(|t| t.source.contains(&cand)) {
+    if word_problem {
+        return traces;
+    }
+    // Multilingual NL perception (additions_f): es/fr/de/pt arithmetic
+    // mapped to a calculator expression, verified by exact evaluation.
+    if traces.is_empty() {
+        if let Some(ml) = crate::additions_f::multilingual_to_calc(query, None).filter(|ml| ml.lang != crate::additions_f::Lang::En) {
+            if let Ok(v) = eval_expression(&ml.expression) {
+                if v.value.is_finite() {
+                    traces.push(CalcTrace {
+                        source: ml.expression.clone(),
+                        result_text: format_calc_value_full(&v),
+                        value: Some(v.value),
+                    });
+                    return traces;
+                }
+            }
+        }
+    }
+    for (_, _, cand) in expression_candidates(query) {
+        // Dedup by equality, not substring-of-query: an explicit
+        // candidate is skipped only when it is the same expression
+        // as an existing trace, or when it computes exactly the
+        // value the NL trace already answered for this query. A
+        // distinct second expression in the same query (even though
+        // it is a substring of the NL source) still gets its trace.
+        let normalized = normalize_thousands(&cand);
+        if traces
+            .iter()
+            .any(|t| normalize_thousands(t.source.trim()) == normalized)
+        {
             continue;
         }
-        if let Ok(v) = eval_expression(&cand) {
+        if let Ok(v) = eval_expression(&normalized) {
             if v.value.is_finite() {
+                if let Some(nv) = nl_value {
+                    if values_match(nv, v.value) && traces.len() == 1 {
+                        continue;
+                    }
+                }
                 traces.push(CalcTrace {
                     source: cand,
                     result_text: format_calc_value_full(&v),
@@ -192,62 +452,134 @@ pub fn perceive(query: &str) -> Vec<CalcTrace> {
 fn has_uncomputable_expression(query: &str) -> bool {
     expression_candidates(query)
         .iter()
-        .any(|c| eval_expression(c).is_err())
+        .any(|(_, _, c)| eval_expression(&normalize_thousands(c)).is_err())
 }
 
-/// Verify explicit step claims `EXPR = NUM` in the draft; correct
+/// Verify explicit step claims `EXPR = CLAIM` in the draft; correct
 /// wrong results in place. Returns (text, corrections).
+///
+/// The claimed side is parsed as a full arithmetic expression, not
+/// just its first numeral: `1/2 = 1/2`, `10^3 = 1e3`, and
+/// `2^3 = 2^3` are correct claims and must pass unchanged (parsing
+/// only the first numeral used to "correct" them into corruption).
+/// A wrong claimed expression is replaced whole. Claims whose
+/// claimed side contains a spaced `+`/`-` are left alone when they
+/// do not match: that shape is as likely prose continuation
+/// (`= 400 - 5 people left`) as arithmetic, and the gate must not
+/// corrupt prose it cannot parse unambiguously.
 fn verify_step_claims(draft: &str) -> (String, Vec<(String, String)>) {
     let mut text = draft.to_string();
     let mut corrected = Vec::new();
-    // Scan for '=' occurrences; examine the arithmetic run before it
-    // and the numeral after it.
     let mut search_from = 0usize;
     loop {
         let Some(eq_rel) = text[search_from..].find('=') else { break };
         let eq = search_from + eq_rel;
-        // Arithmetic run immediately before '=' (allow spaces).
-        let before = &text[..eq];
-        let run_start = before
-            .char_indices()
-            .rev()
-            .take_while(|(_, c)| {
-                c.is_ascii_digit() || "+-*/^%().,! ".contains(*c)
-            })
-            .last()
-            .map(|(i, _)| i)
-            .unwrap_or(eq);
-        let expr = before[run_start..].trim().to_string();
-        // Numeral immediately after '='.
-        let after = &text[eq + 1..];
-        let after_trim = after.len() - after.trim_start().len();
-        let num_start = eq + 1 + after_trim;
-        let num_tok: String = text[num_start..]
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || ".,%+-".contains(*c))
-            .collect();
-        let num_tok = num_tok.trim_end_matches(['.', ',']).to_string();
         search_from = eq + 1;
+        let chars: Vec<(usize, char)> = text.char_indices().collect();
+        let eq_pos = chars.iter().position(|(i, _)| *i == eq).unwrap_or(chars.len());
+        // Arithmetic run immediately before '='. `e`/`E` joins the
+        // run only as scientific notation (digit before, digits
+        // after an optional sign), so prose like "the 2+2 = 5"
+        // does not swallow the trailing `e` of "the".
+        let mut left = eq_pos;
+        while left > 0 {
+            let c = chars[left - 1].1;
+            if c.is_ascii_digit() || "+-*/^%().,! ".contains(c) {
+                left -= 1;
+            } else if (c == 'e' || c == 'E')
+                && left >= 2
+                && (chars[left - 2].1.is_ascii_digit() || chars[left - 2].1 == '.')
+            {
+                left -= 1;
+            } else {
+                break;
+            }
+        }
+        let expr_start = if left < chars.len() { chars[left].0 } else { eq };
+        let expr = text[expr_start..eq].trim().to_string();
+        // Claimed expression immediately after '='.
+        let mut right = eq_pos + 1;
+        while right < chars.len() && chars[right].1 == ' ' {
+            right += 1;
+        }
+        let claim_start_pos = right;
+        while right < chars.len() {
+            let c = chars[right].1;
+            if c.is_ascii_digit() || "+-*/^%().,! ".contains(c) {
+                right += 1;
+            } else if (c == 'e' || c == 'E')
+                && right > claim_start_pos
+                && (chars[right - 1].1.is_ascii_digit() || chars[right - 1].1 == '.')
+                && {
+                    let mut k = right + 1;
+                    if k < chars.len() && (chars[k].1 == '+' || chars[k].1 == '-') {
+                        k += 1;
+                    }
+                    k < chars.len() && chars[k].1.is_ascii_digit()
+                }
+            {
+                right += 1;
+            } else {
+                break;
+            }
+        }
+        if claim_start_pos >= right {
+            continue;
+        }
+        let claim_start = chars[claim_start_pos].0;
+        let mut claim_end = if right < chars.len() { chars[right].0 } else { text.len() };
+        // Trim trailing spaces/punctuation/operators and unbalanced
+        // closing parens from the claimed span.
+        loop {
+            let claim = &text[claim_start..claim_end];
+            let trimmed = claim.trim_end_matches([' ', '.', ',', '+', '-', '*', '/', '^', '%', '!']);
+            let mut new_end = claim_start + trimmed.len();
+            if trimmed.ends_with(')')
+                && trimmed.matches(')').count() > trimmed.matches('(').count()
+            {
+                new_end -= 1;
+            }
+            if new_end == claim_end {
+                break;
+            }
+            claim_end = new_end;
+            if claim_end <= claim_start {
+                break;
+            }
+        }
+        if claim_end <= claim_start {
+            continue;
+        }
+        let claim = text[claim_start..claim_end].trim().to_string();
         if expr.len() < 3
             || !expr.chars().any(|c| "+-*/^%!".contains(c))
-            || num_tok.is_empty()
+            || claim.is_empty()
+            || !claim.chars().any(|c| c.is_ascii_digit())
         {
             continue;
         }
-        let (Ok(computed), Some(claimed)) =
-            (eval_expression(&expr), numeral_value(&num_tok))
-        else {
+        let (Ok(computed), Ok(claimed)) = (
+            eval_expression(&normalize_thousands(&expr)),
+            eval_expression(&normalize_thousands(&claim)),
+        ) else {
             continue;
         };
-        if !computed.value.is_finite() || values_match(computed.value, claimed) {
+        if !computed.value.is_finite()
+            || !claimed.value.is_finite()
+            || values_match(computed.value, claimed.value)
+        {
             continue;
         }
-        let fixed = format_calc_value_full(&computed);
-        // Replace only the claimed numeral span.
-        let num_end = num_start + num_tok.len();
-        text.replace_range(num_start..num_end, &fixed);
-        corrected.push((format!("{expr} = {num_tok}"), format!("{expr} = {fixed}")));
-        search_from = num_start + fixed.len();
+        // Ambiguous prose continuation: do not rewrite.
+        if claim.contains(" + ") || claim.contains(" - ") {
+            continue;
+        }
+        // Plain decimal/fraction value, not the `a/b = c` full form:
+        // the draft already carries the `EXPR =` side.
+        let fixed = format_calc_value(&computed);
+        text.replace_range(claim_start..claim_end, &fixed);
+        corrected.push((format!("{expr} = {claim}"), format!("{expr} = {fixed}")));
+        search_from = claim_start + fixed.len();
     }
     (text, corrected)
 }
@@ -287,45 +619,49 @@ pub fn ground_answer(query: &str, draft: &str, enabled: bool) -> (String, Ground
             }
         }
     }
-
-    let draft_numerals = numerals_in(&text);
-    let mut untraced: Vec<String> = Vec::new();
-    for tok in &draft_numerals {
-        match numeral_value(tok) {
-            Some(v) if traced.iter().any(|t| values_match(*t, v)) => {
-                report.verified_numerals += 1;
+    let account = |text: &str, traced: &[f64]| -> (usize, Vec<String>) {
+        let mut verified = 0;
+        let mut untraced = Vec::new();
+        for tok in numerals_in(text) {
+            match numeral_value(&tok) {
+                Some(v) if traced.iter().any(|t| values_match(*t, v)) => {
+                    verified += 1;
+                }
+                _ => untraced.push(tok),
             }
-            _ => untraced.push(tok.clone()),
         }
-    }
-
-    let bare_numeric_draft = {
-        let t = text.trim().trim_end_matches('.');
-        !t.is_empty()
-            && t.chars().all(|c| c.is_ascii_digit() || ".,%+-/ ".contains(c))
-            && t.chars().any(|c| c.is_ascii_digit())
+        (verified, untraced)
     };
 
-    // 3. Bare numeric answer to a math question that disagrees with
-    //    the calculator: the calculator wins (anti-hallucination).
-    if bare_numeric_draft && calc_nl::looks_like_math_question(query) {
-        if let Some(trace) = report.calculations.first() {
-            if let (Some(tv), Some(dv)) = (
-                trace.value,
-                numeral_value(text.trim().trim_end_matches('.')),
-            ) {
-                if !values_match(tv, dv) {
-                    report
-                        .corrected
-                        .push((text.trim().to_string(), trace.result_text.clone()));
-                    text = trace.result_text.clone();
-                    report.verified_numerals = report.verified_numerals.max(1);
-                    return (text, report);
-                }
-            }
-        } else if has_uncomputable_expression(query) {
-            // 4. Fail closed: explicit expression the calculator
-            //    rejects -> say so instead of emitting a guess.
+    let math_question = calc_nl::looks_like_math_question(query);
+    let primary_value = report
+        .calculations
+        .iter()
+        .filter_map(|t| t.value)
+        .find(|v| v.is_finite());
+
+    // 3. Fail closed on an explicit expression the calculator
+    //    rejects (division by zero, domain error): a bare numeral
+    //    *or* a prose answer ("The answer is 5.") must not emit a
+    //    guessed result. A draft that already says the expression
+    //    is undefined / cannot be computed is left alone.
+    if math_question
+        && primary_value.is_none()
+        && has_uncomputable_expression(query)
+    {
+        let lower = text.to_ascii_lowercase();
+        let already_hedged = lower.contains("undefined")
+            || lower.contains("can't compute")
+            || lower.contains("cannot compute")
+            || lower.contains("can not compute")
+            || lower.contains("not defined");
+        let asserts_answer = !numerals_in(&text).is_empty()
+            || lower.contains("answer is")
+            || lower.contains("result is")
+            || lower.contains("equals");
+        if !already_hedged && asserts_answer {
+            let (_, untraced) = account(&text, &traced);
+            report.untraced = untraced;
             report.hedged.push(text.trim().to_string());
             text = "I can't compute that exactly — the expression is \
                     undefined or outside exact calculation (for example, \
@@ -335,10 +671,102 @@ pub fn ground_answer(query: &str, draft: &str, enabled: bool) -> (String, Ground
         }
     }
 
-    // 5. Untraced numerals in prose: recorded for status; prose is
-    //    not rewritten (knowledge-pack numerals are legitimate), but
-    //    explicit claims above were already corrected.
-    let _ = untraced;
+    // 4. Bare numeric answer (including a bare fraction `1/3`,
+    //    decimal `.5`, or scientific `1e3`) to a math question that
+    //    disagrees with the calculator: the calculator wins.
+    let bare = text.trim().trim_end_matches('.').trim().to_string();
+    let bare_numeric_draft = !bare.is_empty()
+        && bare
+            .chars()
+            .all(|c| c.is_ascii_digit() || ".,%+-/eE ".contains(c))
+        && bare.chars().any(|c| c.is_ascii_digit());
+    if bare_numeric_draft && math_question {
+        if let Some(trace) = report.calculations.first() {
+            let draft_value = if bare.contains('/') {
+                eval_expression(&normalize_thousands(&bare))
+                    .ok()
+                    .map(|v| v.value)
+                    .filter(|v| v.is_finite())
+            } else {
+                numeral_value(&bare)
+            };
+            if let (Some(tv), Some(dv)) = (trace.value, draft_value) {
+                if !values_match(tv, dv) {
+                    report
+                        .corrected
+                        .push((bare.clone(), trace.result_text.clone()));
+                    text = trace.result_text.clone();
+                    let (verified, untraced) = account(&text, &traced);
+                    report.verified_numerals = verified.max(1);
+                    report.untraced = untraced;
+                    return (text, report);
+                }
+            }
+        }
+    }
+
+    // 5. Prose wrong answer to an explicit math question
+    //    ("what is 17*24?" / "The answer is 400."): when no draft
+    //    numeral matches the calculator result and exactly one
+    //    numeral is untraced, that numeral is the asserted answer —
+    //    correct it in place when it sits in answer position, or
+    //    hedge by appending the calculator result. Multiple
+    //    untraced numerals (intermediate steps, context numbers)
+    //    are counted in the report but prose is not rewritten.
+    if math_question && !bare_numeric_draft {
+        if let Some(tv) = primary_value {
+            let spans = numeral_spans(&text);
+            let answer_present = spans.iter().any(|(_, _, tok)| {
+                numeral_value(tok).map(|v| values_match(v, tv)).unwrap_or(false)
+            });
+            let untraced_spans: Vec<&(usize, usize, String)> = spans
+                .iter()
+                .filter(|(_, _, tok)| match numeral_value(tok) {
+                    Some(v) => !traced.iter().any(|t| values_match(*t, v)),
+                    None => true,
+                })
+                .collect();
+            if !answer_present && untraced_spans.len() == 1 {
+                let (start, end, tok) = untraced_spans[0].clone();
+                let before = text[..start].to_ascii_lowercase();
+                let before_tail = before.trim_end();
+                let answer_position = [
+                    "answer is",
+                    "answer:",
+                    "result is",
+                    "result:",
+                    "equals",
+                    "equal to",
+                    " is",
+                    ":",
+                    "=",
+                    "gives",
+                    "makes",
+                ]
+                .iter()
+                .any(|pat| before_tail.ends_with(pat));
+                if answer_position {
+                    let mut replacement = format_f64_result(tv);
+                    if tok.ends_with('%') {
+                        replacement.push('%');
+                    }
+                    text.replace_range(start..end, &replacement);
+                    report.corrected.push((tok, replacement));
+                } else {
+                    report.hedged.push(tok);
+                    let suffix = format!(" (Calculator result: {}.)", format_f64_result(tv));
+                    text.push_str(&suffix);
+                }
+            }
+        }
+    }
+
+    // 6. Final honest accounting on the emitted text: verified and
+    //    untraced numerals are both counted (knowledge-pack prose
+    //    numerals stay, but they are reported as untraced).
+    let (verified, untraced) = account(&text, &traced);
+    report.verified_numerals = verified;
+    report.untraced = untraced;
     (text, report)
 }
 
@@ -432,6 +860,143 @@ mod tests {
     }
 
     #[test]
+    fn perceive_ignores_dates_and_ranges() {
+        assert!(
+            perceive("The event was on 2024-01-15.").is_empty(),
+            "{:?}",
+            perceive("The event was on 2024-01-15.")
+        );
+        assert!(perceive("children aged 3-5 play here").is_empty());
+        assert!(perceive("kids 3-5 years old").is_empty());
+        assert!(perceive("see pages 3-5 for details").is_empty());
+        // A real subtraction ask still computes.
+        let traces = perceive("what is 3-5?");
+        assert!(traces.iter().any(|t| t.value == Some(-2.0)), "{traces:?}");
+        // Date in a query with a real expression: only the real one.
+        let traces = perceive("on 2024-01-15, what is 17*24?");
+        assert!(traces.iter().any(|t| t.value == Some(408.0)), "{traces:?}");
+        assert!(
+            !traces.iter().any(|t| t.value == Some(2008.0)),
+            "date must not become a trace: {traces:?}"
+        );
+    }
+
+    #[test]
+    fn perceive_thousands_separators() {
+        let traces = perceive("what is 1,000+1?");
+        assert!(traces.iter().any(|t| t.value == Some(1001.0)), "{traces:?}");
+        let traces = perceive("compute 1,000,000+1");
+        assert!(
+            traces.iter().any(|t| t.value == Some(1000001.0)),
+            "{traces:?}"
+        );
+    }
+
+    #[test]
+    fn perceive_dedup_by_equality_not_substring() {
+        // Second distinct expression in the same query gets a trace
+        // even though it is a substring of the NL trace source.
+        // NL answers sqrt(9+16)=5; the explicit subexpression 9+16
+        // is a substring of the NL source but a distinct calculation.
+        let traces = perceive("what is the square root of 9+16?");
+        assert!(
+            traces.iter().any(|t| t.value == Some(5.0)),
+            "{traces:?}"
+        );
+        assert!(
+            traces.iter().any(|t| t.value == Some(25.0)),
+            "distinct expression must not be substring-deduped: {traces:?}"
+        );
+        // The main expression is not duplicated.
+        let traces = perceive("what is 17 * 24?");
+        assert_eq!(
+            traces.iter().filter(|t| t.value == Some(408.0)).count(),
+            1,
+            "{traces:?}"
+        );
+        // Identical explicit candidates dedup by equality.
+        let traces = perceive("3+4 and 3+4");
+        assert_eq!(
+            traces.iter().filter(|t| t.source == "3+4").count(),
+            1,
+            "{traces:?}"
+        );
+    }
+
+    #[test]
+    fn step_claims_fraction_and_scientific_unchanged() {
+        for draft in ["1/2 = 1/2", "10^3 = 1e3", "2^3 = 2^3", "1/2 = 0.5", "1e3+1 = 1001"] {
+            let (text, report) = ground_answer("check this", draft, true);
+            assert_eq!(text, draft, "correct claim must not be corrupted");
+            assert!(report.corrected.is_empty(), "{draft}: {report:?}");
+        }
+        // Wrong fraction claim is corrected whole.
+        let (text, report) = ground_answer("check this", "1/2 = 1/3", true);
+        assert_eq!(text, "1/2 = 0.5");
+        assert_eq!(report.corrected.len(), 1);
+        // Thousands separators in step claims.
+        let (text, _) = ground_answer("check this", "1,000+1 = 1002", true);
+        assert_eq!(text, "1,000+1 = 1001");
+    }
+
+    #[test]
+    fn numerals_decimal_and_scientific_tokens() {
+        assert_eq!(
+            numerals_in("values .5, 1e3, 1.5e-3, -.25, 1,000 and 50%"),
+            vec![".5", "1e3", "1.5e-3", "-.25", "1,000", "50%"]
+        );
+        assert_eq!(numeral_value(".5"), Some(0.5));
+        assert_eq!(numeral_value("1e3"), Some(1000.0));
+    }
+
+    #[test]
+    fn prose_wrong_answer_corrected_and_untraced_counted() {
+        let (text, report) =
+            ground_answer("what is 17*24?", "The answer is 400.", true);
+        assert_eq!(text, "The answer is 408.");
+        assert_eq!(report.corrected.len(), 1);
+        assert!(report.untraced.is_empty(), "{report:?}");
+        assert!(report.status_line().contains("untraced=0"), "{}", report.status_line());
+        // Correct prose answer untouched.
+        let (text, report) =
+            ground_answer("what is 17*24?", "The answer is 408.", true);
+        assert_eq!(text, "The answer is 408.");
+        assert!(report.corrected.is_empty());
+        // Knowledge prose: unchanged text, untraced honestly counted.
+        let draft = "The treaty was signed in 1848 and ratified later.";
+        let (text, report) = ground_answer("when was the treaty signed?", draft, true);
+        assert_eq!(text, draft);
+        assert_eq!(report.untraced, vec!["1848".to_string()]);
+        assert!(report.status_line().contains("untraced=1"));
+    }
+
+    #[test]
+    fn div_by_zero_prose_fails_closed() {
+        let (text, report) =
+            ground_answer("what is 5 / 0?", "The answer is 5.", true);
+        assert!(text.contains("can't compute that exactly"), "{text}");
+        assert_eq!(report.hedged.len(), 1);
+        assert!(report.status_line().contains("hedged=1"));
+        // Already-hedged prose is left alone.
+        let draft = "Division by zero is undefined.";
+        let (text, report) = ground_answer("what is 5 / 0?", draft, true);
+        assert_eq!(text, draft);
+        assert!(report.hedged.is_empty());
+    }
+
+    #[test]
+    fn bare_fraction_draft_corrected() {
+        let (text, report) = ground_answer("what is 1/2?", "1/3", true);
+        assert_eq!(text.trim(), "1/2 = 0.5");
+        assert_eq!(report.corrected.len(), 1);
+        let (text, report) = ground_answer("what is 1/2?", "1/2", true);
+        assert_eq!(text.trim(), "1/2");
+        assert!(report.corrected.is_empty());
+        let (text, _) = ground_answer("what is 1/2?", ".25", true);
+        assert_eq!(text.trim(), "1/2 = 0.5");
+    }
+
+    #[test]
     fn percent_of_grounded() {
         let traces = perceive("what is 15% of 240?");
         assert!(
@@ -439,4 +1004,53 @@ mod tests {
             "{traces:?}"
         );
     }
+
+    #[test]
+    fn word_problem_perceive_single_verified_trace() {
+        // Percent slot inside the story must not become a spurious
+        // `20% = 0.2` expression trace next to the verified trace.
+        let traces = perceive(
+            "A meal costs $50. Sara adds a 20% tip. How much does she pay in total?",
+        );
+        assert_eq!(traces.len(), 1, "{traces:?}");
+        assert_eq!(traces[0].value, Some(60.0));
+        assert_eq!(traces[0].result_text, "$60");
+        let traces = perceive(
+            "Sara buys 3 notebooks at $4 each and 2 pens at $1.50 each. How much does she spend in total?",
+        );
+        assert_eq!(traces.len(), 1, "{traces:?}");
+        assert_eq!(traces[0].value, Some(15.0));
+    }
+
+    #[test]
+    fn word_problem_gate_corrects_wrong_answers() {
+        let q = "Tom has 17 marbles. He loses 5 marbles and then finds 3 marbles. How many marbles does he have now?";
+        let (text, report) = ground_answer(q, "The answer is 12.", true);
+        assert_eq!(text, "The answer is 15.");
+        assert_eq!(report.corrected.len(), 1);
+        assert_eq!(report.calculations.len(), 1);
+        assert!(report.untraced.is_empty(), "{report:?}");
+        let (text, _) = ground_answer(q, "15", true);
+        assert_eq!(text.trim(), "15");
+        let (text, report) = ground_answer(q, "12", true);
+        assert_eq!(text.trim(), "15 marbles");
+        assert_eq!(report.corrected.len(), 1);
+    }
+
+    #[test]
+    fn word_problem_abstention_leaves_no_trace() {
+        // Approximation / distractor / phone: no verified trace, prose
+        // is not rewritten, numerals are honestly untraced.
+        for q in [
+            "Sara buys about 3 notebooks at $4 each. How much does she spend in total?",
+            "Sara has 5 marbles and 3 stickers. How many marbles does she have?",
+            "Sara has 5 marbles. Call her at 555-123-4567. How many marbles does she have?",
+        ] {
+            assert!(perceive(q).is_empty(), "{q}: {:?}", perceive(q));
+            let (text, report) = ground_answer(q, "The answer is 12.", true);
+            assert_eq!(text, "The answer is 12.", "{q}");
+            assert!(report.corrected.is_empty(), "{q}: {report:?}");
+        }
+    }
+
 }

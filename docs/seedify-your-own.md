@@ -1,5 +1,13 @@
 # Seedify your own models
 
+> **Historical (pre-2026-12-25 seed era).** Seed AI / seedification — the
+> seedify family, seeded flagship library, seedified-teacher pipeline,
+> conductor host, and keimseed CLI — was removed on 2026-12-25; the code
+> and GUI paths described below no longer exist in this repository.
+> Kept as dated research history only; do not follow as current
+> instructions. (The deterministic seeded ternary basis inside the
+> Chimera core is a separate mechanism and remains.)
+
 Seeded AI files and their sources are **not shipped** with this
 release (they do not fit). The app, pseudo-AI cascade, and KeimKern
 core work with no seeds at all. If you want seeded flagship

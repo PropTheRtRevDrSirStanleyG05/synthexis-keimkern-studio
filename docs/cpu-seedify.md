@@ -1,5 +1,13 @@
 # CPU seedification optimization (2026-12-12)
 
+> **Historical (pre-2026-12-25 seed era).** Seed AI / seedification — the
+> seedify family, seeded flagship library, seedified-teacher pipeline,
+> conductor host, and keimseed CLI — was removed on 2026-12-25; the code
+> and GUI paths described below no longer exist in this repository.
+> Kept as dated research history only; do not follow as current
+> instructions. (The deterministic seeded ternary basis inside the
+> Chimera core is a separate mechanism and remains.)
+
 Stanley: optimize CPU seedify so starting models can be seedified on
 the build host and ship in the release. Host: 4 cores, AVX-512F/BW +
 VNNI, ~7.8 GiB RAM, heavily contended by parallel rounds during

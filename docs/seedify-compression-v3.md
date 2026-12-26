@@ -1,5 +1,13 @@
 # Seedify library compression at 3bpw quality (measured 2026-12-11)
 
+> **Historical (pre-2026-12-25 seed era).** Seed AI / seedification — the
+> seedify family, seeded flagship library, seedified-teacher pipeline,
+> conductor host, and keimseed CLI — was removed on 2026-12-25; the code
+> and GUI paths described below no longer exist in this repository.
+> Kept as dated research history only; do not follow as current
+> instructions. (The deterministic seeded ternary basis inside the
+> Chimera core is a separate mechanism and remains.)
+
 Stanley decision: stay at 3bpw; compression from lossless/near-lossless
 stacking only. Library: 265 PASS models, 1,128.5B params, 423.2GB @3bpw.
 Measurements on the 15 seedified library files (1.48GB, sampled payloads;

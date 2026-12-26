@@ -1,5 +1,13 @@
 # GPU-accelerated seedification
 
+> **Historical (pre-2026-12-25 seed era).** Seed AI / seedification — the
+> seedify family, seeded flagship library, seedified-teacher pipeline,
+> conductor host, and keimseed CLI — was removed on 2026-12-25; the code
+> and GUI paths described below no longer exist in this repository.
+> Kept as dated research history only; do not follow as current
+> instructions. (The deterministic seeded ternary basis inside the
+> Chimera core is a separate mechanism and remains.)
+
 Stanley (2026-12-12): "seedification can be moved to GPU" — frontier
 35B+ models are ~6 CPU-hours each at the measured 1.61M weights/s CPU
 rate; GPU should cut that to minutes. This is that path.

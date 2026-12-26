@@ -156,9 +156,18 @@ impl Default for ApiConfig {
             session_dir: None,
             pseudo_hypernetwork: false,
             escalation: crate::escalation::EscalationConfig::from_env(),
-            reasoning_preset: std::env::var("KEIMKERN_REASONING_PRESET").ok()
-                .and_then(|v| crate::reasoning_core::ReasoningPreset::from_label(&v))
-                .unwrap_or_default(),
+            reasoning_preset: match std::env::var("KEIMKERN_REASONING_PRESET") {
+                Ok(v) => match crate::reasoning_core::ReasoningPreset::from_label(&v) {
+                    Some(p) => p,
+                    None => {
+                        eprintln!(
+                            "warning: invalid KEIMKERN_REASONING_PRESET={v:?} (expected off/1b/4b/9b); using default 1b"
+                        );
+                        crate::reasoning_core::ReasoningPreset::default()
+                    }
+                },
+                Err(_) => crate::reasoning_core::ReasoningPreset::default(),
+            },
             backend: BackendMode::Chimera,
             public_api: false,
             gguf_model_path: None,
@@ -1083,6 +1092,13 @@ pub fn start_server(config: &ApiConfig) -> Result<ApiServer, String> {
         brain: Mutex::new({
             let mut brain = crate::pseudo_brain::CentralExecutive::new();
             brain.reasoning_preset = config.reasoning_preset;
+            // Router tier availability (architecture additions):
+            // Tier 2 only when escalation is enabled and this is
+            // not the public/tunnel profile; Tier 3 only with a
+            // configured GGUF backend. The router never assumes an
+            // outbound tier the host has not actually enabled.
+            brain.tier2_available = config.escalation.enabled && !public_api;
+            brain.tier3_available = config.backend == BackendMode::Gguf;
             match std::env::var("KEIMKERN_REASONING_CORE").as_deref() {
                 Ok("tiny") => {
                     brain.reasoning_core = Some(std::sync::Arc::new(
@@ -1098,7 +1114,12 @@ pub fn start_server(config: &ApiConfig) -> Result<ApiServer, String> {
                         ),
                     ));
                 }
-                _ => {}
+                Ok(other) => {
+                    eprintln!(
+                        "warning: invalid KEIMKERN_REASONING_CORE={other:?} (expected tiny/full); no reasoning core installed"
+                    );
+                }
+                Err(_) => {}
             }
             brain
         }),
@@ -4464,6 +4485,19 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
             // query leaves the machine unless send_context was opted in.
             if shared.escalation.enabled && !shared.public_api && !stream_mode && !has_media(&body) {
                 if let Some(query) = cascade_query.as_deref() {
+                    // Calibrated router consultation at the Tier 2
+                    // gate: Tier 1 declining is a verified failure
+                    // outcome for this task type, recorded before
+                    // escalation so future routing prices it in.
+                    // (The Tier 2 draft's own outcome is recorded
+                    // by finalize_answer below.)
+                    {
+                        let mut brain = shared.brain.lock().unwrap();
+                        let task_type = crate::architecture_additions::task_type_for(query, "");
+                        let _route = brain.router.choose(
+                            task_type, true, shared.backend == BackendMode::Gguf);
+                        brain.router.record(task_type, false);
+                    }
                     let providers = crate::escalation::http_providers(&shared.escalation);
                     let req = crate::escalation::EscalationRequest {
                         prompt: query.to_string(),
@@ -5528,12 +5562,24 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                 "teacher_records": brain.teacher.records.len(),
                 "negative_entries": brain.negative.entries.len(),
                 "skills": brain.skills.skills.len(),
+                "router_decisions": brain.router.decisions,
+                "router_task_types": brain.router.outcomes.len(),
+                "last_route": brain.last_route.map(|r| r.label()),
+                "last_task_type": brain.last_task_type,
+                "consolidator_traces": brain.consolidator.traces.len(),
+                "consolidator_cycles": brain.consolidator.cycles,
+                "consolidator_evicted": brain.consolidator.evicted_traces,
+                "skill_library": brain.skills_library.skills.len(),
+                "skill_library_hits": brain.skills_library.hits,
+                "skill_library_evicted": brain.skills_library.evicted_skills,
                 "compute": compute_status_json(),
                 "mechanisms": ["titans", "esn-rls", "cfc", "deq", "hypernetwork",
                     "widening", "teacher-distillation", "verifier-rsi",
                     "negative-memory", "active-inference", "symbolic-scratchpad",
                     "jepa-mcts", "skill-graph", "multi-agent", "hdc-blending",
-                    "map-elites", "denoising-rewrite", "analogical-transfer"],
+                    "map-elites", "denoising-rewrite", "analogical-transfer",
+                    "uncertainty-router", "sleep-consolidator", "skill-library",
+                    "proof-carrying-trace", "latency-governor"],
             }))
         }
         ("POST", "/v1/orion-synthexis/brain") => {

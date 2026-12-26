@@ -119,12 +119,16 @@ Bench (loops=2): 164 tokens/sec, 293 bytes/sec equiv, peak RSS 3,888 KiB
 for the bench process. Loops bench: 1 -> 222 tok/s, 2 -> 173, 4 -> 114,
 adaptive -> 178 (600-step checkpoint).
 
-## Seedify import, teacher distillation, middle path
+## Seedify import (historical), teacher distillation, middle path
 
-All three live in the Procedural core tab (GUI-first) with headless CLI
-equivalents for verification (`fixtures|seedify|reconstruct|distill|fit`).
+> **Historical (pre-2026-12-25 seed era).** Seedify import was removed
+> with Seed AI / seedification on 2026-12-25: `src/seedify.rs`, the
+> `.keimseed` format, and the `seedify|reconstruct` CLI/GUI paths no
+> longer exist. Item 1 below is dated history. Teacher distillation
+> (item 2) and the middle path (item 3) remain in the Procedural core
+> tab.
 
-1. **Seedify** (`src/seedify.rs`): imports Safetensors F32/F16/BF16 or GGUF
+1. **Seedify** (historical, `src/seedify.rs`, deleted 2026-12-25): imports Safetensors F32/F16/BF16 or GGUF
    F32/F16/BF16/Q8_0 (other quant types fail closed with a clear error),
    compresses per 64-weight block via seed search (128 candidates) +
    least-squares coefficients quantized to int8 with a shared f16 scale

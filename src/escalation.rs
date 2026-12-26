@@ -205,16 +205,35 @@ impl EscalationConfig {
 
 fn validate_endpoint(url: &str) -> Result<(), String> {
     let url = url.trim();
-    if url.starts_with("https://") {
-        return Ok(());
+    // Parse scheme + authority properly: a prefix check accepted
+    // http://127.0.0.1.evil.com and http://127.0.0.1@evil.com,
+    // which would send the BYOK key + prompt plaintext to an
+    // attacker host (bug hunt 2026-12-26).
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| format!("escalation endpoint must be https (or loopback http): {url}"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // Userinfo (user@host) is never legitimate here.
+    if authority.contains('@') || authority.is_empty() {
+        return Err(format!(
+            "escalation endpoint must be https (or loopback http): {url}"
+        ));
     }
-    // Loopback http is allowed for local OpenAI-compatible servers/tests.
-    if url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost") {
-        return Ok(());
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        // IPv6 literal [::1]:port
+        stripped.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host = host.to_ascii_lowercase();
+    match scheme {
+        "https" if !host.is_empty() => Ok(()),
+        // Loopback http is allowed for local OpenAI-compatible servers/tests.
+        "http" if matches!(host.as_str(), "127.0.0.1" | "::1" | "localhost") => Ok(()),
+        _ => Err(format!(
+            "escalation endpoint must be https (or loopback http): {url}"
+        )),
     }
-    Err(format!(
-        "escalation endpoint must be https (or loopback http): {url}"
-    ))
 }
 
 #[derive(Clone, Debug)]
@@ -246,16 +265,30 @@ pub struct HttpProvider {
 impl HttpProvider {
     fn client(&self) -> Result<reqwest::blocking::Client, String> {
         reqwest::blocking::Client::builder()
+            // Never follow redirects: a 307 could resend prompt/key
+            // to a different (possibly http) host.
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(self.timeout_secs.max(1)))
             .build()
             .map_err(|e| e.to_string())
     }
     fn api_key(&self) -> Result<Option<String>, String> {
         match (&self.config.kind, &self.config.api_key_env) {
-            (ProviderKind::Byok, Some(env)) => std::env::var(env)
-                .map(Some)
-                .map_err(|_| format!("BYOK key env var {env} is not set")),
-            _ => Ok(None),
+            (ProviderKind::Byok, Some(env)) if !env.trim().is_empty() => {
+                let key = std::env::var(env)
+                    .map_err(|_| format!("BYOK key env var {env} is not set"))?;
+                if key.trim().is_empty() {
+                    return Err(format!("BYOK key env var {env} is empty"));
+                }
+                Ok(Some(key))
+            }
+            // BYOK without a named key env must error, never send
+            // an unauthenticated request silently.
+            (ProviderKind::Byok, _) => Err(format!(
+                "BYOK provider {} has no api_key_env; refusing unauthenticated request",
+                self.config.name
+            )),
+            (ProviderKind::NoAuth, _) => Ok(None),
         }
     }
 }
@@ -301,12 +334,21 @@ impl EscalationProvider for HttpProvider {
         }
         let resp = http.send().map_err(|e| format!("provider request: {e}"))?;
         let status = resp.status();
-        let text = resp.text().map_err(|e| e.to_string())?;
-        if text.len() > 4 * 1024 * 1024 {
+        // Bounded read: cap memory before buffering the whole body.
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        resp.take(4 * 1024 * 1024 + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| e.to_string())?;
+        if buf.len() > 4 * 1024 * 1024 {
             return Err("provider response over size cap".into());
         }
+        let text = String::from_utf8_lossy(&buf).into_owned();
         if !status.is_success() {
-            return Err(format!("provider HTTP {status}: {}", &text[..text.len().min(300)]));
+            // Char-boundary-safe excerpt (byte slice panicked when
+            // byte 300 split a multibyte char).
+            let excerpt: String = text.chars().take(300).collect();
+            return Err(format!("provider HTTP {status}: {excerpt}"));
         }
         let v: serde_json::Value =
             serde_json::from_str(&text).map_err(|e| format!("provider JSON: {e}"))?;
@@ -333,23 +375,28 @@ impl EscalationProvider for MockProvider {
 }
 
 /// Route one request through the tiers. `tier1` is the already-tried
-/// Pseudo-AI answer (None = declined/insufficient). Tier 2 providers
-/// are tried in order only when outbound is enabled. Tier 3 (local
-/// GGUF) is the final closure. `distill` is called with verified
-/// Tier 2/3 answers so repeats answer in Tier 1.
-pub fn route<P: EscalationProvider, G, D>(
+/// Pseudo-AI answer (None or empty/whitespace = declined). Tier 2
+/// providers are tried in order only when outbound is enabled.
+/// Tier 3 (local GGUF) is the final closure. `distill` is called
+/// ONLY when `verify(prompt, answer, tier)` returns true — an
+/// unverified Tier 2/3 answer is returned to the caller but never
+/// distilled into Tier 1 (bug hunt 2026-12-26: previously every
+/// non-empty escalation answer distilled unconditionally).
+pub fn route<P: EscalationProvider, G, V, D>(
     config: &EscalationConfig,
     tier1: Option<String>,
     providers: &[P],
     req: &EscalationRequest,
     mut tier3_gguf: G,
+    mut verify: V,
     mut distill: D,
 ) -> Result<EscalationAnswer, String>
 where
     G: FnMut(&EscalationRequest) -> Result<String, String>,
+    V: FnMut(&str, &str, EscalationTier) -> bool,
     D: FnMut(&str, &str, EscalationTier),
 {
-    if let Some(text) = tier1 {
+    if let Some(text) = tier1.filter(|t| !t.trim().is_empty()) {
         return Ok(EscalationAnswer {
             text,
             tier: EscalationTier::OnePseudo,
@@ -369,7 +416,9 @@ where
         for provider in providers {
             match provider.complete(&outbound) {
                 Ok(text) if !text.trim().is_empty() => {
-                    distill(&req.prompt, &text, EscalationTier::TwoApi);
+                    if verify(&req.prompt, &text, EscalationTier::TwoApi) {
+                        distill(&req.prompt, &text, EscalationTier::TwoApi);
+                    }
                     return Ok(EscalationAnswer {
                         text,
                         tier: EscalationTier::TwoApi,
@@ -383,7 +432,9 @@ where
     }
     match tier3_gguf(req) {
         Ok(text) if !text.trim().is_empty() => {
-            distill(&req.prompt, &text, EscalationTier::ThreeGguf);
+            if verify(&req.prompt, &text, EscalationTier::ThreeGguf) {
+                distill(&req.prompt, &text, EscalationTier::ThreeGguf);
+            }
             Ok(EscalationAnswer {
                 text,
                 tier: EscalationTier::ThreeGguf,
@@ -458,6 +509,7 @@ mod tests {
             &providers,
             &req(),
             |_| Ok("gguf".into()),
+            |_, _, _| true,
             |q, a, t| distilled.borrow_mut().push((q.to_string(), a.to_string(), t)),
         )
         .unwrap();
@@ -470,6 +522,7 @@ mod tests {
             &providers,
             &req(),
             |_| Ok("gguf".into()),
+            |_, _, _| true,
             |q, a, t| distilled.borrow_mut().push((q.to_string(), a.to_string(), t)),
         )
         .unwrap();
@@ -484,6 +537,7 @@ mod tests {
             &providers,
             &req(),
             |_| Ok("gguf answer".into()),
+            |_, _, _| true,
             |q, a, t| distilled.borrow_mut().push((q.to_string(), a.to_string(), t)),
         )
         .unwrap();
@@ -499,12 +553,13 @@ mod tests {
             &failing,
             &req(),
             |_| Ok("gguf fallback".into()),
+            |_, _, _| true,
             |_, _, _| {},
         )
         .unwrap();
         assert_eq!(ans.tier, EscalationTier::ThreeGguf);
         // All fail: honest combined error.
-        let err = route(&cfg, None, &failing, &req(), |_| Err("no gguf".into()), |_, _, _| {})
+        let err = route(&cfg, None, &failing, &req(), |_| Err("no gguf".into()), |_, _, _| true, |_, _, _| {})
             .unwrap_err();
         assert!(err.contains("Tier 2 providers failed"), "{err}");
         assert!(err.contains("Tier 3 GGUF"), "{err}");
@@ -528,7 +583,7 @@ mod tests {
             }
         }
         let cap = Capture(RefCell::new(None));
-        route(&cfg, None, &[cap], &req(), |_| Err("x".into()), |_, _, _| {}).unwrap();
+        route(&cfg, None, &[cap], &req(), |_| Err("x".into()), |_, _, _| true, |_, _, _| {}).unwrap();
         // (context assertion via second run with explicit provider)
         let cfg2 = EscalationConfig {
             enabled: true,
@@ -537,7 +592,7 @@ mod tests {
         };
         let cap2 = Capture(RefCell::new(None));
         let providers = [cap2];
-        route(&cfg2, None, &providers, &req(), |_| Err("x".into()), |_, _, _| {}).unwrap();
+        route(&cfg2, None, &providers, &req(), |_| Err("x".into()), |_, _, _| true, |_, _, _| {}).unwrap();
         assert_eq!(
             providers[0].0.borrow().clone().flatten().as_deref(),
             Some("private context")
@@ -567,5 +622,66 @@ mod tests {
         bad.providers[0].base_url = "http://evil.example.com/v1".into();
         assert!(bad.validate().is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn empty_tier1_escalates_and_unverified_never_distills() {
+        let cfg = EscalationConfig { enabled: true, ..Default::default() };
+        let providers = vec![MockProvider {
+            name: "mock".into(),
+            reply: Ok("api answer".into()),
+        }];
+        let distilled = RefCell::new(Vec::new());
+        // Empty Tier 1 escalates; verify=false blocks distillation.
+        let ans = route(
+            &cfg,
+            Some("   ".into()),
+            &providers,
+            &req(),
+            |_| Ok("gguf".into()),
+            |_, _, _| false,
+            |q, a, t| distilled.borrow_mut().push((q.to_string(), a.to_string(), t)),
+        )
+        .unwrap();
+        assert_eq!(ans.tier, EscalationTier::TwoApi);
+        assert!(distilled.borrow().is_empty(), "unverified distilled");
+        // BYOK missing api_key_env errors instead of unauthenticated.
+        let p = HttpProvider {
+            config: ProviderConfig {
+                name: "byok-no-env".into(),
+                kind: ProviderKind::Byok,
+                base_url: "https://api.example.com/v1".into(),
+                model: "m".into(),
+                api_key_env: None,
+                enabled: true,
+            },
+            timeout_secs: 5,
+            max_tokens: 16,
+        };
+        assert!(p.api_key().is_err());
+        assert!(p.complete(&req()).is_err());
+    }
+
+    #[test]
+    fn endpoint_validation_rejects_loopback_prefix_bypasses() {
+        for bad in [
+            "http://127.0.0.1.evil.com/v1",
+            "http://localhost.evil.com/v1",
+            "http://127.0.0.1@evil.com/v1",
+            "http://localhost@evil.com/v1",
+            "http://evil.com/v1",
+            "https://",
+            "ftp://example.com",
+            "example.com/v1",
+        ] {
+            assert!(validate_endpoint(bad).is_err(), "must reject {bad}");
+        }
+        for good in [
+            "https://api.example.com/v1",
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:8080/v1",
+            "http://[::1]:8080/v1",
+        ] {
+            assert!(validate_endpoint(good).is_ok(), "must accept {good}");
+        }
     }
 }

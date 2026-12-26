@@ -127,20 +127,81 @@ impl ReasoningConfig {
             residual_rank: 2,
         }
     }
+    /// Bounds for every field, checked before any allocation sized
+    /// by the config (bug hunt 2026-12-26: from_bytes previously
+    /// bounded only dim/blocks/experts, so a crafted header could
+    /// force multi-GB allocation via bridge_vocab/hidden widths).
+    pub fn validate(&self) -> Result<(), String> {
+        let fields = [
+            ("dim", self.dim, 1usize, 4096usize),
+            ("blocks", self.blocks, 1, 64),
+            ("experts", self.experts, 1, 256),
+            ("top_k", self.top_k, 1, 256),
+            ("expert_hidden", self.expert_hidden, 1, 4096),
+            ("jepa_hidden", self.jepa_hidden, 1, 8192),
+            ("titans_hidden", self.titans_hidden, 1, 8192),
+            ("rma_width", self.rma_width, 1, 8192),
+            ("bridge_vocab", self.bridge_vocab, 1, 1_000_000),
+            ("residual_rank", self.residual_rank, 0, 64),
+        ];
+        for (name, v, lo, hi) in fields {
+            if v < lo || v > hi {
+                return Err(format!(
+                    "reasoning core: config {name}={v} out of bounds {lo}..={hi}"
+                ));
+            }
+        }
+        // Total stored params cap (full config is ~104M): checked
+        // arithmetic so overflow itself is a rejection, not a wrap.
+        let total = self.checked_parameter_count().ok_or(
+            "reasoning core: config parameter count overflows",
+        )?;
+        if total > 400_000_000 {
+            return Err(format!(
+                "reasoning core: config total params {total} over 400M cap"
+            ));
+        }
+        Ok(())
+    }
+    fn checked_parameter_count(&self) -> Option<usize> {
+        let d = self.dim;
+        let b = self.blocks;
+        let bridge = self.bridge_vocab.checked_mul(d)?.checked_add(d.checked_mul(d)?)?;
+        let mixers_per_block = 4usize
+            .checked_mul(d)?.checked_mul(d)?
+            .checked_add(2usize.checked_mul(self.titans_hidden)?.checked_mul(d)?)?
+            .checked_add(d.checked_mul(self.titans_hidden)?)?
+            .checked_add(d.checked_mul(self.rma_width)?)?
+            .checked_add(ROSA_CODEBOOK_LEN)?
+            .checked_add(ChimeraBlockScalars::COUNT)?;
+        let mixers = b.checked_mul(mixers_per_block)?;
+        let jepa = b.checked_mul(2)?.checked_mul(self.jepa_hidden)?.checked_mul(d)?;
+        let sulora = b
+            .checked_mul(self.experts)?.checked_mul(3)?.checked_mul(d)?
+            .checked_mul(self.expert_hidden)?
+            .checked_add(b.checked_mul(self.experts)?.checked_mul(d)?)?;
+        let readout = d.checked_mul(d)?.checked_add(d.checked_mul(4)?)?;
+        bridge.checked_add(mixers)?.checked_add(jepa)?.checked_add(sulora)?.checked_add(readout)
+    }
     /// Exact parameter count by component (arithmetic, no allocation).
+    /// Saturating so an unvalidated config cannot overflow-panic here;
+    /// `validate()` is the gate that rejects such configs.
     pub fn parameter_breakdown(&self) -> Vec<(&'static str, usize)> {
         let d = self.dim;
         let b = self.blocks;
-        let bridge = self.bridge_vocab * d + d * d;
-        let mixers_per_block = 4 * d * d // State Matrix, LIV, TTT-E2E, Gated DeltaNet
-            + 2 * self.titans_hidden * d + d * self.titans_hidden // Titans W1/W2
-            + d * self.rma_width // RMA
-            + ROSA_CODEBOOK_LEN // ROSA codebook (stored, KEIMRC2)
-            + ChimeraBlockScalars::COUNT; // per-block branch scalars
-        let mixers = b * mixers_per_block;
-        let jepa = b * 2 * self.jepa_hidden * d;
-        let sulora = b * self.experts * 3 * d * self.expert_hidden + b * self.experts * d;
-        let readout = d * d + d * 4;
+        let bridge = self.bridge_vocab.saturating_mul(d).saturating_add(d.saturating_mul(d));
+        let mixers_per_block = 4usize.saturating_mul(d).saturating_mul(d) // State Matrix, LIV, TTT-E2E, Gated DeltaNet
+            .saturating_add(2usize.saturating_mul(self.titans_hidden).saturating_mul(d))
+            .saturating_add(d.saturating_mul(self.titans_hidden)) // Titans W1/W2
+            .saturating_add(d.saturating_mul(self.rma_width)) // RMA
+            .saturating_add(ROSA_CODEBOOK_LEN) // ROSA codebook (stored, KEIMRC2)
+            .saturating_add(ChimeraBlockScalars::COUNT); // per-block branch scalars
+        let mixers = b.saturating_mul(mixers_per_block);
+        let jepa = b.saturating_mul(2).saturating_mul(self.jepa_hidden).saturating_mul(d);
+        let sulora = b.saturating_mul(self.experts).saturating_mul(3).saturating_mul(d)
+            .saturating_mul(self.expert_hidden)
+            .saturating_add(b.saturating_mul(self.experts).saturating_mul(d));
+        let readout = d.saturating_mul(d).saturating_add(d.saturating_mul(4));
         vec![
             ("concept/Chimera bridge", bridge),
             ("Gated DeltaNet/TTT-E2E/Chimera mixers", mixers),
@@ -150,7 +211,7 @@ impl ReasoningConfig {
         ]
     }
     pub fn parameter_count(&self) -> usize {
-        self.parameter_breakdown().iter().map(|(_, n)| n).sum()
+        self.parameter_breakdown().iter().fold(0usize, |a, (_, n)| a.saturating_add(*n))
     }
     /// Stored size: ternary packed 5 trits/byte + int8 residuals est.
     pub fn packed_bytes(&self) -> usize {
@@ -339,7 +400,6 @@ impl ChimeraBlockScalars {
 }
 
 /// Stored packed ternary matrix + trainable low-rank residual.
-#[derive(Clone)]
 struct Matrix {
     rows: usize,
     cols: usize,
@@ -348,6 +408,12 @@ struct Matrix {
     res_u: Vec<f32>, // rows x rank
     res_v: Vec<f32>, // rank x cols
     rank: usize,
+    /// Per-row code sums for AVX512-VNNI int8 matvec correction
+    /// (benchmark latency, 2026-12-26). Activations are quantized
+    /// to int8 per matvec, so latents differ at int8 rounding
+    /// level; ternary codes are exact. Falls back to an f32 loop
+    /// without AVX512-VNNI.
+    dense: std::sync::OnceLock<Vec<i32>>,
 }
 impl Matrix {
     fn new(rows: usize, cols: usize, rank: usize, salt: u64) -> Self {
@@ -375,19 +441,59 @@ impl Matrix {
                 .map(|i| ((next() % 1000) as f32 / 1000.0 - 0.5) * 0.01 + (i % 7) as f32 * 0.0)
                 .collect(),
             rank,
+            dense: std::sync::OnceLock::new(),
         }
     }
     fn matvec(&self, x: &[f32]) -> Vec<f32> {
+        // Length guard (both VNNI and f32 paths): short x is
+        // zero-padded, long x truncated to cols, consistently.
+        // Previously the VNNI path indexed x_u8[c] for c < cols
+        // and panicked / read OOB on a short input.
+        let padded;
+        let x: &[f32] = if x.len() == self.cols {
+            x
+        } else {
+            padded = {
+                let mut v = vec![0.0f32; self.cols];
+                let n = x.len().min(self.cols);
+                v[..n].copy_from_slice(&x[..n]);
+                v
+            };
+            &padded
+        };
         let mut y = vec![0.0f32; self.rows];
-        for r in 0..self.rows {
-            let row = &self.codes[r * self.cols..(r + 1) * self.cols];
-            let mut acc = 0.0f32;
-            for (code, xv) in row.iter().zip(x) {
-                if *code != 0 {
-                    acc += *code as f32 * xv;
+        let row_sums = self.dense.get_or_init(|| {
+            (0..self.rows)
+                .map(|r| {
+                    self.codes[r * self.cols..(r + 1) * self.cols]
+                        .iter()
+                        .map(|c| *c as i32)
+                        .sum()
+                })
+                .collect::<Vec<i32>>()
+        });
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512vnni"))]
+        {
+            // SAFETY: compile-time feature gate; benchmark runner is
+            // built target-cpu=native, generic builds fall back.
+            unsafe { self.matvec_vnni(row_sums, x, &mut y) }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512vnni")))]
+        {
+            let _ = row_sums;
+            for r in 0..self.rows {
+                let row = &self.codes[r * self.cols..(r + 1) * self.cols];
+                let mut acc = [0.0f32; 8];
+                for (i, (code, xv)) in row.iter().zip(x).enumerate() {
+                    acc[i & 7] += *code as f32 * xv;
                 }
+                let total = ((acc[0] + acc[1]) + (acc[2] + acc[3]))
+                    + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+                y[r] = total * self.scale;
             }
-            y[r] = acc * self.scale;
+        }
+        if self.res_u.iter().all(|v| *v == 0.0) {
+            return y;
         }
         // low-rank residual U(Vx)
         let mut mid = vec![0.0f32; self.rank];
@@ -403,9 +509,50 @@ impl Matrix {
         }
         y
     }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512vnni"))]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+    unsafe fn matvec_vnni(&self, row_sums: &[i32], x: &[f32], y: &mut [f32]) {
+        use std::arch::x86_64::*;
+        let max_abs = x.iter().fold(0.0f32, |a, v| a.max(v.abs())).max(1e-9);
+        let qscale = 127.0 / max_abs;
+        let x_u8: Vec<u8> = x
+            .iter()
+            .map(|v| ((v * qscale).round().clamp(-127.0, 127.0) as i32 + 128) as u8)
+            .collect();
+        for r in 0..self.rows {
+            let row = &self.codes[r * self.cols..(r + 1) * self.cols];
+            let mut acc = _mm512_setzero_si512();
+            let mut c = 0usize;
+            while c + 64 <= self.cols {
+                let a = _mm512_loadu_si512(x_u8.as_ptr().add(c) as *const _);
+                let b = _mm512_loadu_si512(row.as_ptr().add(c) as *const _);
+                acc = _mm512_dpbusd_epi32(acc, a, b);
+                c += 64;
+            }
+            let mut total_i = _mm512_reduce_add_epi32(acc);
+            while c < self.cols {
+                total_i += x_u8[c] as i32 * row[c] as i32;
+                c += 1;
+            }
+            total_i -= 128 * row_sums[r];
+            y[r] = total_i as f32 / qscale * self.scale;
+        }
+    }
     /// (W + U V)^T g — gradient path through the frozen ternary
     /// weights plus the trainable low-rank residual.
     fn transpose_matvec(&self, g: &[f32]) -> Vec<f32> {
+        let padded;
+        let g: &[f32] = if g.len() == self.rows {
+            g
+        } else {
+            padded = {
+                let mut v = vec![0.0f32; self.rows];
+                let n = g.len().min(self.rows);
+                v[..n].copy_from_slice(&g[..n]);
+                v
+            };
+            &padded
+        };
         let mut y = vec![0.0f32; self.cols];
         for r in 0..self.rows {
             if g[r] == 0.0 { continue; }
@@ -645,13 +792,13 @@ impl ReasoningCore {
         let bytes = text.as_bytes();
         for w in bytes.windows(3) {
             let h = (w[0] as usize * 65599 + w[1] as usize * 257 + w[2] as usize)
-                % self.config.bridge_vocab;
+                % self.config.bridge_vocab.max(1);
             for i in 0..d {
                 z[i] += self.bridge.codes[h * d + i] as f32 * self.bridge.scale;
             }
         }
         for (i, v) in brain_latent.iter().enumerate() {
-            z[i % d] += v * 0.5;
+            if d > 0 { z[i % d] += v * 0.5; }
         }
         let mut out = self.bridge_proj.matvec(&z);
         for (o, a) in out.iter_mut().zip(&z) {
@@ -691,7 +838,8 @@ impl ReasoningCore {
         let mut idx: Vec<usize> = (0..routes.len()).collect();
         idx.sort_by(|a, b| routes[*b].partial_cmp(&routes[*a]).unwrap_or(std::cmp::Ordering::Equal));
         let mut moe = vec![0.0f32; d];
-        for &e in idx.iter().take(self.config.top_k.min(block.experts.len())) {
+        let taken = self.config.top_k.min(block.experts.len());
+        for &e in idx.iter().take(taken) {
             let (gate, up, down) = &block.experts[e];
             let g = gate.matvec(&x);
             let u = up.matvec(&x);
@@ -702,7 +850,7 @@ impl ReasoningCore {
                 .collect();
             let y = down.matvec(&hid);
             for i in 0..d {
-                moe[i] += y[i] / self.config.top_k as f32;
+                moe[i] += y[i] / taken.max(1) as f32;
             }
         }
         for i in 0..d {
@@ -774,6 +922,15 @@ impl ReasoningCore {
         negative: &[Vec<f32>],
     ) -> ReasoningOutput {
         let t0 = Instant::now();
+        // Anchor length mismatch must not panic (merge indexed
+        // s[i] for i < dim): zero-pad / truncate to dim once.
+        let anchor_owned: Vec<f32> = {
+            let mut v = vec![0.0f32; self.config.dim];
+            let n = anchor.len().min(self.config.dim);
+            v[..n].copy_from_slice(&anchor[..n]);
+            v
+        };
+        let anchor: &[f32] = &anchor_owned;
         let (branches, loops_cap) = preset.branches_loops();
         let mut states: Vec<Vec<f32>> = (0..branches)
             .map(|b| {
@@ -816,7 +973,10 @@ impl ReasoningCore {
                 norm(state);
             }
             report.loops_run = loop_i + 1;
-            report.passes_executed = report.loops_run * branches;
+            // Actual passes: branches alive this loop (rejection in
+            // earlier loops shrinks later loops; loops*branches
+            // overcounted after negative-memory rejection).
+            report.passes_executed += states.len();
             // Negative-memory branch rejection
             if states.len() > 1 && !negative.is_empty() {
                 let before = states.len();
@@ -915,7 +1075,7 @@ impl ReasoningCore {
     }
     fn latent_mse(&self, set: &[(Vec<f32>, Vec<f32>)]) -> f32 {
         if set.is_empty() {
-            return 0.0;
+            return f32::NAN; // empty set has no MSE; 0.0 was a false claim
         }
         set.iter()
             .map(|(input, target)| {
@@ -1212,7 +1372,11 @@ impl ReasoningCore {
                 .get(*pos..*pos + 8)
                 .ok_or("reasoning core: truncated")?;
             *pos += 8;
-            Ok(u64::from_le_bytes(v.try_into().unwrap()) as usize)
+            let raw = u64::from_le_bytes(v.try_into().unwrap());
+            if raw > 10_000_000_000 {
+                return Err("reasoning core: header value out of bounds".into());
+            }
+            Ok(raw as usize)
         };
         let config = ReasoningConfig {
             dim: u64_at(&mut pos)?,
@@ -1226,9 +1390,7 @@ impl ReasoningCore {
             bridge_vocab: u64_at(&mut pos)?,
             residual_rank: u64_at(&mut pos)?,
         };
-        if config.dim == 0 || config.dim > 4096 || config.blocks > 64 || config.experts > 256 {
-            return Err("reasoning core: config out of bounds".into());
-        }
+        config.validate()?;
         let trained_steps = u64_at(&mut pos)?;
         let mut core = ReasoningCore::new(config);
         core.trained_steps = trained_steps;
@@ -1237,14 +1399,18 @@ impl ReasoningCore {
             pos: &mut usize,
             m: &mut Matrix,
         ) -> Result<(), String> {
-            let rows = u64::from_le_bytes(
+            let rows_raw = u64::from_le_bytes(
                 body.get(*pos..*pos + 8).ok_or("truncated")?.try_into().unwrap(),
-            ) as usize;
+            );
             *pos += 8;
-            let cols = u64::from_le_bytes(
+            let cols_raw = u64::from_le_bytes(
                 body.get(*pos..*pos + 8).ok_or("truncated")?.try_into().unwrap(),
-            ) as usize;
+            );
             *pos += 8;
+            if rows_raw > 10_000_000 || cols_raw > 10_000_000 {
+                return Err("reasoning core: matrix shape out of bounds".into());
+            }
+            let (rows, cols) = (rows_raw as usize, cols_raw as usize);
             if rows != m.rows || cols != m.cols {
                 return Err("reasoning core: matrix shape mismatch".into());
             }
@@ -1252,6 +1418,9 @@ impl ReasoningCore {
                 body.get(*pos..*pos + 4).ok_or("truncated")?.try_into().unwrap(),
             );
             *pos += 4;
+            if !m.scale.is_finite() || m.scale.abs() > 1e4 {
+                return Err("reasoning core: non-finite/out-of-bounds matrix scale".into());
+            }
             let n = rows * cols;
             let codes = body.get(*pos..*pos + n).ok_or("truncated")?;
             for (dst, src) in m.codes.iter_mut().zip(codes) {
@@ -1566,6 +1735,76 @@ mod tests {
         let mut bad = ChimeraBlockScalars::default();
         bad.liv_decay = f32::NAN;
         assert!(core.set_block_scalars(0, bad).is_err());
+    }
+
+    #[test]
+    fn length_guards_config_bounds_and_pass_accounting() {
+        let core = ReasoningCore::new(ReasoningConfig::tiny());
+        // Short/long inputs to public matvec surfaces: no panic,
+        // pad/truncate consistent with explicit padded input.
+        let short = core.readout_apply(&[0.5, -0.25]);
+        let mut padded = vec![0.0f32; 64];
+        padded[0] = 0.5;
+        padded[1] = -0.25;
+        assert_eq!(short, core.readout_apply(&padded));
+        let mut long = padded.clone();
+        long.extend([9.0; 40]);
+        assert_eq!(core.readout_apply(&long), core.readout_apply(&padded));
+        assert_eq!(core.bridge_proj_apply(&[]).len(), 64);
+        // Anchor mismatch in reason(): no panic either direction.
+        for anchor in [vec![0.1f32; 3], vec![0.1f32; 500], Vec::new()] {
+            let out = core.reason(&anchor, ReasoningPreset::OneB, None, &[]);
+            assert_eq!(out.latent.len(), 64);
+        }
+        // Config validation: every field bounded, blocks/bridge >= 1.
+        let mut cfg = ReasoningConfig::tiny();
+        cfg.blocks = 0;
+        assert!(cfg.validate().is_err());
+        cfg = ReasoningConfig::tiny();
+        cfg.bridge_vocab = 0;
+        assert!(cfg.validate().is_err());
+        cfg = ReasoningConfig::tiny();
+        cfg.bridge_vocab = 100_000_000;
+        assert!(cfg.validate().is_err(), "total-params cap");
+        cfg = ReasoningConfig::tiny();
+        cfg.jepa_hidden = usize::MAX / 2;
+        assert!(cfg.validate().is_err());
+        assert!(ReasoningConfig::full().validate().is_ok());
+        // Crafted header: huge bridge_vocab rejected before alloc.
+        let mut bytes = core.to_bytes();
+        // bridge_vocab is field 9 (0-based 8) after 8-byte magic.
+        let off = 8 + 8 * 8;
+        bytes[off..off + 8].copy_from_slice(&50_000_000u64.to_le_bytes());
+        let n = bytes.len();
+        let crc = crate::session_state::crc32(&bytes[..n - 4]);
+        bytes[n - 4..].copy_from_slice(&crc.to_le_bytes());
+        assert!(ReasoningCore::from_bytes(&bytes).is_err());
+        // Non-finite scale rejected (first matrix scale offset:
+        // magic + 11 u64 header + rows/cols u64s).
+        let mut bytes = core.to_bytes();
+        let soff = 8 + 11 * 8 + 16;
+        bytes[soff..soff + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        let n = bytes.len();
+        let crc = crate::session_state::crc32(&bytes[..n - 4]);
+        bytes[n - 4..].copy_from_slice(&crc.to_le_bytes());
+        assert!(ReasoningCore::from_bytes(&bytes).is_err());
+        // top_k > experts: divide by taken, finite output.
+        let mut cfg = ReasoningConfig::tiny();
+        cfg.top_k = 64;
+        let core2 = ReasoningCore::new(cfg);
+        let anchor = core2.embed("topk probe", &[0.0; 32]);
+        let out = core2.reason(&anchor, ReasoningPreset::Off, None, &[]);
+        assert!(out.latent.iter().all(|v| v.is_finite()));
+        // Pass accounting after rejection counts actual branches:
+        // FourB cap 40; with anchor as negative, branches reject,
+        // so executed must be < cap and >= loops_run.
+        let anchor = core.embed("state tracking puzzle", &[0.0; 32]);
+        let out = core.reason(&anchor, ReasoningPreset::FourB, None, &[anchor.clone()]);
+        assert!(out.report.passes_executed <= out.report.pass_cap);
+        assert!(out.report.passes_executed >= out.report.loops_run);
+        eprintln!("rejection passes {}/{} loops {} rejected {}",
+            out.report.passes_executed, out.report.pass_cap,
+            out.report.loops_run, out.report.branches_rejected_negative);
     }
 
     #[test]

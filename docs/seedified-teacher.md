@@ -1,5 +1,13 @@
 # Seedified teachers train the core
 
+> **Historical (pre-2026-12-25 seed era).** Seed AI / seedification — the
+> seedify family, seeded flagship library, seedified-teacher pipeline,
+> conductor host, and keimseed CLI — was removed on 2026-12-25; the code
+> and GUI paths described below no longer exist in this repository.
+> Kept as dated research history only; do not follow as current
+> instructions. (The deterministic seeded ternary basis inside the
+> Chimera core is a separate mechanism and remains.)
+
 Stanley asked: "Maybe the seedified models can train the core?" and then:
 "If the core is seed based then I would think that the seedified models
 could make it smarter without distillation." Both routes are implemented

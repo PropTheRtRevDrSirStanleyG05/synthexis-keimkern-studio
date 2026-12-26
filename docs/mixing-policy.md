@@ -1,5 +1,13 @@
 # Mixing policy: single priority, blend when needed
 
+> **Historical (pre-2026-12-25 seed era).** Seed AI / seedification — the
+> seedify family, seeded flagship library, seedified-teacher pipeline,
+> conductor host, and keimseed CLI — was removed on 2026-12-25; the code
+> and GUI paths described below no longer exist in this repository.
+> Kept as dated research history only; do not follow as current
+> instructions. (The deterministic seeded ternary basis inside the
+> Chimera core is a separate mechanism and remains.)
+
 Stanley, 2026-12-12: *"mixing is just meant to blend intelligence
 between seeded models when it is needed, when a single model can
 handle it then it can take priority."*

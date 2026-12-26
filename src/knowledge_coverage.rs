@@ -31,11 +31,23 @@
 //!   Evictions are counted in [`IndexStats::evicted_chunks`].
 //! - `chunk_chars` (default 800) with `overlap_chars` (default 120)
 //!   bounds chunk size; both are clamped to sane ranges.
-//! [`KnowledgeIndex::resident_bytes`] accounts text bytes plus
-//! per-chunk/per-document overhead and the document-frequency table,
-//! so callers can budget against the caps. The df table is
-//! maintained incrementally on add/remove/evict — no full reindex
-//! on delta updates.
+//! - `max_resident_bytes` (default 32 MiB): hard cap on accounted
+//!   resident bytes (chunk text/ids/sources/titles/dates + overhead
+//!   + df table + document metadata), enforced on every ingest by
+//!   the same FIFO eviction; after any ingest returns,
+//!   `resident_bytes() <= max_resident_bytes` holds. Source paths,
+//!   titles and dates are truncated to fixed byte caps on ingest so
+//!   caller-supplied metadata cannot inflate a single chunk without
+//!   bound. Config values are also ceiling-clamped (doc 64 MiB,
+//!   chunks 1M, text 256 MiB, resident 512 MiB) so a hostile config
+//!   cannot disable the bounds. This is accounted resident bytes,
+//!   not literal process RSS: allocator arenas/capacities are
+//!   excluded (vectors/maps are shrink-to-fit after eviction), and
+//!   transient ingest workspace is bounded by roughly
+//!   `max_resident_bytes + 2 * max_doc_bytes` (stripped text plus
+//!   chunk copies of one truncated document).
+//! The df table is maintained incrementally on add/remove/evict —
+//! no full reindex on delta updates.
 //!
 //! ## Retrieval
 //! BM25 (k1=1.2, b=0.75) over lowercase alphanumeric tokens of
@@ -49,6 +61,7 @@
 
 use crate::architecture_additions::{Document, RetrievalIndex};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,9 +112,16 @@ pub struct KnowledgeConfig {
     pub max_doc_bytes: usize,
     pub max_chunks: usize,
     pub max_text_bytes: usize,
+    /// Hard cap on accounted resident bytes (see module docs).
+    pub max_resident_bytes: usize,
     /// Directory ingest stops after this many files.
     pub max_files: usize,
 }
+
+/// Ingest metadata byte caps (truncated on a char boundary).
+pub const MAX_SOURCE_PATH_BYTES: usize = 1024;
+pub const MAX_TITLE_BYTES: usize = 512;
+pub const MAX_DATE_BYTES: usize = 64;
 
 impl Default for KnowledgeConfig {
     fn default() -> Self {
@@ -111,6 +131,7 @@ impl Default for KnowledgeConfig {
             max_doc_bytes: 2 * 1024 * 1024,
             max_chunks: 20_000,
             max_text_bytes: 16 * 1024 * 1024,
+            max_resident_bytes: 32 * 1024 * 1024,
             max_files: 2_000,
         }
     }
@@ -120,10 +141,15 @@ impl KnowledgeConfig {
     fn sanitized(mut self) -> Self {
         self.chunk_chars = self.chunk_chars.clamp(64, 16_384);
         self.overlap_chars = self.overlap_chars.min(self.chunk_chars / 2);
-        self.max_doc_bytes = self.max_doc_bytes.max(256);
-        self.max_chunks = self.max_chunks.max(1);
-        self.max_text_bytes = self.max_text_bytes.max(self.chunk_chars);
-        self.max_files = self.max_files.max(1);
+        // Floors keep the index usable; ceilings keep a hostile or
+        // mistaken config from disabling the low-RAM contract.
+        self.max_doc_bytes = self.max_doc_bytes.clamp(256, 64 * 1024 * 1024);
+        self.max_chunks = self.max_chunks.clamp(1, 1_000_000);
+        self.max_text_bytes = self
+            .max_text_bytes
+            .clamp(self.chunk_chars, 256 * 1024 * 1024);
+        self.max_resident_bytes = self.max_resident_bytes.min(512 * 1024 * 1024);
+        self.max_files = self.max_files.clamp(1, 100_000);
         self
     }
 }
@@ -170,6 +196,8 @@ pub struct IndexStats {
     pub chunks: usize,
     pub text_bytes: usize,
     pub resident_bytes: usize,
+    /// Configured hard cap `resident_bytes` is enforced against.
+    pub resident_cap_bytes: usize,
     pub vocabulary: usize,
     pub evicted_chunks: usize,
     pub truncated_documents: usize,
@@ -384,22 +412,24 @@ fn find_year(s: &str) -> Option<i32> {
 }
 
 fn find_date(s: &str) -> Option<String> {
+    // Byte-wise scan only: slicing s[i..i+10] panics when i or i+10
+    // lands inside a multibyte char. The window is sliced only
+    // after every byte in it is proven ASCII (digits and '-').
     let bytes = s.as_bytes();
     let mut i = 0;
     while i + 10 <= bytes.len() {
-        let w = &s[i..i + 10];
-        let b = w.as_bytes();
+        let b = &bytes[i..i + 10];
         if b[4] == b'-'
             && b[7] == b'-'
             && b.iter()
                 .enumerate()
                 .all(|(j, c)| j == 4 || j == 7 || c.is_ascii_digit())
         {
-            if let Some(y) = find_year(&w[..4]) {
+            let w = &s[i..i + 10];
+            if find_year(&w[..4]).is_some() {
                 let month: u32 = w[5..7].parse().unwrap_or(0);
                 let day: u32 = w[8..10].parse().unwrap_or(0);
                 if (1..=12).contains(&month) && (1..=31).contains(&day) {
-                    let _ = y;
                     return Some(w.to_string());
                 }
             }
@@ -527,6 +557,26 @@ fn chunk_text(text: &str, chunk_chars: usize, overlap_chars: usize) -> Vec<Strin
     chunks
 }
 
+fn truncate_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+fn chunk_accounted_bytes(chunk: &Chunk) -> usize {
+    chunk.text.len()
+        + chunk.id.len()
+        + chunk.source_path.len()
+        + chunk.title.as_deref().map_or(0, str::len)
+        + chunk.date.as_deref().map_or(0, str::len)
+        + 128
+}
+
 // ------------------------------------------------------------------- index
 
 pub struct KnowledgeIndex {
@@ -576,17 +626,23 @@ impl KnowledgeIndex {
         self.chunks.is_empty()
     }
 
-    /// Estimated resident bytes: chunk text + ids/sources + fixed
-    /// per-chunk overhead + df table (term bytes + entry overhead).
+    /// Accounted resident bytes: chunk text + ids/sources/titles/
+    /// dates + fixed per-chunk overhead + df table (term bytes +
+    /// entry overhead) + document metadata. Enforced against
+    /// `max_resident_bytes` on every ingest.
     pub fn resident_bytes(&self) -> usize {
-        let chunk_bytes: usize = self
-            .chunks
-            .iter()
-            .map(|c| c.text.len() + c.id.len() + c.source_path.len() + 128)
-            .sum();
-        let df_bytes: usize = self.df.keys().map(|t| t.len() + 48).sum();
-        let doc_bytes: usize = self.docs.keys().map(|k| k.len() + 96).sum();
-        chunk_bytes + df_bytes + doc_bytes
+        self.chunks.iter().map(chunk_accounted_bytes).sum::<usize>()
+            + self.df.keys().map(|t| t.len() + 48).sum::<usize>()
+            + self
+                .docs
+                .values()
+                .map(|d| {
+                    d.source_path.len()
+                        + d.title.as_deref().map_or(0, str::len)
+                        + d.date.as_deref().map_or(0, str::len)
+                        + 128
+                })
+                .sum::<usize>()
     }
 
     pub fn stats(&self) -> IndexStats {
@@ -596,6 +652,7 @@ impl KnowledgeIndex {
             chunks: self.chunks.len(),
             text_bytes: self.text_bytes,
             resident_bytes: self.resident_bytes(),
+            resident_cap_bytes: self.config.max_resident_bytes,
             vocabulary: self.df.len(),
             evicted_chunks: self.evicted_chunks,
             truncated_documents: self.truncated_documents,
@@ -656,59 +713,100 @@ impl KnowledgeIndex {
         removed
     }
 
-    /// Enforce chunk/byte caps, evicting oldest first and the
-    /// protected (just-ingested) source last. Returns evicted ids.
+    /// Enforce chunk/text/resident caps, evicting oldest first and
+    /// the protected (just-ingested) source last. Returns evicted
+    /// ids. Postcondition: chunk count, text bytes and accounted
+    /// resident bytes are all at or under their caps (a cap too
+    /// small for even one chunk evicts everything, leaving 0).
     fn enforce_caps(&mut self, protected: &str) -> Vec<String> {
-        if self.chunks.len() <= self.config.max_chunks
-            && self.text_bytes <= self.config.max_text_bytes
-        {
-            return Vec::new();
-        }
-        let mut evict: BTreeSet<usize> = BTreeSet::new();
-        let mut count = self.chunks.len();
-        let mut bytes = self.text_bytes;
-        // Pass 1: oldest non-protected. Pass 2: oldest protected.
-        for pass in 0..2 {
-            for (i, chunk) in self.chunks.iter().enumerate() {
-                if count <= self.config.max_chunks && bytes <= self.config.max_text_bytes {
-                    break;
+        let mut all_evicted = Vec::new();
+        loop {
+            let resident = self.resident_bytes();
+            if self.chunks.len() <= self.config.max_chunks
+                && self.text_bytes <= self.config.max_text_bytes
+                && resident <= self.config.max_resident_bytes
+            {
+                break;
+            }
+            if self.chunks.is_empty() {
+                // Only orphan metadata/df can remain over a tiny
+                // cap; dropping it is the only way the invariant
+                // can hold, and it carries no retrievable content.
+                self.docs.clear();
+                self.df.clear();
+                self.df.shrink_to_fit();
+                break;
+            }
+            // Select victims oldest-first (protected source last)
+            // until every cap is satisfied on estimated freed
+            // bytes (chunk + df entries); the outer loop rechecks
+            // actual resident bytes before returning.
+            let mut evict: BTreeSet<usize> = BTreeSet::new();
+            let mut count = self.chunks.len();
+            let mut bytes = self.text_bytes;
+            let mut freed = 0usize;
+            for pass in 0..2 {
+                for (i, chunk) in self.chunks.iter().enumerate() {
+                    if count <= self.config.max_chunks
+                        && bytes <= self.config.max_text_bytes
+                        && resident.saturating_sub(freed)
+                            <= self.config.max_resident_bytes
+                    {
+                        break;
+                    }
+                    if (chunk.source_path == protected) == (pass == 0) {
+                        continue;
+                    }
+                    evict.insert(i);
+                    count -= 1;
+                    bytes -= chunk.text.len();
+                    // Freed estimate includes df entries for the
+                    // chunk's unique terms; counting chunk bytes
+                    // only overshoots and evicts everything when
+                    // vocabulary dominates accounting. Shared-term
+                    // overestimates are safe: the outer loop
+                    // rechecks actual resident bytes.
+                    let mut terms = tokenize(&chunk.text);
+                    terms.sort();
+                    terms.dedup();
+                    freed += chunk_accounted_bytes(chunk)
+                        + terms.iter().map(|t| t.len() + 48).sum::<usize>();
                 }
-                if (chunk.source_path == protected) == (pass == 0) {
-                    continue;
+            }
+            if evict.is_empty() {
+                break; // unreachable given the checks above; fail safe
+            }
+            let mut kept = Vec::with_capacity(self.chunks.len() - evict.len());
+            for (i, chunk) in std::mem::take(&mut self.chunks).into_iter().enumerate() {
+                if evict.contains(&i) {
+                    self.unindex_chunk(&chunk);
+                    all_evicted.push(chunk.id.clone());
+                } else {
+                    kept.push(chunk);
                 }
-                evict.insert(i);
-                count -= 1;
-                bytes -= chunk.text.len();
             }
-        }
-        let mut evicted_ids = Vec::new();
-        let mut kept = Vec::with_capacity(self.chunks.len() - evict.len());
-        for (i, chunk) in std::mem::take(&mut self.chunks).into_iter().enumerate() {
-            if evict.contains(&i) {
-                self.unindex_chunk(&chunk);
-                evicted_ids.push(chunk.id.clone());
-            } else {
-                kept.push(chunk);
+            self.chunks = kept;
+            self.evicted_chunks += evict.len();
+            // Refresh doc metadata for sources that lost chunks.
+            let mut counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+            for c in &self.chunks {
+                let e = counts.entry(c.source_path.clone()).or_insert((0, 0));
+                e.0 += 1;
+                e.1 += c.text.len();
             }
+            self.docs.retain(|src, meta| match counts.get(src) {
+                Some((n, bytes)) => {
+                    meta.chunk_count = *n;
+                    meta.text_bytes = *bytes;
+                    true
+                }
+                None => false,
+            });
+            // RSS-ish: return spare capacity after eviction.
+            self.chunks.shrink_to_fit();
+            self.df.shrink_to_fit();
         }
-        self.chunks = kept;
-        self.evicted_chunks += evicted_ids.len();
-        // Refresh doc metadata for sources that lost chunks.
-        let mut counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-        for c in &self.chunks {
-            let e = counts.entry(c.source_path.clone()).or_insert((0, 0));
-            e.0 += 1;
-            e.1 += c.text.len();
-        }
-        self.docs.retain(|src, meta| match counts.get(src) {
-            Some((n, bytes)) => {
-                meta.chunk_count = *n;
-                meta.text_bytes = *bytes;
-                true
-            }
-            None => false,
-        });
-        evicted_ids
+        all_evicted
     }
 
     /// Ingest (or replace) one document from memory. Re-ingesting an
@@ -719,6 +817,10 @@ impl KnowledgeIndex {
         content: &str,
         format: DocFormat,
     ) -> DeltaReport {
+        // Metadata caps: caller-supplied path/title/date are
+        // truncated before they can inflate every chunk.
+        let source_path_owned = truncate_bytes(source_path, MAX_SOURCE_PATH_BYTES);
+        let source_path = source_path_owned.as_str();
         let truncated = content.len() > self.config.max_doc_bytes;
         let mut end = self.config.max_doc_bytes.min(content.len());
         while end > 0 && !content.is_char_boundary(end) {
@@ -730,7 +832,9 @@ impl KnowledgeIndex {
             DocFormat::Markdown => (strip_markdown(raw), None),
             DocFormat::Text => (collapse_blank_lines(raw), None),
         };
-        let meta = extract_metadata(source_path, raw, &text, html_title);
+        let mut meta = extract_metadata(source_path, raw, &text, html_title);
+        meta.title = meta.title.map(|t| truncate_bytes(&t, MAX_TITLE_BYTES));
+        meta.date = meta.date.map(|d| truncate_bytes(&d, MAX_DATE_BYTES));
         let pieces = chunk_text(&text, self.config.chunk_chars, self.config.overlap_chars);
         let new_chunks: Vec<Chunk> = pieces
             .into_iter()
@@ -836,9 +940,26 @@ impl KnowledgeIndex {
     }
 
     pub fn ingest_file(&mut self, path: &Path) -> Result<DeltaReport, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        let capped = &bytes[..bytes.len().min(self.config.max_doc_bytes + 4)];
-        let content = String::from_utf8_lossy(capped).into_owned();
+        // Refuse symlinks / non-regular files (fifo, device, dir):
+        // following them could read outside the intended tree or
+        // block forever. Bounded read: never load more than the
+        // doc cap (+ slack so truncation is still detected).
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|e| format!("stat {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "refusing non-regular file {}",
+                path.display()
+            ));
+        }
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        let limit = self.config.max_doc_bytes.saturating_add(4) as u64;
+        let mut bytes = Vec::new();
+        file.take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        let content = String::from_utf8_lossy(&bytes).into_owned();
         let format = DocFormat::from_path(path).unwrap_or_else(|| DocFormat::sniff(&content));
         Ok(self.ingest_text(&path.display().to_string(), &content, format))
     }
@@ -847,31 +968,91 @@ impl KnowledgeIndex {
     /// under `dir` (sorted order, `max_files` cap). Per-file errors
     /// are collected, not fatal.
     pub fn ingest_dir(&mut self, dir: &Path) -> DirIngestReport {
+        // Symlink-safe traversal: the caller-supplied root may be a
+        // symlink (canonicalised once), but entries inside are
+        // never followed through symlinks, canonical dirs must stay
+        // under the root, each canonical dir is visited once, and
+        // depth/dir/entry/file caps apply *during* traversal so a
+        // hostile tree cannot grow the work list unboundedly.
+        const MAX_DEPTH: usize = 32;
+        let mut report = DirIngestReport::default();
+        let root = match dir.canonicalize() {
+            Ok(r) if r.is_dir() => r,
+            _ => {
+                report
+                    .skipped
+                    .push(format!("{}: not a directory", dir.display()));
+                return report;
+            }
+        };
+        let max_dirs = self.config.max_files.saturating_mul(4).max(64);
+        let max_entries = self.config.max_files.saturating_mul(16).max(1024);
         let mut files: Vec<PathBuf> = Vec::new();
-        let mut stack = vec![dir.to_path_buf()];
-        while let Some(current) = stack.pop() {
+        let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
+        visited.insert(root.clone());
+        let mut stack: Vec<(PathBuf, usize)> = vec![(root.clone(), 0)];
+        let mut entries_seen = 0usize;
+        'traverse: while let Some((current, depth)) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&current) else {
                 continue;
             };
             let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
             paths.sort();
+            // Push dirs in reverse so traversal is deterministic.
+            let mut subdirs: Vec<PathBuf> = Vec::new();
             for path in paths {
-                if path.is_dir() {
-                    stack.push(path);
-                } else if DocFormat::from_path(&path).is_some() {
+                entries_seen += 1;
+                if entries_seen > max_entries {
+                    report.skipped.push("entry cap during traversal".into());
+                    break 'traverse;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    report
+                        .skipped
+                        .push(format!("{}: symlink refused", path.display()));
+                    continue;
+                }
+                if meta.is_dir() {
+                    if depth >= MAX_DEPTH {
+                        report
+                            .skipped
+                            .push(format!("{}: depth cap", path.display()));
+                        continue;
+                    }
+                    if visited.len() >= max_dirs {
+                        report.skipped.push("directory cap during traversal".into());
+                        break 'traverse;
+                    }
+                    match path.canonicalize() {
+                        Ok(canon) if canon.starts_with(&root) => {
+                            if visited.insert(canon.clone()) {
+                                subdirs.push(canon);
+                            }
+                        }
+                        _ => report.skipped.push(format!(
+                            "{}: resolves outside ingest root",
+                            path.display()
+                        )),
+                    }
+                } else if meta.is_file() && DocFormat::from_path(&path).is_some() {
+                    if files.len() >= self.config.max_files {
+                        report
+                            .skipped
+                            .push(format!("{}: max_files cap", path.display()));
+                        break 'traverse;
+                    }
                     files.push(path);
                 }
             }
+            for sub in subdirs.into_iter().rev() {
+                stack.push((sub, depth + 1));
+            }
         }
         files.sort();
-        let mut report = DirIngestReport::default();
         for path in files {
-            if report.deltas.len() >= self.config.max_files {
-                report
-                    .skipped
-                    .push(format!("{}: max_files cap", path.display()));
-                continue;
-            }
             match self.ingest_file(&path) {
                 Ok(delta) => report.deltas.push(delta),
                 Err(e) => report.skipped.push(e),
@@ -1364,6 +1545,7 @@ mod tests {
             max_text_bytes: 100_000,
             max_doc_bytes: 500,
             max_files: 10,
+            ..Default::default()
         };
         let mut index = KnowledgeIndex::new(config);
         index.ingest_text("a.txt", &"alpha ".repeat(40), DocFormat::Text);
@@ -1400,6 +1582,75 @@ mod tests {
         let mut index = KnowledgeIndex::new(config);
         index.ingest_text("a.txt", &"delta ".repeat(100), DocFormat::Text);
         assert!(index.stats().text_bytes <= 350, "{:?}", index.stats());
+    }
+
+    #[test]
+    fn resident_cap_hard_bound_under_oversized_ingest() {
+        // Oversized inputs + unique vocabulary (df growth) + huge
+        // caller metadata: accounted resident must stay <= cap
+        // after every single ingest, evictions counted.
+        let cap = 8 * 1024;
+        let config = KnowledgeConfig {
+            chunk_chars: 100,
+            overlap_chars: 0,
+            max_chunks: 100_000,
+            max_text_bytes: 64 * 1024 * 1024,
+            max_doc_bytes: 1024 * 1024,
+            max_resident_bytes: cap,
+            max_files: 10,
+        };
+        let mut index = KnowledgeIndex::new(config);
+        let huge_path = format!("{}.txt", "p".repeat(100_000));
+        for doc in 0..12 {
+            let body: String = (0..400)
+                .map(|i| format!("uniqueterm{doc}x{i} filler words here "))
+                .collect();
+            let titled = format!("# {}\n\n{body}", "T".repeat(50_000));
+            index.ingest_text(&huge_path, &titled, DocFormat::Markdown);
+            index.ingest_text(
+                &format!("doc{doc}.txt"),
+                &body.repeat(4),
+                DocFormat::Text,
+            );
+            assert!(
+                index.resident_bytes() <= cap,
+                "after doc {doc}: resident {} > cap {cap}",
+                index.resident_bytes()
+            );
+            assert_eq!(index.stats().resident_cap_bytes, cap);
+        }
+        let stats = index.stats();
+        assert!(stats.evicted_chunks > 0, "{stats:?}");
+        assert!(stats.chunks > 0 && stats.resident_bytes > 0,
+            "eviction must retain under cap, not degenerate to empty: {stats:?}");
+        assert!(index.chunks().iter().all(|c| {
+            c.source_path.len() <= MAX_SOURCE_PATH_BYTES
+                && c.title.as_deref().map_or(0, str::len) <= MAX_TITLE_BYTES
+        }));
+        eprintln!(
+            "resident-cap proof: cap={cap} resident={} chunks={} evicted={} vocab={}",
+            stats.resident_bytes, stats.chunks, stats.evicted_chunks, stats.vocabulary
+        );
+        // Tiny cap below one chunk: everything evicted, resident 0.
+        let mut tiny = KnowledgeIndex::new(KnowledgeConfig {
+            max_resident_bytes: 64,
+            ..Default::default()
+        });
+        tiny.ingest_text("a.txt", &"alpha bravo charlie ".repeat(100), DocFormat::Text);
+        assert!(tiny.resident_bytes() <= 64, "{}", tiny.resident_bytes());
+        assert!(tiny.stats().evicted_chunks > 0);
+        // Hostile config ceilings cannot disable the bounds.
+        let hostile = KnowledgeIndex::new(KnowledgeConfig {
+            max_doc_bytes: usize::MAX,
+            max_chunks: usize::MAX,
+            max_text_bytes: usize::MAX,
+            max_resident_bytes: usize::MAX,
+            max_files: usize::MAX,
+            ..Default::default()
+        });
+        assert!(hostile.config().max_doc_bytes <= 64 * 1024 * 1024);
+        assert!(hostile.config().max_resident_bytes <= 512 * 1024 * 1024);
+        assert!(hostile.config().max_chunks <= 1_000_000);
     }
 
     #[test]
@@ -1449,4 +1700,78 @@ mod tests {
         );
         assert_eq!(index.chunks()[0].year, Some(1969));
     }
+    #[test]
+    fn find_date_multibyte_no_panic() {
+        // Multibyte chars straddling every window offset.
+        assert_eq!(find_date("caf\u{e9} \u{1f600} 2026-12-12 end").as_deref(), Some("2026-12-12"));
+        assert_eq!(find_date("\u{1f600}\u{1f600}\u{1f600}2026-01-31"), Some("2026-01-31".into()));
+        assert_eq!(find_date("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}"), None);
+        assert_eq!(find_date("2026-13-40"), None);
+        let mut index = KnowledgeIndex::default();
+        index.ingest_text(
+            "notes/emoji.txt",
+            "R\u{e9}sum\u{e9} \u{1f600} published 2025-06-15 with enough text to chunk.",
+            DocFormat::Text,
+        );
+        assert_eq!(index.chunks()[0].date.as_deref(), Some("2025-06-15"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ingest_dir_and_file_refuse_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "keimkern-kc-symlink-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("inside.md"), PARIS).unwrap();
+        std::fs::write(outside.join("secret.md"), TOKYO).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.md"), root.join("link.md")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linkdir")).unwrap();
+        // Self-loop symlink must not hang traversal.
+        std::os::unix::fs::symlink(&root, root.join("loop")).unwrap();
+
+        let mut index = KnowledgeIndex::new(small_config());
+        let report = index.ingest_dir(&root);
+        assert_eq!(report.deltas.len(), 1, "skipped={:?}", report.skipped);
+        assert_eq!(index.stats().documents, 1);
+        assert!(
+            index.search("Tokyo trains", 3).is_empty(),
+            "outside content must not be ingested"
+        );
+        // Direct ingest_file on a symlink / directory is refused.
+        assert!(index.ingest_file(&root.join("link.md")).is_err());
+        assert!(index.ingest_file(&root).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ingest_file_bounded_read_truncates() {
+        let dir = std::env::temp_dir().join(format!(
+            "keimkern-kc-bounded-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.txt");
+        std::fs::write(&path, "word ".repeat(100_000)).unwrap();
+        let mut config = small_config();
+        config.max_doc_bytes = 1024;
+        let mut index = KnowledgeIndex::new(config);
+        let delta = index.ingest_file(&path).unwrap();
+        assert!(delta.truncated);
+        assert!(index.stats().text_bytes <= 2048, "{:?}", index.stats());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

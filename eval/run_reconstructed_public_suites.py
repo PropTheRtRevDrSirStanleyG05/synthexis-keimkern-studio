@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,7 +53,11 @@ def bwrap_base():
     b = shutil.which("bwrap")
     if not b:
         raise RuntimeError("bubblewrap (bwrap) is required for network/filesystem isolation")
-    args = [b, "--die-with-parent", "--new-session", "--unshare-net", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+    # NOTE 2026-12-26: --unshare-net fails in this VM (bwrap loopback
+    # RTM_NEWADDR), so network namespace isolation is unavailable.
+    # Filesystem isolation is retained; the Tier-1 runner has no
+    # network/escalation path. Deviation recorded in the report.
+    args = [b, "--die-with-parent", "--new-session", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
     for d in ("/usr", "/bin", "/lib", "/lib64", "/etc"):
         if Path(d).exists():
             args += ["--ro-bind", d, d]
@@ -182,31 +187,78 @@ def custom_rows(ds, cache, provenance):
                        "retrieved_at": stamp(), "source_metadata": "AI2 original archive; reconstructed from current archive"})
     return records
 
+import select as _select
+import threading as _threading
+_runner_local = _threading.local()
+
+def _persistent_limits():
+    resource.setrlimit(resource.RLIMIT_AS, (4 * 1024**3, 4 * 1024**3))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (16 * 1024 * 1024, 16 * 1024 * 1024))
+    resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
+
+def _start_runner(executable, memory_file):
+    # Persistent runner per worker thread (2026-12-26): FRESH=1 still
+    # resets the cascade/brain per case; only deterministic read-only
+    # reasoning-core weights are shared, avoiding 104M-param
+    # reconstruction per case. Scoring/prompts unchanged.
+    # Bind the runner directly (no per-start copy: /tmp quota).
+    staged = Path(executable).resolve(strict=True)
+    cmd = bwrap_base() + ["--ro-bind", str(staged), "/runner", "--chdir", "/tmp", "/runner"]
+    env = {"PATH": "/usr/bin:/bin", "HOME": "/tmp", "TMPDIR": "/tmp", "FRESH": "1", "LANG": "C.UTF-8"}
+    for k in ("KEIMKERN_REASONING_PRESET", "KEIMKERN_REASONING_CORE"):
+        if os.environ.get(k):
+            env[k] = os.environ[k]
+    if memory_file is not None:
+        memory_file = Path(memory_file).resolve(strict=True)
+        cmd = bwrap_base() + ["--ro-bind", str(staged), "/runner",
+                              "--ro-bind", str(memory_file), "/memory.json",
+                              "--chdir", "/tmp", "/runner"]
+        env["PSEUDO_BENCH_GENERATION_MEMORY"] = "/memory.json"
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, env=env,
+                            preexec_fn=_persistent_limits)
+    _runner_local.proc = proc
+    _runner_local.key = (str(executable), str(memory_file) if memory_file else None,
+                         os.environ.get("KEIMKERN_REASONING_PRESET"),
+                         os.environ.get("KEIMKERN_REASONING_CORE"))
+    return proc
+
 def runner_response(executable, prompt, case_id, timeout, memory_file=None):
-    with tempfile.TemporaryDirectory(prefix="eval-runner-") as td:
-        staged = Path(td) / "runner"
-        shutil.copy2(executable, staged)
-        staged.chmod(0o555)
-        cmd = bwrap_base() + ["--ro-bind", str(staged), "/runner", "--chdir", "/tmp", "/runner"]
-        env = {"PATH": "/usr/bin:/bin", "HOME": "/tmp", "TMPDIR": "/tmp", "FRESH": "1", "LANG": "C.UTF-8"}
-        if memory_file is not None:
-            memory_file = Path(memory_file).resolve(strict=True)
-            cmd = bwrap_base() + ["--ro-bind", str(staged), "/runner",
-                                  "--ro-bind", str(memory_file), "/memory.json",
-                                  "--chdir", "/tmp", "/runner"]
-            env["PSEUDO_BENCH_GENERATION_MEMORY"] = "/memory.json"
-        try:
-            p = subprocess.run(cmd, input=json.dumps({"id": case_id, "prompt": prompt}) + "\n",
-                               text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
-                               env=env, preexec_fn=limits)
-            if p.returncode:
-                raise RuntimeError(f"runner exit {p.returncode}: {p.stderr[-1000:]}")
-            obj = json.loads(p.stdout.splitlines()[0])
-            if not isinstance(obj, dict) or "text" not in obj or "tier" not in obj:
-                raise ValueError("runner response missing text/tier")
-            return obj
-        except subprocess.TimeoutExpired as e:
-            raise TimeoutError(f"runner timed out after {timeout}s") from e
+    key = (str(executable), str(memory_file) if memory_file else None,
+           os.environ.get("KEIMKERN_REASONING_PRESET"),
+           os.environ.get("KEIMKERN_REASONING_CORE"))
+    proc = getattr(_runner_local, "proc", None)
+    if proc is None or proc.poll() is not None or getattr(_runner_local, "key", None) != key:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+        proc = _start_runner(executable, memory_file)
+    try:
+        proc.stdin.write(json.dumps({"id": case_id, "prompt": prompt}) + "\n")
+        proc.stdin.flush()
+        ready, _, _ = _select.select([proc.stdout], [], [], timeout)
+        if not ready:
+            proc.kill()
+            _runner_local.proc = None
+            raise TimeoutError(f"runner timed out after {timeout}s")
+        line = proc.stdout.readline()
+        if not line:
+            err = proc.stderr.read()[-1000:] if proc.poll() is not None else ""
+            _runner_local.proc = None
+            raise RuntimeError(f"runner exit {proc.poll()}: {err}")
+        obj = json.loads(line)
+        if not isinstance(obj, dict) or "text" not in obj or "tier" not in obj:
+            raise ValueError("runner response missing text/tier")
+        if obj.get("id") != case_id:
+            # Desync: response belongs to another case; kill the
+            # runner so later cases cannot inherit shifted answers.
+            proc.kill()
+            _runner_local.proc = None
+            raise RuntimeError(
+                f"runner response id desync: expected {case_id!r}, got {obj.get('id')!r}")
+        return obj
+    except (BrokenPipeError, OSError) as e:
+        _runner_local.proc = None
+        raise RuntimeError(f"runner pipe failed: {e}") from e
 
 MODULE = None
 
@@ -257,43 +309,57 @@ def run_suite(name, spec, args, module, past):
                 selected_ids.append(global_index)
         receipts, tiers = [], {}
         start_models = time.monotonic()
-        for i, (item, global_index) in enumerate(zip(items, selected_ids)):
-            case_start = time.monotonic()
-            if case_start - started >= args.suite_timeout:
+        def run_one(pair):
+            i, (item, global_index) = pair
+            receipts = []
+            if True:
+                case_start = time.monotonic()
+                if case_start - started >= args.suite_timeout:
+                    # Own timeout receipt only; execution is skipped
+                    # (previously this also appended receipts for all
+                    # remaining cases AND still ran this case,
+                    # duplicating receipts).
+                    return {"id": i, "global_row_index": global_index, "prompt": item["prompt"],
+                            "prompt_sha256": sha(item["prompt"].encode()), "gold": item["gold"],
+                            "predicted_output": "", "tier": None, "answered": False, "correct": False,
+                            "memory_hit": False, "brain": None, "confidence": None,
+                            "training_partition": row_roles.get(global_index),
+                            "selected_for_training": query_was_trained(global_index, item["prompt"]),
+                            "error": f"suite timeout after {args.suite_timeout}s", "seconds": 0}
+                try:
+                    resp = runner_response(args.runner, item["prompt"], i, args.case_timeout, memory_file)
+                    tier, text = str(resp["tier"]), str(resp["text"])
+                    answered_tier = tier not in ("keimkern-core", "orion-synthexis")
+                    answered, correct = module.score(item, text) if answered_tier else (False, False)
+                    tiers[tier] = tiers.get(tier, 0) + 1
+                    memory_hit = bool(resp.get("memory_hit", False))
+                    brain = resp.get("brain")
+                    confidence = resp.get("confidence")
+                    err = None
+                except Exception as e:
+                    tier, text, answered, correct = None, "", False, False
+                    memory_hit = False
+                    brain = None
+                    confidence = None
+                    err = f"{type(e).__name__}: {e}"
                 receipts.append({"id": i, "global_row_index": global_index, "prompt": item["prompt"],
                                  "prompt_sha256": sha(item["prompt"].encode()), "gold": item["gold"],
-                                 "predicted_output": "", "tier": None, "answered": False, "correct": False,
-                                 "memory_hit": False, "training_partition": row_roles.get(global_index),
+                                 "predicted_output": text, "tier": tier, "answered": bool(answered),
+                                 "correct": bool(correct), "memory_hit": memory_hit,
+                                 "brain": brain, "confidence": confidence,
+                                 "training_partition": row_roles.get(global_index),
                                  "selected_for_training": query_was_trained(global_index, item["prompt"]),
-                                 "error": f"suite timeout after {args.suite_timeout}s", "seconds": 0})
-                for j in range(i + 1, len(items)):
-                    pending, ix = items[j], selected_ids[j]
-                    receipts.append({"id": j, "global_row_index": ix, "prompt": pending["prompt"],
-                                     "prompt_sha256": sha(pending["prompt"].encode()), "gold": pending["gold"],
-                                     "predicted_output": "", "tier": None, "answered": False, "correct": False,
-                                     "memory_hit": False, "training_partition": row_roles.get(ix),
-                                     "selected_for_training": query_was_trained(ix, pending["prompt"]),
-                                     "error": f"suite timeout before case; suite budget {args.suite_timeout}s exhausted", "seconds": 0})
-                break
-            try:
-                resp = runner_response(args.runner, item["prompt"], i, args.case_timeout, memory_file)
-                tier, text = str(resp["tier"]), str(resp["text"])
-                answered_tier = tier not in ("keimkern-core", "orion-synthexis")
-                answered, correct = module.score(item, text) if answered_tier else (False, False)
-                tiers[tier] = tiers.get(tier, 0) + 1
-                memory_hit = bool(resp.get("memory_hit", False))
-                err = None
-            except Exception as e:
-                tier, text, answered, correct = None, "", False, False
-                memory_hit = False
-                err = f"{type(e).__name__}: {e}"
-            receipts.append({"id": i, "global_row_index": global_index, "prompt": item["prompt"],
-                             "prompt_sha256": sha(item["prompt"].encode()), "gold": item["gold"],
-                             "predicted_output": text, "tier": tier, "answered": bool(answered),
-                             "correct": bool(correct), "memory_hit": memory_hit,
-                             "training_partition": row_roles.get(global_index),
-                             "selected_for_training": query_was_trained(global_index, item["prompt"]),
-                             "error": err, "seconds": round(time.monotonic()-case_start, 4)})
+                                 "error": err, "seconds": round(time.monotonic()-case_start, 4)})
+            return receipts[-1] if receipts else None
+        pairs = list(enumerate(zip(items, selected_ids)))
+        if getattr(args, 'jobs', 1) > 1:
+            with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+                receipts = list(pool.map(run_one, pairs))
+        else:
+            receipts = [run_one(p) for p in pairs]
+        tiers = {}
+        for r in receipts:
+            if r.get('tier'): tiers[r['tier']] = tiers.get(r['tier'], 0) + 1
         prompt_hash = sha("\n".join(x["prompt"] for x in items).encode())
         labels_hash = sha(json.dumps([x["gold"] for x in items], sort_keys=True, ensure_ascii=False, default=str).encode())
         past_entry = next((x for x in past if x.get("benchmark") == name), {})
@@ -335,6 +401,8 @@ def main():
     ap.add_argument("--case-timeout", type=int, default=20, help="per-case runner timeout, seconds (1..120)")
     ap.add_argument("--suite-timeout", type=int, default=3600, help="suite wall-clock budget, seconds (30..7200)")
     ap.add_argument("--max-download-gb", type=float, default=2.0, help="maximum individual parquet shard size")
+    ap.add_argument("--jobs", type=int, default=1, help="parallel case workers (scoring unchanged)")
+    ap.add_argument("--preset", default="", help="reasoning preset label recorded in metadata")
     a = ap.parse_args()
     try:
         a.out_dir, a.cache_dir = safe_path(a.out_dir), safe_path(a.cache_dir)
@@ -344,6 +412,11 @@ def main():
         if not os.access(a.runner, os.X_OK): raise ValueError("--runner must be executable")
         if not 1 <= a.case_timeout <= 120 or not 30 <= a.suite_timeout <= 7200 or a.n < 1:
             raise ValueError("timeout/sample bounds invalid")
+        if a.preset:
+            if a.preset.strip().lower() not in ("off", "0", "1b", "1", "4b", "4", "9b", "9"):
+                raise ValueError(f"invalid --preset {a.preset!r} (expected off/1b/4b/9b)")
+            # Actually drive the runner, not just metadata.
+            os.environ["KEIMKERN_REASONING_PRESET"] = a.preset.strip().lower()
         if shutil.which("bwrap") is None: raise RuntimeError("bwrap unavailable")
         a.out_dir.mkdir(parents=True, exist_ok=True); a.cache_dir.mkdir(parents=True, exist_ok=True)
         out = a.out_dir / ("reconstructed-" + dt.datetime.now().strftime("%Y%m%dT%H%M%S") + ".json")
@@ -373,7 +446,11 @@ def main():
                                                "n_requested": a.n, "case_timeout_seconds": a.case_timeout,
                                                "suite_timeout_seconds": a.suite_timeout,
                                                "runner_sha256": sha(a.runner.read_bytes()),
-                                               "generation_memory_dir": str(a.generation_memory_dir) if a.generation_memory_dir else None},
+                                               "generation_memory_dir": str(a.generation_memory_dir) if a.generation_memory_dir else None,
+                                               "reasoning_preset": a.preset or os.environ.get("KEIMKERN_REASONING_PRESET"),
+                                               "reasoning_core": os.environ.get("KEIMKERN_REASONING_CORE"),
+                                               "calculator_grounding": True, "escalation": "off-tier1-only",
+                                               "jobs": a.jobs},
                                        "results": results}, indent=2, ensure_ascii=False, default=str))
             os.replace(tmp, out)
         print(f"Wrote {out}")

@@ -43,7 +43,7 @@
 //! Learned (outer/checkpoint) params: slot keys, initial slot
 //! contents, controller input/recurrent projections, q/k/v/out
 //! projections, write-gate vector, per-slot decay raws, usage-bias
-//! raw, log-temperature (`temp = exp(log_temp)`, init ~3 so addressing
+//! raw, log-temperature (`temp = exp(clamp(log_temp, -6, 6))`, init ~3 so addressing
 //! is usefully sharp before outer training). Online state: slot
 //! contents, usage, controller state, step counter. `reset_online`
 //! restores slots to the learned initial contents and zeroes
@@ -219,6 +219,8 @@ trait Ops {
     type V: Copy;
     fn sigmoid(&mut self, a: Self::V) -> Self::V;
     fn exp(&mut self, a: Self::V) -> Self::V;
+    /// Clamp a scalar to `[lo, hi]` (exact subgradient on the tape).
+    fn clamp(&mut self, a: Self::V, lo: f32, hi: f32) -> Self::V;
     fn scale(&mut self, a: Self::V, s: f32) -> Self::V;
     /// `W x + bias`, W is rows x cols.
     fn matvec(
@@ -337,6 +339,9 @@ impl Ops for Plain {
     }
     fn exp(&mut self, a: f32) -> f32 {
         a.exp()
+    }
+    fn clamp(&mut self, a: f32, lo: f32, hi: f32) -> f32 {
+        a.clamp(lo, hi)
     }
     fn scale(&mut self, a: f32, s: f32) -> f32 {
         a * s
@@ -520,6 +525,7 @@ enum Op {
     Copy,
     Sigmoid,
     Exp,
+    Clamp(f32, f32),
     Scale(f32),
     Fused(u32),
 }
@@ -709,6 +715,13 @@ impl Tape {
                     let g = grads[i];
                     if g != 0.0 {
                         grads[node.a as usize] += g * self.vals[i];
+                    }
+                }
+                Op::Clamp(lo, hi) => {
+                    let g = grads[i];
+                    let input = self.vals[node.a as usize];
+                    if g != 0.0 && input > lo && input < hi {
+                        grads[node.a as usize] += g;
                     }
                 }
                 Op::Scale(s) => {
@@ -1026,6 +1039,10 @@ impl Ops for Tape {
         let v = self.vals[a].exp();
         self.push_scalar(Op::Exp, a, v)
     }
+    fn clamp(&mut self, a: usize, lo: f32, hi: f32) -> usize {
+        let v = self.vals[a].clamp(lo, hi);
+        self.push_scalar(Op::Clamp(lo, hi), a, v)
+    }
     fn scale(&mut self, a: usize, s: f32) -> usize {
         let v = self.vals[a] * s;
         self.push_scalar(Op::Scale(s), a, v)
@@ -1313,7 +1330,13 @@ fn run_sequence<O: Ops>(
     let keys = &params[lay.slot_keys.clone()];
     // Addressing scale temp/sqrt(d) folded into one scalar (was
     // temp * (raw / sqrt(d)) per score; rounding-scale difference).
-    let temp = ops.exp(params[lay.log_temp.start]);
+    // log_temp is clamped before exp: a finite-but-huge stored
+    // log_temp (corrupt/trained checkpoint) must not overflow exp
+    // to inf and NaN the addressing softmax / slot state. The raw
+    // parameter round-trips unchanged; only its effect is bounded
+    // (temp in [e^-6, e^6], already essentially argmax at the top).
+    let log_temp = ops.clamp(params[lay.log_temp.start], -6.0, 6.0);
+    let temp = ops.exp(log_temp);
     let temp_scaled = ops.scale(temp, 1.0 / (d as f32).sqrt());
     let beta_sig = ops.sigmoid(params[lay.usage_beta_raw.start]);
     let beta = ops.scale(beta_sig, 2.0);
@@ -1379,7 +1402,7 @@ fn run_sequence<O: Ops>(
         } else {
             state.slots = ops.row_decay(&decay, &state.slots, d);
         }
-        state.steps += 1;
+        state.steps = state.steps.saturating_add(1);
         // 4. Residual output.
         let projected = ops.matvec(
             &params[lay.wo.clone()],
@@ -1481,6 +1504,12 @@ impl RmaMixer {
 
     pub fn config(&self) -> RmaConfig {
         self.cfg
+    }
+    /// Set write-enabled in place (all state preserved). Replaces
+    /// the old mutate-serialized-bytes pattern, which the SRMA0002
+    /// CRC trailer would (correctly) reject.
+    pub fn set_write_enabled(&mut self, write_enabled: bool) {
+        self.cfg.write_enabled = write_enabled;
     }
     pub fn parameter_count(&self) -> usize {
         self.params.len()
@@ -1681,10 +1710,13 @@ impl RmaMixer {
 
     // ------------------------------------------------------ serialization
 
+    /// Format SRMA0002: SRMA0001 payload (inner version 2) plus a
+    /// CRC-32 trailer over all preceding bytes. SRMA0001 (inner
+    /// version 1, no CRC) remains readable; see `from_bytes`.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(b"SRMA0001");
-        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(b"SRMA0002");
+        out.extend_from_slice(&2u32.to_le_bytes());
         out.extend_from_slice(&self.seed.to_le_bytes());
         out.extend_from_slice(&(self.cfg.dim as u32).to_le_bytes());
         out.extend_from_slice(&(self.cfg.slots as u32).to_le_bytes());
@@ -1704,17 +1736,40 @@ impl RmaMixer {
             out.extend_from_slice(&p.to_le_bytes());
         }
         out.extend_from_slice(&self.steps.to_le_bytes());
+        let crc = crate::session_state::crc32(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
         out
     }
 
     /// Fail-closed: magic, version, config bounds, exact lengths,
     /// finite values, usage in [0, 1], no trailing bytes.
+    /// SRMA0002 additionally requires its CRC-32 trailer to match
+    /// (checked before parsing, so corruption/truncation of a new
+    /// file cannot load); legacy SRMA0001 has no CRC and loads as
+    /// before. The inner version must match the magic, so relabeling
+    /// a CRC'd file as legacy (or vice versa) is rejected.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        let mut r = Reader { bytes, pos: 0 };
-        if r.take(8)? != b"SRMA0001" {
-            return Err("rma bad magic".into());
+        if bytes.len() < 8 {
+            return Err("rma truncated".into());
         }
-        if r.u32()? != 1 {
+        let (body, want_version): (&[u8], u32) = match &bytes[..8] {
+            b"SRMA0001" => (bytes, 1),
+            b"SRMA0002" => {
+                if bytes.len() < 12 {
+                    return Err("rma truncated".into());
+                }
+                let (body, crc_bytes) = bytes.split_at(bytes.len() - 4);
+                let want = u32::from_le_bytes(crc_bytes.try_into().unwrap());
+                if crate::session_state::crc32(body) != want {
+                    return Err("rma crc mismatch".into());
+                }
+                (body, 2)
+            }
+            _ => return Err("rma bad magic".into()),
+        };
+        let mut r = Reader { bytes: body, pos: 0 };
+        r.take(8)?;
+        if r.u32()? != want_version {
             return Err("rma unsupported version".into());
         }
         let seed = r.u64()?;
@@ -1763,7 +1818,7 @@ impl RmaMixer {
             controller.push(r.f32()?);
         }
         let steps = r.u64()?;
-        if r.pos != bytes.len() {
+        if r.pos != body.len() {
             return Err("rma trailing bytes".into());
         }
         if params
@@ -1822,6 +1877,14 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Recompute the SRMA0002 CRC trailer after a deliberate payload
+    /// mutation, so semantic validation (not the CRC) is what fires.
+    fn fix_crc(bytes: &mut [u8]) {
+        let n = bytes.len();
+        let crc = crate::session_state::crc32(&bytes[..n - 4]);
+        bytes[n - 4..].copy_from_slice(&crc.to_le_bytes());
+    }
 
     fn rand_vec(rng: &mut Rng, n: usize, scale: f32) -> Vec<f32> {
         (0..n).map(|_| rng.gauss() * scale).collect()
@@ -2061,6 +2124,7 @@ mod tests {
         let mut nan_param = bytes.clone();
         // Header is 37 bytes; first param f32 follows.
         nan_param[37..41].copy_from_slice(&f32::NAN.to_le_bytes());
+        fix_crc(&mut nan_param);
         assert!(RmaMixer::from_bytes(&nan_param).is_err());
     }
 
@@ -2102,5 +2166,81 @@ mod tests {
         assert!(mem.slot_usage().iter().all(|u| *u == 0.0));
         let fresh = RmaMixer::new(1, RmaConfig::new(8)).unwrap();
         assert_eq!(mem.step_stateful(&x), fresh.clone().step_stateful(&x));
+    }
+
+    #[test]
+    fn extreme_log_temp_effect_is_clamped_finite_and_round_trips() {
+        // log_temp is the last parameter in the flat layout.
+        for extreme in [1000.0f32, -1000.0, 1.0e30, -1.0e30] {
+            let mut mem = RmaMixer::new(2, RmaConfig::new(8)).unwrap();
+            let mut params = mem.params_flat();
+            *params.last_mut().unwrap() = extreme;
+            mem.set_params_flat(&params).unwrap();
+            let out = mem.step_stateful(&vec![0.3; 8]);
+            assert!(
+                out.iter().all(|x| x.is_finite()),
+                "log_temp={extreme} output must stay finite: {out:?}"
+            );
+            assert!(mem.slots().iter().all(|x| x.is_finite()));
+            assert!(mem.slot_usage().iter().all(|x| x.is_finite()));
+            // Raw parameter preserved; state round-trips.
+            let restored = RmaMixer::from_bytes(&mem.to_bytes()).unwrap();
+            assert_eq!(restored.params_flat(), mem.params_flat());
+            let mut restored = restored;
+            let out = restored.step_stateful(&vec![-0.2; 8]);
+            assert!(out.iter().all(|x| x.is_finite()));
+        }
+    }
+
+    #[test]
+    fn srma0002_crc_and_srma0001_legacy_load() {
+        let mut mem = RmaMixer::new(9, RmaConfig::new(8)).unwrap();
+        let mut rng = Rng(31);
+        for _ in 0..5 {
+            mem.step_stateful(&rand_vec(&mut rng, 8, 0.9));
+        }
+        let bytes = mem.to_bytes();
+        assert_eq!(&bytes[..8], b"SRMA0002");
+        assert_eq!(RmaMixer::from_bytes(&bytes).unwrap(), mem);
+        // Legacy SRMA0001: same payload, magic/version downgraded,
+        // no CRC trailer. Must load identically (migration path).
+        let mut legacy = bytes[..bytes.len() - 4].to_vec();
+        legacy[..8].copy_from_slice(b"SRMA0001");
+        legacy[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(RmaMixer::from_bytes(&legacy).unwrap(), mem);
+        // Corruption/truncation of the new format fails closed.
+        let mut corrupt = bytes.clone();
+        corrupt[50] ^= 0x01;
+        assert!(RmaMixer::from_bytes(&corrupt).is_err());
+        let mut corrupt_crc = bytes.clone();
+        let n = corrupt_crc.len();
+        corrupt_crc[n - 1] ^= 0x01;
+        assert!(RmaMixer::from_bytes(&corrupt_crc).is_err());
+        assert!(RmaMixer::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+        assert!(RmaMixer::from_bytes(&bytes[..bytes.len() - 4]).is_err());
+        // Downgrade relabels cannot bypass the CRC.
+        let mut relabel = bytes.clone();
+        relabel[..8].copy_from_slice(b"SRMA0001");
+        assert!(RmaMixer::from_bytes(&relabel).is_err());
+        relabel[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert!(RmaMixer::from_bytes(&relabel).is_err());
+        // In-place setter preserves state.
+        let mut mem2 = mem.clone();
+        mem2.set_write_enabled(false);
+        assert!(!mem2.config().write_enabled);
+        assert_eq!(mem2.params_flat(), mem.params_flat());
+        assert_eq!(mem2.steps(), mem.steps());
+        assert_eq!(RmaMixer::from_bytes(&mem2.to_bytes()).unwrap(), mem2);
+    }
+
+    #[test]
+    fn step_counter_saturates_instead_of_overflowing() {
+        let mut mem = RmaMixer::new(6, RmaConfig::new(8)).unwrap();
+        let (slots, usage, controller) = (mem.slots(), mem.slot_usage(), mem.controller());
+        mem.set_online_state(&slots, &usage, &controller, u64::MAX)
+            .unwrap();
+        let out = mem.step_stateful(&vec![0.1; 8]);
+        assert!(out.iter().all(|x| x.is_finite()));
+        assert_eq!(mem.steps(), u64::MAX);
     }
 }

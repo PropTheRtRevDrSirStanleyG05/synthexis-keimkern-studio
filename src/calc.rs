@@ -869,21 +869,26 @@ fn parse_number_exact(text: &str) -> Option<Rational> {
     let mut digits = String::with_capacity(int_part.len() + frac_part.len());
     digits.push_str(int_part);
     digits.push_str(frac_part);
-    let mut scale: i64 = exp10 - frac_part.len() as i64;
-    // Strip leading zeros; an all-zero mantissa is exactly zero at any scale.
+    // Strip leading zeros; an all-zero mantissa is exactly zero at any
+    // scale (checked before scale arithmetic so an extreme exponent
+    // on a zero mantissa cannot overflow).
     let digits = digits.trim_start_matches('0');
     if digits.is_empty() {
         return Some(Rational::from_i128(0));
     }
+    // Checked scale arithmetic: exponents near i64::MIN/MAX (e.g.
+    // `1.0e-9223372036854775808`) must fall back to f64, never panic
+    // on overflow in debug builds or wrap in release builds.
+    let mut scale: i64 = exp10.checked_sub(frac_part.len() as i64)?;
     // Strip trailing zeros into the scale so 1.000...0 stays exact.
     let trimmed = digits.trim_end_matches('0');
-    scale += (digits.len() - trimmed.len()) as i64;
+    scale = scale.checked_add((digits.len() - trimmed.len()) as i64)?;
     let mant: i128 = trimmed.parse().ok()?;
     if scale >= 0 {
         let pow = 10i128.checked_pow(u32::try_from(scale).ok()?)?;
         Rational::new(mant.checked_mul(pow)?, 1)
     } else {
-        let pow = 10i128.checked_pow(u32::try_from(-scale).ok()?)?;
+        let pow = 10i128.checked_pow(u32::try_from(scale.checked_neg()?).ok()?)?;
         Rational::new(mant, pow)
     }
 }
@@ -1234,10 +1239,19 @@ pub fn format_calc_value(v: &CalcValue) -> String {
 
 /// Full display form: exact fractions show both forms (`3/4 = 0.75`),
 /// exact integers print in full, approximations use JS `formatResult`.
+/// The decimal side is joined with `≈`, not `=`, whenever it is not
+/// exactly the rational value: non-terminating decimals (`1/3`) and
+/// terminating decimals the 12-significant-digit rendering rounds
+/// (`1/1048576`) must not claim exact equality with a rounded decimal.
 pub fn format_calc_value_full(v: &CalcValue) -> String {
     match v.exact {
         Some(r) if r.is_integer() => r.num.to_string(),
-        Some(r) => format!("{}/{} = {}", r.num, r.den, format_f64_result(v.value)),
+        Some(r) => {
+            let decimal = format_f64_result(v.value);
+            let exact_decimal = parse_number_exact(&decimal) == Some(r);
+            let joiner = if exact_decimal { "=" } else { "≈" };
+            format!("{}/{} {} {}", r.num, r.den, joiner, decimal)
+        }
         None => format_f64_result(v.value),
     }
 }
@@ -1614,7 +1628,29 @@ mod tests {
         assert_eq!(format_calc_value_full(&ev("0.1+0.2")), "3/10 = 0.3");
         assert_eq!(format_calc_value_full(&ev("42")), "42");
         assert_eq!(format_calc_value_full(&ev("pi")), "3.14159265359");
-        assert_eq!(format_calc_value_full(&ev("1/3")), "1/3 = 0.333333333333");
+        // Non-terminating decimal: approximate joiner, never `=`.
+        assert_eq!(format_calc_value_full(&ev("1/3")), "1/3 ≈ 0.333333333333");
+        assert_eq!(format_calc_value_full(&ev("1/6")), "1/6 ≈ 0.166666666667");
+        assert_eq!(format_calc_value_full(&ev("-2/3")), "-2/3 ≈ -0.666666666667");
+        // Terminating but rounded by the 12-digit rendering: also `≈`.
+        assert_eq!(
+            format_calc_value_full(&ev("1/1048576")),
+            "1/1048576 ≈ 9.53674316406e-7"
+        );
+        // Terminating and rendered exactly: `=` stays.
+        assert_eq!(format_calc_value_full(&ev("1/8")), "1/8 = 0.125");
+    }
+
+    #[test]
+    fn extreme_exponents_do_not_overflow() {
+        // Scale arithmetic near i64::MIN/MAX must not panic; the
+        // literal falls back to f64 (underflow to 0 / range error).
+        assert_eq!(ev("1.0e-9223372036854775808").value, 0.0);
+        assert_eq!(ev("0e-9223372036854775808").value, 0.0);
+        assert_eq!(ev("0.0e9223372036854775807").value, 0.0);
+        assert!(eval_expression("1e9223372036854775807").is_err());
+        assert!(eval_expression("1000e9223372036854775807").is_err());
+        assert_eq!(parse_number_exact("1.0e-9223372036854775808"), None);
     }
 
     #[test]

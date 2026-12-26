@@ -407,7 +407,7 @@ impl ChimeraState {
             c => Some(Tier::from_code(c).ok_or("chimera bus bad tier code")?),
         };
         let tokens_absorbed = r.u64()?;
-        let core = if r.u8()? == 1 {
+        let core = if r.opt_tag()? {
             let mat = r.mat()?;
             let n_conv = r.count(1024)?;
             let mut conv_hist = Vec::with_capacity(n_conv);
@@ -431,7 +431,7 @@ impl ChimeraState {
             let jepa_ema = r.opt_f32s()?;
             let ttt_state = r.f32s()?;
             let ttt_steps = r.u64()?;
-            let titans = if r.u8()? == 1 {
+            let titans = if r.opt_tag()? {
                 let config = TitansConfig {
                     dim: r.u64()? as usize,
                     mem_hidden: r.u64()? as usize,
@@ -460,7 +460,7 @@ impl ChimeraState {
             } else {
                 None
             };
-            let rma = if r.u8()? == 1 {
+            let rma = if r.opt_tag()? {
                 let config = RmaConfig {
                     dim: r.u64()? as usize,
                     slots: r.u64()? as usize,
@@ -495,7 +495,7 @@ impl ChimeraState {
         } else {
             None
         };
-        let brain = if r.u8()? == 1 {
+        let brain = if r.opt_tag()? {
             Some(BrainOnlineState {
                 momentum: r.f32s()?,
                 updates: r.u64()?,
@@ -548,7 +548,11 @@ impl ChimeraState {
         let Some(mixer) = model.recurrent.as_ref() else {
             return false;
         };
-        let mut core = self.core.take().unwrap_or(CoreRecurrenceState {
+        // Fresh core: a trainer capture replaces the previous core
+        // wholesale. Reusing the old core leaked stale components
+        // (mat/cond/alpha/JEPA/TTT, and Titans/RMA/JEPA-EMA when the
+        // trainer lacks them) into the new capture.
+        let mut core = CoreRecurrenceState {
             mat: Vec::new(),
             conv_hist: Vec::new(),
             rosa_hist: Vec::new(),
@@ -561,7 +565,7 @@ impl ChimeraState {
             ttt_steps: 0,
             titans: None,
             rma: None,
-        });
+        };
         self.dim = mixer.hidden_dim;
         let titans = mixer
             .titans
@@ -613,7 +617,7 @@ impl ChimeraState {
             core.jepa_ema = Some(flat);
         }
         self.core = Some(core);
-        self.touch(Tier::One);
+        self.touch(Tier::Two);
         true
     }
 
@@ -774,11 +778,13 @@ impl TierWeights {
             TierWeights::Tier1StoredResidual {
                 dim,
                 titans_config,
+                titans_seed,
                 titans_residual,
                 titans_outer,
+                rma_config,
+                rma_seed,
                 rma_params,
                 jepa_online,
-                ..
             } => {
                 if *dim != model.cfg.hidden {
                     return Err(format!(
@@ -786,15 +792,69 @@ impl TierWeights {
                         model.cfg.hidden
                     ));
                 }
-                if titans_config.is_some() {
-                    model.apply_titans_weights(titans_residual, titans_outer)?;
+                // Seed/config must match the model exactly: the
+                // seeded base regenerates from the seed, so applying
+                // a residual captured under a different seed/config
+                // onto this model would silently produce garbage.
+                // Any payload that cannot be applied is an error,
+                // never a silent drop.
+                match titans_config {
+                    Some(cfg) => {
+                        let (model_cfg, model_seed, _, _) = model
+                            .titans_weights()
+                            .ok_or("tier2 weights carry Titans but model has no Titans block")?;
+                        if *cfg != model_cfg {
+                            return Err(format!(
+                                "tier2 Titans config mismatch: weights {cfg:?} != model {model_cfg:?}"
+                            ));
+                        }
+                        if *titans_seed != model_seed {
+                            return Err(format!(
+                                "tier2 Titans seed mismatch: weights {titans_seed} != model {model_seed}"
+                            ));
+                        }
+                        model.apply_titans_weights(titans_residual, titans_outer)?;
+                    }
+                    None => {
+                        if !titans_residual.is_empty() || !titans_outer.is_empty() {
+                            return Err(
+                                "tier2 Titans payload without config cannot be applied".into(),
+                            );
+                        }
+                    }
                 }
-                if !rma_params.is_empty() {
-                    model.apply_rma_weights(rma_params)?;
+                match rma_config {
+                    Some(cfg) => {
+                        let (model_cfg, model_seed, _) = model
+                            .rma_weights()
+                            .ok_or("tier2 weights carry RMA but model has no RMA block")?;
+                        if *cfg != model_cfg {
+                            return Err(format!(
+                                "tier2 RMA config mismatch: weights {cfg:?} != model {model_cfg:?}"
+                            ));
+                        }
+                        if *rma_seed != model_seed {
+                            return Err(format!(
+                                "tier2 RMA seed mismatch: weights {rma_seed} != model {model_seed}"
+                            ));
+                        }
+                        if rma_params.is_empty() {
+                            return Err("tier2 RMA config without params cannot be applied".into());
+                        }
+                        model.apply_rma_weights(rma_params)?;
+                    }
+                    None => {
+                        if !rma_params.is_empty() {
+                            return Err(
+                                "tier2 RMA payload without config cannot be applied".into(),
+                            );
+                        }
+                    }
                 }
                 if let Some(online) = jepa_online {
-                    // Legacy model without JEPA block: documented no-op.
-                    let _ = model.apply_jepa_online(online);
+                    // No silent drop: a model without a JEPA block
+                    // cannot take these weights.
+                    model.apply_jepa_online(online)?;
                 }
                 Ok(())
             }
@@ -897,7 +957,7 @@ impl TierWeights {
             },
             2 => {
                 let dim = r.u64()? as usize;
-                let titans_config = if r.u8()? == 1 {
+                let titans_config = if r.opt_tag()? {
                     let cfg = TitansConfig {
                         dim: r.u64()? as usize,
                         mem_hidden: r.u64()? as usize,
@@ -921,7 +981,7 @@ impl TierWeights {
                 let titans_seed = r.u64()?;
                 let titans_residual = r.f32s()?;
                 let titans_outer = r.f32s()?;
-                let rma_config = if r.u8()? == 1 {
+                let rma_config = if r.opt_tag()? {
                     let cfg = RmaConfig {
                         dim: r.u64()? as usize,
                         slots: r.u64()? as usize,
@@ -1179,6 +1239,15 @@ impl<'a> Reader<'a> {
     fn u8(&mut self) -> Result<u8, String> {
         Ok(self.take(1)?[0])
     }
+    /// Option tag: only 0 (None) / 1 (Some) are valid; anything
+    /// else is corruption, not a silent None.
+    fn opt_tag(&mut self) -> Result<bool, String> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            tag => Err(format!("chimera codec bad option tag {tag}")),
+        }
+    }
     fn bool(&mut self) -> Result<bool, String> {
         match self.u8()? {
             0 => Ok(false),
@@ -1216,10 +1285,10 @@ impl<'a> Reader<'a> {
         Ok(v)
     }
     fn opt_f32s(&mut self) -> Result<Option<Vec<f32>>, String> {
-        match self.u8()? {
-            0 => Ok(None),
-            1 => Ok(Some(self.f32s()?)),
-            _ => Err("chimera codec bad option tag".into()),
+        if self.opt_tag()? {
+            Ok(Some(self.f32s()?))
+        } else {
+            Ok(None)
         }
     }
     fn mat(&mut self) -> Result<Vec<Vec<f32>>, String> {
@@ -1398,6 +1467,165 @@ mod tests {
         });
         assert!(err.is_err());
         assert_eq!(bus.traces.len(), traces_before);
+    }
+
+    fn fix_crc(bytes: &mut [u8]) {
+        let n = bytes.len();
+        let crc = crate::session_state::crc32(&bytes[..n - 4]);
+        bytes[n - 4..].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    #[test]
+    fn option_tags_must_be_zero_or_one() {
+        let model = small_model();
+        let mut state = model.new_state(0);
+        absorb_through_chimera(&model, &mut state, "tag check");
+        let mut bus = ChimeraState::new(model.cfg.hidden);
+        bus.capture_core(&model, &state, Tier::Two);
+        let bytes = bus.to_bytes();
+        // Core option tag at offset 33 (magic8+dim8+revision8+tier1+tokens8).
+        assert_eq!(bytes[33], 1);
+        let mut bad = bytes.clone();
+        bad[33] = 2;
+        fix_crc(&mut bad);
+        assert!(ChimeraState::from_bytes(&bad).is_err());
+        // Brain option tag on an empty bus at offset 34.
+        let empty = ChimeraState::new(0).to_bytes();
+        assert_eq!(empty[33], 0);
+        assert_eq!(empty[34], 0);
+        let mut bad = empty.clone();
+        bad[34] = 7;
+        fix_crc(&mut bad);
+        assert!(ChimeraState::from_bytes(&bad).is_err());
+        // TierWeights Titans config tag at offset 17 (magic8+tier1+dim8).
+        let weights = TierWeights::capture_tier2(&model).to_bytes();
+        assert_eq!(weights[17], 1);
+        let mut bad = weights.clone();
+        bad[17] = 3;
+        fix_crc(&mut bad);
+        assert!(TierWeights::from_bytes(&bad).is_err());
+    }
+
+    #[test]
+    fn apply_tier2_validates_seed_and_config() {
+        let model = small_model();
+        let weights = TierWeights::capture_tier2(&model);
+        // Matching weights apply cleanly.
+        let mut target = small_model();
+        weights.apply_tier2(&mut target).unwrap();
+        // Seed mismatch: error, not silent garbage.
+        let mut bad_seed = weights.clone();
+        if let TierWeights::Tier1StoredResidual { titans_seed, .. } = &mut bad_seed {
+            *titans_seed ^= 1;
+        }
+        assert!(bad_seed.apply_tier2(&mut small_model()).is_err());
+        let mut bad_rma_seed = weights.clone();
+        if let TierWeights::Tier1StoredResidual { rma_seed, .. } = &mut bad_rma_seed {
+            *rma_seed ^= 1;
+        }
+        assert!(bad_rma_seed.apply_tier2(&mut small_model()).is_err());
+        // Config mismatch: error.
+        let mut bad_cfg = weights.clone();
+        if let TierWeights::Tier1StoredResidual { titans_config, .. } = &mut bad_cfg {
+            titans_config.as_mut().unwrap().rank += 1;
+        }
+        assert!(bad_cfg.apply_tier2(&mut small_model()).is_err());
+        let mut bad_rma_cfg = weights.clone();
+        if let TierWeights::Tier1StoredResidual { rma_config, .. } = &mut bad_rma_cfg {
+            rma_config.as_mut().unwrap().slots += 1;
+        }
+        assert!(bad_rma_cfg.apply_tier2(&mut small_model()).is_err());
+        // Payload without config: error, not silent drop.
+        let orphan = TierWeights::Tier1StoredResidual {
+            dim: model.cfg.hidden,
+            titans_config: None,
+            titans_seed: 0,
+            titans_residual: vec![0.0; 4],
+            titans_outer: Vec::new(),
+            rma_config: None,
+            rma_seed: 0,
+            rma_params: Vec::new(),
+            jepa_online: None,
+        };
+        assert!(orphan.apply_tier2(&mut small_model()).is_err());
+        // JEPA payload onto a model with no JEPA block: error.
+        let jepa_only = TierWeights::Tier1StoredResidual {
+            dim: model.cfg.hidden,
+            titans_config: None,
+            titans_seed: 0,
+            titans_residual: Vec::new(),
+            titans_outer: Vec::new(),
+            rma_config: None,
+            rma_seed: 0,
+            rma_params: Vec::new(),
+            jepa_online: Some(vec![0.0; 8]),
+        };
+        let mut legacy = KeimModel::new_legacy(model.cfg.clone());
+        assert!(jepa_only.apply_tier2(&mut legacy).is_err());
+    }
+
+    #[test]
+    fn capture_trainer_clears_stale_core_and_sets_tier() {
+        // Trainer model via the chimera starter composition.
+        let draft = crate::architecture::ArchitectureDraft::chimera_starter();
+        let runnable = draft.runnable_architecture().expect("starter runnable");
+        let composition = crate::training::RecurrentCompositionConfig::from(&runnable);
+        let mut trainer = crate::training::SeededContextModel {
+            seed: 7,
+            rank: composition.readout_rank,
+            context_length: 1,
+            context_buckets: 2,
+            vocabulary: vec!["<unk>".into(), "a".into(), "b".into()],
+            coefficients: vec![0.19; 2 * composition.readout_rank],
+            bias: vec![0.0; 3],
+            ttt_e2e: false,
+            recurrent: None,
+            media_projectors: None,
+            tokenizer: None,
+        };
+        trainer.recurrent = Some(crate::training::initialize_recurrent_mixer_with_composition(
+            0xc41a_3e2a,
+            trainer.vocabulary.len(),
+            &composition,
+        ));
+        // Seed the bus with a full core capture (stale components).
+        let model = small_model();
+        let mut state = model.new_state(0);
+        absorb_through_chimera(&model, &mut state, "stale core contents");
+        let mut bus = ChimeraState::new(model.cfg.hidden);
+        bus.capture_core(&model, &state, Tier::Three);
+        assert!(bus.core.as_ref().unwrap().mat.iter().any(|m| !m.is_empty()));
+        assert_eq!(bus.last_tier, Some(Tier::Three));
+        // Trainer capture replaces the core wholesale.
+        assert!(bus.capture_trainer(&trainer));
+        assert_eq!(bus.last_tier, Some(Tier::Two));
+        let core = bus.core.as_ref().unwrap();
+        assert!(core.mat.is_empty(), "stale mat must be cleared");
+        assert!(core.conv_hist.is_empty());
+        assert!(core.rosa_hist.is_empty());
+        assert!(core.cond.is_empty());
+        assert!(core.alpha_gates.is_empty());
+        assert!(core.jepa_state.is_empty());
+        assert!(core.ttt_state.is_empty());
+        assert!(core.titans.is_some(), "trainer Titans captured");
+        // Trainer without Titans/RMA/JEPA-EMA: stale ones cleared.
+        {
+            let mixer = trainer.recurrent.as_mut().unwrap();
+            mixer.titans = None;
+            mixer.rma = None;
+            mixer.jepa_ema = None;
+            for layer in mixer.additional_layers.iter_mut() {
+                layer.titans = None;
+                layer.rma = None;
+                layer.jepa_ema = None;
+            }
+        }
+        assert!(bus.capture_trainer(&trainer));
+        let core = bus.core.as_ref().unwrap();
+        assert!(core.titans.is_none(), "stale Titans must be cleared");
+        assert!(core.rma.is_none(), "stale RMA must be cleared");
+        assert!(core.jepa_ema.is_none(), "stale JEPA EMA must be cleared");
+        assert_eq!(bus.last_tier, Some(Tier::Two));
     }
 
     #[test]

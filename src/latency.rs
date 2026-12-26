@@ -449,10 +449,27 @@ impl ReasoningMatvecDispatch {
         }
     }
 
+    /// A wgpu adapter with device_type Cpu is a software/CPU
+    /// adapter, not a GPU, whatever `available` says.
+    fn is_software_adapter(&self) -> bool {
+        self.gpu_info
+            .device_type
+            .trim()
+            .eq_ignore_ascii_case("cpu")
+    }
+
     pub fn capability_summary(&self) -> String {
+        let adapter = if self.is_software_adapter() {
+            format!(
+                "cpu/software adapter: {} ({}, {}) — not a GPU",
+                self.gpu_info.name, self.gpu_info.backend, self.gpu_info.device_type
+            )
+        } else {
+            self.gpu_info.summary()
+        };
         format!(
             "{}; prefer_gpu={} gpu_attempts={} gpu_successes={} cpu_fallbacks={}",
-            self.gpu_info.summary(),
+            adapter,
             self.prefer_gpu,
             self.gpu_attempts,
             self.gpu_successes,
@@ -488,6 +505,16 @@ impl ReasoningMatvecDispatch {
             let reason = format!("no GPU adapter: {}", self.gpu_info.summary());
             return self.cpu(matrix, x, reason);
         }
+        if self.is_software_adapter() {
+            return self.cpu(
+                matrix,
+                x,
+                format!(
+                    "cpu/software adapter (device_type={}) is not a GPU; CPU dispatch",
+                    self.gpu_info.device_type
+                ),
+            );
+        }
         if matrix.rows.saturating_mul(matrix.cols) > MAX_GPU_ELEMENTS {
             return self.cpu(
                 matrix,
@@ -502,18 +529,33 @@ impl ReasoningMatvecDispatch {
         let weights = matrix.dequantized_weights();
         let bias = vec![0.0f32; matrix.rows];
         match crate::gpu::try_dense_forward_cached(matrix.rows, matrix.cols, &weights, &bias, x) {
-            Ok(y) if y.len() == matrix.rows => {
-                self.gpu_successes += 1;
-                Some(DispatchOutcome {
-                    y,
-                    backend: "gpu",
-                    fallback_reason: None,
-                })
-            }
-            Ok(_) => self.cpu(matrix, x, "GPU returned wrong-length result".into()),
+            Ok(y) => match validate_gpu_result(y, matrix.rows) {
+                Ok(y) => {
+                    self.gpu_successes += 1;
+                    Some(DispatchOutcome {
+                        y,
+                        backend: "gpu",
+                        fallback_reason: None,
+                    })
+                }
+                Err(reason) => self.cpu(matrix, x, reason),
+            },
             Err(e) => self.cpu(matrix, x, format!("GPU dispatch failed: {e}")),
         }
     }
+}
+
+/// A GPU result is usable only at the exact length with every
+/// value finite; NaN/inf output falls back to CPU, never ships
+/// labelled "gpu".
+fn validate_gpu_result(y: Vec<f32>, rows: usize) -> Result<Vec<f32>, String> {
+    if y.len() != rows {
+        return Err("GPU returned wrong-length result".into());
+    }
+    if y.iter().any(|v| !v.is_finite()) {
+        return Err("GPU returned non-finite result".into());
+    }
+    Ok(y)
 }
 
 /// Capability probe passthrough (existing wgpu infrastructure).
@@ -928,4 +970,38 @@ mod tests {
         }
         assert!(dispatch.matvec(&m, &[1.0]).is_none());
     }
+    #[test]
+    fn cpu_adapter_labeled_software_not_gpu() {
+        let m = PackedTernaryMatrix::deterministic(16, 16, 0x1234);
+        let x = sample_x(16);
+        let reference = m.matvec_uncached(&x).unwrap();
+        let info = GpuInfo {
+            available: true,
+            name: "llvmpipe".into(),
+            backend: "Vulkan".into(),
+            device_type: "Cpu".into(),
+            detail: String::new(),
+        };
+        let mut dispatch = ReasoningMatvecDispatch::with_info(info, true);
+        let out = dispatch.matvec(&m, &x).unwrap();
+        assert_eq!(out.backend, "cpu");
+        assert_eq!(out.y, reference);
+        assert_eq!(dispatch.gpu_attempts, 0);
+        assert_eq!(dispatch.gpu_successes, 0);
+        let reason = out.fallback_reason.unwrap();
+        assert!(reason.contains("cpu/software"), "reason={reason}");
+        let summary = dispatch.capability_summary();
+        assert!(summary.contains("cpu/software"), "summary={summary}");
+        assert!(!summary.starts_with("GPU:"), "summary={summary}");
+    }
+
+    #[test]
+    fn gpu_result_finite_check() {
+        assert!(validate_gpu_result(vec![1.0, -2.0], 2).is_ok());
+        assert!(validate_gpu_result(vec![1.0], 2).is_err());
+        assert!(validate_gpu_result(vec![1.0, f32::NAN], 2).is_err());
+        assert!(validate_gpu_result(vec![f32::INFINITY, 0.0], 2).is_err());
+        assert!(validate_gpu_result(vec![f32::NEG_INFINITY, 0.0], 2).is_err());
+    }
+
 }

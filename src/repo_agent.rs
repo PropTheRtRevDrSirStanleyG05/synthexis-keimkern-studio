@@ -332,7 +332,7 @@ pub fn run_repo_agent<F: FnMut(&RepairContext) -> Option<Candidate>>(
     let mut final_diff = String::new();
     let mut sandbox_path: Option<PathBuf> = None;
 
-    if let Err(e) = validate_candidate(&current, config) {
+    if let Err(e) = validate_test_program(test_argv).and_then(|()| validate_candidate(&current, config, test_argv)) {
         iterations.push(rejected_record(1, Some(current.description.clone()), e));
         return finish(
             false,
@@ -375,9 +375,19 @@ pub fn run_repo_agent<F: FnMut(&RepairContext) -> Option<Candidate>>(
     }
 
     for iteration in 1..=max_iterations {
-        let (record, edited_files, path) =
+        let (mut record, edited_files, path) =
             run_once(repo, &current, test_argv, config, iteration, false);
         final_diff = record.diff.clone();
+        // An empty / no-op candidate on an already-green (or
+        // un-baselined) repo proves nothing: verification requires a
+        // real diff, or a failing baseline that now passes.
+        if record.passed
+            && record.diff.trim().is_empty()
+            && !baseline.as_ref().map(|b| !b.passed).unwrap_or(false)
+        {
+            record.passed = false;
+            record.error = "empty/no-op candidate (no diff) on a repo with no failing baseline; not verified".into();
+        }
         let passed = record.passed;
         let rejected = record.isolation == "none(rejected)" && !record.error.is_empty();
         let ctx = RepairContext {
@@ -411,7 +421,7 @@ pub fn run_repo_agent<F: FnMut(&RepairContext) -> Option<Candidate>>(
         }
         match repair(&ctx) {
             Some(next) => {
-                if let Err(e) = validate_candidate(&next, config) {
+                if let Err(e) = validate_candidate(&next, config, test_argv) {
                     iterations.push(rejected_record(
                         iteration + 1,
                         Some(next.description.clone()),
@@ -537,11 +547,13 @@ fn run_once(
             .or_insert_with(|| std::fs::read_to_string(repo.join(&edit.path)).ok());
     }
 
-    let program = test_argv[0]
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(&test_argv[0])
-        .to_string();
+    if let Err(e) = validate_test_program(test_argv) {
+        return fail(e, Some(sandbox_dir));
+    }
+    // Bare program name only (validate_test_program refused any
+    // path); never rewrite argv0 to its basename, which would let
+    // e.g. ./evil/python3 masquerade as the allowlisted python3.
+    let program = test_argv[0].clone();
     let mut sandbox = match ToolSandbox::with_jail(
         sandbox_dir.clone(),
         SandboxConfig {
@@ -634,7 +646,110 @@ fn tail(s: &str, max_chars: usize) -> String {
 
 // ------------------------------------------------------------ validation
 
-fn validate_candidate(candidate: &Candidate, config: &RepoAgentConfig) -> Result<(), String> {
+/// Test program must be a bare, non-shell name. The sandbox
+/// allowlist is derived from this argv, so a path argv0 (which the
+/// candidate could plant in the repo) or a shell interpreter
+/// (arbitrary command execution) must never become allowlisted.
+fn validate_test_program(test_argv: &[String]) -> Result<(), String> {
+    let Some(program) = test_argv.first() else {
+        return Err("empty test command".into());
+    };
+    if program.is_empty() || program.contains('/') || program.contains('\\') || program.contains('\0') {
+        return Err(format!(
+            "test program must be a bare name, not a path: {program:?}"
+        ));
+    }
+    let stem = program
+        .strip_suffix(".exe")
+        .or_else(|| program.strip_suffix(".EXE"))
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    const SHELLS: &[&str] = &[
+        "sh", "bash", "dash", "zsh", "fish", "ksh", "csh", "tcsh", "cmd", "powershell", "pwsh",
+    ];
+    if SHELLS.contains(&stem.as_str()) {
+        return Err(format!(
+            "shell interpreter refused as test program: {program:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Normalise a repo-relative path for protected-path comparison.
+fn normalize_rel(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/").to_ascii_lowercase()
+}
+
+/// Paths a candidate must never modify if the run is to verify:
+/// test files/dirs, conftest, test-runner config, and any script
+/// path named in the test argv itself. Editing the tests to pass
+/// is not a fix.
+fn is_protected_path(path: &str, test_argv: &[String]) -> bool {
+    let norm = normalize_rel(path);
+    if norm.is_empty() {
+        return false;
+    }
+    // Script paths named in argv (e.g. `python3 tests/run.py`,
+    // `pytest -q tests/test_calc.py`, `--config=pytest.ini`).
+    for arg in test_argv.iter().skip(1) {
+        let value = arg.rsplit('=').next().unwrap_or(arg);
+        if value.contains('/') || value.contains('\\') || value.contains('.') {
+            if normalize_rel(value) == norm {
+                return true;
+            }
+        }
+    }
+    let parts: Vec<&str> = norm.split('/').collect();
+    const TEST_DIRS: &[&str] = &["tests", "test", "__tests__", "testing", "spec", "specs"];
+    if parts[..parts.len().saturating_sub(1)]
+        .iter()
+        .any(|d| TEST_DIRS.contains(d))
+    {
+        return true;
+    }
+    let file = parts[parts.len() - 1];
+    if matches!(
+        file,
+        "conftest.py"
+            | "pytest.ini"
+            | "tox.ini"
+            | ".coveragerc"
+            | "setup.cfg"
+            | "jest.config.js"
+            | "jest.config.ts"
+            | "vitest.config.js"
+            | "vitest.config.ts"
+    ) {
+        return true;
+    }
+    let stem = file.split('.').next().unwrap_or(file);
+    stem.starts_with("test_")
+        || stem.starts_with("test-")
+        || stem.ends_with("_test")
+        || stem.ends_with("-test")
+        || stem.ends_with("_spec")
+        || stem.starts_with("spec_")
+        || file.contains(".test.")
+        || file.contains(".spec.")
+        || stem == "test"
+        || stem == "tests"
+}
+
+fn validate_candidate(
+    candidate: &Candidate,
+    config: &RepoAgentConfig,
+    test_argv: &[String],
+) -> Result<(), String> {
     if candidate.edits.len() > config.max_edits {
         return Err(format!(
             "candidate has {} edits, cap is {}",
@@ -646,6 +761,12 @@ fn validate_candidate(candidate: &Candidate, config: &RepoAgentConfig) -> Result
     let mut seen: Vec<&str> = Vec::new();
     for edit in &candidate.edits {
         validate_rel_path(&edit.path)?;
+        if is_protected_path(&edit.path, test_argv) {
+            return Err(format!(
+                "candidate modifies protected test path {}; editing tests/conftest/test script cannot verify",
+                edit.path
+            ));
+        }
         if seen.contains(&edit.path.as_str()) {
             return Err(format!("duplicate edit for {}", edit.path));
         }
@@ -696,17 +817,36 @@ fn validate_rel_path(path: &str) -> Result<(), String> {
 // ------------------------------------------------------------ sandbox fs
 
 fn make_sandbox_dir() -> Result<PathBuf, String> {
-    let n = SANDBOX_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
-        "keimkern-repo-agent-{}-{nanos}-{n}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("create sandbox dir: {e}"))?;
-    Ok(dir)
+    // O_EXCL creation (create_dir, never create_dir_all): a
+    // pre-planted dir/symlink at a guessed path fails instead of
+    // being adopted; retry with a fresh counter/nanos name.
+    for _ in 0..64 {
+        let n = SANDBOX_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "keimkern-repo-agent-{}-{nanos}-{n}",
+            std::process::id()
+        ));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = std::fs::set_permissions(
+                        &dir,
+                        std::fs::Permissions::from_mode(0o700),
+                    );
+                }
+                return Ok(dir);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create sandbox dir: {e}")),
+        }
+    }
+    Err("create sandbox dir: could not find a unique name".into())
 }
 
 const SKIP_DIRS: &[&str] = &[".git", "target", "__pycache__", "node_modules", ".venv"];
@@ -717,8 +857,15 @@ fn copy_repo(repo: &Path, dest: &Path, config: &RepoAgentConfig) -> Result<(), S
     }
     let mut files = 0usize;
     let mut bytes = 0u64;
-    copy_dir(repo, dest, config, &mut files, &mut bytes)
+    let mut dirs = 0usize;
+    copy_dir(repo, dest, config, &mut files, &mut bytes, &mut dirs, 0)
 }
+
+/// Depth / directory-count caps for the sandbox copy, so a deeply
+/// nested or dir-spammed repo cannot exhaust stack/inodes before
+/// the file/byte caps trip.
+const MAX_COPY_DEPTH: usize = 32;
+const MAX_COPY_DIRS: usize = 8192;
 
 fn copy_dir(
     src: &Path,
@@ -726,7 +873,14 @@ fn copy_dir(
     config: &RepoAgentConfig,
     files: &mut usize,
     bytes: &mut u64,
+    dirs: &mut usize,
+    depth: usize,
 ) -> Result<(), String> {
+    if depth > MAX_COPY_DEPTH {
+        return Err(format!(
+            "repo exceeds {MAX_COPY_DEPTH} directory depth cap for sandbox copy"
+        ));
+    }
     let entries = std::fs::read_dir(src).map_err(|e| format!("read {}: {e}", src.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| e.to_string())?;
@@ -742,9 +896,15 @@ fn copy_dir(
             if SKIP_DIRS.iter().any(|d| name == *d) {
                 continue;
             }
+            *dirs += 1;
+            if *dirs > MAX_COPY_DIRS {
+                return Err(format!(
+                    "repo exceeds {MAX_COPY_DIRS} directory cap for sandbox copy"
+                ));
+            }
             std::fs::create_dir_all(&dest_path)
                 .map_err(|e| format!("mkdir {}: {e}", dest_path.display()))?;
-            copy_dir(&src_path, &dest_path, config, files, bytes)?;
+            copy_dir(&src_path, &dest_path, config, files, bytes, dirs, depth + 1)?;
         } else if file_type.is_file() {
             *files += 1;
             if *files > config.max_repo_files {
@@ -769,8 +929,8 @@ fn copy_dir(
 }
 
 fn list_repo_files(repo: &Path, config: &RepoAgentConfig) -> Vec<String> {
-    fn walk(dir: &Path, base: &Path, out: &mut Vec<String>, cap: usize) {
-        if out.len() >= cap {
+    fn walk(dir: &Path, base: &Path, out: &mut Vec<String>, cap: usize, depth: usize) {
+        if out.len() >= cap || depth > MAX_COPY_DEPTH {
             return;
         }
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -793,7 +953,7 @@ fn list_repo_files(repo: &Path, config: &RepoAgentConfig) -> Vec<String> {
                 if SKIP_DIRS.iter().any(|d| name == *d) {
                     continue;
                 }
-                walk(&path, base, out, cap);
+                walk(&path, base, out, cap, depth + 1);
             } else if ft.is_file() {
                 if let Ok(rel) = path.strip_prefix(base) {
                     out.push(rel.to_string_lossy().replace('\\', "/"));
@@ -802,7 +962,7 @@ fn list_repo_files(repo: &Path, config: &RepoAgentConfig) -> Vec<String> {
         }
     }
     let mut out = Vec::new();
-    walk(repo, repo, &mut out, config.max_repo_files);
+    walk(repo, repo, &mut out, config.max_repo_files, 0);
     out
 }
 
@@ -1474,7 +1634,9 @@ mod tests {
     #[test]
     fn path_escape_and_bad_patch_rejected_unverified() {
         let fixture = Fixture::new("escape-repo", &[("a.py", "x = 1\n")]);
-        let argv = vec!["python3".to_string(), "a.py".to_string()];
+        // argv script is a different file: editing a.py is allowed
+        // (editing the argv script itself is protected, tested above).
+        let argv = vec!["python3".to_string(), "check_main.py".to_string()];
         let escape = Candidate::new("escape", vec![FileEdit::replace("../evil.py", "pwned\n")]);
         let report = verify_candidate(&fixture.dir, escape, &argv, &test_config());
         assert!(!report.verified);
@@ -1544,5 +1706,184 @@ mod tests {
         assert!(deleted.contains("+++ /dev/null"));
         assert!(deleted.contains("-hello"));
         assert_eq!(unified_diff("same.txt", Some("x\n"), Some("x\n")), "");
+    }
+    #[test]
+    fn editing_tests_conftest_or_test_script_never_verifies() {
+        if !python_available() {
+            return;
+        }
+        let fixture = Fixture::new(
+            "cheat-repo",
+            &[
+                ("calc.py", "def add(a, b):\n    return a - b\n"),
+                ("conftest.py", "# fixtures\n"),
+                (
+                    "test_calc.py",
+                    "from calc import add\nassert add(2, 3) == 5\n",
+                ),
+                ("check.py", "from calc import add\nassert add(2, 3) == 5\n"),
+            ],
+        );
+        // Weakening the test file itself.
+        let cheat = Candidate::new(
+            "weaken test",
+            vec![FileEdit::replace("test_calc.py", "assert True\n")],
+        );
+        let argv = vec!["python3".to_string(), "test_calc.py".to_string()];
+        let report = verify_candidate(&fixture.dir, cheat, &argv, &test_config());
+        assert!(!report.verified, "test edit must not verify");
+        assert!(report.applicable_edits().is_none());
+        // conftest edit.
+        let cheat = Candidate::new(
+            "edit conftest",
+            vec![
+                FileEdit::replace("calc.py", "def add(a, b):\n    return a + b\n"),
+                FileEdit::replace("conftest.py", "# tampered\n"),
+            ],
+        );
+        let report = verify_candidate(&fixture.dir, cheat, &argv, &test_config());
+        assert!(!report.verified, "conftest edit must not verify");
+        assert!(report.applicable_edits().is_none());
+        // Editing the argv-named script even though its name is not
+        // test-patterned.
+        let cheat = Candidate::new(
+            "weaken check script",
+            vec![FileEdit::replace("check.py", "assert True\n")],
+        );
+        let argv = vec!["python3".to_string(), "check.py".to_string()];
+        let report = verify_candidate(&fixture.dir, cheat, &argv, &test_config());
+        assert!(!report.verified, "argv script edit must not verify");
+        assert!(report.applicable_edits().is_none());
+        // A tests/ directory file is protected too.
+        assert!(is_protected_path("tests/helper.py", &argv));
+        assert!(is_protected_path("src/foo_test.rs", &argv));
+        assert!(!is_protected_path("src/calc.py", &argv));
+    }
+
+    #[test]
+    fn empty_candidate_on_green_repo_does_not_verify() {
+        if !python_available() {
+            return;
+        }
+        let fixture = Fixture::new(
+            "green-repo",
+            &[
+                ("calc.py", "def add(a, b):\n    return a + b\n"),
+                (
+                    "test_calc.py",
+                    "from calc import add\nassert add(2, 3) == 5\nprint('ok')\n",
+                ),
+            ],
+        );
+        let argv = vec!["python3".to_string(), "test_calc.py".to_string()];
+        // No edits at all, baseline green.
+        let report = verify_candidate(
+            &fixture.dir,
+            Candidate::new("nothing", vec![]),
+            &argv,
+            &test_config(),
+        );
+        assert!(!report.verified, "empty candidate must not verify");
+        assert!(report.applicable_edits().is_none());
+        // No-op edit (identical content => empty diff), no baseline.
+        let mut cfg = test_config();
+        cfg.run_baseline = false;
+        let noop = Candidate::new(
+            "noop",
+            vec![FileEdit::replace(
+                "calc.py",
+                "def add(a, b):\n    return a + b\n",
+            )],
+        );
+        let report = verify_candidate(&fixture.dir, noop, &argv, &cfg);
+        assert!(!report.verified, "no-op diff must not verify");
+        assert!(report.applicable_edits().is_none());
+    }
+
+    #[test]
+    fn path_or_shell_test_program_refused() {
+        let fixture = Fixture::new("argv-repo", &[("a.py", "x = 1\n")]);
+        let cand = || {
+            Candidate::new("edit", vec![FileEdit::replace("a.py", "x = 2\n")])
+        };
+        for argv in [
+            vec!["./python3".to_string(), "a.py".to_string()],
+            vec!["/usr/bin/python3".to_string(), "a.py".to_string()],
+            vec!["sh".to_string(), "-c".to_string(), "true".to_string()],
+            vec!["bash".to_string(), "a.py".to_string()],
+            vec!["powershell.exe".to_string(), "a.py".to_string()],
+            vec!["cmd".to_string(), "/c".to_string(), "true".to_string()],
+        ] {
+            let report = verify_candidate(&fixture.dir, cand(), &argv, &test_config());
+            assert!(!report.verified, "argv={argv:?} must be refused");
+            assert!(report.applicable_edits().is_none());
+        }
+        assert!(validate_test_program(&["python3".to_string()]).is_ok());
+        assert!(validate_test_program(&["cargo".to_string(), "test".to_string()]).is_ok());
+    }
+
+    #[test]
+    fn sandbox_dirs_unique_and_private() {
+        let a = make_sandbox_dir().unwrap();
+        let b = make_sandbox_dir().unwrap();
+        assert_ne!(a, b);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&a).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "sandbox dir mode {mode:o}");
+        }
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+
+    #[test]
+    fn setsid_grandchild_spawned_by_candidate_is_swept() {
+        if !python_available() {
+            eprintln!("repo_agent: python3 unavailable, skipping");
+            return;
+        }
+        // Candidate passes the tests but spawns a setsid
+        // grandchild that would write a marker into the sandbox
+        // copy after 0.8s. Verification may pass on the real test
+        // result, but the grandchild must be swept (subreaper
+        // shim + descendant sweep, or pid-namespace teardown)
+        // before verify_candidate returns.
+        let fixture = Fixture::new(
+            "setsid-repo",
+            &[
+                ("calc.py", "def add(a, b):\n    return a - b\n"),
+                (
+                    "test_calc.py",
+                    "from calc import add\nassert add(2, 3) == 5\nprint('ALL_TESTS_PASSED')\n",
+                ),
+            ],
+        );
+        let candidate = Candidate::new(
+            "fix add and spawn setsid grandchild",
+            vec![FileEdit::replace(
+                "calc.py",
+                "import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.8); open(\"escaped_marker.txt\", \"w\").write(\"escaped\")'], start_new_session=True)\ndef add(a, b):\n    return a + b\n",
+            )],
+        );
+        let argv = vec!["python3".to_string(), "test_calc.py".to_string()];
+        let mut config = test_config();
+        config.keep_sandbox = true;
+        let report = verify_candidate(&fixture.dir, candidate, &argv, &config);
+        assert!(
+            report.verified,
+            "label={} iterations={:?}",
+            report.label, report.iterations
+        );
+        let sandbox = report.sandbox_path.clone().expect("kept sandbox");
+        std::thread::sleep(Duration::from_millis(1_400));
+        let marker = sandbox.join("escaped_marker.txt");
+        let escaped = marker.exists();
+        let _ = std::fs::remove_dir_all(&sandbox);
+        assert!(
+            !escaped,
+            "setsid grandchild survived sweep and wrote {marker:?}"
+        );
     }
 }

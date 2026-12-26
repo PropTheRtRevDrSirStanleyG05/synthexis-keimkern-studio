@@ -53,7 +53,10 @@
 //! engages once the EMA has warmed up; the absolute floor guards
 //! the cold start) updates on every candidate
 //! presentation, written or skipped. On a skip, memory and momentum
-//! are untouched (momentum does not decay on skips).
+//! are untouched (momentum does not decay on skips). A non-finite
+//! loss (MSE overflow from huge magnitudes) is skipped entirely —
+//! no write, no EMA update — so it cannot poison the state; a write
+//! whose update would go non-finite is likewise rolled back.
 //!
 //! Learned data-dependent gates: a linear gate network on the step
 //! input `x` (on the key for `present`) produces
@@ -256,11 +259,18 @@ impl TitansConfig {
                 self.persistent_tokens
             ));
         }
-        if !self.surprise_threshold.is_finite() || self.surprise_threshold < 0.0 {
-            return Err("titans surprise_threshold must be finite and >= 0".into());
+        // Upper bounds reject absurd gate values (e.g. a corrupt
+        // checkpoint carrying 1e30): they would silently disable
+        // every write forever, and `gate_frac * ema` could overflow
+        // to an infinite threshold. 1e6 is already far beyond any
+        // MSE-scale surprise these latents produce.
+        if !self.surprise_threshold.is_finite()
+            || !(0.0..=1.0e6).contains(&self.surprise_threshold)
+        {
+            return Err("titans surprise_threshold must be finite and in [0, 1e6]".into());
         }
-        if !self.gate_frac.is_finite() || self.gate_frac < 0.0 {
-            return Err("titans gate_frac must be finite and >= 0".into());
+        if !self.gate_frac.is_finite() || !(0.0..=1.0e6).contains(&self.gate_frac) {
+            return Err("titans gate_frac must be finite and in [0, 1e6]".into());
         }
         Ok(())
     }
@@ -1809,16 +1819,46 @@ fn maybe_write<O: Ops>(
     }
     loss /= d as f32;
     let threshold = (cfg.gate_frac * state.ema).max(cfg.surprise_threshold);
-    let wrote = loss > threshold;
-    state.ema = 0.99 * state.ema + 0.01 * loss;
-    state.seen += 1;
+    state.seen = state.seen.saturating_add(1);
+    // Non-finite loss (huge key/value magnitudes overflow the MSE)
+    // must not poison the EMA or the memory: skip the write and
+    // leave the EMA untouched, so the state stays finite and
+    // round-trips through serialization.
+    if !loss.is_finite() {
+        return TitansWriteReport {
+            surprise: loss,
+            wrote: false,
+            eta: ops.value(eta),
+            alpha: ops.value(alpha),
+            theta: ops.value(theta),
+        };
+    }
+    let mut wrote = loss > threshold;
+    let mut rolled_back = false;
     if wrote {
         let g = inner_grad(ops, cfg, lay, base2, base2_h, &state.m, &inter, k, v);
         let keep = ops.one_minus(alpha);
         let (new_s, new_m) = ops.mem_update(eta, theta, keep, &state.s, &state.m, &g);
-        state.s = new_s;
-        state.m = new_m;
-        state.writes += 1;
+        // A finite-but-enormous loss can still drive the update
+        // non-finite; roll back rather than commit poisoned state.
+        if new_s
+            .iter()
+            .chain(new_m.iter())
+            .any(|x| !ops.value(*x).is_finite())
+        {
+            wrote = false;
+            rolled_back = true;
+        } else {
+            state.s = new_s;
+            state.m = new_m;
+            state.writes = state.writes.saturating_add(1);
+        }
+    }
+    // EMA updates only from a finite loss and only if the result
+    // stays finite (a huge finite loss must not overflow it).
+    let new_ema = 0.99 * state.ema + 0.01 * loss;
+    if !rolled_back && new_ema.is_finite() {
+        state.ema = new_ema;
     }
     TitansWriteReport {
         surprise: loss,
@@ -2012,6 +2052,30 @@ impl TitansMemory {
 
     pub fn config(&self) -> TitansConfig {
         self.cfg
+    }
+    /// Set the surprise threshold in place (params/momentum/EMA/
+    /// counters preserved). Fail-closed on an invalid value; this
+    /// replaces the old mutate-serialized-bytes pattern, which the
+    /// STTN0002 CRC trailer would (correctly) reject.
+    pub fn set_surprise_threshold(&mut self, threshold: f32) -> Result<(), String> {
+        let mut cfg = self.cfg;
+        cfg.surprise_threshold = threshold;
+        cfg.validate()?;
+        self.cfg = cfg;
+        Ok(())
+    }
+    /// Set mode/write-enabled in place (all state preserved).
+    pub fn set_mode_write_enabled(
+        &mut self,
+        mode: TitansMode,
+        write_enabled: bool,
+    ) -> Result<(), String> {
+        let mut cfg = self.cfg;
+        cfg.mode = mode;
+        cfg.write_enabled = write_enabled;
+        cfg.validate()?;
+        self.cfg = cfg;
+        Ok(())
     }
     /// Outer trainable parameter count (all of `params_flat`).
     pub fn parameter_count(&self) -> usize {
@@ -2313,10 +2377,13 @@ impl TitansMemory {
 
     // ------------------------------------------------------ serialization
 
+    /// Format STTN0002: STTN0001 payload (inner version 2) plus a
+    /// CRC-32 trailer over all preceding bytes. STTN0001 (inner
+    /// version 1, no CRC) remains readable; see `from_bytes`.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(b"STTN0001");
-        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(b"STTN0002");
+        out.extend_from_slice(&2u32.to_le_bytes());
         out.extend_from_slice(&self.seed.to_le_bytes());
         for n in [
             self.cfg.dim,
@@ -2341,17 +2408,41 @@ impl TitansMemory {
         out.extend_from_slice(&self.ema.to_le_bytes());
         out.extend_from_slice(&self.writes.to_le_bytes());
         out.extend_from_slice(&self.seen.to_le_bytes());
+        let crc = crate::session_state::crc32(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
         out
     }
 
     /// Fail-closed: magic, version, config bounds, exact lengths,
     /// finite values, and no trailing bytes are all enforced.
+    /// STTN0002 additionally requires its CRC-32 trailer to match
+    /// (checked before parsing, so corruption/truncation of a new
+    /// file cannot load); legacy STTN0001 has no CRC and loads as
+    /// before. The inner version must match the magic, so relabeling
+    /// a CRC'd file as legacy (or vice versa) is rejected: version
+    /// mismatch, or the CRC surfacing as trailing bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        let mut r = Reader { bytes, pos: 0 };
-        if r.take(8)? != b"STTN0001" {
-            return Err("titans bad magic".into());
+        if bytes.len() < 8 {
+            return Err("titans truncated".into());
         }
-        if r.u32()? != 1 {
+        let (body, want_version): (&[u8], u32) = match &bytes[..8] {
+            b"STTN0001" => (bytes, 1),
+            b"STTN0002" => {
+                if bytes.len() < 12 {
+                    return Err("titans truncated".into());
+                }
+                let (body, crc_bytes) = bytes.split_at(bytes.len() - 4);
+                let want = u32::from_le_bytes(crc_bytes.try_into().unwrap());
+                if crate::session_state::crc32(body) != want {
+                    return Err("titans crc mismatch".into());
+                }
+                (body, 2)
+            }
+            _ => return Err("titans bad magic".into()),
+        };
+        let mut r = Reader { bytes: body, pos: 0 };
+        r.take(8)?;
+        if r.u32()? != want_version {
             return Err("titans unsupported version".into());
         }
         let seed = r.u64()?;
@@ -2404,11 +2495,14 @@ impl TitansMemory {
         let ema = r.f32()?;
         let writes = r.u64()?;
         let seen = r.u64()?;
-        if r.pos != bytes.len() {
+        if r.pos != body.len() {
             return Err("titans trailing bytes".into());
         }
-        if params.iter().chain(momentum.iter()).any(|x| !x.is_finite()) || !ema.is_finite() {
-            return Err("titans non-finite state".into());
+        if params.iter().chain(momentum.iter()).any(|x| !x.is_finite())
+            || !ema.is_finite()
+            || ema < 0.0
+        {
+            return Err("titans non-finite state or negative ema".into());
         }
         let (base1, base2) = base_matrices(seed, &cfg);
         Ok(TitansMemory {
@@ -2455,6 +2549,14 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Recompute the STTN0002 CRC trailer after a deliberate payload
+    /// mutation, so semantic validation (not the CRC) is what fires.
+    fn fix_crc(bytes: &mut [u8]) {
+        let n = bytes.len();
+        let crc = crate::session_state::crc32(&bytes[..n - 4]);
+        bytes[n - 4..].copy_from_slice(&crc.to_le_bytes());
+    }
 
     fn rand_vec(rng: &mut Rng, n: usize, scale: f32) -> Vec<f32> {
         (0..n).map(|_| rng.gauss() * scale).collect()
@@ -2824,6 +2926,7 @@ mod tests {
         let mut nan_param = bytes.clone();
         // Header is 54 bytes; first param f32 follows.
         nan_param[54..58].copy_from_slice(&f32::NAN.to_le_bytes());
+        fix_crc(&mut nan_param);
         assert!(TitansMemory::from_bytes(&nan_param).is_err());
     }
 
@@ -2863,5 +2966,126 @@ mod tests {
         assert_eq!(cfg.mode, TitansMode::Mal);
         assert!(cfg.write_enabled);
         assert!(mem.state_bytes() > 0);
+    }
+
+    #[test]
+    fn nonfinite_loss_does_not_poison_ema_or_memory() {
+        let mut mem = TitansMemory::new(3, TitansConfig::new(8)).unwrap();
+        let k = vec![0.1; 8];
+        let v = vec![0.2; 8];
+        mem.present(&k, &v);
+        let ema_before = mem.surprise_ema();
+        let params_before = mem.params_flat();
+        // MSE overflows f32: loss is infinite.
+        let huge = vec![1.0e30; 8];
+        let report = mem.present(&huge, &huge);
+        assert!(!report.wrote, "non-finite loss must skip the write");
+        assert!(mem.surprise_ema().is_finite());
+        assert_eq!(mem.surprise_ema(), ema_before, "EMA must not be poisoned");
+        assert_eq!(mem.params_flat(), params_before, "memory untouched");
+        // State still round-trips and keeps working afterwards.
+        let restored = TitansMemory::from_bytes(&mem.to_bytes()).unwrap();
+        assert_eq!(restored, mem);
+        let mut mem = restored;
+        let report = mem.present(&k, &vec![-0.3; 8]);
+        assert!(report.surprise.is_finite());
+        assert!(mem.surprise_ema().is_finite());
+        assert!(TitansMemory::from_bytes(&mem.to_bytes()).is_ok());
+    }
+
+    #[test]
+    fn from_bytes_rejects_negative_ema_and_absurd_gate() {
+        let mem = TitansMemory::new(4, TitansConfig::new(8)).unwrap();
+        let bytes = mem.to_bytes();
+        // EMA is the f32 before writes/seen/CRC (last 24 bytes).
+        // fix_crc after each mutation: semantic validation must fire.
+        let mut neg_ema = bytes.clone();
+        let n = neg_ema.len();
+        neg_ema[n - 24..n - 20].copy_from_slice(&(-1.0f32).to_le_bytes());
+        fix_crc(&mut neg_ema);
+        assert!(TitansMemory::from_bytes(&neg_ema).is_err());
+        // surprise_threshold at 38, gate_frac at 42.
+        let mut absurd_threshold = bytes.clone();
+        absurd_threshold[38..42].copy_from_slice(&1.0e30f32.to_le_bytes());
+        fix_crc(&mut absurd_threshold);
+        assert!(TitansMemory::from_bytes(&absurd_threshold).is_err());
+        let mut absurd_gate = bytes.clone();
+        absurd_gate[42..46].copy_from_slice(&1.0e30f32.to_le_bytes());
+        fix_crc(&mut absurd_gate);
+        assert!(TitansMemory::from_bytes(&absurd_gate).is_err());
+        let mut bad_cfg = TitansConfig::new(8);
+        bad_cfg.surprise_threshold = 1.0e30;
+        assert!(bad_cfg.validate().is_err());
+        bad_cfg = TitansConfig::new(8);
+        bad_cfg.gate_frac = -0.5;
+        assert!(bad_cfg.validate().is_err());
+    }
+
+    #[test]
+    fn sttn0002_crc_and_sttn0001_legacy_load() {
+        let mut mem = TitansMemory::new(9, TitansConfig::new(8)).unwrap();
+        let mut rng = Rng(31);
+        for _ in 0..5 {
+            let k = rand_vec(&mut rng, 8, 0.7);
+            let v = rand_vec(&mut rng, 8, 0.7);
+            mem.present(&k, &v);
+        }
+        let bytes = mem.to_bytes();
+        assert_eq!(&bytes[..8], b"STTN0002");
+        assert_eq!(TitansMemory::from_bytes(&bytes).unwrap(), mem);
+        // Legacy STTN0001: same payload, magic/version downgraded,
+        // no CRC trailer. Must load identically (migration path).
+        let mut legacy = bytes[..bytes.len() - 4].to_vec();
+        legacy[..8].copy_from_slice(b"STTN0001");
+        legacy[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(TitansMemory::from_bytes(&legacy).unwrap(), mem);
+        // Corruption of payload or CRC, and truncation (incl. losing
+        // only the CRC), all fail closed on the new format.
+        let mut corrupt = bytes.clone();
+        corrupt[60] ^= 0x01;
+        assert!(TitansMemory::from_bytes(&corrupt).is_err());
+        let mut corrupt_crc = bytes.clone();
+        let n = corrupt_crc.len();
+        corrupt_crc[n - 1] ^= 0x01;
+        assert!(TitansMemory::from_bytes(&corrupt_crc).is_err());
+        assert!(TitansMemory::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+        assert!(TitansMemory::from_bytes(&bytes[..bytes.len() - 4]).is_err());
+        // Downgrade relabels cannot bypass the CRC: magic-only flip
+        // hits the inner-version check; magic+version flip leaves
+        // the CRC as trailing bytes.
+        let mut relabel = bytes.clone();
+        relabel[..8].copy_from_slice(b"STTN0001");
+        assert!(TitansMemory::from_bytes(&relabel).is_err());
+        relabel[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert!(TitansMemory::from_bytes(&relabel).is_err());
+        // In-place setters preserve state and validate.
+        let mut mem2 = mem.clone();
+        mem2.set_surprise_threshold(0.25).unwrap();
+        assert_eq!(mem2.config().surprise_threshold, 0.25);
+        assert_eq!(mem2.params_flat(), mem.params_flat());
+        assert_eq!((mem2.writes(), mem2.seen()), (mem.writes(), mem.seen()));
+        assert!(mem2.set_surprise_threshold(f32::NAN).is_err());
+        assert_eq!(mem2.config().surprise_threshold, 0.25);
+        mem2.set_mode_write_enabled(TitansMode::Mag, false).unwrap();
+        assert_eq!(mem2.config().mode, TitansMode::Mag);
+        assert!(!mem2.config().write_enabled);
+        assert_eq!(
+            TitansMemory::from_bytes(&mem2.to_bytes()).unwrap(),
+            mem2
+        );
+    }
+
+    #[test]
+    fn counters_saturate_instead_of_overflowing() {
+        let mut mem = TitansMemory::new(5, TitansConfig::new(8)).unwrap();
+        let block = mem.online_memory_params();
+        let momentum = mem.momentum();
+        mem.set_online_state(&block, &momentum, 0.0, u64::MAX, u64::MAX)
+            .unwrap();
+        let report = mem.present(&vec![0.1; 8], &vec![0.9; 8]);
+        assert_eq!(mem.seen(), u64::MAX);
+        if report.wrote {
+            assert_eq!(mem.writes(), u64::MAX);
+        }
     }
 }

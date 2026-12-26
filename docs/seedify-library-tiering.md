@@ -1,5 +1,13 @@
 # Library tiering: delta-vs-flagship, functional merging, hot/cold
 
+> **Historical (pre-2026-12-25 seed era).** Seed AI / seedification — the
+> seedify family, seeded flagship library, seedified-teacher pipeline,
+> conductor host, and keimseed CLI — was removed on 2026-12-25; the code
+> and GUI paths described below no longer exist in this repository.
+> Kept as dated research history only; do not follow as current
+> instructions. (The deterministic seeded ternary basis inside the
+> Chimera core is a separate mechanism and remains.)
+
 Plan: 113 frontier-scenario models + 4 native = 117 entries, 261.4 GB raw
 (3bpw seed; native at native bpw), 237.9 GB entropy-coded (v3 x0.910).
 Library is KEPT: nothing below deletes anything. "Pruned generic" (59

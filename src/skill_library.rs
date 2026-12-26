@@ -180,7 +180,7 @@ fn is_numbered_snapshot_stem(stem: &str) -> bool {
 //   <name>[.vN].json                 trainer checkpoint v34, OR a
 //                                    core-only manifest JSON
 //   <name>[.vN].json.keim.ckpt       KEIMKRN9 core checkpoint (sidecar)
-//   <name>[.vN].json.keimstate       KEIMST5 session recurrence (sidecar)
+//   <name>[.vN].json.keimstate       KEIMST6 session recurrence (KEIMST1-5 load) (sidecar)
 //   <name>[.vN].json.keimbus         KEIMBUS1 ChimeraState bus (sidecar)
 //   <name>[.vN].json.tierweights     KEIMWGT1 Tier2 weights (sidecar)
 //   <name>[.vN].json.lockmeta.json   sidecar lengths + CRC-32 (sidecar)

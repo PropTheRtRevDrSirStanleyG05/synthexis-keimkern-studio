@@ -2398,24 +2398,17 @@ impl KeimState {
     }
 
     /// Set the surprise floor for Titans test-time writes. Values are
-    /// clamped to a finite, useful interval. The threshold lives in the
-    /// Titans config, so the session memory rebuilds with outer/memory
-    /// parameters preserved; momentum/EMA/counters reset (documented).
+    /// clamped to a finite, useful interval. Only the threshold
+    /// changes; parameters, momentum, EMA, and counters are
+    /// preserved exactly.
     pub fn set_titans_surprise_threshold(&mut self, threshold: f32) {
         if !threshold.is_finite() {
             return;
         }
-        if let Some(memory) = self.titans.take() {
-            let mut config = memory.config();
-            config.surprise_threshold = threshold.clamp(1.0e-5, 4.0);
-            // Seed is not exposed; rebuild from serialized bytes so the
-            // seeded base and online state carry over exactly, then only
-            // the threshold differs. from_bytes validates fail-closed.
-            let mut bytes = memory.to_bytes();
-            // Threshold f32 offset in STTN0001: magic8+ver4+seed8+4*u32
-            // +mode1+write1 = 38.
-            bytes[38..42].copy_from_slice(&config.surprise_threshold.to_le_bytes());
-            self.titans = TitansMemory::from_bytes(&bytes).ok().or(Some(memory));
+        if let Some(memory) = self.titans.as_mut() {
+            // In-place setter: mutating serialized bytes would break
+            // the STTN0002 CRC trailer and silently no-op.
+            let _ = memory.set_surprise_threshold(threshold.clamp(1.0e-5, 4.0));
         }
     }
 
@@ -2467,6 +2460,25 @@ impl KeimState {
         if core.mat.len() != eff || core.conv_hist.len() != eff || core.rosa_hist.len() != eff
             || core.cond.len() != eff {
             return Err("chimera bus core layer count mismatch".into());
+        }
+        // Alpha gates are either absent (disabled/legacy) or the
+        // full ALPHA_SPECS x basis_k set; a partial set would index
+        // out of bounds in the alpha-gated matvec paths. Conditioning
+        // and gates must be finite.
+        let alpha_want = ALPHA_SPECS * model.cfg.basis_k;
+        if !(core.alpha_gates.is_empty() || core.alpha_gates.len() == alpha_want) {
+            return Err(format!(
+                "chimera bus alpha_gates length {} != 0 or {alpha_want}",
+                core.alpha_gates.len()
+            ));
+        }
+        if core
+            .cond
+            .iter()
+            .chain(core.alpha_gates.iter())
+            .any(|(x, y)| !x.is_finite() || !y.is_finite())
+        {
+            return Err("chimera bus conditioning/alpha gates non-finite".into());
         }
         let dh = model.d_head();
         for (e, m) in core.mat.iter().enumerate() {
@@ -2551,19 +2563,23 @@ impl KeimState {
     /// history, ROSA masks, conditioning, alpha gates, JEPA/TTT state,
     /// Titans neural memory, and RMA slot array) so sessions can
     /// persist/transfer under one API model id (docs/session-state.md).
-    /// Format KEIMST5: KEIMST4 fields with the prototype one-vector
-    /// Titans state replaced by length-prefixed `TitansMemory::to_bytes`
-    /// and `RmaMixer::to_bytes` session state (JEPA latent state and
-    /// counters are in the KEIMST2+ fields; the JEPA EMA target is model
-    /// parameters, persisted in the checkpoint, not session state).
-    /// KEIMST1-4 remain readable: the old one-vector memory/momentum are
-    /// discarded (they have no meaning in the associative MLP memory),
-    /// while the surprise threshold migrates (legacy step count has different
-    /// semantics and is not carried into Titans `seen`).
+    /// Format KEIMST6: KEIMST5 fields (length-prefixed
+    /// `TitansMemory::to_bytes` / `RmaMixer::to_bytes` session state;
+    /// JEPA latent state and counters are in the KEIMST2+ fields; the
+    /// JEPA EMA target is model parameters, persisted in the
+    /// checkpoint, not session state) plus a CRC-32 trailer over all
+    /// preceding bytes. KEIMST1-5 remain readable (no CRC; nested
+    /// STTN0001/SRMA0001 blobs in a KEIMST5 file load via their own
+    /// legacy readers, and re-saving upgrades the whole file to
+    /// KEIMST6/STTN0002/SRMA0002): the old one-vector memory/momentum
+    /// are discarded (they have no meaning in the associative MLP
+    /// memory), while the surprise threshold migrates (legacy step
+    /// count has different semantics and is not carried into Titans
+    /// `seen`).
     pub fn to_bytes(&self, model: &KeimModel) -> Vec<u8> {
         let cfg = &model.cfg;
         let mut out = Vec::new();
-        out.extend_from_slice(b"KEIMST5\0");
+        out.extend_from_slice(b"KEIMST6\0");
         for v in [
             cfg.seed,
             cfg.hidden as u64,
@@ -2617,12 +2633,18 @@ impl KeimState {
         }
         put_blob(&mut out, self.titans.as_ref().map(TitansMemory::to_bytes));
         put_blob(&mut out, self.rma.as_ref().map(RmaMixer::to_bytes));
+        let crc = crate::session_state::crc32(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
         out
     }
 
     /// Restore a serialized Chimera state; refuses cfg mismatch,
     /// truncation, trailing bytes, and non-finite values (fail closed:
     /// a corrupt session restarts fresh, never half-applies).
+    /// KEIMST6 additionally requires its CRC-32 trailer to match
+    /// (checked before parsing); KEIMST1-5 have no CRC and load as
+    /// before. Relabeling a KEIMST6 file as KEIMST5 leaves the CRC
+    /// as trailing bytes and is rejected.
     pub fn from_bytes(model: &KeimModel, buf: &[u8]) -> Result<KeimState, String> {
         struct Rd<'a> {
             buf: &'a [u8],
@@ -2662,16 +2684,30 @@ impl KeimState {
             }
         }
         let cfg = &model.cfg;
-        let mut rd = Rd { buf, pos: 0 };
-        let magic = rd.take(8)?;
-        let format_version = match magic {
-            b"KEIMST1\0" => 1,
-            b"KEIMST2\0" => 2,
-            b"KEIMST3\0" => 3,
-            b"KEIMST4\0" => 4,
-            b"KEIMST5\0" => 5,
+        if buf.len() < 8 {
+            return Err("keimstate truncated".into());
+        }
+        let (body, format_version): (&[u8], u32) = match &buf[..8] {
+            b"KEIMST1\0" => (buf, 1),
+            b"KEIMST2\0" => (buf, 2),
+            b"KEIMST3\0" => (buf, 3),
+            b"KEIMST4\0" => (buf, 4),
+            b"KEIMST5\0" => (buf, 5),
+            b"KEIMST6\0" => {
+                if buf.len() < 12 {
+                    return Err("keimstate truncated".into());
+                }
+                let (body, crc_bytes) = buf.split_at(buf.len() - 4);
+                let want = u32::from_le_bytes(crc_bytes.try_into().unwrap());
+                if crate::session_state::crc32(body) != want {
+                    return Err("keimstate crc mismatch".into());
+                }
+                (body, 6)
+            }
             _ => return Err("keimstate bad magic".into()),
         };
+        let mut rd = Rd { buf: body, pos: 0 };
+        rd.take(8)?;
         let fp = [
             cfg.seed,
             cfg.hidden as u64,
@@ -2749,6 +2785,24 @@ impl KeimState {
             return Err("keimstate cond shape mismatch".into());
         }
         let alpha_gates = pairs(rd.f32s(2 * ALPHA_SPECS * cfg.basis_k.max(1))?)?;
+        // Alpha gates are either absent (0, disabled/legacy) or the
+        // full ALPHA_SPECS x basis_k set; anything partial would
+        // index out of bounds later. (cond/alpha finiteness is
+        // enforced by rd.f32s above.)
+        let alpha_want = ALPHA_SPECS * cfg.basis_k;
+        if !(alpha_gates.is_empty() || alpha_gates.len() == alpha_want) {
+            return Err(format!(
+                "keimstate alpha_gates length {} != 0 or {alpha_want}",
+                alpha_gates.len()
+            ));
+        }
+        if cond
+            .iter()
+            .chain(alpha_gates.iter())
+            .any(|(x, y)| !x.is_finite() || !y.is_finite())
+        {
+            return Err("keimstate conditioning/alpha gates non-finite".into());
+        }
         let (jepa_state, jepa_steps) = if format_version >= 2 {
             let state = rd.f32s(cfg.hidden)?;
             let expected = if model.jepa_enabled() { cfg.hidden } else { 0 };
@@ -2789,12 +2843,33 @@ impl KeimState {
                 }
                 Ok(Some(rd.take(len)?.to_vec()))
             };
+            // Structural config (and seed identity) must match the
+            // model template exactly: session sync copies outer
+            // params by template layout, so a same-dim blob with a
+            // different mem_hidden/rank/slots would panic on slice
+            // copy at step time. Mode/write/threshold are session
+            // state and may legitimately differ (sync reconciles
+            // mode/write; the surprise threshold is session-owned).
             let titans = match read_blob(&mut rd)? {
                 Some(bytes) => {
                     let memory = TitansMemory::from_bytes(&bytes)
                         .map_err(|e| format!("keimstate Titans state invalid: {e}"))?;
-                    if memory.config().dim != cfg.hidden {
-                        return Err("keimstate Titans dim mismatch".into());
+                    let template = model.titans_template().ok_or(
+                        "keimstate Titans state present but model has no Titans block",
+                    )?;
+                    let (got, want) = (memory.config(), template.config());
+                    if got.dim != want.dim
+                        || got.mem_hidden != want.mem_hidden
+                        || got.rank != want.rank
+                        || got.persistent_tokens != want.persistent_tokens
+                        || memory.seed() != template.seed()
+                    {
+                        return Err(format!(
+                            "keimstate Titans config mismatch: got dim={} mem_hidden={} rank={} persistent={} seed={}, want dim={} mem_hidden={} rank={} persistent={} seed={}",
+                            got.dim, got.mem_hidden, got.rank, got.persistent_tokens,
+                            memory.seed(), want.dim, want.mem_hidden, want.rank,
+                            want.persistent_tokens, template.seed()
+                        ));
                     }
                     Some(memory)
                 }
@@ -2804,8 +2879,19 @@ impl KeimState {
                 Some(bytes) => {
                     let mixer = RmaMixer::from_bytes(&bytes)
                         .map_err(|e| format!("keimstate RMA state invalid: {e}"))?;
-                    if mixer.config().dim != cfg.hidden {
-                        return Err("keimstate RMA dim mismatch".into());
+                    let template = model.rma_template().ok_or(
+                        "keimstate RMA state present but model has no RMA block",
+                    )?;
+                    let (got, want) = (mixer.config(), template.config());
+                    if got.dim != want.dim
+                        || got.slots != want.slots
+                        || mixer.seed() != template.seed()
+                    {
+                        return Err(format!(
+                            "keimstate RMA config mismatch: got dim={} slots={} seed={}, want dim={} slots={} seed={}",
+                            got.dim, got.slots, mixer.seed(), want.dim, want.slots,
+                            template.seed()
+                        ));
                     }
                     Some(mixer)
                 }
@@ -2834,17 +2920,16 @@ impl KeimState {
             let _legacy_steps = rd.u64()?;
             let mut titans = model.titans_template();
             if let Some(memory) = titans.as_mut() {
-                let mut bytes = memory.to_bytes();
-                bytes[38..42].copy_from_slice(&surprise_threshold.to_le_bytes());
-                if let Ok(rebuilt) = TitansMemory::from_bytes(&bytes) {
-                    *memory = rebuilt;
-                }
+                // In-place setter (serialized-byte mutation would
+                // break the STTN0002 CRC). Threshold was validated
+                // to [1e-5, 4] above, inside the setter's range.
+                let _ = memory.set_surprise_threshold(surprise_threshold);
             }
             (titans, model.rma_template())
         } else {
             (model.titans_template(), model.rma_template())
         };
-        if rd.pos != buf.len() {
+        if rd.pos != body.len() {
             return Err("keimstate trailing bytes".into());
         }
         Ok(KeimState {
@@ -3374,17 +3459,9 @@ impl KeimModel {
         };
         let config = memory.config();
         if config.mode != self.titans_mode || config.write_enabled != self.titans_write_enabled {
-            // STTN0001 layout: mode byte at 36, write_enabled at 37.
-            let mut bytes = memory.to_bytes();
-            bytes[36] = match self.titans_mode {
-                TitansMode::Mal => 0,
-                TitansMode::Mag => 1,
-                TitansMode::Mac => 2,
-            };
-            bytes[37] = u8::from(self.titans_write_enabled);
-            if let Ok(rebuilt) = TitansMemory::from_bytes(&bytes) {
-                *memory = rebuilt;
-            }
+            // In-place setter (serialized-byte mutation would break
+            // the STTN0002 CRC and silently keep the old mode).
+            let _ = memory.set_mode_write_enabled(self.titans_mode, self.titans_write_enabled);
         }
         let m_len = titans_memory_block_len(&memory.config());
         let mut flat = memory.params_flat();
@@ -3404,12 +3481,9 @@ impl KeimModel {
             return;
         };
         if mixer.config().write_enabled != self.rma_write_enabled {
-            // SRMA0001 layout: write_enabled byte at 28.
-            let mut bytes = mixer.to_bytes();
-            bytes[28] = u8::from(self.rma_write_enabled);
-            if let Ok(rebuilt) = RmaMixer::from_bytes(&bytes) {
-                *mixer = rebuilt;
-            }
+            // In-place setter (serialized-byte mutation would break
+            // the SRMA0002 CRC and silently keep the old flag).
+            mixer.set_write_enabled(self.rma_write_enabled);
         }
         // set_params_flat preserves the online-written slot delta.
         let count = mixer.parameter_count();
@@ -8116,10 +8190,10 @@ mod tests {
         assert_eq!(state.rma_steps(), 1);
         assert!(state.titans_writes() <= 1);
 
-        // KEIMST5 persistence: Titans/RMA session state round-trips and
+        // KEIMST6 persistence: Titans/RMA session state round-trips and
         // continued stepping matches the unrestored session exactly.
         let snapshot = state.to_bytes(&model);
-        assert_eq!(&snapshot[..8], b"KEIMST5\0");
+        assert_eq!(&snapshot[..8], b"KEIMST6\0");
         let mut restored = KeimState::from_bytes(&model, &snapshot).expect("restore state");
         assert_eq!(restored.titans_mal_steps(), 1);
         assert_eq!(restored.rma_steps(), 1);
@@ -8159,6 +8233,76 @@ mod tests {
         model.step_embedding(&mut ablated_state, &embedding);
         assert_eq!(ablated_state.titans_mal_steps(), 0);
         assert_eq!(ablated_state.rma_steps(), 1);
+    }
+
+    #[test]
+    fn session_state_validation_alpha_gates_and_memory_config() {
+        let model = small_model();
+        // Partial alpha_gates in KEIMST6: rejected, not a later
+        // out-of-bounds panic in alpha-gated matvec.
+        let mut state = model.new_state(ROLE_CHAT);
+        state.alpha_gates = vec![(1.0, 0.0)];
+        assert!(KeimState::from_bytes(&model, &state.to_bytes(&model)).is_err());
+        // Full set and empty set both load.
+        state.alpha_gates = vec![(1.0, 0.0); ALPHA_SPECS * model.cfg.basis_k];
+        assert!(KeimState::from_bytes(&model, &state.to_bytes(&model)).is_ok());
+        state.alpha_gates = Vec::new();
+        assert!(KeimState::from_bytes(&model, &state.to_bytes(&model)).is_ok());
+        // Non-finite cond in KEIMST6: rejected.
+        let mut state = model.new_state(ROLE_CHAT);
+        state.cond[0] = (f32::NAN, 0.0);
+        assert!(KeimState::from_bytes(&model, &state.to_bytes(&model)).is_err());
+        let mut state = model.new_state(ROLE_CHAT);
+        state.alpha_gates = vec![(f32::INFINITY, 0.0); ALPHA_SPECS * model.cfg.basis_k];
+        assert!(KeimState::from_bytes(&model, &state.to_bytes(&model)).is_err());
+
+        // import_core_state: same validation on the bus path.
+        let mut state = model.new_state(ROLE_CHAT);
+        let mut core = state.export_core_state(&model);
+        core.alpha_gates = vec![(1.0, 0.0)];
+        assert!(state.import_core_state(&model, &core).is_err());
+        let mut core = state.export_core_state(&model);
+        core.cond[0] = (0.0, f32::NAN);
+        assert!(state.import_core_state(&model, &core).is_err());
+        let mut core = state.export_core_state(&model);
+        core.alpha_gates = vec![(1.0, f32::INFINITY); ALPHA_SPECS * model.cfg.basis_k];
+        assert!(state.import_core_state(&model, &core).is_err());
+        // Untampered core imports fine.
+        let core = state.export_core_state(&model);
+        assert!(state.import_core_state(&model, &core).is_ok());
+
+        // KEIMST6 Titans structural config mismatch (same dim,
+        // different mem_hidden): rejected at load, not a panic in
+        // session sync at step time.
+        let mut state = model.new_state(ROLE_CHAT);
+        let template = state.titans.as_ref().unwrap();
+        let mut cfg = template.config();
+        cfg.mem_hidden += 8;
+        state.titans = Some(TitansMemory::new(template.seed(), cfg).unwrap());
+        let err = KeimState::from_bytes(&model, &state.to_bytes(&model))
+            .err()
+            .expect("titans config mismatch must be rejected");
+        assert!(err.contains("Titans config mismatch"), "{err}");
+        // Titans seed mismatch likewise.
+        let mut state = model.new_state(ROLE_CHAT);
+        let template = state.titans.as_ref().unwrap();
+        state.titans =
+            Some(TitansMemory::new(template.seed() ^ 1, template.config()).unwrap());
+        assert!(KeimState::from_bytes(&model, &state.to_bytes(&model)).is_err());
+        // KEIMST6 RMA structural config mismatch (slots).
+        let mut state = model.new_state(ROLE_CHAT);
+        let template = state.rma.as_ref().unwrap();
+        let mut cfg = template.config();
+        cfg.slots += 1;
+        state.rma = Some(RmaMixer::new(template.seed(), cfg).unwrap());
+        let err = KeimState::from_bytes(&model, &state.to_bytes(&model))
+            .err()
+            .expect("rma config mismatch must be rejected");
+        assert!(err.contains("RMA config mismatch"), "{err}");
+        // Session-owned surprise threshold still round-trips.
+        let mut state = model.new_state(ROLE_CHAT);
+        state.set_titans_surprise_threshold(4.0);
+        assert!(KeimState::from_bytes(&model, &state.to_bytes(&model)).is_ok());
     }
 
     #[test]
@@ -8449,7 +8593,50 @@ mod tests {
     }
 
     #[test]
-    fn legacy_keimstate_v1_v2_v3_load_and_keimst5_persists_joint_recurrence() {
+    fn keimst6_crc_corruption_rejected_and_keimst5_legacy_loads() {
+        let model = small_model();
+        let mut state = model.new_state(ROLE_CHAT);
+        model.step_embedding(&mut state, &vec![0.2; model.cfg.hidden]);
+        let snapshot = state.to_bytes(&model);
+        assert_eq!(&snapshot[..8], b"KEIMST6\0");
+        let restored = KeimState::from_bytes(&model, &snapshot).unwrap();
+        assert_eq!(
+            restored.titans.as_ref().unwrap().to_bytes(),
+            state.titans.as_ref().unwrap().to_bytes()
+        );
+        // Payload corruption, CRC corruption, and truncation
+        // (including losing only the CRC) fail closed.
+        let mut corrupt = snapshot.clone();
+        let mid = corrupt.len() / 2;
+        corrupt[mid] ^= 0x01;
+        assert!(KeimState::from_bytes(&model, &corrupt).is_err());
+        let mut corrupt_crc = snapshot.clone();
+        let n = corrupt_crc.len();
+        corrupt_crc[n - 1] ^= 0x01;
+        assert!(KeimState::from_bytes(&model, &corrupt_crc).is_err());
+        assert!(KeimState::from_bytes(&model, &snapshot[..snapshot.len() - 1]).is_err());
+        assert!(KeimState::from_bytes(&model, &snapshot[..snapshot.len() - 4]).is_err());
+        let mut trailing = snapshot.clone();
+        trailing.push(0);
+        assert!(KeimState::from_bytes(&model, &trailing).is_err());
+        // Downgrade relabel cannot bypass the CRC: the trailer
+        // surfaces as trailing bytes under KEIMST5.
+        let mut relabel = snapshot.clone();
+        relabel[..8].copy_from_slice(b"KEIMST5\0");
+        assert!(KeimState::from_bytes(&model, &relabel).is_err());
+        // Genuine legacy KEIMST5 (same payload, no CRC trailer)
+        // loads and migrates; re-saving upgrades to KEIMST6.
+        let mut legacy = snapshot[..snapshot.len() - 4].to_vec();
+        legacy[..8].copy_from_slice(b"KEIMST5\0");
+        let migrated = KeimState::from_bytes(&model, &legacy).unwrap();
+        assert_eq!(migrated.titans_mal_steps(), state.titans_mal_steps());
+        assert_eq!(migrated.rma_steps(), state.rma_steps());
+        assert_eq!(&migrated.to_bytes(&model)[..8], b"KEIMST6\0");
+        assert_eq!(migrated.to_bytes(&model), snapshot);
+    }
+
+    #[test]
+    fn legacy_keimstate_v1_v2_v3_load_and_keimst6_persists_joint_recurrence() {
         let full_model = small_model();
         let mut legacy_model = KeimModel::new_legacy(full_model.cfg.clone());
         let legacy_params_len = legacy_model.params.len();
@@ -8460,7 +8647,9 @@ mod tests {
 
         let legacy_state = legacy_model.new_state(ROLE_CHAT);
         let mut v2_bytes = legacy_state.to_bytes(&legacy_model);
-        assert_eq!(&v2_bytes[..8], b"KEIMST5\0");
+        assert_eq!(&v2_bytes[..8], b"KEIMST6\0");
+        // Strip the KEIMST6 CRC trailer to build legacy payloads.
+        v2_bytes.truncate(v2_bytes.len() - 4);
         // Legacy model has no Titans/RMA: KEIMST5 tail is two empty blobs.
         v2_bytes.truncate(v2_bytes.len() - 8);
         v2_bytes[..8].copy_from_slice(b"KEIMST3\0");
@@ -8511,7 +8700,8 @@ mod tests {
         let mut jepa_state = jepa_only.new_state(ROLE_CHAT);
         jepa_only.step_embedding(&mut jepa_state, &embedding);
         let mut jepa_v2 = jepa_state.to_bytes(&jepa_only);
-        assert_eq!(&jepa_v2[..8], b"KEIMST5\0");
+        assert_eq!(&jepa_v2[..8], b"KEIMST6\0");
+        jepa_v2.truncate(jepa_v2.len() - 4); // strip KEIMST6 CRC
         let blob_tail = 4
             + jepa_state.titans.as_ref().unwrap().to_bytes().len()
             + 4
@@ -8536,7 +8726,7 @@ mod tests {
         assert_eq!(active_state.jepa_steps(), 1);
         assert_eq!(active_state.ttt_e2e_steps(), 1);
         let v3_bytes = active_state.to_bytes(&full_model);
-        assert_eq!(&v3_bytes[..8], b"KEIMST5\0");
+        assert_eq!(&v3_bytes[..8], b"KEIMST6\0");
         assert!(active_state.titans_mal_steps() > 0);
         let restored_active = KeimState::from_bytes(&full_model, &v3_bytes).unwrap();
         assert_eq!(restored_active.jepa_state, active_state.jepa_state);
@@ -8559,7 +8749,7 @@ mod tests {
 
         // KEIMST4 prototype payload migrates: threshold carries over,
         // one-vector memory/momentum are discarded.
-        let mut v4_bytes = v3_bytes[..v3_bytes.len()
+        let mut v4_bytes = v3_bytes[..v3_bytes.len() - 4 // KEIMST6 CRC
             - (4 + active_state.titans.as_ref().unwrap().to_bytes().len()
                 + 4
                 + active_state.rma.as_ref().unwrap().to_bytes().len())]

@@ -1,5 +1,13 @@
 # Combined Intelligence — design + prototype
 
+> **Historical (pre-2026-12-25 seed era).** Seed AI / seedification — the
+> seedify family, seeded flagship library, seedified-teacher pipeline,
+> conductor host, and keimseed CLI — was removed on 2026-12-25; the code
+> and GUI paths described below no longer exist in this repository.
+> Kept as dated research history only; do not follow as current
+> instructions. (The deterministic seeded ternary basis inside the
+> Chimera core is a separate mechanism and remains.)
+
 Stanley's vision (2026-12-12): combine every seeded model into one
 combined intelligence that automatically picks the best layers to run
 in 8 GB VRAM (or whatever is available — less for some people), with

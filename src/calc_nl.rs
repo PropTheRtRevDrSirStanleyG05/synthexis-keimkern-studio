@@ -31,6 +31,10 @@
 //! * JS bugs fixed: "what is the 10th prime" (the framing strip broke the
 //!   JS pattern), hyphenated numbers ("twenty-one" evaluated as 20-1), and
 //!   negative factorisation now includes the `-1` factor.
+//! * Word problems (story + final question) are perceived by the
+//!   precision-first template extractor in the word-problem section below:
+//!   every numeral must be consumed, units must agree, and ambiguity
+//!   abstains, so the grounding gate only ever receives verified traces.
 //! * List patterns (mean/stddev) reject non-numeric tokens instead of
 //!   silently dropping them as JS did; the sigma-sum range is capped at
 //!   1,000,000 terms (JS allowed 10,000,000 evaluations).
@@ -1477,6 +1481,12 @@ pub fn ask(question: &str) -> Result<NlAnswer, String> {
     if s.is_empty() {
         return Err("empty query".to_string());
     }
+    // Word-problem perception: precision-first story templates. Only the
+    // story + final-question shape can match, so the symbolic/NL patterns
+    // below are unaffected; abstention falls through to them.
+    if let Some(ans) = word_problem(original) {
+        return Ok(ans);
+    }
 
     // integrate X from A to B (numeric definite)
     if let Some(rest) = strip_pattern(
@@ -1585,25 +1595,43 @@ pub fn ask(question: &str) -> Result<NlAnswer, String> {
         }
         let diff = format!("({})-({})", lhs, rhs);
         let f = |x: f64| eval_with_var(&diff, 'x', x);
+        // Collect every root in [-10, 10], not just the first bracket
+        // hit: `x^2=4` has two roots and reporting only one (without
+        // saying so) is a wrong answer. Roots on a bracket boundary
+        // are found twice and deduplicated.
+        let mut roots: Vec<f64> = Vec::new();
         let mut b0 = -10.0;
         while b0 < 10.0 {
             if let Ok(root) = find_root(&f, b0, b0 + 2.0) {
-                if root.is_finite() {
-                    let residual = f(root)?;
-                    return Ok(answer(
-                        format!(
-                            "x = {}  (verify: LHS−RHS = {})",
-                            fmt_num(root),
-                            fmt_num(residual)
-                        ),
-                        Some(root),
-                        None,
-                    ));
+                if root.is_finite()
+                    && !roots.iter().any(|r: &f64| (r - root).abs() < 1e-7)
+                {
+                    roots.push(root);
                 }
             }
             b0 += 2.0;
         }
-        return Err("no root found in [-10,10] (try a narrower question)".to_string());
+        if roots.is_empty() {
+            return Err("no root found in [-10,10] (try a narrower question)".to_string());
+        }
+        let mut max_residual = 0.0f64;
+        for root in &roots {
+            max_residual = max_residual.max(f(*root)?.abs());
+        }
+        let joined = roots
+            .iter()
+            .map(|r| format!("x = {}", fmt_num(*r)))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        return Ok(answer(
+            format!(
+                "{}  (verify: |LHS−RHS| <= {} for each root in [-10,10])",
+                joined,
+                fmt_num(max_residual)
+            ),
+            Some(roots[0]),
+            None,
+        ));
     }
 
     // factorial of N / N factorial (extension; JS engine has postfix !)
@@ -1951,12 +1979,26 @@ pub fn ask(question: &str) -> Result<NlAnswer, String> {
             let parsed = parse_sum(&body);
             match parsed {
                 Some((a_str, b_str, expr)) => {
-                    let a = eval_value(&a_str)?.round() as i64;
-                    let b = eval_value(&b_str)?.round() as i64;
+                    // Checked bounds arithmetic: extreme bounds must
+                    // error, never overflow `b - a` / `n += 1` (a
+                    // saturating f64->i64 cast made `b - a` panic in
+                    // debug builds for e.g. -1e30..1e30).
+                    let bound = |s: &str| -> Result<i64, String> {
+                        let v = eval_value(s)?.round();
+                        if !v.is_finite() || v.abs() > 9.0e15 {
+                            return Err("sum bound out of range".to_string());
+                        }
+                        Ok(v as i64)
+                    };
+                    let a = bound(&a_str)?;
+                    let b = bound(&b_str)?;
                     if b < a {
                         return Err("upper bound < lower bound".to_string());
                     }
-                    if b - a > 1_000_000 {
+                    let span = b
+                        .checked_sub(a)
+                        .ok_or_else(|| "range too large".to_string())?;
+                    if span > 1_000_000 {
                         return Err("range too large".to_string());
                     }
                     let var = ['k', 'n', 'i', 'x']
@@ -1964,13 +2006,18 @@ pub fn ask(question: &str) -> Result<NlAnswer, String> {
                         .find(|v| has_standalone_var(&expr, *v));
                     let mut total = 0.0;
                     let mut n = a;
-                    while n <= b {
+                    loop {
                         let term = match var {
                             Some(v) => eval_with_var(&expr, v, n as f64)?,
                             None => eval_value(&expr)?,
                         };
                         total += term;
-                        n += 1;
+                        if n == b {
+                            break;
+                        }
+                        n = n
+                            .checked_add(1)
+                            .ok_or_else(|| "range too large".to_string())?;
                     }
                     return value_answer(&format!("Σ[{},{}] {}", a, b, expr), total);
                 }
@@ -2195,6 +2242,2906 @@ fn clean_bound(s: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Word-problem perception (precision-first, deterministic)
+//
+// A GSM8K-style story problem is answered only when ALL of the following
+// hold; otherwise this layer abstains (`None`) and `ask` falls through to
+// the older patterns / Err, so the grounding gate never receives a guessed
+// trace:
+//
+// * a final interrogative sentence is present (the text ends in `?`, with
+//   no earlier `?`) and at least one declarative story sentence precedes it;
+// * every numeral in story + question is consumed by exactly one template
+//   slot (an unconsumed number — a distractor, a year, an age — abstains);
+// * date / phone / range / approximation / vague-quantifier guards pass;
+// * units are consistent along every operation (money with money, the same
+//   count/measure noun, rate time-unit == elapsed time-unit);
+// * the result is sane (finite, non-negative, integral for discrete
+//   counts, exact division where the wording requires it, percent bounds);
+// * ambiguity abstains: every template that fully matches is collected and
+//   if two give different values the problem is not answered.
+//
+// Templates: buys N at $X each (single + multi-item), change from a payment,
+// rate x time (and rate division), groups of / packs, ledger gain-loss
+// chains, split equally, unit price, percent / discount / tax / tip,
+// half / double / twice, relational more / fewer / times-as-many (with
+// chains and total / difference questions), sum / difference / product
+// chains, and compositions of the above via the entity-ledger engine
+// (groups then give-away, rate then extra, purchase then percent, ledger
+// then split, relational then ledger, ...).
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum WpUnit {
+    Money,
+    /// Discrete count noun, singularised key + display form as written.
+    Count(String, String),
+    /// Continuous measure noun (miles, liters, hours, ...).
+    Measure(String, String),
+    /// Dimensionless / generic total ("how many in all").
+    Generic,
+}
+
+impl WpUnit {
+    fn key(&self) -> &str {
+        match self {
+            WpUnit::Money => "$",
+            WpUnit::Count(k, _) | WpUnit::Measure(k, _) => k,
+            WpUnit::Generic => "",
+        }
+    }
+    fn label(&self) -> String {
+        match self {
+            WpUnit::Money => "dollars".to_string(),
+            WpUnit::Count(_, d) | WpUnit::Measure(_, d) => d.clone(),
+            WpUnit::Generic => String::new(),
+        }
+    }
+    fn is_discrete(&self) -> bool {
+        matches!(self, WpUnit::Count(..))
+    }
+    /// Same dimension for add/subtract: identical noun, or one side generic.
+    fn compatible(&self, other: &WpUnit) -> bool {
+        match (self, other) {
+            (WpUnit::Generic, _) | (_, WpUnit::Generic) => true,
+            (WpUnit::Money, WpUnit::Money) => true,
+            _ => self.key() == other.key() && !self.key().is_empty(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct WpNum {
+    value: f64,
+    sent: usize,
+    tok: usize,
+    money: bool,
+    percent: bool,
+    /// Noun immediately following the number, singularised.
+    noun: Option<String>,
+    noun_display: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct Wp {
+    /// Tokenised sentences; the last is the question.
+    sents: Vec<Vec<String>>,
+    nums: Vec<WpNum>,
+    /// Lowercased proper names found in the original casing.
+    names: Vec<String>,
+}
+
+impl Wp {
+    fn question(&self) -> &[String] {
+        self.sents.last().map(|s| s.as_slice()).unwrap_or(&[])
+    }
+    fn qsent(&self) -> usize {
+        self.sents.len() - 1
+    }
+    fn story_nums(&self) -> impl Iterator<Item = (usize, &WpNum)> {
+        let q = self.qsent();
+        self.nums.iter().enumerate().filter(move |(_, n)| n.sent < q)
+    }
+    fn question_nums(&self) -> Vec<usize> {
+        let q = self.qsent();
+        self.nums
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.sent == q)
+            .map(|(i, _)| i)
+            .collect()
+    }
+    fn sent_nums(&self, sent: usize) -> Vec<usize> {
+        self.nums
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.sent == sent)
+            .map(|(i, _)| i)
+            .collect()
+    }
+    fn has_word(&self, sent: usize, words: &[&str]) -> bool {
+        self.sents
+            .get(sent)
+            .map(|s| s.iter().any(|t| words.contains(&t.as_str())))
+            .unwrap_or(false)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct WpSol {
+    value: f64,
+    expr: String,
+    unit: WpUnit,
+    kind: &'static str,
+    /// Money result that was rounded to cents (tax/tip/discount).
+    rounded_cents: bool,
+}
+
+fn wp_singular(w: &str) -> String {
+    match w {
+        "people" => return "person".to_string(),
+        "children" => return "child".to_string(),
+        "men" => return "man".to_string(),
+        "women" => return "woman".to_string(),
+        "feet" => return "foot".to_string(),
+        "teeth" => return "tooth".to_string(),
+        "geese" => return "goose".to_string(),
+        "mice" => return "mouse".to_string(),
+        _ => {}
+    }
+    if let Some(stem) = w.strip_suffix("ies") {
+        if stem.len() >= 2 {
+            return format!("{}y", stem);
+        }
+    }
+    if w.ends_with("ches") || w.ends_with("shes") || w.ends_with("sses")
+        || w.ends_with("xes") || w.ends_with("zes")
+    {
+        return w[..w.len() - 2].to_string();
+    }
+    if w.len() > 3 {
+        if let Some(stem) = w.strip_suffix('s') {
+            if !stem.ends_with('s') {
+                return stem.to_string();
+            }
+        }
+    }
+    w.to_string()
+}
+
+const WP_MEASURE: &[&str] = &[
+    "mile", "kilometer", "kilometre", "meter", "metre", "centimeter", "centimetre",
+    "millimeter", "millimetre", "foot", "inch", "yard", "liter", "litre",
+    "milliliter", "millilitre", "kilogram", "gram", "milligram", "pound",
+    "ounce", "gallon", "cup", "hour", "minute", "second", "day", "week",
+    "month", "year", "degree", "watt", "kilowatt", "joule", "calorie",
+    "kilocalorie", "ton", "tonne", "acre", "hectare",
+];
+
+const WP_TIME: &[&str] = &["hour", "minute", "second", "day", "week", "month", "year"];
+
+fn wp_unit_for(noun: &str, display: &str) -> WpUnit {
+    if WP_MEASURE.contains(&noun) {
+        WpUnit::Measure(noun.to_string(), display.to_string())
+    } else {
+        WpUnit::Count(noun.to_string(), display.to_string())
+    }
+}
+
+/// Words that may follow a number without being its unit noun.
+const WP_NOT_NOUN: &[&str] = &[
+    "each", "per", "more", "fewer", "less", "total", "in", "of", "and", "to",
+    "for", "at", "with", "than", "left", "altogether", "together", "is",
+    "are", "was", "were", "a", "an", "the", "then", "now", "altogether",
+    "dollars", "dollar", "cents", "cent", "percent", "times", "as", "on",
+    "by", "from", "into", "among", "between", "or", "if", "when", "after",
+    "before", "over", "under", "about", "out", "off", "up", "down", "away",
+    "back", "again", "all", "full", "equal", "equally", "long", "tall",
+    "old", "wide", "deep", "high", "far", "much", "many", "does", "do",
+    "did", "has", "have", "had", "gets", "get", "costs", "cost",
+];
+
+fn wp_is_number_token(t: &str) -> Option<f64> {
+    if t.is_empty() || !t.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+        return None;
+    }
+    if let Some((a, b)) = t.split_once('/') {
+        let a: f64 = a.replace(',', "").parse().ok()?;
+        let b: f64 = b.replace(',', "").parse().ok()?;
+        if b == 0.0 {
+            return None;
+        }
+        return Some(a / b);
+    }
+    t.replace(',', "").parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Tokenise one sentence: words, numbers (decimals, thousands commas,
+/// `a/b` fractions), and single symbol tokens `$ % + - * / = ( )`.
+fn wp_tokenise(s: &str) -> Vec<String> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_alphabetic() || c == '\'' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_alphabetic() || chars[i] == '\'') {
+                i += 1;
+            }
+            let w: String = chars[start..i].iter().collect::<String>().to_lowercase();
+            let w = w.trim_matches('\'').to_string();
+            if !w.is_empty() {
+                out.push(w);
+            }
+        } else if c.is_ascii_digit() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            // Thousands separators: ,ddd groups with no space.
+            while i + 4 <= chars.len()
+                && chars[i] == ','
+                && chars[i + 1..i + 4].iter().all(|d| d.is_ascii_digit())
+                && (i + 4 == chars.len() || !chars[i + 4].is_ascii_digit())
+            {
+                i += 4;
+            }
+            // Decimal part.
+            if i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
+                i += 1;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            // Fraction a/b (single slash, digits both sides).
+            if i + 1 < chars.len()
+                && chars[i] == '/'
+                && chars[i + 1].is_ascii_digit()
+                && !chars[start..i].contains(&'.')
+            {
+                i += 1;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            out.push(chars[start..i].iter().collect());
+        } else if "$%+-*/=()~".contains(c) {
+            out.push(c.to_string());
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn wp_names(original: &str) -> Vec<String> {
+    const NOT_NAME: &[&str] = &[
+        "the", "a", "an", "she", "he", "it", "they", "there", "each", "how",
+        "what", "in", "on", "after", "then", "first", "second", "third",
+        "finally", "next", "if", "when", "now", "today", "yesterday",
+        "tomorrow", "one", "two", "three", "four", "five", "six", "seven",
+        "eight", "nine", "ten", "mr", "mrs", "ms", "dr", "i", "this",
+        "that", "these", "those", "every", "all", "both", "half", "double",
+        "twice", "find", "calculate", "determine", "january", "february",
+        "march", "april", "may", "june", "july", "august", "september",
+        "october", "november", "december", "monday", "tuesday", "wednesday",
+        "thursday", "friday", "saturday", "sunday",
+    ];
+    let mut names: Vec<String> = Vec::new();
+    for raw in original.split(|c: char| !c.is_alphabetic() && c != '\'') {
+        if raw.len() < 2 {
+            continue;
+        }
+        let mut cs = raw.chars();
+        let first = cs.next().unwrap();
+        if first.is_uppercase() && cs.clone().any(|c| c.is_lowercase()) {
+            let lower = raw.to_lowercase();
+            if !NOT_NAME.contains(&lower.as_str()) && !names.contains(&lower) {
+                names.push(lower);
+            }
+        }
+    }
+    names
+}
+
+/// Parse + guard phase. `None` = abstain before any template runs.
+fn wp_parse(original: &str) -> Option<Wp> {
+    let text = original.trim();
+    // Final question required; exactly one '?', at the very end.
+    if !text.ends_with('?') || text.matches('?').count() != 1 {
+        return None;
+    }
+    // Digit + scale word ("3 dozen", "5 hundred") is rewritten to a
+    // protected marker token so words_to_numbers does not turn the scale
+    // word into a second numeral ("3 12 eggs") or glue it ("312 eggs").
+    let mut attached = String::with_capacity(text.len());
+    let lower_text = text.to_lowercase();
+    let mut rest = text;
+    let mut rest_lower = lower_text.as_str();
+    loop {
+        let mut found: Option<(usize, &str)> = None;
+        for w in [" dozen", " hundred", " thousand", " million"] {
+            let mut from = 0;
+            while let Some(rel) = rest_lower[from..].find(w) {
+                let idx = from + rel;
+                if idx > 0 && rest_lower.as_bytes()[idx - 1].is_ascii_digit() {
+                    if found.map(|(f, _)| idx < f).unwrap_or(true) {
+                        found = Some((idx, w));
+                    }
+                    break;
+                }
+                from = idx + 1;
+            }
+        }
+        let Some((idx, w)) = found else {
+            attached.push_str(rest);
+            break;
+        };
+        attached.push_str(&rest[..idx]);
+        attached.push_str(&format!(" z{} ", &w[1..]));
+        rest = &rest[idx + w.len()..];
+        rest_lower = &rest_lower[idx + w.len()..];
+    }
+    let lowered = words_to_numbers(&attached);
+    // Split sentences on . ! ; that are not inside a decimal.
+    let chars: Vec<char> = lowered.chars().collect();
+    let mut raw_sents: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '?' {
+            cur.push(c);
+            raw_sents.push(std::mem::take(&mut cur));
+        } else if (c == '.' || c == '!' || c == ';')
+            && !(c == '.'
+                && i > 0
+                && chars[i - 1].is_ascii_digit()
+                && i + 1 < chars.len()
+                && chars[i + 1].is_ascii_digit())
+        {
+            raw_sents.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.trim().is_empty() {
+        raw_sents.push(cur);
+    }
+    let tokenised: Vec<Vec<String>> = raw_sents
+        .iter()
+        .map(|s| wp_tokenise(s))
+        .filter(|t| !t.is_empty())
+        .collect();
+    // Compound story sentences joined by "(and) then" are two ledger
+    // events: "loses 5 marbles and then finds 3 marbles".
+    let mut sents: Vec<Vec<String>> = Vec::new();
+    for (idx, sent) in tokenised.iter().enumerate() {
+        if idx + 1 == tokenised.len() {
+            sents.push(sent.clone());
+            continue;
+        }
+        let mut start = 0;
+        for i in 1..sent.len() {
+            // "eats 2 apples and buys 3 apples": split before a second
+            // verb clause (purchase lists start with a numeral, not a
+            // verb, so they stay intact).
+            let and_verb = sent[i] == "and"
+                && i + 1 < sent.len()
+                && (WP_GAIN_VERBS.contains(&sent[i + 1].as_str())
+                    || WP_LOSS_VERBS.contains(&sent[i + 1].as_str())
+                    || WP_BUY_VERBS.contains(&sent[i + 1].as_str()))
+                && sent[start..i]
+                    .iter()
+                    .any(|t| wp_is_number_token(t).is_some());
+            if and_verb {
+                if i > start {
+                    sents.push(sent[start..i].to_vec());
+                }
+                start = i + 1;
+                continue;
+            }
+            if sent[i] == "then" {
+                let end = if sent[i - 1] == "and" { i - 1 } else { i };
+                if end > start {
+                    sents.push(sent[start..end].to_vec());
+                }
+                start = i + 1;
+            }
+        }
+        if start < sent.len() {
+            sents.push(sent[start..].to_vec());
+        }
+    }
+    if sents.len() < 2 {
+        // Question-only chains ("What is the sum of 4, 5 and 6?",
+        // "What is double 15?") are the one story-free exception.
+        let q = &sents[0];
+        if !q.iter().any(|t| {
+            matches!(t.as_str(), "sum" | "product" | "difference" | "double" | "twice")
+        }) {
+            return None; // need story + question
+        }
+    }
+    let question = sents.last().unwrap();
+    let q_start_ok = matches!(
+        question.first().map(|s| s.as_str()),
+        Some("how") | Some("what") | Some("find") | Some("calculate") | Some("determine")
+    ) || ((question.first().map(|s| s.as_str()) == Some("if")
+        || question
+            .iter()
+            .any(|t| matches!(t.as_str(), "later" | "ago")))
+        && question
+            .iter()
+            .any(|t| matches!(t.as_str(), "how" | "what")));
+    if !q_start_ok {
+        return None;
+    }
+    // A second interrogative clause inside the question is ambiguous.
+    if question.windows(2).any(|w| {
+        (w[0] == "and" || w[0] == "then") && (w[1] == "how" || w[1] == "what")
+    }) {
+        return None;
+    }
+
+    // ---- global guards over the whole token stream ----
+    let flat: Vec<&str> = sents.iter().flat_map(|s| s.iter().map(|t| t.as_str())).collect();
+    let has_seq = |seq: &[&str]| flat.windows(seq.len()).any(|w| w == seq);
+    // Approximation / inequality / vague quantity: never exact.
+    const APPROX: &[&str] = &[
+        "about", "around", "roughly", "approximately", "approx", "almost",
+        "nearly", "estimated", "estimate", "some", "several", "various",
+        "certain", "few", "either", "or", "~", "±",
+    ];
+    if flat.iter().any(|t| APPROX.contains(t)) {
+        return None;
+    }
+    for seq in [
+        &["at", "least"][..],
+        &["at", "most"][..],
+        &["up", "to"][..],
+        &["no", "more", "than"][..],
+        &["no", "fewer", "than"][..],
+        &["no", "less", "than"][..],
+        &["or", "so"][..],
+        &["more", "or", "less"][..],
+        &["does", "not"][..],
+        &["do", "not"][..],
+        &["did", "not"][..],
+        &["no", "longer"][..],
+    ] {
+        if has_seq(seq) {
+            return None;
+        }
+    }
+    // Months / weekdays with a numeral nearby are dates, not quantities.
+    const MONTHS: &[&str] = &[
+        "january", "february", "march", "april", "may", "june", "july",
+        "august", "september", "october", "november", "december",
+    ];
+    if flat.iter().any(|t| MONTHS.contains(t)) {
+        return None;
+    }
+    // Returns/refunds/exchanges and conditionals in the story change the
+    // quantity in ways no template here models: abstain.
+    if flat.iter().any(|t| {
+        matches!(
+            *t,
+            "return" | "returns" | "returned" | "refund" | "refunds"
+                | "exchange" | "exchanges" | "cancel" | "cancels" | "cancelled"
+                | "instead" | "never"
+        )
+    }) {
+        return None;
+    }
+    if sents[..sents.len() - 1]
+        .iter()
+        .any(|sent| sent.iter().any(|t| t == "if"))
+    {
+        return None;
+    }
+    // Ordinals (1st, 2nd, ...) are positions, not quantities here.
+    if flat.iter().any(|t| {
+        let (digits, suffix) = t.split_at(t.len().saturating_sub(2));
+        t.len() > 2
+            && digits.chars().all(|c| c.is_ascii_digit())
+            && matches!(suffix, "st" | "nd" | "rd" | "th")
+    }) {
+        return None;
+    }
+    // Ordinal words outside sentence-initial sequencing position.
+    for sent in &sents {
+        for (i, t) in sent.iter().enumerate() {
+            if matches!(t.as_str(), "first" | "second" | "third" | "fourth" | "fifth")
+                && i != 0
+            {
+                return None;
+            }
+        }
+    }
+
+    // Distributive "Sara and Tom each have 5 marbles" is not modelled.
+    {
+        let names = wp_names(text);
+        if names.len() >= 2
+            && sents[..sents.len() - 1].iter().any(|sent| {
+                sent.iter().any(|t| t == "each")
+                    && sent.iter().filter(|t| names.contains(t)).count() >= 2
+            })
+        {
+            return None;
+        }
+    }
+
+    // ---- numeral inventory ----
+    let mut nums: Vec<WpNum> = Vec::new();
+    for (si, sent) in sents.iter().enumerate() {
+        for (ti, tok) in sent.iter().enumerate() {
+            let Some(value) = wp_is_number_token(tok) else { continue };
+            // "each one costs $2": the rewritten pronoun "one" is not a
+            // quantity slot.
+            if value == 1.0
+                && ti > 0
+                && sent[ti - 1] == "each"
+                && sent
+                    .get(ti + 1)
+                    .map(|t| matches!(t.as_str(), "costs" | "cost" | "is" | "gets"))
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            // A bare 7+ digit run (no separators) is a phone/id, not a count.
+            if tok.len() >= 7 && tok.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            if !(0.0..=1e9).contains(&value) {
+                return None;
+            }
+            let prev = if ti > 0 { sent[ti - 1].as_str() } else { "" };
+            let next = sent.get(ti + 1).map(|s| s.as_str()).unwrap_or("");
+            let next2 = sent.get(ti + 2).map(|s| s.as_str()).unwrap_or("");
+            let money = prev == "$"
+                || matches!(next, "dollars" | "dollar" | "cents" | "cent" | "bucks");
+            let percent = next == "%" || next == "percent";
+            // Digit + scale word ("3 dozen eggs", "5 hundred marbles"):
+            // words_to_numbers only rewrites word-number runs.
+            let scale = match next {
+                "zdozen" => Some(12.0),
+                "zhundred" => Some(100.0),
+                "zthousand" => Some(1_000.0),
+                "zmillion" => Some(1_000_000.0),
+                _ => None,
+            };
+            let (noun, noun_display) = if let Some(_scale) = scale {
+                if !next2.is_empty()
+                    && next2.chars().all(|c| c.is_alphabetic())
+                    && !WP_NOT_NOUN.contains(&next2)
+                {
+                    (Some(wp_singular(next2)), Some(next2.to_string()))
+                } else {
+                    (None, None)
+                }
+            } else if money || percent {
+                (None, None)
+            } else if !next.is_empty()
+                && next.chars().all(|c| c.is_alphabetic())
+                && !WP_NOT_NOUN.contains(&next)
+            {
+                // Adjective + noun ("30 baseball cards", "5 red marbles"):
+                // the unit is the second word.
+                const ADJECTIVES: &[&str] = &[
+                    "red", "blue", "green", "yellow", "black", "white",
+                    "orange", "purple", "pink", "brown", "gray", "grey",
+                    "big", "small", "large", "little", "new", "baseball",
+                    "soccer", "tennis", "golf", "hockey", "football",
+                    "basketball", "trading", "comic", "golden", "silver",
+                ];
+                if ADJECTIVES.contains(&next)
+                    && !next2.is_empty()
+                    && next2.chars().all(|c| c.is_alphabetic())
+                    && !WP_NOT_NOUN.contains(&next2)
+                {
+                    (Some(wp_singular(next2)), Some(next2.to_string()))
+                } else {
+                    (Some(wp_singular(next)), Some(next.to_string()))
+                }
+            } else if matches!(next, "more" | "fewer" | "less")
+                && !next2.is_empty()
+                && next2.chars().all(|c| c.is_alphabetic())
+                && !WP_NOT_NOUN.contains(&next2)
+            {
+                (Some(wp_singular(next2)), Some(next2.to_string()))
+            } else {
+                (None, None)
+            };
+            // Year in date context.
+            if value.fract() == 0.0
+                && (1900.0..=2099.0).contains(&value)
+                && (matches!(prev, "in" | "on" | "during" | "since" | "year")
+                    || next == "year")
+            {
+                return None;
+            }
+            nums.push(WpNum {
+                value: if matches!(next, "cents" | "cent") {
+                    value / 100.0
+                } else if let Some(scale) = scale {
+                    value * scale
+                } else {
+                    value
+                },
+                sent: si,
+                tok: ti,
+                money,
+                percent,
+                noun,
+                noun_display,
+            });
+        }
+    }
+    if nums.is_empty()
+        || (sents.len() >= 2 && !nums.iter().any(|n| n.sent < sents.len() - 1))
+    {
+        return None;
+    }
+
+    // Numeric-pattern guards: date / phone / range / inequality-before-num.
+    for sent in &sents {
+        for w in sent.windows(3) {
+            let a = wp_is_number_token(&w[0]).is_some();
+            let b = wp_is_number_token(&w[2]).is_some();
+            if a && b && (w[1] == "-" || w[1] == "/") {
+                return None; // date, phone, or range: not story arithmetic
+            }
+            if a && b && w[1] == "to" {
+                return None; // range "3 to 5"
+            }
+        }
+        for w in sent.windows(2) {
+            // "more/fewer/less/greater than <num>", "over/under <num>".
+            if wp_is_number_token(&w[1]).is_some()
+                && matches!(w[0].as_str(), "over" | "under")
+            {
+                return None;
+            }
+        }
+        for w in sent.windows(3) {
+            if wp_is_number_token(&w[2]).is_some()
+                && w[1] == "than"
+                && matches!(w[0].as_str(), "more" | "fewer" | "less" | "greater")
+            {
+                return None;
+            }
+            if w[0] == "between"
+                && wp_is_number_token(&w[1]).is_some()
+                && !flat.iter().any(|t| *t == "difference")
+            {
+                return None;
+            }
+        }
+        // Negative quantity / below zero.
+        if sent.first().map(|t| t.as_str()) == Some("-") {
+            return None;
+        }
+    }
+    if has_seq(&["below", "zero"]) || flat.iter().any(|t| *t == "negative") {
+        return None;
+    }
+
+    Some(Wp {
+        sents,
+        nums,
+        names: wp_names(text),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum WpQuestion {
+    Money,
+    Change,
+    PerUnitMoney,
+    /// Count/measure question; noun key if named ("how many marbles").
+    Count(Option<String>),
+    /// "how many boxes/packs/groups" — packs-division target noun.
+    Containers(String),
+    Total,
+    Difference,
+    RatePer(String), // per <time>
+    EachShare,
+    Unknown,
+}
+
+fn wp_question(wp: &Wp) -> WpQuestion {
+    let q = wp.question();
+    let has = |words: &[&str]| q.iter().any(|t| words.contains(&t.as_str()));
+    let seq = |a: &str, b: &str| q.windows(2).any(|w| w[0] == a && w[1] == b);
+    if has(&["change"]) && (seq("how", "much") || has(&["receive", "receives", "get", "gets", "back"])) {
+        return WpQuestion::Change;
+    }
+    if seq("per", "hour") || seq("per", "day") || seq("per", "minute")
+        || seq("per", "second") || seq("per", "week") || seq("per", "month")
+        || seq("per", "year")
+    {
+        let pos = q.iter().position(|t| t == "per").unwrap();
+        return WpQuestion::RatePer(wp_singular(&q[pos + 1]));
+    }
+    if (seq("how", "many") && has(&["more", "fewer", "less"]) && has(&["than"]))
+        || has(&["difference"])
+    {
+        return WpQuestion::Difference;
+    }
+    if has(&["each"]) && (seq("how", "many") || seq("how", "much"))
+        && has(&["get", "gets", "receive", "receives", "have", "has"])
+        && !has(&["cost", "costs", "pay", "price"])
+    {
+        return WpQuestion::EachShare;
+    }
+    if (has(&["each"]) || has(&["per"]) || seq("one", "cost") || has(&["unit"]))
+        && has(&["cost", "costs", "price", "pay", "much"])
+    {
+        return WpQuestion::PerUnitMoney;
+    }
+    if seq("how", "much")
+        && has(&[
+            "cost", "costs", "pay", "pays", "paid", "spend", "spends", "spent",
+            "price", "money", "change", "charge", "total",
+        ])
+    {
+        return WpQuestion::Money;
+    }
+    if has(&["cost", "price"]) && has(&["total", "final", "altogether"]) {
+        return WpQuestion::Money;
+    }
+    if seq("how", "many") {
+        // Noun after "how many" (skipping full/more/total).
+        let pos = q.iter().position(|t| t == "many").unwrap();
+        let mut i = pos + 1;
+        while i < q.len() && matches!(q[i].as_str(), "full" | "more" | "total") {
+            i += 1;
+        }
+        if i < q.len()
+            && q[i].chars().all(|c| c.is_alphabetic())
+            && !WP_NOT_NOUN.contains(&q[i].as_str())
+            && !matches!(q[i].as_str(), "does" | "do" | "did" | "are" | "is" | "were" | "was")
+        {
+            let noun = wp_singular(&q[i]);
+            if noun == "dollar" || noun == "cent" {
+                return WpQuestion::Money;
+            }
+            if matches!(
+                noun.as_str(),
+                "box" | "pack" | "bag" | "group" | "crate" | "carton" | "basket"
+                    | "shelf" | "row" | "bus" | "van" | "table" | "team" | "class"
+            ) && has(&["need", "needed", "needs", "full", "make", "makes", "fill", "fills", "required", "require"])
+            {
+                return WpQuestion::Containers(noun);
+            }
+            return WpQuestion::Count(Some(noun));
+        }
+        if has(&["altogether", "total", "together", "all"]) {
+            return WpQuestion::Total;
+        }
+        return WpQuestion::Count(None);
+    }
+    if seq("how", "much") {
+        // "how much water/distance/..." or bare how much (money-leaning only
+        // when the story is money; matchers check unit compatibility).
+        let pos = q.iter().position(|t| t == "much").unwrap();
+        if let Some(w) = q.get(pos + 1) {
+            if w.chars().all(|c| c.is_alphabetic()) && !WP_NOT_NOUN.contains(&w.as_str()) {
+                return WpQuestion::Count(Some(wp_singular(w)));
+            }
+        }
+        return WpQuestion::Money;
+    }
+    if has(&["total", "altogether", "together", "combined", "sum", "product", "double", "twice"]) {
+        return WpQuestion::Total;
+    }
+    if seq("how", "long") || seq("how", "tall") || seq("how", "far")
+        || seq("how", "old") || seq("how", "wide") || seq("how", "heavy")
+    {
+        return WpQuestion::Count(None);
+    }
+    if has(&["final", "left", "remain", "remains", "remaining"]) {
+        return WpQuestion::Count(None);
+    }
+    WpQuestion::Unknown
+}
+
+/// Does a solution unit satisfy the question shape?
+fn wp_unit_answers(unit: &WpUnit, q: &WpQuestion) -> bool {
+    match q {
+        WpQuestion::Money | WpQuestion::Change | WpQuestion::PerUnitMoney => {
+            *unit == WpUnit::Money
+        }
+        WpQuestion::Count(Some(noun)) => unit.key() == noun || *unit == WpUnit::Generic,
+        WpQuestion::Count(None) | WpQuestion::EachShare | WpQuestion::Difference => {
+            *unit != WpUnit::Money || matches!(q, WpQuestion::Difference)
+        }
+        WpQuestion::Containers(noun) => unit.key() == noun,
+        WpQuestion::Total => true,
+        WpQuestion::RatePer(_) => *unit != WpUnit::Generic,
+        WpQuestion::Unknown => false,
+    }
+}
+
+fn wp_is_int(v: f64) -> bool {
+    (v - v.round()).abs() < 1e-9
+}
+
+/// Final sanity gate shared by every template.
+fn wp_sane(sol: &WpSol, q: &WpQuestion) -> bool {
+    let v = sol.value;
+    if !v.is_finite() || v < 0.0 || v > 1e12 {
+        return false;
+    }
+    if sol.unit.is_discrete() && !wp_is_int(v) {
+        return false;
+    }
+    if sol.unit == WpUnit::Money && sol.rounded_cents {
+        if (v * 100.0 - (v * 100.0).round()).abs() > 1e-6 {
+            return false;
+        }
+    }
+    wp_unit_answers(&sol.unit, q)
+}
+
+// ---- purchase item scan (shared by purchase / change / ledger) ----
+
+#[derive(Debug, Clone)]
+struct WpItem {
+    total: f64,
+    expr: String,
+}
+
+const WP_BUY_VERBS: &[&str] = &[
+    "buy", "buys", "bought", "purchase", "purchases", "purchased", "order",
+    "orders", "ordered", "spend", "spends", "spent", "pay", "pays", "paid",
+];
+
+/// Scan story sentences `sents` for purchase items. `exclude` holds numeral
+/// indices already claimed (e.g. the payment in a change problem).
+/// Returns items plus every numeral index they consumed, or `None` when a
+/// money numeral looks like a price but its shape is ambiguous
+/// ("3 notebooks cost $12" — each or total?).
+fn wp_purchase_items(
+    wp: &Wp,
+    sents: &[usize],
+    exclude: &[usize],
+) -> Option<(Vec<WpItem>, Vec<usize>)> {
+    let mut items: Vec<WpItem> = Vec::new();
+    let mut consumed: Vec<usize> = Vec::new();
+    let claimed = |consumed: &[usize], idx: usize| {
+        consumed.contains(&idx) || exclude.contains(&idx)
+    };
+    for &si in sents {
+        let sent = &wp.sents[si];
+        let buy_ctx = wp.has_word(si, WP_BUY_VERBS)
+            || wp.has_word(si, &["cost", "costs", "price", "priced", "each", "per"]);
+        for &mi in &wp.sent_nums(si) {
+            let m = &wp.nums[mi];
+            if !m.money || m.percent || claimed(&consumed, mi) {
+                continue;
+            }
+            if m.value <= 0.0 || (m.value * 100.0 - (m.value * 100.0).round()).abs() > 1e-6 {
+                return None;
+            }
+            let after: Vec<&str> = sent
+                .iter()
+                .skip(m.tok + 1)
+                .take(3)
+                .map(|s| s.as_str())
+                .collect();
+            let before: Vec<&str> = sent
+                .iter()
+                .take(m.tok)
+                .rev()
+                .take(4)
+                .map(|s| s.as_str())
+                .collect();
+            let each_price = after.contains(&"each")
+                || after.first() == Some(&"per")
+                || before.contains(&"each");
+            // Count numeral earlier in this sentence (or, for an
+            // "each costs $X" sentence, in the immediately preceding one).
+            let mut count_idx: Option<usize> = None;
+            for &ci in &wp.sent_nums(si) {
+                let c = &wp.nums[ci];
+                if ci != mi
+                    && !c.money
+                    && !c.percent
+                    && c.tok < m.tok
+                    && c.noun.is_some()
+                    && wp_is_int(c.value)
+                    && c.value > 0.0
+                    && !claimed(&consumed, ci)
+                {
+                    count_idx = Some(ci);
+                }
+            }
+            if count_idx.is_none() && each_price && si > 0 {
+                for &ci in &wp.sent_nums(si - 1) {
+                    let c = &wp.nums[ci];
+                    if !c.money
+                        && !c.percent
+                        && c.noun.is_some()
+                        && wp_is_int(c.value)
+                        && c.value > 0.0
+                        && !claimed(&consumed, ci)
+                    {
+                        count_idx = Some(ci);
+                    }
+                }
+            }
+            if each_price {
+                // "$X each" needs an explicit count; "a book at $5 each"
+                // with no count is not a purchase total.
+                let ci = count_idx?;
+                let c = &wp.nums[ci];
+                items.push(WpItem {
+                    total: c.value * m.value,
+                    expr: format!("{} × {}", fmt_num(c.value), fmt_num(m.value)),
+                });
+                consumed.push(ci);
+                consumed.push(mi);
+            } else if before
+                .iter()
+                .any(|w| matches!(*w, "for" | "at" | "costs" | "cost" | "price" | "is" | "was"))
+                && buy_ctx
+            {
+                // Fixed price: total for the item(s). A count in the same
+                // sentence is consumed as the quantity bought for that
+                // total ("3 notebooks for $12"), never multiplied.
+                if before.contains(&"costs") || before.contains(&"cost") {
+                    if count_idx.is_some()
+                        && !after.contains(&"total")
+                        && !sent.iter().any(|t| t == "altogether" || t == "total")
+                    {
+                        return None; // each-or-total ambiguity
+                    }
+                }
+                if let Some(ci) = count_idx {
+                    consumed.push(ci);
+                }
+                items.push(WpItem {
+                    total: m.value,
+                    expr: fmt_num(m.value),
+                });
+                consumed.push(mi);
+            } else {
+                return None; // unexplained money numeral
+            }
+        }
+    }
+    if items.is_empty() {
+        return None;
+    }
+    Some((items, consumed))
+}
+
+/// Optional single percent adjustment (discount / tax / tip) over a base.
+fn wp_percent_adjust(
+    wp: &Wp,
+    base: f64,
+    base_expr: &str,
+    consumed: &mut Vec<usize>,
+) -> Option<(f64, String, bool)> {
+    let pcts: Vec<usize> = wp
+        .story_nums()
+        .filter(|(i, n)| n.percent && !consumed.contains(i))
+        .map(|(i, _)| i)
+        .collect();
+    if pcts.is_empty() {
+        return Some((base, base_expr.to_string(), false));
+    }
+    if pcts.len() > 1 {
+        return None;
+    }
+    let pi = pcts[0];
+    let p = wp.nums[pi].value;
+    let si = wp.nums[pi].sent;
+    let discount = wp.has_word(si, &["discount", "discounted", "off", "sale", "reduced", "reduction"]);
+    let surcharge = wp.has_word(si, &["tax", "tip", "surcharge", "fee"]);
+    if discount == surcharge {
+        return None;
+    }
+    if discount && !(0.0..=100.0).contains(&p) {
+        return None;
+    }
+    if surcharge && !(0.0..=100.0).contains(&p) {
+        return None;
+    }
+    consumed.push(pi);
+    let factor = if discount { 1.0 - p / 100.0 } else { 1.0 + p / 100.0 };
+    let raw = base * factor;
+    let rounded = (raw * 100.0).round() / 100.0;
+    Some((
+        rounded,
+        format!(
+            "({}) × {}",
+            base_expr,
+            fmt_num(factor)
+        ),
+        (raw - rounded).abs() > 1e-9,
+    ))
+}
+
+fn wp_all_consumed(wp: &Wp, consumed: &[usize]) -> bool {
+    wp.nums
+        .iter()
+        .enumerate()
+        .all(|(i, _)| consumed.contains(&i))
+}
+
+fn wp_purchase(wp: &Wp, q: &WpQuestion) -> Vec<WpSol> {
+    if *q != WpQuestion::Money && *q != WpQuestion::Total {
+        return Vec::new();
+    }
+    let sents: Vec<usize> = (0..wp.qsent()).collect();
+    let Some((items, mut consumed)) = wp_purchase_items(wp, &sents, &[]) else {
+        return Vec::new();
+    };
+    let total: f64 = items.iter().map(|i| i.total).sum();
+    let expr = items
+        .iter()
+        .map(|i| {
+            if i.expr.contains('×') {
+                format!("({})", i.expr)
+            } else {
+                i.expr.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let Some((value, expr, rounded)) = wp_percent_adjust(wp, total, &expr, &mut consumed)
+    else {
+        return Vec::new();
+    };
+    if !wp_all_consumed(wp, &consumed) {
+        return Vec::new();
+    }
+    vec![WpSol {
+        value,
+        expr,
+        unit: WpUnit::Money,
+        kind: "purchase",
+        rounded_cents: rounded,
+    }]
+}
+
+fn wp_change(wp: &Wp, q: &WpQuestion) -> Vec<WpSol> {
+    if *q != WpQuestion::Change && *q != WpQuestion::Money {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    // Payment candidates: money numeral in a pay-with / bill / has-$ context.
+    for (pi, p) in wp.story_nums() {
+        if !p.money || p.percent {
+            continue;
+        }
+        let si = p.sent;
+        let sent = &wp.sents[si];
+        let before: Vec<&str> = sent.iter().take(p.tok).map(|s| s.as_str()).collect();
+        let after: Vec<&str> = sent.iter().skip(p.tok + 1).take(2).map(|s| s.as_str()).collect();
+        let pay_ctx = before.windows(2).any(|w| w == ["pays", "with"] || w == ["pay", "with"] || w == ["paid", "with"])
+            || before.iter().any(|w| matches!(*w, "hands" | "handed" | "gives" | "gave"))
+                && sent.iter().any(|t| t == "cashier" || t == "clerk" || t == "seller")
+            || after.contains(&"bill")
+            || (before.iter().any(|w| matches!(*w, "has" | "have" | "had" | "starts" | "with"))
+                && wp.sents[..wp.qsent()]
+                    .iter()
+                    .any(|s| s.iter().any(|t| WP_BUY_VERBS.contains(&t.as_str()))));
+        if !pay_ctx {
+            continue;
+        }
+        let sents: Vec<usize> = (0..wp.qsent()).collect();
+        let Some((items, mut consumed)) = wp_purchase_items(wp, &sents, &[pi]) else {
+            continue;
+        };
+        let cost: f64 = items.iter().map(|i| i.total).sum();
+        let cost_expr = items
+            .iter()
+            .map(|i| {
+                if i.expr.contains('×') {
+                    format!("({})", i.expr)
+                } else {
+                    i.expr.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let Some((cost, cost_expr, rounded)) =
+            wp_percent_adjust(wp, cost, &cost_expr, &mut consumed)
+        else {
+            continue;
+        };
+        consumed.push(pi);
+        if !wp_all_consumed(wp, &consumed) || cost > p.value + 1e-9 {
+            continue;
+        }
+        out.push(WpSol {
+            value: p.value - cost,
+            expr: format!("{} − ({})", fmt_num(p.value), cost_expr),
+            unit: WpUnit::Money,
+            kind: "change",
+            rounded_cents: rounded,
+        });
+    }
+    out
+}
+
+fn wp_unit_price(wp: &Wp, q: &WpQuestion) -> Vec<WpSol> {
+    let story: Vec<usize> = wp.story_nums().map(|(i, _)| i).collect();
+    let qnums = wp.question_nums();
+    let mut out = Vec::new();
+    // Story: count + total price; question: per-unit, cost of M, or
+    // how many for $Y.
+    if story.len() == 2 {
+        let (a, b) = (&wp.nums[story[0]], &wp.nums[story[1]]);
+        let (count, price) = if !a.money && b.money {
+            (a, b)
+        } else if a.money && !b.money {
+            (b, a)
+        } else {
+            return out;
+        };
+        if count.percent || price.percent || count.value <= 0.0 || !wp_is_int(count.value) {
+            return out;
+        }
+        // People as the count is a split, not a unit price ("Sara and
+        // 2 friends share an $18 pizza" has an implicit third person).
+        if matches!(
+            count.noun.as_deref(),
+            Some(
+                "friend" | "person" | "people" | "student" | "child" | "kid"
+                    | "man" | "woman" | "boy" | "girl" | "teacher" | "worker"
+            )
+        ) {
+            return out;
+        }
+        let story_ctx = wp.sents[..wp.qsent()].iter().any(|sent| {
+            sent.iter().any(|t| {
+                matches!(t.as_str(), "cost" | "costs" | "for" | "each" | "per" | "total" | "price")
+            })
+        });
+        if !story_ctx {
+            return out;
+        }
+        let noun = count.noun.clone().unwrap_or_default();
+        let unit_price = price.value / count.value;
+        match q {
+            WpQuestion::PerUnitMoney if qnums.is_empty() => out.push(WpSol {
+                value: unit_price,
+                expr: format!("{} / {}", fmt_num(price.value), fmt_num(count.value)),
+                unit: WpUnit::Money,
+                kind: "unit price",
+                rounded_cents: false,
+            }),
+            WpQuestion::Money if qnums.len() == 1 && !wp.nums[qnums[0]].money => {
+                let m = wp.nums[qnums[0]].value;
+                if wp_is_int(m) && m > 0.0 {
+                    out.push(WpSol {
+                        value: unit_price * m,
+                        expr: format!(
+                            "({} / {}) × {}",
+                            fmt_num(price.value),
+                            fmt_num(count.value),
+                            fmt_num(m)
+                        ),
+                        unit: WpUnit::Money,
+                        kind: "unit price × quantity",
+                        rounded_cents: false,
+                    });
+                }
+            }
+            WpQuestion::Count(Some(n)) if *n == noun && qnums.len() == 1 && wp.nums[qnums[0]].money => {
+                let budget = wp.nums[qnums[0]].value;
+                if unit_price > 0.0 {
+                    let v = budget / unit_price;
+                    if wp_is_int(v) {
+                        out.push(WpSol {
+                            value: v,
+                            expr: format!(
+                                "{} / ({} / {})",
+                                fmt_num(budget),
+                                fmt_num(price.value),
+                                fmt_num(count.value)
+                            ),
+                            unit: wp_unit_for(&noun, count.noun_display.as_deref().unwrap_or(&noun)),
+                            kind: "quantity for budget",
+                            rounded_cents: false,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Story: each-price only; question: cost of M items.
+    if story.len() == 1 && wp.nums[story[0]].money && qnums.len() == 1 {
+        let price = &wp.nums[story[0]];
+        let si = price.sent;
+        let m = &wp.nums[qnums[0]];
+        if wp.has_word(si, &["each", "per"]) && !m.money && wp_is_int(m.value) && m.value > 0.0 {
+            out.push(WpSol {
+                value: price.value * m.value,
+                expr: format!("{} × {}", fmt_num(m.value), fmt_num(price.value)),
+                unit: WpUnit::Money,
+                kind: "each price × quantity",
+                rounded_cents: false,
+            });
+        }
+    }
+    out
+}
+
+/// Packs division semantics from the question wording.
+fn wp_pack_divide(total: f64, per: f64, question: &[String]) -> Option<f64> {
+    if per <= 0.0 || total < 0.0 {
+        return None;
+    }
+    let exact = total / per;
+    if question.iter().any(|t| t == "full") {
+        return Some(exact.floor());
+    }
+    if question
+        .iter()
+        .any(|t| matches!(t.as_str(), "need" | "needed" | "needs" | "required" | "require"))
+    {
+        return Some(exact.ceil());
+    }
+    if wp_is_int(exact) {
+        Some(exact)
+    } else {
+        None // full boxes vs boxes needed is ambiguous
+    }
+}
+
+fn wp_packs(wp: &Wp, q: &WpQuestion) -> Vec<WpSol> {
+    let story: Vec<usize> = wp.story_nums().map(|(i, _)| i).collect();
+    if story.len() != 2 || !wp.question_nums().is_empty() {
+        return Vec::new();
+    }
+    let (a, b) = (&wp.nums[story[0]], &wp.nums[story[1]]);
+    if a.money || b.money || a.percent || b.percent {
+        return Vec::new();
+    }
+    // Identify (total, per-container, container noun): the per-container
+    // numeral is the one in a "each <container> holds M" / "boxes of M" /
+    // "groups of M" / "M per box" context.
+    let mut found: Option<(&WpNum, &WpNum, String)> = None;
+    for (total, per) in [(a, b), (b, a)] {
+        let sent = &wp.sents[per.sent];
+        let before: Vec<&str> = sent.iter().take(per.tok).map(|s| s.as_str()).collect();
+        let container = before.iter().rev().find(|w| {
+            matches!(
+                wp_singular(w).as_str(),
+                "box" | "pack" | "bag" | "group" | "crate" | "carton" | "basket"
+                    | "shelf" | "row" | "bus" | "van" | "table" | "team"
+            )
+        });
+        let ctx = container.is_some()
+            && (before.iter().any(|w| matches!(*w, "each" | "holds" | "hold" | "contains" | "contain" | "of" | "into" | "per"))
+                || sent.iter().skip(per.tok + 1).take(2).any(|t| t == "per" || t == "each"));
+        if ctx {
+            if let Some(c) = container {
+                found = Some((total, per, wp_singular(c)));
+            }
+        }
+    }
+    let Some((total, per, container)) = found else {
+        return Vec::new();
+    };
+    if total.noun.as_deref() == Some(container.as_str()) {
+        return Vec::new();
+    }
+    match q {
+        WpQuestion::Containers(n) | WpQuestion::Count(Some(n)) if *n == container => {}
+        _ => return Vec::new(),
+    }
+    let Some(value) = wp_pack_divide(total.value, per.value, wp.question()) else {
+        return Vec::new();
+    };
+    vec![WpSol {
+        value,
+        expr: format!("{} / {}", fmt_num(total.value), fmt_num(per.value)),
+        unit: WpUnit::Count(container.clone(), format!("{}s", container)),
+        kind: "packs",
+        rounded_cents: false,
+    }]
+}
+
+fn wp_split(wp: &Wp, q: &WpQuestion) -> Vec<WpSol> {
+    let story: Vec<usize> = wp.story_nums().map(|(i, _)| i).collect();
+    if story.len() != 2 || !wp.question_nums().is_empty() {
+        return Vec::new();
+    }
+    let (a, b) = (&wp.nums[story[0]], &wp.nums[story[1]]);
+    if a.percent || b.percent || b.money {
+        return Vec::new();
+    }
+    let all_text: Vec<&str> = wp.sents[..wp.qsent()]
+        .iter()
+        .flat_map(|s| s.iter().map(|t| t.as_str()))
+        .collect();
+    if !all_text
+        .iter()
+        .any(|t| matches!(*t, "equally" | "among" | "between" | "shared" | "share" | "split" | "divided" | "divide"))
+    {
+        return Vec::new();
+    }
+    // The divisor must be introduced by among/between/into/by: "Sara and
+    // 2 friends share the cost" has an implicit third person.
+    let divisor_ctx = wp.sents[b.sent]
+        .iter()
+        .take(b.tok)
+        .rev()
+        .take(2)
+        .any(|t| matches!(t.as_str(), "among" | "between" | "into" | "by"));
+    if !divisor_ctx {
+        return Vec::new();
+    }
+    if b.value <= 0.0 || !wp_is_int(b.value) {
+        return Vec::new();
+    }
+    let unit = if a.money {
+        WpUnit::Money
+    } else {
+        match (&a.noun, &a.noun_display) {
+            (Some(n), Some(d)) => wp_unit_for(n, d),
+            _ => WpUnit::Generic,
+        }
+    };
+    match q {
+        WpQuestion::EachShare | WpQuestion::Count(_) | WpQuestion::Money => {}
+        _ => return Vec::new(),
+    }
+    vec![WpSol {
+        value: a.value / b.value,
+        expr: format!("{} / {}", fmt_num(a.value), fmt_num(b.value)),
+        unit,
+        kind: "split equally",
+        rounded_cents: false,
+    }]
+}
+
+fn wp_percent_single(wp: &Wp, q: &WpQuestion) -> Vec<WpSol> {
+    let story: Vec<usize> = wp.story_nums().map(|(i, _)| i).collect();
+    if story.len() != 2 || !wp.question_nums().is_empty() {
+        return Vec::new();
+    }
+    let (a, b) = (&wp.nums[story[0]], &wp.nums[story[1]]);
+    let (base, pct) = if b.percent && !a.percent {
+        (a, b)
+    } else if a.percent && !b.percent {
+        (b, a)
+    } else {
+        return Vec::new();
+    };
+    let p = pct.value;
+    let story_words: Vec<&str> = wp.sents[..wp.qsent()]
+        .iter()
+        .flat_map(|s| s.iter().map(|t| t.as_str()))
+        .collect();
+    let has = |words: &[&str]| story_words.iter().any(|t| words.contains(t));
+    // Percent of a quantity: "P% of N unit are ..." / "P% of N".
+    if has(&["of"]) && pct.tok < base.tok && pct.sent == base.sent {
+        if !(0.0..=1000.0).contains(&p) {
+            return Vec::new();
+        }
+        let unit = if base.money {
+            WpUnit::Money
+        } else {
+            match (&base.noun, &base.noun_display) {
+                (Some(n), Some(d)) => wp_unit_for(n, d),
+                _ => WpUnit::Generic,
+            }
+        };
+        return vec![WpSol {
+            value: base.value * p / 100.0,
+            expr: format!("{}% × {}", fmt_num(p), fmt_num(base.value)),
+            unit,
+            kind: "percent of",
+            rounded_cents: false,
+        }];
+    }
+    if !base.money {
+        return Vec::new();
+    }
+    let discount = has(&["discount", "discounted", "off", "sale", "reduced", "reduction"]);
+    let surcharge = has(&["tax", "tip", "surcharge", "fee"]);
+    if discount == surcharge || !(0.0..=100.0).contains(&p) {
+        return Vec::new();
+    }
+    if *q != WpQuestion::Money && *q != WpQuestion::Total {
+        return Vec::new();
+    }
+    let factor = if discount { 1.0 - p / 100.0 } else { 1.0 + p / 100.0 };
+    let raw = base.value * factor;
+    let value = (raw * 100.0).round() / 100.0;
+    vec![WpSol {
+        value,
+        expr: format!("{} × {}", fmt_num(base.value), fmt_num(factor)),
+        unit: WpUnit::Money,
+        kind: if discount { "discount" } else { "tax/tip" },
+        rounded_cents: (raw - value).abs() > 1e-9,
+    }]
+}
+
+fn wp_sum_diff_product(wp: &Wp, q: &WpQuestion) -> Vec<WpSol> {
+    let mut out = Vec::new();
+    let story: Vec<usize> = wp.story_nums().map(|(i, _)| i).collect();
+    let qnums = wp.question_nums();
+    let all_words: Vec<&str> = wp
+        .sents
+        .iter()
+        .flat_map(|s| s.iter().map(|t| t.as_str()))
+        .collect();
+    let has = |w: &str| all_words.iter().any(|t| *t == w);
+
+    // Question-only chains: "What is the sum/product/difference of ...?",
+    // "What is double/twice/half of N?" (no story sentence).
+    if wp.qsent() == 0 {
+        if qnums.len() == 1 && (has("double") || has("twice")) {
+            let v = wp.nums[qnums[0]].value;
+            out.push(WpSol {
+                value: 2.0 * v,
+                expr: format!("2 × {}", fmt_num(v)),
+                unit: WpUnit::Generic,
+                kind: "double/twice",
+                rounded_cents: false,
+            });
+        }
+        if qnums.len() >= 2 && (has("sum") || has("product") || has("difference")) {
+            let vals: Vec<f64> = qnums.iter().map(|&i| wp.nums[i].value).collect();
+            if qnums.iter().any(|&i| wp.nums[i].percent) {
+                return out;
+            }
+            let (value, expr, kind) = if has("sum") {
+                (
+                    vals.iter().sum(),
+                    vals.iter().map(|v| fmt_num(*v)).collect::<Vec<_>>().join(" + "),
+                    "sum chain",
+                )
+            } else if has("product") {
+                (
+                    vals.iter().product(),
+                    vals.iter().map(|v| fmt_num(*v)).collect::<Vec<_>>().join(" × "),
+                    "product chain",
+                )
+            } else if vals.len() == 2 {
+                (
+                    (vals[0] - vals[1]).abs(),
+                    format!("|{} − {}|", fmt_num(vals[0]), fmt_num(vals[1])),
+                    "difference",
+                )
+            } else {
+                return out;
+            };
+            out.push(WpSol {
+                value,
+                expr,
+                unit: WpUnit::Generic,
+                kind,
+                rounded_cents: false,
+            });
+        }
+        return out;
+    }
+
+    if !qnums.is_empty() || story.len() < 2 {
+        return out;
+    }
+    if story.iter().any(|&i| wp.nums[i].percent) {
+        return out;
+    }
+    let all_money = story.iter().all(|&i| wp.nums[i].money);
+    let any_money = story.iter().any(|&i| wp.nums[i].money);
+    if any_money && !all_money {
+        return out; // unit mixing
+    }
+    let vals: Vec<f64> = story.iter().map(|&i| wp.nums[i].value).collect();
+    // Measure nouns must agree; count nouns may differ for a generic total.
+    let measure_keys: Vec<&str> = story
+        .iter()
+        .filter_map(|&i| wp.nums[i].noun.as_deref())
+        .filter(|n| WP_MEASURE.contains(n))
+        .collect();
+    if measure_keys.windows(2).any(|w| w[0] != w[1]) {
+        return out;
+    }
+    let unit = if all_money {
+        WpUnit::Money
+    } else if measure_keys.len() == story.len() {
+        let n = &wp.nums[story[0]];
+        wp_unit_for(n.noun.as_deref().unwrap(), n.noun_display.as_deref().unwrap())
+    } else {
+        // Same count noun everywhere keeps that noun; mixed nouns are a
+        // generic total ("5 apples and 3 oranges — how many fruits").
+        let nouns: Vec<Option<&str>> =
+            story.iter().map(|&i| wp.nums[i].noun.as_deref()).collect();
+        if nouns.iter().all(|n| *n == nouns[0]) {
+            match (&wp.nums[story[0]].noun, &wp.nums[story[0]].noun_display) {
+                (Some(n), Some(d)) => wp_unit_for(n, d),
+                _ => WpUnit::Generic,
+            }
+        } else {
+            WpUnit::Generic
+        }
+    };
+
+    if has("sum") || has("total") && matches!(q, WpQuestion::Total | WpQuestion::Money) {
+        // "sum of A, B and C" in the story.
+        if wp.sents[..wp.qsent()]
+            .iter()
+            .any(|s| s.iter().any(|t| t == "sum" || t == "total"))
+        {
+            out.push(WpSol {
+                value: vals.iter().sum(),
+                expr: vals.iter().map(|v| fmt_num(*v)).collect::<Vec<_>>().join(" + "),
+                unit: unit.clone(),
+                kind: "sum chain",
+                rounded_cents: false,
+            });
+        }
+    }
+    if has("product")
+        && wp.sents[..wp.qsent()]
+            .iter()
+            .any(|s| s.iter().any(|t| t == "product"))
+    {
+        out.push(WpSol {
+            value: vals.iter().product(),
+            expr: vals.iter().map(|v| fmt_num(*v)).collect::<Vec<_>>().join(" × "),
+            unit: unit.clone(),
+            kind: "product chain",
+            rounded_cents: false,
+        });
+    }
+    if has("difference") && vals.len() == 2 {
+        out.push(WpSol {
+            value: (vals[0] - vals[1]).abs(),
+            expr: format!("|{} − {}|", fmt_num(vals[0]), fmt_num(vals[1])),
+            unit: unit.clone(),
+            kind: "difference",
+            rounded_cents: false,
+        });
+    }
+    // List possession / repeated initials with a total question:
+    // "has 5 apples, 3 oranges and 2 pears. How many fruits in all?"
+    // "Sara has 5 apples. Sara has 3 oranges. How many in all?"
+    if matches!(q, WpQuestion::Total | WpQuestion::Count(_) | WpQuestion::Money)
+        && (all_money || !any_money)
+        && story
+            .iter()
+            .all(|&i| wp.nums[i].noun.is_some() || wp.nums[i].money)
+        && wp.sents[..wp.qsent()].iter().all(|s| {
+            s.iter().any(|t| {
+                matches!(
+                    t.as_str(),
+                    "has" | "have" | "are" | "is" | "contains" | "contain" | "owns"
+                )
+            })
+        })
+        && !wp.has_word(0, &["more", "fewer", "less"])
+    {
+        // A relational second sentence ("B has 3 more than A") is not a list.
+        let relational = wp.sents[..wp.qsent()].iter().any(|s| {
+            s.iter().any(|t| t == "than")
+        });
+        // Container + contents ("4 bags, 6 marbles") is a product, not a
+        // sum of parts; and a question naming one part's noun ("how many
+        // marbles" among marbles+stickers) is not asking for the total.
+        let part_nouns: Vec<&str> = story
+            .iter()
+            .filter_map(|&i| wp.nums[i].noun.as_deref())
+            .collect();
+        let has_container_part = part_nouns.iter().any(|n| {
+            matches!(
+                *n,
+                "box" | "pack" | "bag" | "group" | "crate" | "carton" | "basket"
+                    | "tray" | "shelf" | "row" | "class" | "team"
+            )
+        });
+        let question_noun_ok = match q {
+            WpQuestion::Count(Some(n)) => {
+                !part_nouns.contains(&n.as_str())
+                    || part_nouns.iter().all(|p| *p == n.as_str())
+            }
+            _ => true,
+        };
+        // Parts must be one list sentence or repeated initials for the
+        // same named subject; two unrelated quantity sentences ("28
+        // students. 7 students are absent.") are not additive parts.
+        let one_sentence = story
+            .iter()
+            .all(|&i| wp.nums[i].sent == wp.nums[story[0]].sent);
+        let same_subject = wp.names.len() == 1
+            && wp.sents[..wp.qsent()]
+                .iter()
+                .all(|sent| sent.iter().any(|t| *t == wp.names[0]));
+        if !relational
+            && !has_container_part
+            && question_noun_ok
+            && (one_sentence || same_subject)
+        {
+            out.push(WpSol {
+                value: vals.iter().sum(),
+                expr: vals.iter().map(|v| fmt_num(*v)).collect::<Vec<_>>().join(" + "),
+                unit,
+                kind: "sum of parts",
+                rounded_cents: false,
+            });
+        }
+    }
+    out
+}
+
+fn wp_rate_division(wp: &Wp, q: &WpQuestion) -> Vec<WpSol> {
+    let story: Vec<usize> = wp.story_nums().map(|(i, _)| i).collect();
+    if story.len() != 2 || !wp.question_nums().is_empty() {
+        return Vec::new();
+    }
+    let (a, b) = (&wp.nums[story[0]], &wp.nums[story[1]]);
+    if a.percent || b.percent {
+        return Vec::new();
+    }
+    let (amount, time) = if b.noun.as_deref().map(|n| WP_TIME.contains(&n)) == Some(true) {
+        (a, b)
+    } else if a.noun.as_deref().map(|n| WP_TIME.contains(&n)) == Some(true) {
+        (b, a)
+    } else {
+        return Vec::new();
+    };
+    match q {
+        WpQuestion::RatePer(t) if Some(t.as_str()) == time.noun.as_deref() => {}
+        WpQuestion::PerUnitMoney => {}
+        _ => return Vec::new(),
+    }
+    if time.value <= 0.0 {
+        return Vec::new();
+    }
+    vec![WpSol {
+        value: amount.value / time.value,
+        expr: format!("{} / {}", fmt_num(amount.value), fmt_num(time.value)),
+        unit: wp_num_unit(amount),
+        kind: "rate division",
+        rounded_cents: false,
+    }]
+}
+
+// ---- entity-ledger engine (ledger chains, relational, compositions) ----
+
+#[derive(Debug, Clone)]
+struct WpEnt {
+    value: f64,
+    unit: WpUnit,
+    expr: String,
+    known: bool,
+    /// Money total spent (vs. a money balance that can be spent from).
+    spent: bool,
+    /// A split/packs division already happened (for each/containers Qs).
+    divided: bool,
+}
+
+struct WpLedger {
+    ents: Vec<(String, WpEnt)>,
+    focus: Option<String>,
+    focus_ambiguous: bool,
+}
+
+impl WpLedger {
+    fn get(&self, name: &str) -> Option<&WpEnt> {
+        self.ents.iter().find(|(n, _)| n == name).map(|(_, e)| e)
+    }
+    fn get_mut(&mut self, name: &str) -> Option<&mut WpEnt> {
+        self.ents.iter_mut().find(|(n, _)| n == name).map(|(_, e)| e)
+    }
+    fn set(&mut self, name: &str, ent: WpEnt) {
+        if let Some(slot) = self.ents.iter_mut().find(|(n, _)| n == name) {
+            slot.1 = ent;
+        } else {
+            self.ents.push((name.to_string(), ent));
+        }
+    }
+}
+
+const WP_GAIN_VERBS: &[&str] = &[
+    "receives", "receive", "received", "gets", "get", "got", "finds", "find",
+    "found", "earns", "earn", "earned", "collects", "collect", "collected",
+    "gains", "gain", "gained", "wins", "win", "won", "adds", "add", "added",
+    "picks", "picked", "makes", "made", "bakes", "baked", "grows", "grew",
+    "catches", "caught", "saves", "saved", "deposits", "deposited",
+    "scores", "scored", "collects",
+];
+const WP_LOSS_VERBS: &[&str] = &[
+    "loses", "lose", "lost", "eats", "eat", "ate", "uses", "use", "used",
+    "removes", "remove", "removed", "drops", "drop", "dropped", "spends",
+    "spend", "spent", "sells", "sell", "sold", "breaks", "broke", "drinks",
+    "drank", "reads", "read", "writes", "wrote", "throws", "threw",
+    "discards", "discarded", "withdraws", "withdrew", "cuts", "cut",
+];
+
+fn wp_num_unit(n: &WpNum) -> WpUnit {
+    if n.money {
+        WpUnit::Money
+    } else {
+        match (&n.noun, &n.noun_display) {
+            (Some(k), Some(d)) => wp_unit_for(k, d),
+            _ => WpUnit::Generic,
+        }
+    }
+}
+
+/// Subject entity for a sentence: leading name, pronoun -> focus, else the
+/// anonymous main entity. `None` = cannot resolve (abstain).
+fn wp_subject(
+    wp: &Wp,
+    led: &WpLedger,
+    si: usize,
+) -> Option<String> {
+    let sent = &wp.sents[si];
+    // First name before the first numeral is the subject candidate, unless
+    // it is the object of a transfer ("gives Sara 3 ..."), handled by the
+    // transfer classifier before this is consulted for the object.
+    let first_num_tok = wp
+        .sent_nums(si)
+        .first()
+        .map(|&i| wp.nums[i].tok)
+        .unwrap_or(usize::MAX);
+    for (ti, t) in sent.iter().enumerate() {
+        if ti >= first_num_tok {
+            break;
+        }
+        if wp.names.contains(t) {
+            // "gives Sara 3" — Sara is not the subject.
+            if ti > 0 && matches!(sent[ti - 1].as_str(), "gives" | "gave" | "hands" | "handed" | "to") {
+                continue;
+            }
+            return Some(t.clone());
+        }
+        if matches!(t.as_str(), "she" | "he" | "they") && ti <= 2 {
+            if led.focus_ambiguous {
+                return None;
+            }
+            return led.focus.clone().or_else(|| Some("_main".to_string()));
+        }
+    }
+    if led.focus_ambiguous {
+        // A nameless sentence after a two-party transfer is ambiguous
+        // only if it carries a pronoun; bare verb sentences continue the
+        // focus entity's story in these templates.
+        if sent.iter().any(|t| matches!(t.as_str(), "she" | "he" | "they" | "her" | "him" | "them")) {
+            return None;
+        }
+    }
+    Some(led.focus.clone().unwrap_or_else(|| "_main".to_string()))
+}
+
+fn wp_apply_delta(
+    led: &mut WpLedger,
+    subject: &str,
+    delta: f64,
+    delta_expr: &str,
+    unit: &WpUnit,
+    sign: f64,
+) -> Option<()> {
+    let ent = led.get_mut(subject)?;
+    if !ent.known || !ent.unit.compatible(unit) {
+        return None;
+    }
+    if ent.unit == WpUnit::Generic && *unit != WpUnit::Generic {
+        ent.unit = unit.clone();
+    }
+    ent.value += sign * delta;
+    if ent.value < -1e-9 {
+        return None;
+    }
+    if ent.value < 0.0 {
+        ent.value = 0.0;
+    }
+    ent.expr = if sign >= 0.0 {
+        format!("({}) + {}", ent.expr, delta_expr)
+    } else {
+        format!("({}) − {}", ent.expr, delta_expr)
+    };
+    Some(())
+}
+
+/// Classify + apply one story sentence. Every numeral in the sentence must
+/// be consumed by the classification; otherwise `None` (ledger abstains).
+fn wp_ledger_sentence(
+    wp: &Wp,
+    led: &mut WpLedger,
+    si: usize,
+    q: &WpQuestion,
+) -> Option<()> {
+    let sent = wp.sents[si].clone();
+    let nums = wp.sent_nums(si);
+    let has = |words: &[&str]| sent.iter().any(|t| words.contains(&t.as_str()));
+    let subject = wp_subject(wp, led, si)?;
+
+    // -- relational definition --
+    // "B has N more/fewer unit than A", "B has N * as many unit as A"
+    // (words_to_numbers rewrote "times" to "*"), "B has twice/half as
+    // many unit as A", "B is N years older/younger than A".
+    if has(&["than"]) || (has(&["as"]) && has(&["many", "much"])) {
+        let ref_name = sent
+            .iter()
+            .rev()
+            .find(|t| wp.names.contains(t) && **t != subject)
+            .cloned();
+        if let Some(ref_name) = ref_name {
+            let reference = led.get(&ref_name)?.clone();
+            if !reference.known {
+                return None;
+            }
+            if led.get(&subject).map(|e| e.known).unwrap_or(false) {
+                return None; // redefinition
+            }
+            let (value, expr) = if has(&["twice", "double"]) && nums.is_empty() {
+                (reference.value * 2.0, format!("2 × ({})", reference.expr))
+            } else if nums.len() == 1 && (wp.nums[nums[0]].value - 0.5).abs() < 1e-12
+                && has(&["as"])
+            {
+                (reference.value / 2.0, format!("({}) / 2", reference.expr))
+            } else if nums.len() == 1 {
+                let n = &wp.nums[nums[0]];
+                if n.percent {
+                    return None;
+                }
+                let unit_ok = wp_num_unit(n).compatible(&reference.unit)
+                    || matches!(
+                        sent.iter().find(|t| {
+                            matches!(
+                                t.as_str(),
+                                "older" | "younger" | "taller" | "shorter" | "heavier"
+                                    | "lighter" | "longer"
+                            )
+                        }),
+                        Some(_)
+                    );
+                if !unit_ok {
+                    return None;
+                }
+                if has(&["*"]) || has(&["times"]) {
+                    if n.value <= 0.0 {
+                        return None;
+                    }
+                    (
+                        reference.value * n.value,
+                        format!("{} × ({})", fmt_num(n.value), reference.expr),
+                    )
+                } else if has(&["more", "older", "taller", "heavier", "longer"]) {
+                    (
+                        reference.value + n.value,
+                        format!("({}) + {}", reference.expr, fmt_num(n.value)),
+                    )
+                } else if has(&["fewer", "less", "younger", "shorter", "lighter"]) {
+                    (
+                        reference.value - n.value,
+                        format!("({}) − {}", reference.expr, fmt_num(n.value)),
+                    )
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            };
+            if value < 0.0 {
+                return None;
+            }
+            led.set(
+                &subject,
+                WpEnt {
+                    value,
+                    unit: reference.unit.clone(),
+                    expr,
+                    known: true,
+                    spent: false,
+                    divided: false,
+                },
+            );
+            led.focus = Some(subject);
+            led.focus_ambiguous = false;
+            return Some(());
+        }
+    }
+
+    // -- transfer --
+    // "A gives B N unit", "A gives N unit to B", "A gives away N unit",
+    // "A receives N unit from B".
+    if has(&["gives", "gave", "hands", "handed", "receives", "received"])
+        && nums.len() == 1
+        && !wp.nums[nums[0]].percent
+        && !(wp.nums[nums[0]].value < 1.0 && has(&["of"]))
+    {
+        let n = wp.nums[nums[0]].clone();
+        let unit = wp_num_unit(&n);
+        let other = sent
+            .iter()
+            .find(|t| wp.names.contains(t) && **t != subject)
+            .cloned();
+        let pronoun_object = has(&["him", "her", "them"]);
+        if has(&["away"]) {
+            wp_apply_delta(led, &subject, n.value, &fmt_num(n.value), &unit, -1.0)?;
+            led.focus = Some(subject);
+            return Some(());
+        }
+        if has(&["receives", "received"]) {
+            // Subject gains; the source (if named) loses if known.
+            if led.get(&subject).map(|e| e.known).unwrap_or(false) {
+                wp_apply_delta(led, &subject, n.value, &fmt_num(n.value), &unit, 1.0)?;
+            } else if other.is_none() {
+                return None;
+            } else {
+                // First mention as receiver with no initial: unknown base.
+                return None;
+            }
+            if let Some(other) = &other {
+                if led.get(other).map(|e| e.known).unwrap_or(false) {
+                    wp_apply_delta(led, other, n.value, &fmt_num(n.value), &unit, -1.0)?;
+                }
+            }
+            led.focus = Some(subject);
+            led.focus_ambiguous = other.is_some();
+            return Some(());
+        }
+        // gives/hands: subject loses, object gains (if known).
+        if other.is_none() && !pronoun_object {
+            return None; // gives N unit — to whom? (away handled above)
+        }
+        let object = other.clone().or_else(|| led.focus.clone().filter(|f| *f != subject));
+        if led.get(&subject).map(|e| e.known).unwrap_or(false) {
+            wp_apply_delta(led, &subject, n.value, &fmt_num(n.value), &unit, -1.0)?;
+        }
+        if let Some(object) = &object {
+            if led.get(object).map(|e| e.known).unwrap_or(false) {
+                wp_apply_delta(led, object, n.value, &fmt_num(n.value), &unit, 1.0)?;
+            } else if !led.get(&subject).map(|e| e.known).unwrap_or(false) {
+                return None; // neither side known
+            } else {
+                led.set(
+                    object,
+                    WpEnt {
+                        value: 0.0,
+                        unit: unit.clone(),
+                        expr: "?".to_string(),
+                        known: false,
+                        spent: false,
+                        divided: false,
+                    },
+                );
+            }
+        }
+        led.focus = object.or(Some(subject));
+        led.focus_ambiguous = true;
+        return Some(());
+    }
+
+    // -- groups: N containers of/with M unit each (and reversed) --
+    if nums.len() == 2
+        && nums.iter().all(|&i| !wp.nums[i].money && !wp.nums[i].percent)
+        && has(&["each", "of", "with", "containing", "contains", "in"])
+    {
+        let (a, b) = (&wp.nums[nums[0]], &wp.nums[nums[1]]);
+        let container = |n: &WpNum| {
+            n.noun.as_deref().map(|k| {
+                matches!(
+                    k,
+                    "box" | "pack" | "bag" | "group" | "crate" | "carton" | "basket"
+                        | "shelf" | "row" | "class" | "team" | "bus" | "van" | "table"
+                        | "bunch" | "set" | "pair" | "tray" | "plate" | "bucket"
+                        | "jar" | "bottle"
+                )
+            }) == Some(true)
+        };
+        let (count, per) = if container(a) && !container(b) {
+            (a, b)
+        } else if container(b) && !container(a) {
+            (b, a)
+        } else {
+            (a, b) // fallthrough check below rejects without container cue
+        };
+        let has_container = container(count);
+        // "N groups of M students" / "M students in each of N groups" /
+        // "N bags with M marbles in each bag".
+        let shape = has_container
+            && per.noun.is_some()
+            && wp_is_int(count.value)
+            && count.value > 0.0
+            && (has(&["each"]) || has(&["of"]) || has(&["with"]));
+        if shape {
+            let unit = wp_num_unit(per);
+            let total = count.value * per.value;
+            let expr = format!("{} × {}", fmt_num(count.value), fmt_num(per.value));
+            let known = led.get(&subject).map(|e| e.known).unwrap_or(false);
+            if !known {
+                led.set(
+                    &subject,
+                    WpEnt {
+                        value: total,
+                        unit,
+                        expr,
+                        known: true,
+                        spent: false,
+                        divided: false,
+                    },
+                );
+            } else if has(&["buys", "bought", "gets", "receives", "more", "adds"]) {
+                wp_apply_delta(led, &subject, total, &format!("({})", expr), &unit, 1.0)?;
+            } else {
+                return None;
+            }
+            led.focus = Some(subject);
+            led.focus_ambiguous = false;
+            return Some(());
+        }
+    }
+
+    // -- rate x time (one or more rate clauses in the sentence) --
+    {
+        let mut rate_total = 0.0;
+        let mut rate_exprs: Vec<String> = Vec::new();
+        let mut rate_unit: Option<WpUnit> = None;
+        let mut used: Vec<usize> = Vec::new();
+        let mut i = 0;
+        while i < sent.len() {
+            // NUM unit per TIME ... NUM TIME  |  $NUM per TIME ... NUM TIME
+            let num_at = |tok: usize| {
+                nums.iter()
+                    .copied()
+                    .find(|&idx| wp.nums[idx].tok == tok)
+            };
+            if let Some(ri) = num_at(i) {
+                let r = wp.nums[ri].clone();
+                let after = |k: usize| sent.get(r.tok + k).map(|s| s.as_str()).unwrap_or("");
+                let (per_pos, time_word) = if r.money {
+                    if matches!(after(1), "per" | "each" | "a") {
+                        (r.tok + 1, after(2).to_string())
+                    } else {
+                        (usize::MAX, String::new())
+                    }
+                } else if after(2) == "per" || after(2) == "a" || after(2) == "each" {
+                    (r.tok + 2, after(3).to_string())
+                } else {
+                    (usize::MAX, String::new())
+                };
+                if per_pos != usize::MAX && WP_TIME.contains(&wp_singular(&time_word).as_str()) {
+                    // Duration numeral later in the sentence with the same
+                    // time unit.
+                    let dur = nums.iter().copied().find(|&di| {
+                        di != ri
+                            && !used.contains(&di)
+                            && wp.nums[di].tok > per_pos
+                            && wp.nums[di].noun.as_deref()
+                                == Some(wp_singular(&time_word).as_str())
+                    });
+                    if let Some(di) = dur {
+                        let d = wp.nums[di].clone();
+                        let unit = wp_num_unit(&r);
+                        if let Some(u) = &rate_unit {
+                            if !u.compatible(&unit) {
+                                return None;
+                            }
+                        } else {
+                            rate_unit = Some(unit);
+                        }
+                        rate_total += r.value * d.value;
+                        rate_exprs.push(format!(
+                            "{} × {}",
+                            fmt_num(r.value),
+                            fmt_num(d.value)
+                        ));
+                        used.push(ri);
+                        used.push(di);
+                        i = d.tok + 1;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+        if !rate_exprs.is_empty() {
+            if used.len() != nums.len() {
+                return None; // extra numeral in a rate sentence
+            }
+            let unit = rate_unit.unwrap();
+            let expr = rate_exprs
+                .iter()
+                .map(|e| format!("({})", e))
+                .collect::<Vec<_>>()
+                .join(" + ");
+            let known = led.get(&subject).map(|e| e.known).unwrap_or(false);
+            if !known {
+                led.set(
+                    &subject,
+                    WpEnt {
+                        value: rate_total,
+                        unit,
+                        expr,
+                        known: true,
+                        spent: false,
+                        divided: false,
+                    },
+                );
+            } else {
+                wp_apply_delta(led, &subject, rate_total, &format!("({})", expr), &unit, 1.0)?;
+            }
+            led.focus = Some(subject);
+            led.focus_ambiguous = false;
+            return Some(());
+        }
+    }
+
+    // -- purchase money sentence --
+    if has(WP_BUY_VERBS)
+        && nums.iter().any(|&i| wp.nums[i].money)
+        && wp_purchase_items(wp, &[si], &[]).is_some()
+    {
+        let (items, mut consumed) = wp_purchase_items(wp, &[si], &[]).unwrap();
+        let cost: f64 = items.iter().map(|i| i.total).sum();
+        let cost_expr = items
+            .iter()
+            .map(|i| {
+                if i.expr.contains('×') {
+                    format!("({})", i.expr)
+                } else {
+                    i.expr.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" + ");
+        // Percent adjustment within this sentence only.
+        let pcts: Vec<usize> = nums
+            .iter()
+            .copied()
+            .filter(|&i| wp.nums[i].percent && !consumed.contains(&i))
+            .collect();
+        let (cost, cost_expr) = if pcts.len() == 1 {
+            let p = wp.nums[pcts[0]].value;
+            let discount = has(&["discount", "discounted", "off", "sale", "reduced"]);
+            let surcharge = has(&["tax", "tip", "surcharge"]);
+            if discount == surcharge || !(0.0..=100.0).contains(&p) {
+                return None;
+            }
+            consumed.push(pcts[0]);
+            let factor = if discount { 1.0 - p / 100.0 } else { 1.0 + p / 100.0 };
+            let raw = cost * factor;
+            (
+                (raw * 100.0).round() / 100.0,
+                format!("({}) × {}", cost_expr, fmt_num(factor)),
+            )
+        } else if pcts.is_empty() {
+            (cost, cost_expr)
+        } else {
+            return None;
+        };
+        if consumed.len() != nums.len() {
+            return None;
+        }
+        let known = led.get(&subject).map(|e| e.known).unwrap_or(false);
+        if !known {
+            led.set(
+                &subject,
+                WpEnt {
+                    value: cost,
+                    unit: WpUnit::Money,
+                    expr: cost_expr,
+                    known: true,
+                    spent: true,
+                    divided: false,
+                },
+            );
+        } else {
+            let ent = led.get(&subject).unwrap();
+            if ent.unit != WpUnit::Money {
+                return None;
+            }
+            if ent.spent {
+                wp_apply_delta(led, &subject, cost, &format!("({})", cost_expr), &WpUnit::Money, 1.0)?;
+            } else {
+                wp_apply_delta(led, &subject, cost, &format!("({})", cost_expr), &WpUnit::Money, -1.0)?;
+            }
+        }
+        led.focus = Some(subject);
+        led.focus_ambiguous = false;
+        return Some(());
+    }
+
+    // -- percent event on the running quantity --
+    if nums.len() == 1 && wp.nums[nums[0]].percent {
+        let p = wp.nums[nums[0]].value;
+        let ent = led.get(&subject)?.clone();
+        if !ent.known {
+            return None;
+        }
+        let discount = has(&["discount", "discounted", "off", "sale", "reduced", "reduction"]);
+        let surcharge = has(&["tax", "tip", "surcharge", "fee"]);
+        let increase = has(&["increases", "increased", "increase", "rises", "rose", "grows", "grew"]);
+        let decrease = has(&["decreases", "decreased", "decrease", "falls", "fell", "drops", "dropped"]);
+        let subset = has(&["are", "is"]) && !discount && !surcharge && !increase && !decrease;
+        let (value, expr, unit) = if discount || decrease {
+            if !(0.0..=100.0).contains(&p) {
+                return None;
+            }
+            (
+                ent.value * (1.0 - p / 100.0),
+                format!("({}) × {}", ent.expr, fmt_num(1.0 - p / 100.0)),
+                ent.unit.clone(),
+            )
+        } else if surcharge || increase {
+            if !(0.0..=1000.0).contains(&p) || (surcharge && p > 100.0) {
+                return None;
+            }
+            (
+                ent.value * (1.0 + p / 100.0),
+                format!("({}) × {}", ent.expr, fmt_num(1.0 + p / 100.0)),
+                ent.unit.clone(),
+            )
+        } else if subset {
+            if !(0.0..=100.0).contains(&p) {
+                return None;
+            }
+            // "40% are girls" — unit becomes the subset noun if present.
+            let pct_tok = wp.nums[nums[0]].tok;
+            let subset_noun = sent
+                .iter()
+                .skip(pct_tok + 1)
+                .find(|t| {
+                    t.chars().all(|c| c.is_alphabetic())
+                        && !matches!(t.as_str(), "are" | "is" | "of" | "them" | "the" | "percent")
+                })
+                .cloned();
+            let unit = match subset_noun {
+                Some(n) => wp_unit_for(&wp_singular(&n), &n),
+                None => ent.unit.clone(),
+            };
+            (
+                ent.value * p / 100.0,
+                format!("{}% × ({})", fmt_num(p), ent.expr),
+                unit,
+            )
+        } else {
+            return None;
+        };
+        let value = if unit == WpUnit::Money {
+            (value * 100.0).round() / 100.0
+        } else {
+            value
+        };
+        led.set(
+            &subject,
+            WpEnt {
+                value,
+                unit,
+                expr,
+                known: true,
+                spent: ent.spent,
+                divided: ent.divided,
+            },
+        );
+        led.focus = Some(subject);
+        led.focus_ambiguous = false;
+        return Some(());
+    }
+
+    // -- each-container restatement --
+    // "There are 4 bags. Each bag contains 6 marbles." / reverse order is
+    // handled in the initial branch below.
+    if nums.len() == 1
+        && has(&["each"])
+        && has(&["contains", "contain", "holds", "hold", "has", "have"])
+        && !wp.nums[nums[0]].money
+        && !wp.nums[nums[0]].percent
+    {
+        if let Some(ent) = led.get(&subject).cloned().filter(|e| e.known) {
+            let container_key = ent.unit.key().to_string();
+            if sent.iter().any(|t| wp_singular(t) == container_key)
+                && wp.nums[nums[0]].noun.as_deref() != Some(container_key.as_str())
+            {
+                let n = wp.nums[nums[0]].clone();
+                led.set(
+                    &subject,
+                    WpEnt {
+                        value: ent.value * n.value,
+                        unit: wp_num_unit(&n),
+                        expr: format!("({}) × {}", ent.expr, fmt_num(n.value)),
+                        known: true,
+                        spent: false,
+                        divided: false,
+                    },
+                );
+                led.focus = Some(subject);
+                led.focus_ambiguous = false;
+                return Some(());
+            }
+        }
+    }
+
+    // -- split / packs event --
+    if nums.len() == 1 && !wp.nums[nums[0]].percent && !wp.nums[nums[0]].money {
+        let n = wp.nums[nums[0]].clone();
+        let ent = led.get(&subject).cloned();
+        if let Some(ent) = ent.filter(|e| e.known) {
+            let divisor_ctx = sent
+                .iter()
+                .take(n.tok)
+                .rev()
+                .take(2)
+                .any(|t| matches!(t.as_str(), "among" | "between" | "into" | "by"));
+            if has(&["equally", "among", "between", "shared", "share", "split", "divided", "divide"])
+                && divisor_ctx
+                && wp_is_int(n.value)
+                && n.value > 0.0
+            {
+                led.set(
+                    &subject,
+                    WpEnt {
+                        value: ent.value / n.value,
+                        unit: ent.unit.clone(),
+                        expr: format!("({}) / {}", ent.expr, fmt_num(n.value)),
+                        known: true,
+                        spent: ent.spent,
+                        divided: true,
+                    },
+                );
+                led.focus = Some(subject);
+                led.focus_ambiguous = false;
+                return Some(());
+            }
+            // Packs: "packs them into boxes of 6" / "each box holds 6".
+            let container = sent.iter().find(|t| {
+                matches!(
+                    wp_singular(t).as_str(),
+                    "box" | "pack" | "bag" | "group" | "crate" | "carton" | "basket"
+                        | "shelf" | "row"
+                )
+            });
+            if let Some(c) = container {
+                if has(&["into", "holds", "hold", "contains", "each", "of"])
+                    && n.value > 0.0
+                {
+                    let value = wp_pack_divide(ent.value, n.value, wp.question())?;
+                    let container = wp_singular(c);
+                    led.set(
+                        &subject,
+                        WpEnt {
+                            value,
+                            unit: WpUnit::Count(
+                                container.clone(),
+                                format!("{}s", container),
+                            ),
+                            expr: format!("({}) / {}", ent.expr, fmt_num(n.value)),
+                            known: true,
+                            spent: false,
+                            divided: true,
+                        },
+                    );
+                    led.focus = Some(subject);
+                    led.focus_ambiguous = false;
+                    return Some(());
+                }
+            }
+        }
+    }
+
+    // -- multiply / halve / fraction-of-running --
+    {
+        let ent = led.get(&subject).cloned().filter(|e| e.known);
+        if let Some(ent) = ent {
+            let mult: Option<(f64, String)> = if nums.is_empty()
+                && has(&["doubles", "doubled", "double", "twice"])
+            {
+                Some((2.0, format!("2 × ({})", ent.expr)))
+            } else if nums.is_empty() && has(&["triples", "tripled", "triple"]) {
+                Some((3.0, format!("3 × ({})", ent.expr)))
+            } else if nums.len() == 1
+                && has(&["*"])
+                && has(&["many", "much", "more"])
+                && !wp.nums[nums[0]].percent
+            {
+                let k = wp.nums[nums[0]].value;
+                if k > 0.0 {
+                    Some((k, format!("{} × ({})", fmt_num(k), ent.expr)))
+                } else {
+                    None
+                }
+            } else if nums.len() == 1
+                && (wp.nums[nums[0]].value - 0.5).abs() < 1e-12
+                && !wp.nums[nums[0]].money
+                && !wp.nums[nums[0]].percent
+            {
+                // "gives away half", "keeps half", "half of them are eaten"
+                if has(&["away", "eaten", "removed", "lost", "gone", "keeps", "keep", "left", "remains"]) {
+                    Some((0.5, format!("({}) / 2", ent.expr)))
+                } else {
+                    None
+                }
+            } else if nums.len() == 1
+                && wp.nums[nums[0]].value > 0.0
+                && wp.nums[nums[0]].value < 1.0
+                && has(&["of"])
+                && has(&["them", "these", "those"])
+            {
+                let f = wp.nums[nums[0]].value;
+                if has(&["eaten", "removed", "lost", "gone", "away"]) {
+                    Some((1.0 - f, format!("({}) × {}", ent.expr, fmt_num(1.0 - f))))
+                } else if has(&["keeps", "keep", "left", "remains", "are"]) {
+                    Some((f, format!("({}) × {}", ent.expr, fmt_num(f))))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((factor, expr)) = mult {
+                led.set(
+                    &subject,
+                    WpEnt {
+                        value: ent.value * factor,
+                        unit: ent.unit.clone(),
+                        expr,
+                        known: true,
+                        spent: ent.spent,
+                        divided: ent.divided,
+                    },
+                );
+                led.focus = Some(subject);
+                led.focus_ambiguous = false;
+                return Some(());
+            }
+        }
+    }
+
+    // -- time passage on an age --
+    if nums.len() == 1
+        && wp.nums[nums[0]].noun.as_deref() == Some("year")
+        && has(&["later", "ago", "pass", "passes", "passed"])
+    {
+        let ent = led.get(&subject).cloned().filter(|e| e.known)?;
+        if ent.unit.key() != "year" {
+            return None;
+        }
+        let sign = if has(&["ago"]) { -1.0 } else { 1.0 };
+        wp_apply_delta(
+            led,
+            &subject,
+            wp.nums[nums[0]].value,
+            &fmt_num(wp.nums[nums[0]].value),
+            &ent.unit.clone(),
+            sign,
+        )?;
+        led.focus = Some(subject);
+        return Some(());
+    }
+
+    // -- initial quantity --
+    if nums.len() == 1
+        && !wp.nums[nums[0]].percent
+        && (has(&[
+            "has", "have", "had", "starts", "started", "begins", "began", "owns",
+            "are", "is", "contains", "contain", "holds", "hold", "with",
+        ]) || (wp.nums[nums[0]].money && has(&["costs", "cost", "price"])))
+        && !has(WP_GAIN_VERBS)
+        && !has(WP_LOSS_VERBS)
+        && !has(WP_BUY_VERBS)
+    {
+        let n = wp.nums[nums[0]].clone();
+        if led.get(&subject).map(|e| e.known).unwrap_or(false) {
+            // "Each bag contains 6 marbles. There are 4 bags." — the
+            // container count completes a groups product. (A mere
+            // distractor container count is caught by the sum-of-parts
+            // template disagreeing, which abstains on ambiguity.)
+            let ent = led.get(&subject).unwrap().clone();
+            let is_container = n.noun.as_deref().map(|k| {
+                matches!(
+                    k,
+                    "box" | "pack" | "bag" | "group" | "crate" | "carton"
+                        | "basket" | "shelf" | "row" | "class" | "team"
+                )
+            }) == Some(true);
+            if is_container && has(&["there"]) && ent.unit.key() != n.noun.as_deref().unwrap_or("") {
+                led.set(
+                    &subject,
+                    WpEnt {
+                        value: ent.value * n.value,
+                        unit: ent.unit.clone(),
+                        expr: format!("({}) × {}", ent.expr, fmt_num(n.value)),
+                        known: true,
+                        spent: false,
+                        divided: false,
+                    },
+                );
+                led.focus = Some(subject);
+                led.focus_ambiguous = false;
+                return Some(());
+            }
+            return None; // redefinition / second initial for same entity
+        }
+        // "There are N unit" and container subjects belong to _main.
+        let owner = if has(&["there"]) {
+            "_main".to_string()
+        } else {
+            subject.clone()
+        };
+        if led.get(&owner).map(|e| e.known).unwrap_or(false) {
+            return None;
+        }
+        led.set(
+            &owner,
+            WpEnt {
+                value: n.value,
+                unit: wp_num_unit(&n),
+                expr: fmt_num(n.value),
+                known: true,
+                spent: false,
+                divided: false,
+            },
+        );
+        led.focus = Some(owner);
+        led.focus_ambiguous = false;
+        return Some(());
+    }
+
+    // -- gain / loss --
+    if nums.len() == 1
+        && !wp.nums[nums[0]].percent
+        && !(wp.nums[nums[0]].value < 1.0 && has(&["of"]))
+    {
+        let n = wp.nums[nums[0]].clone();
+        let unit = wp_num_unit(&n);
+        let explicit_more = has(&["more", "another"]) && !has(&["than"]);
+        // Cumulative activity with no prior quantity ("Sara reads 20
+        // pages. She reads 5 more. How many in total?") is a gain;
+        // with a known quantity it is a loss from the remainder.
+        let cumulative_activity = has(&["reads", "read", "writes", "wrote"])
+            && led.ents.iter().all(|(_, e)| !e.known)
+            && matches!(q, WpQuestion::Total | WpQuestion::Count(_));
+        let gain = has(WP_GAIN_VERBS)
+            || explicit_more
+            || cumulative_activity
+            || (has(WP_BUY_VERBS) && !n.money);
+        let loss = !explicit_more
+            && !cumulative_activity
+            && (has(WP_LOSS_VERBS)
+                || has(&["away"])
+                || (has(&["pays", "pay", "paid"]) && n.money));
+        if gain == loss {
+            return None;
+        }
+        // "reads 8 more pages" is a gain even though reads is a loss verb
+        // for a pages-remaining ledger; "more" disambiguates to gain.
+        let sign = if has(&["more", "another"]) && !has(&["than"]) {
+            1.0
+        } else if gain {
+            1.0
+        } else {
+            -1.0
+        };
+        if led.get(&subject).map(|e| e.known).unwrap_or(false) {
+            // A restated spend total ("buys 3 pens at $2 each. She
+            // spends $6.") must not be subtracted from the spent total.
+            if led.get(&subject).map(|e| e.spent).unwrap_or(false)
+                && has(&["spends", "spend", "spent"])
+            {
+                return None;
+            }
+            wp_apply_delta(led, &subject, n.value, &fmt_num(n.value), &unit, sign)?;
+            led.focus = Some(subject);
+        } else if sign > 0.0
+            && has(&[
+                "makes", "made", "bakes", "baked", "reads", "read", "writes",
+                "wrote", "collects", "collected", "earns", "earned",
+                "catches", "caught", "grows", "grew", "saves", "saved",
+                "scores", "scored", "picks", "picked",
+            ])
+            && led.ents.iter().all(|(_, e)| !e.known)
+        {
+            // Cumulative activity as the initial quantity ("Sara reads
+            // 20 pages. She reads 5 more pages.").
+            led.set(
+                &subject,
+                WpEnt {
+                    value: n.value,
+                    unit: unit.clone(),
+                    expr: fmt_num(n.value),
+                    known: true,
+                    spent: false,
+                    divided: false,
+                },
+            );
+            led.focus = Some(subject);
+        } else {
+            // The sentence subject acts on the one known quantity
+            // ("A rope is 20 meters long. Sara cuts off 5 meters."), or
+            // buys containers of it ("12 eggs in a carton. Sara buys
+            // 3 cartons.").
+            let known: Vec<(String, WpEnt)> = led
+                .ents
+                .iter()
+                .filter(|(_, e)| e.known)
+                .cloned()
+                .collect();
+            if known.len() != 1 {
+                return None;
+            }
+            let (owner, ent) = &known[0];
+            if ent.unit.compatible(&unit) {
+                let owner = owner.clone();
+                wp_apply_delta(led, &owner, n.value, &fmt_num(n.value), &unit, sign)?;
+                led.focus = Some(owner);
+            } else if sign > 0.0
+                && has(WP_BUY_VERBS)
+                && n.noun.is_some()
+                && wp.sents[..si]
+                    .iter()
+                    .any(|sent| sent.iter().any(|t| wp_singular(t) == n.noun.as_deref().unwrap()))
+            {
+                led.set(
+                    &subject,
+                    WpEnt {
+                        value: ent.value * n.value,
+                        unit: ent.unit.clone(),
+                        expr: format!("({}) × {}", ent.expr, fmt_num(n.value)),
+                        known: true,
+                        spent: false,
+                        divided: false,
+                    },
+                );
+                led.focus = Some(subject);
+            } else {
+                return None;
+            }
+        }
+        led.focus_ambiguous = false;
+        return Some(());
+    }
+
+    None
+}
+
+fn wp_ledger(wp: &Wp, q: &WpQuestion) -> Vec<WpSol> {
+    if wp.qsent() == 0 {
+        return Vec::new();
+    }
+    let mut led = WpLedger {
+        ents: Vec::new(),
+        focus: None,
+        focus_ambiguous: false,
+    };
+    for si in 0..wp.qsent() {
+        if wp_ledger_sentence(wp, &mut led, si, q).is_none() {
+            return Vec::new();
+        }
+    }
+    let question = wp.question();
+    let qnums = wp.question_nums();
+    let qnames: Vec<String> = question
+        .iter()
+        .filter(|t| wp.names.contains(t))
+        .cloned()
+        .collect();
+
+    // Resolve target entity.
+    let known: Vec<&(String, WpEnt)> =
+        led.ents.iter().filter(|(_, e)| e.known).collect();
+    if known.is_empty() {
+        return Vec::new();
+    }
+    let mut sol: Option<WpSol> = None;
+    if qnames.is_empty()
+        && (matches!(q, WpQuestion::Total)
+            || question.iter().any(|t| {
+                matches!(t.as_str(), "altogether" | "together" | "combined" | "in")
+                    && question.iter().any(|t| t == "all")
+            }))
+    {
+        if known.len() >= 2 {
+            let unit = known[0].1.unit.clone();
+            if known.iter().all(|(_, e)| e.unit.compatible(&unit)) {
+                sol = Some(WpSol {
+                    value: known.iter().map(|(_, e)| e.value).sum(),
+                    expr: known
+                        .iter()
+                        .map(|(_, e)| format!("({})", e.expr))
+                        .collect::<Vec<_>>()
+                        .join(" + "),
+                    unit,
+                    kind: "ledger total",
+                    rounded_cents: false,
+                });
+            }
+        }
+    }
+    if sol.is_none() && matches!(q, WpQuestion::Difference) {
+        let pair: Option<(&WpEnt, &WpEnt)> = if qnames.len() >= 2 {
+            match (led.get(&qnames[0]), led.get(&qnames[1])) {
+                (Some(a), Some(b)) if a.known && b.known => Some((a, b)),
+                _ => None,
+            }
+        } else if known.len() == 2 {
+            Some((&known[0].1, &known[1].1))
+        } else {
+            None
+        };
+        if let Some((a, b)) = pair {
+            if a.unit.compatible(&b.unit) {
+                sol = Some(WpSol {
+                    value: (a.value - b.value).abs(),
+                    expr: format!("|({}) − ({})|", a.expr, b.expr),
+                    unit: a.unit.clone(),
+                    kind: "ledger difference",
+                    rounded_cents: false,
+                });
+            }
+        }
+    }
+    if sol.is_none() {
+        let target = if let Some(name) = qnames.first() {
+            Some(name.clone())
+        } else if known.len() == 1 {
+            Some(known[0].0.clone())
+        } else {
+            led.focus.clone().filter(|f| {
+                led.get(f).map(|e| e.known).unwrap_or(false)
+                    && !question
+                        .iter()
+                        .any(|t| matches!(t.as_str(), "they" | "both" | "each"))
+            })
+        };
+        let Some(target) = target else {
+            return Vec::new();
+        };
+        let Some(ent) = led.get(&target).filter(|e| e.known).cloned() else {
+            return Vec::new();
+        };
+        // Spent-total vs balance question discipline.
+        if ent.spent && matches!(q, WpQuestion::Change) {
+            return Vec::new();
+        }
+        if matches!(q, WpQuestion::EachShare) && !ent.divided && qnums.is_empty() {
+            return Vec::new();
+        }
+        if matches!(q, WpQuestion::Containers(_)) && !ent.divided {
+            return Vec::new();
+        }
+        sol = Some(WpSol {
+            value: ent.value,
+            expr: ent.expr.clone(),
+            unit: ent.unit.clone(),
+            kind: "ledger",
+            rounded_cents: false,
+        });
+    }
+    let Some(mut sol) = sol else {
+        return Vec::new();
+    };
+
+    // Question-embedded operation: split divisor, or a hypothetical
+    // gain/loss ("if she buys 3 more, how many ...?").
+    if qnums.len() == 1 {
+        let n = &wp.nums[qnums[0]];
+        let split_q = question
+            .iter()
+            .any(|t| matches!(t.as_str(), "each" | "among" | "between" | "shared" | "equally"));
+        let gain_q = question.iter().any(|t| {
+            WP_GAIN_VERBS.contains(&t.as_str())
+                || WP_BUY_VERBS.contains(&t.as_str())
+                || t == "more"
+        }) && !question.iter().any(|t| t == "than");
+        let loss_q = question
+            .iter()
+            .any(|t| WP_LOSS_VERBS.contains(&t.as_str()) || t == "away");
+        if n.noun.as_deref() == Some("year")
+            && sol.unit.key() == "year"
+            && question.iter().any(|t| matches!(t.as_str(), "later" | "ago"))
+        {
+            let sign = if question.iter().any(|t| t == "ago") {
+                -1.0
+            } else {
+                1.0
+            };
+            sol.value += sign * n.value;
+            sol.expr = format!(
+                "({}) {} {}",
+                sol.expr,
+                if sign > 0.0 { "+" } else { "−" },
+                fmt_num(n.value)
+            );
+            sol.kind = "age passage";
+        } else if split_q && !n.money && !n.percent && wp_is_int(n.value) && n.value > 0.0 {
+            sol.value /= n.value;
+            sol.expr = format!("({}) / {}", sol.expr, fmt_num(n.value));
+            sol.kind = "ledger split";
+        } else if gain_q && !loss_q && wp_num_unit(n).compatible(&sol.unit) {
+            sol.value += n.value;
+            sol.expr = format!("({}) + {}", sol.expr, fmt_num(n.value));
+            sol.kind = "ledger + question gain";
+        } else if loss_q && !gain_q && wp_num_unit(n).compatible(&sol.unit) {
+            sol.value -= n.value;
+            sol.expr = format!("({}) − {}", sol.expr, fmt_num(n.value));
+            sol.kind = "ledger − question loss";
+        } else {
+            return Vec::new();
+        }
+        if sol.value < 0.0 {
+            return Vec::new();
+        }
+    } else if !qnums.is_empty() {
+        return Vec::new();
+    }
+    vec![sol]
+}
+
+/// Answer a word problem, or abstain. See the section header for the
+/// precision contract.
+pub fn word_problem(original: &str) -> Option<NlAnswer> {
+    let wp = wp_parse(original)?;
+    let q = wp_question(&wp);
+    if q == WpQuestion::Unknown {
+        return None;
+    }
+    let mut sols: Vec<WpSol> = Vec::new();
+    sols.extend(wp_ledger(&wp, &q));
+    sols.extend(wp_purchase(&wp, &q));
+    sols.extend(wp_change(&wp, &q));
+    sols.extend(wp_unit_price(&wp, &q));
+    sols.extend(wp_packs(&wp, &q));
+    sols.extend(wp_split(&wp, &q));
+    sols.extend(wp_percent_single(&wp, &q));
+    sols.extend(wp_sum_diff_product(&wp, &q));
+    sols.extend(wp_rate_division(&wp, &q));
+    sols.retain(|s| wp_sane(s, &q));
+    if sols.is_empty() {
+        return None;
+    }
+    // Ambiguity abstain: distinct values (or distinct non-generic units)
+    // among fully-matching templates.
+    let first = sols[0].clone();
+    for s in &sols[1..] {
+        let scale = first.value.abs().max(s.value.abs()).max(1.0);
+        if (first.value - s.value).abs() > 1e-9 * scale {
+            return None;
+        }
+        let (a, b) = (first.unit.key(), s.unit.key());
+        if !a.is_empty() && !b.is_empty() && a != b {
+            return None;
+        }
+    }
+    // Prefer the most specific unit label / template kind among agreeing
+    // solutions (a plain "ledger" trace yields to e.g. "purchase").
+    let sol = sols
+        .iter()
+        .find(|s| !s.unit.key().is_empty() && s.kind != "ledger")
+        .or_else(|| sols.iter().find(|s| !s.unit.key().is_empty()))
+        .cloned()
+        .unwrap_or(first);
+    let result_text = if sol.unit == WpUnit::Money {
+        format!("${}", fmt_num(sol.value))
+    } else if sol.unit.label().is_empty() {
+        fmt_num(sol.value)
+    } else {
+        format!("{} {}", fmt_num(sol.value), sol.unit.label())
+    };
+    Some(answer(
+        format!(
+            "word problem ({}): {} = {}{}",
+            sol.kind,
+            sol.expr,
+            result_text,
+            if sol.rounded_cents {
+                " (rounded to cents)"
+            } else {
+                ""
+            }
+        ),
+        Some(sol.value),
+        Some(result_text),
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // Deterministic trigger helper for the grounding layer
 // ---------------------------------------------------------------------------
 
@@ -2207,6 +5154,11 @@ fn starts_pattern(s: &str, prefixes: &[&str]) -> bool {
 /// that idea", "how many people are there" with no unit amount) is
 /// `false`; recognised patterns and expression-shaped text are `true`.
 pub fn looks_like_math_question(s: &str) -> bool {
+    // A word problem the extractor can verify is a math question; one it
+    // abstains on is not claimed here (the gate then leaves prose alone).
+    if word_problem(s).is_some() {
+        return true;
+    }
     let n = normalize_question(s);
     if n.is_empty() {
         return false;
@@ -2697,6 +5649,26 @@ mod tests {
         assert!(ask("solve this problem").is_err());
     }
     #[test]
+    fn solve_reports_all_roots() {
+        // Both roots, not a silently truncated one-root answer.
+        let t = text("solve x^2=4");
+        assert!(t.contains("x = -2"), "got {t}");
+        assert!(t.contains("x = 2"), "got {t}");
+        let t = text("solve (x-1)*(x-3)=0");
+        assert!(t.contains("x = 1"), "got {t}");
+        assert!(t.contains("x = 3"), "got {t}");
+        // Single-root equations stay single (boundary root deduped).
+        let t = text("solve x^2=0");
+        assert_eq!(t.matches("x =").count(), 1, "got {t}");
+    }
+    #[test]
+    fn sigma_extreme_bounds_do_not_overflow() {
+        assert!(ask("sum from -1000000000000000000000000000000 to 1000000000000000000000000000000 of k").is_err());
+        assert!(ask("sum from 9223372036854775807 to 9223372036854775807 of k").is_err());
+        assert!(ask("sum from 1 to 2000000 of k").is_err());
+        close(val("sum from -3 to 3 of k"), 0.0);
+    }
+    #[test]
     fn factor_and_prime() {
         assert_eq!(text("factor 360"), "360 = 2 × 2 × 2 × 3 × 3 × 5");
         assert!(text("is 97 prime").contains("is prime"));
@@ -2799,4 +5771,177 @@ mod tests {
             assert!(!looks_like_math_question(q), "expected false: {:?}", q);
         }
     }
+
+    // --- word problems: precision-first fixtures ---
+    // GSM8K-style positives across every template family plus negatives
+    // that must abstain (approximation, date/phone/range, distractor
+    // numerals, vague quantities, unit mismatch, non-exact packs,
+    // missing/extra questions, insufficient payment, ...). Precision and
+    // recall are measured over the table and printed with --nocapture.
+    #[test]
+    fn word_problem_fixtures_precision_recall() {
+        let cases: Vec<(&str, Option<f64>)> = vec![
+            ("Sara buys 3 notebooks at $4 each. How much does she spend in total?", Some(12.0)),
+            ("Sara buys 3 notebooks at $4 each and 2 pens at $1.50 each. How much does she spend in total?", Some(15.0)),
+            ("Tom buys a book for $12 and pays with $20. How much change does he get?", Some(8.0)),
+            ("A car travels 60 miles per hour for 2.5 hours. How many miles does it travel?", Some(150.0)),
+            ("Maria reads 12 pages per hour for 3 hours. Then she reads 8 more pages. How many pages does she read in total?", Some(44.0)),
+            ("There are 4 bags with 6 marbles in each bag. How many marbles are there in total?", Some(24.0)),
+            ("Sara has 5 bags of 6 marbles each. She gives away 4 marbles. How many marbles does she have left?", Some(26.0)),
+            ("Tom has 17 marbles. He loses 5 marbles and then finds 3 marbles. How many marbles does he have now?", Some(15.0)),
+            ("24 cookies are shared equally among 4 children. How many cookies does each child get?", Some(6.0)),
+            ("Sara has 36 stickers. She shares them equally among 6 friends. How many stickers does each friend get?", Some(6.0)),
+            ("4 pens cost $12 in total. How much does each pen cost?", Some(3.0)),
+            ("4 pens cost $12 in total. How much do 7 pens cost?", Some(21.0)),
+            ("A shirt costs $40. It is discounted by 25%. What is the final price?", Some(30.0)),
+            ("A meal costs $50. Sara adds a 20% tip. How much does she pay in total?", Some(60.0)),
+            ("A jacket costs $80 with a 10% discount and then 5% tax is added. What is the final price?", None), // two percent sentences? one sentence
+            ("A class has 30 students. 40% are girls. How many girls are in the class?", Some(12.0)),
+            ("Sara has 12 marbles. She doubles her marbles. How many marbles does she have now?", Some(24.0)),
+            ("Tom has 20 marbles. He gives away half of his marbles. How many marbles does he have left?", Some(10.0)),
+            ("Tom has 5 marbles. Jerry has 3 more marbles than Tom. How many marbles does Jerry have?", Some(8.0)),
+            ("Tom has 5 marbles. Jerry has 3 fewer marbles than Tom. How many marbles does Jerry have?", Some(2.0)),
+            ("Tom has 5 marbles. Jerry has 4 times as many marbles as Tom. How many marbles does Jerry have?", Some(20.0)),
+            ("Tom has 5 marbles. Jerry has twice as many marbles as Tom. How many marbles do they have in all?", Some(15.0)),
+            ("Ana has 10 stickers. Ben has 2 more stickers than Ana. Cara has 3 more stickers than Ben. How many stickers does Cara have?", Some(15.0)),
+            ("Tom has 14 marbles. Jerry has 6 marbles. How many more marbles does Tom have than Jerry?", Some(8.0)),
+            ("Sara has 5 apples, 3 oranges and 2 pears. How many fruits does she have in all?", Some(10.0)),
+            ("The sum of 4, 5 and 6 is written on a board. What is the sum?", Some(15.0)),
+            ("What is the sum of 4, 5 and 6?", Some(15.0)),
+            ("What is the product of 4, 5 and 6?", Some(120.0)),
+            ("What is the difference between 15 and 9?", Some(6.0)),
+            ("What is double 15?", Some(30.0)),
+            ("Sara has 48 pens. She packs them into boxes of 8. How many boxes does she need?", Some(6.0)),
+            ("Sara has 50 pens. She packs them into boxes of 8. How many full boxes does she make?", Some(6.0)),
+            ("Sara has 50 pens. She packs them into boxes of 8. How many boxes does she need?", Some(7.0)),
+            ("Sara has $50. She buys 3 pens at $4 each. How much money does she have left?", Some(38.0)),
+            ("Sara earns $15 per hour and works 6 hours. How much money does she earn?", Some(90.0)),
+            ("A train travels 120 miles in 2 hours. How many miles per hour does it travel?", Some(60.0)),
+            ("There are 4 bags. Each bag contains 6 marbles. How many marbles are there in total?", Some(24.0)),
+            ("Each bag contains 6 marbles. There are 4 bags. How many marbles are there in total?", Some(24.0)),
+            ("Sara buys three notebooks at $4 each. How much does she spend in total?", Some(12.0)),
+            ("Sara buys 4 candies at 50 cents each. How much does she spend in total?", Some(2.0)),
+            ("Tom is 10 years old. Jerry is 3 years older than Tom. How old is Jerry?", Some(13.0)),
+            ("Sara has 20 marbles. If she buys 3 more marbles, how many marbles will she have?", Some(23.0)),
+            ("A baker makes 5 trays of 12 muffins each. He sells 17 muffins. How many muffins does he have left?", Some(43.0)),
+            ("Sara buys 2 shirts at $25 each with a 20% discount. How much does she pay in total?", Some(40.0)),
+            ("Sara buys about 3 notebooks at $4 each. How much does she spend in total?", None),
+            ("Sara has 5 marbles and 3 stickers. How many marbles does she have?", None),
+            ("On 2024-01-15, Sara buys 3 notebooks at $4 each. How much does she spend in total?", None),
+            ("Sara has 5 marbles. Call her at 555-123-4567. How many marbles does she have?", None),
+            ("Children aged 3-5 each get 2 stickers. How many stickers are given out?", None),
+            ("Sara has some marbles. She buys 3 more marbles. How many marbles does she have?", None),
+            ("Sara has 50 pens. She packs them into boxes of 8. How many boxes does she make?", None),
+            ("A car travels 60 miles per hour for 2 days. How many miles does it travel?", None),
+            ("Sara buys 3 notebooks at $4 each.", None),
+            ("Sara buys 3 notebooks at $4 each. How much does she spend? How many notebooks did she buy?", None),
+            ("Tom has 5 marbles. Jerry has more marbles than Tom. How many marbles does Jerry have?", None),
+            ("Sara has 10 cookies. She shares them equally among 3 friends. How many cookies does each friend get?", None),
+            ("Tom has 5 marbles. He loses 8 marbles. How many marbles does he have left?", None),
+            ("A shirt costs $40 with a 150% discount. What is the final price?", None),
+            ("Sara has 5 apples and $3. How many does she have in all?", None),
+            ("Sara buys 3 notebooks at $4 each and returns the notebooks. How much does she spend in total?", None),
+            ("In January, Sara buys 3 notebooks at $4 each. How much does she spend in total?", None),
+            ("Sara has between 5 and 9 marbles. How many marbles does she have?", None),
+            ("Tom pays with $5 for a book that costs $12 in total. How much change does he get?", None),
+            ("Sara has 20 marbles. She gives some marbles to Tom. How many marbles does she have left?", None),
+            ("A jacket costs $80. It has a 10% discount. Then a 5% tax is added. What is the final price?", Some(75.6)),
+            ("There are 6 marbles in each of 4 bags. How many marbles are there in total?", Some(24.0)),
+            ("Maria reads 10 pages per hour for 2 hours and 5 pages per hour for 4 hours. How many pages does she read in total?", Some(40.0)),
+            ("Tom has 10 marbles. Jerry has 5 more marbles than Tom. Jerry gives away 3 marbles. How many marbles does Jerry have now?", Some(12.0)),
+            ("Sara has 48 cookies. How many cookies does each of the 6 friends get if she shares them equally?", Some(8.0)),
+            ("4 pens cost $12 in total. How many pens can Sara buy for $21?", Some(7.0)),
+            ("Sara buys 2 books at $9 each and a pen for $2. She pays with $50. How much change does she get?", Some(30.0)),
+            ("Sara has $5, $10 and $20 in her wallet. How much money does she have in total?", Some(35.0)),
+            ("Tom is 10 years old. 5 years later, how old is Tom?", Some(15.0)),
+            ("Sara has 24 apples. One third of them are eaten. How many apples are left?", Some(16.0)),
+            ("A rope is 20 meters long. Sara cuts off 5 meters. How many meters of rope are left?", Some(15.0)),
+            ("Sara has 3 dozen eggs. She uses 5 eggs. How many eggs does she have left?", Some(31.0)),
+            ("Tom has twenty marbles. He gives away five marbles. How many marbles does he have left?", Some(15.0)),
+            ("A school has 6 classes with 25 students in each class. How many students are in the school in total?", Some(150.0)),
+            ("Sara buys 5 packs of 4 pens each. How many pens does she buy in total?", Some(20.0)),
+            ("John earns $200 per week for 4 weeks. He spends $150. How much money does he have left?", Some(650.0)),
+            ("A tank holds 100 liters of water. 25 liters are used and then 10 liters are added. How many liters are in the tank now?", Some(85.0)),
+            ("Sara has 15 stickers. Tom has half as many stickers as Sara. How many stickers does Tom have?", None), // 7.5 discrete -> abstain
+            ("A pizza costs $18. Sara and 2 friends share the cost equally. How much does each person pay?", None), // divisor implicit 3
+            ("Sara has 5 marbles. Tom gives her 3 marbles. How many marbles does Sara have now?", Some(8.0)),
+            ("Sara has 5 marbles. Tom gives her 3 marbles. How many marbles does Tom have now?", None),
+            ("Tom has 10 marbles. He gives Sara 3 marbles. How many marbles does Tom have now?", Some(7.0)),
+            ("Tom has 10 marbles. He gives Sara 3 marbles. How many marbles does Sara have now?", None),
+            ("Sara buys 3 notebooks. Each one costs $4. How much does she spend in total?", Some(12.0)),
+            ("Sara buys 3 notebooks. Each notebook costs $4. How much does she spend in total?", Some(12.0)),
+            ("A book costs $19.99 with an 8% tax. What is the final price?", Some(21.59)),
+            ("Sara has 100 dollars. She spends 30 dollars on a game. How much money does she have left?", Some(70.0)),
+            ("There are 12 eggs in a carton. Sara buys 3 cartons. How many eggs does she buy in total?", Some(36.0)),
+            ("Sara runs 3 miles each day for 7 days. How many miles does she run in total?", Some(21.0)),
+            ("A factory makes 240 toys per day for 5 days. The toys are packed into boxes of 40. How many boxes are needed?", Some(30.0)),
+            ("Sara has 9 apples. She buys 3 bags of 4 apples each. How many apples does she have now?", Some(21.0)),
+            ("What is twice 21?", Some(42.0)),
+            ("The product of 3 and 7 is written on a board. What is the product?", Some(21.0)),
+            ("Sara has 5 marbles or 6 marbles. How many marbles does she have?", None),
+            ("Sara has at least 5 marbles. She buys 3 more marbles. How many marbles does she have?", None),
+            ("Sara has more than 5 marbles. How many marbles does she have?", None),
+            ("A shirt costs $40. The discount is 25%. What is the final price?", Some(30.0)),
+            ("Sara saves $20 each week for 6 weeks. How much money does she save in total?", Some(120.0)),
+            ("Tom had 30 baseball cards. He sold 12 cards. How many cards does he have left?", Some(18.0)),
+            ("A garden has 8 rows of 9 plants each. How many plants are in the garden in total?", Some(72.0)),
+            ("Sara has 5 marbles. She buys 3 stickers. How many marbles does she have?", None),
+            ("Sara reads 20 pages. She reads 5 more pages. How many pages does she read in total?", Some(25.0)),
+            ("A baker bakes 24 muffins. He sells 9 muffins. How many muffins does he have left?", Some(15.0)),
+            ("A town has 1000 people. The population increases by 10%. How many people are in the town now?", Some(1100.0)),
+            ("Sara has 5 apples. She eats 2 apples and buys 3 apples. How many apples does she have left?", Some(6.0)),
+            ("Sara and Tom each have 5 marbles. How many marbles do they have in all?", None),
+            ("Sara buys 3 pens at $2 each. She spends $6. How much does she spend in total?", None),
+            ("Tom has 10 dollars. He buys a toy for 3 dollars. How much money does he have left?", Some(7.0)),
+            ("Sara has 5 marbles. Tom also has 5 marbles. How many marbles do they have in all?", Some(10.0)),
+            ("A class has 28 students. 7 students are absent. How many students are present?", None),
+            ("Sara has 12 pencils. She gives 4 pencils to Tom and 3 pencils to Jerry. How many pencils does she have left?", None),
+            ("Tom scores 15 points in a game. He scores 7 more points. How many points does he have in total?", Some(22.0)),
+        ];
+        let (mut tp, mut fp, mut fn_, mut tn) = (0usize, 0usize, 0usize, 0usize);
+        for (q, expected) in &cases {
+            let got = word_problem(q).and_then(|a| a.value);
+            let ok = match (got, expected) {
+                (Some(g), Some(e)) => (g - e).abs() < 1e-9,
+                (None, None) => true,
+                _ => false,
+            };
+            match (got.is_some(), expected.is_some(), ok) {
+                (true, true, true) => tp += 1,
+                (true, _, false) => fp += 1,
+                (false, true, _) => fn_ += 1,
+                (false, false, _) => tn += 1,
+                _ => unreachable!(),
+            }
+            assert!(ok, "word_problem({q:?}) = {got:?}, expected {expected:?}");
+        }
+        let precision = tp as f64 / (tp + fp) as f64;
+        let recall = tp as f64 / (tp + fn_) as f64;
+        eprintln!(
+            "word-problem fixtures: n={} TP={tp} FP={fp} FN={fn_} TN={tn} precision={precision:.3} recall={recall:.3}",
+            cases.len()
+        );
+        assert_eq!(fp, 0, "precision-first: no false positives allowed");
+        assert!(precision >= 0.99 && recall >= 0.99);
+    }
+
+    #[test]
+    fn word_problem_trace_shape_and_ask_wiring() {
+        let a = ask("Sara buys 3 notebooks at $4 each and 2 pens at $1.50 each. How much does she spend in total?")
+            .expect("word problem via ask");
+        assert_eq!(a.value, Some(15.0));
+        assert!(a.text.contains("word problem (purchase)"), "{}", a.text);
+        assert!(a.text.contains("3 × 4"), "{}", a.text);
+        assert_eq!(a.exact_text.as_deref(), Some("$15"));
+        // Abstention falls through to the older patterns / Err.
+        assert!(ask("Sara has some marbles. How many marbles does she have?").is_err());
+        close(val("What is 20% of 150?"), 30.0);
+        assert!(looks_like_math_question(
+            "Tom has 5 marbles. Jerry has 3 more marbles than Tom. How many marbles does Jerry have?"
+        ));
+        assert!(!looks_like_math_question(
+            "Tom has some marbles. Jerry has more marbles than Tom. How many marbles does Jerry have?"
+        ));
+    }
+
 }

@@ -1,5 +1,13 @@
 # Procedural seed-weight evolution
 
+> **Historical (pre-2026-12-25 seed era).** Seed AI / seedification — the
+> seedify family, seeded flagship library, seedified-teacher pipeline,
+> conductor host, and keimseed CLI — was removed on 2026-12-25; the code
+> and GUI paths described below no longer exist in this repository.
+> Kept as dated research history only; do not follow as current
+> instructions. (The deterministic seeded ternary basis inside the
+> Chimera core is a separate mechanism and remains.)
+
 This note describes the bounded procedural-weight primitives in `src/procedural.rs`.
 It is an implementation note for the current CPU prototype, not a claim of
 model quality, compression parity with trained quantization methods, or

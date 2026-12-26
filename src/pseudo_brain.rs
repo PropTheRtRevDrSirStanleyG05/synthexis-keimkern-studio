@@ -638,6 +638,10 @@ pub fn analogical_repopulate(skeleton: &[&str], material: &[String]) -> Vec<Stri
 #[derive(Debug, Clone)]
 pub struct BrainDecision {
     pub route: [f32; 4], // symbolic, pseudo-brain, seeded, gguf
+    /// Calibrated uncertainty-router decision for this query
+    /// (architecture additions, production-wired 2026-12-26).
+    pub route_choice: crate::architecture_additions::RouteChoice,
+    pub task_type: &'static str,
     pub uncertainty: f32,
     pub action: ActiveAction,
     pub deq_iterations: usize,
@@ -667,6 +671,13 @@ pub struct CentralExecutive {
     /// exact computation inside this bottleneck, default ON. Not a
     /// callable tool; see crate::calc_grounding.
     pub calculator_grounding: bool,
+    /// Code verification (Stanley Phase 2, 2026-12-26): active
+    /// internal verification of fenced code blocks in drafts inside
+    /// this bottleneck, default ON (env KEIMKERN_CODE_VERIFICATION=off
+    /// disables). Not a callable tool; see crate::code_verify.
+    pub code_verification: bool,
+    /// Cumulative code blocks verified by the gate.
+    pub code_verifications: u64,
     /// Reasoning core preset (Stanley 2026-12-25): default 1B
     /// effective reasoning compute. Core weights lazy-load on first
     /// use when installed via `install_reasoning_core`.
@@ -681,6 +692,19 @@ pub struct CentralExecutive {
     /// Frontier-gap (2026-12-25): knowledge coverage index +
     /// long-document hierarchical memory, consulted in the bottleneck
     /// for cited evidence accounting (never overrides calculator gate).
+    /// Tier availability for router decisions, set by the host
+    /// (api.rs: Tier 2 = escalation enabled + private profile,
+    /// Tier 3 = GGUF backend configured). Default both false:
+    /// router then chooses Tier 1 presets or abstains, never
+    /// silently assumes an outbound tier exists.
+    pub tier2_available: bool,
+    pub tier3_available: bool,
+    /// Last router decision + task type (attribution/status).
+    pub last_route: Option<crate::architecture_additions::RouteChoice>,
+    pub last_task_type: &'static str,
+    /// Wall time of the previous finalize_answer, feeding the
+    /// latency governor on the next answer's reasoning preset.
+    pub last_finalize_ms: u64,
     pub knowledge: crate::knowledge_coverage::KnowledgeIndex,
     pub longdoc: crate::longdoc_memory::LongDocMemory,
     pub frontier_evidence_hits: u64,
@@ -706,6 +730,10 @@ impl CentralExecutive {
                finalized_answers: 0, calibration: Calibration::default(),
                discourse: DiscourseState::default(),
                calculator_grounding: true, grounding_calculations: 0,
+               code_verification: !matches!(
+                   std::env::var("KEIMKERN_CODE_VERIFICATION").as_deref(),
+                   Ok("off") | Ok("0") | Ok("false")),
+               code_verifications: 0,
                reasoning_preset: crate::reasoning_core::ReasoningPreset::default(),
                reasoning_core: None, reasoning_runs: 0,
                router: crate::architecture_additions::UncertaintyRouter::default(),
@@ -715,6 +743,9 @@ impl CentralExecutive {
                    crate::knowledge_coverage::KnowledgeConfig::default()),
                longdoc: crate::longdoc_memory::LongDocMemory::new(
                    crate::longdoc_memory::LongDocConfig::default()),
+               tier2_available: false, tier3_available: false,
+               last_route: None, last_task_type: "general",
+               last_finalize_ms: 0,
                frontier_evidence_hits: 0 }
     }
     /// Structured latent facts in, routing/uncertainty/action out.
@@ -739,15 +770,25 @@ impl CentralExecutive {
         // Surprise-gated Titans write + widening under persistent surprise.
         let surprise = self.titans.write(&x, &latent, modulation.titans_gate);
         self.widening.observe_surprise(surprise, true);
+        // Calibrated uncertainty router (production call site):
+        // pre-answer tier/preset decision from verified outcomes.
+        let task_type = crate::architecture_additions::task_type_for(query, "");
+        let route_choice = self.router.choose(
+            task_type, self.tier2_available, self.tier3_available);
+        self.last_route = Some(route_choice);
+        self.last_task_type = task_type;
         BrainDecision {
-            route: modulation.route, uncertainty, action,
+            route: modulation.route, route_choice, task_type,
+            uncertainty, action,
             deq_iterations: self.deq.last_iterations, deq_residual: self.deq.last_residual,
             scratchpad: scratch.map(|(s, _)| s),
             attribution: format!(
                 "pseudo-brain: CfC+DEQ({} it, resid {:.4}) Titans(surprise {:.4}) ESN/RLS hyper-route {:?} uncertainty {:.3} -> {:?} compute[{}]",
                 self.deq.last_iterations, self.deq.last_residual, surprise,
                 modulation.route.map(|r| (r * 100.0).round() / 100.0), uncertainty, action,
-                crate::gpu_pseudo::status().summary()),
+                crate::gpu_pseudo::status().summary())
+                + &format!(" router[{} task={} predicted={:.3}]",
+                    route_choice.label(), task_type, self.router.predict(task_type)),
         }
     }
     pub fn resident_bytes(&self) -> usize {
@@ -756,6 +797,8 @@ impl CentralExecutive {
             + self.widening.resident_bytes() + self.teacher.resident_bytes()
             + self.negative.resident_bytes() + self.skills.resident_bytes()
             + self.elites.resident_bytes() + self.discourse.resident_bytes()
+            + self.router.resident_bytes() + self.consolidator.resident_bytes()
+            + self.skills_library.resident_bytes()
             + self.knowledge.resident_bytes() + self.longdoc.resident_bytes() + 256
     }
 }
@@ -961,6 +1004,29 @@ pub struct FinalizedAnswer {
     pub reasoning: Option<crate::reasoning_core::ReasoningReport>,
     /// Proof-carrying trace for this answer.
     pub trace: crate::architecture_additions::AnswerTrace,
+    /// Code-verification reports for fenced code blocks in the draft
+    /// (bounded budget; empty when disabled or no code blocks).
+    pub code_reports: Vec<crate::code_verify::CodeVerificationReport>,
+}
+
+/// Real proof-trace tier label for a mechanism string (bug hunt
+/// 2026-12-26: trace tier was hardcoded "tier1-pseudo" even for
+/// Tier 2 API / Tier 3 GGUF answers finalized through here).
+pub fn trace_tier_for_mechanism(mechanism: &str) -> &'static str {
+    let m = mechanism.to_ascii_lowercase();
+    if m.contains("tier2") || m.contains("tier-2") || m.contains("external-api")
+        || m.contains("byok") || m.contains("noauth") || m.contains("no-auth")
+    {
+        "tier2-noauth-byok-api"
+    } else if m.contains("tier3") || m.contains("tier-3") || m.contains("gguf") {
+        "tier3-local-gguf-final"
+    } else if m.contains("keimkern-core") {
+        "keimkern-core"
+    } else if m.contains("orion-synthexis") || m.contains("expert") {
+        "orion-synthexis-expert"
+    } else {
+        "tier1-pseudo"
+    }
 }
 
 impl CentralExecutive {
@@ -970,6 +1036,36 @@ impl CentralExecutive {
     /// scoring (raw vs denoised vs fluency variants; protected-span and
     /// semantic-similarity gates), and confidence calibration.
     pub fn finalize_answer(&mut self, query: &str, raw: &str, mechanism: &str, confidence: f32) -> FinalizedAnswer {
+        let finalize_started = std::time::Instant::now();
+        // Architecture additions, production-wired (2026-12-26):
+        // calibrated router decision for this task type, skill
+        // library retrieval, latency governor over the configured
+        // reasoning preset. The router may only *reduce* local
+        // reasoning compute for task types with verified success
+        // history; Tier2/Tier3/Abstain decisions never rewrite or
+        // block the draft already produced (escalation ordering
+        // stays with the host cascade in api.rs).
+        let task_type = crate::architecture_additions::task_type_for(query, mechanism);
+        let route_choice = self.router.choose(
+            task_type, self.tier2_available, self.tier3_available);
+        self.last_route = Some(route_choice);
+        self.last_task_type = task_type;
+        let skill_hit = self.skills_library.retrieve(query)
+            .map(|skill| skill.name.clone());
+        let governed = crate::architecture_additions::governed_preset(
+            self.reasoning_preset, self.last_finalize_ms, 1_000, false);
+        let preset_rank = |preset: crate::reasoning_core::ReasoningPreset| match preset {
+            crate::reasoning_core::ReasoningPreset::Off => 0,
+            crate::reasoning_core::ReasoningPreset::OneB => 1,
+            crate::reasoning_core::ReasoningPreset::FourB => 2,
+            crate::reasoning_core::ReasoningPreset::NineB => 3,
+        };
+        let effective_preset = match route_choice {
+            crate::architecture_additions::RouteChoice::Tier1(preset)
+                if preset_rank(preset) < preset_rank(governed)
+                    && self.router.has_verified_history(task_type) => preset,
+            _ => governed,
+        };
         // Calculator grounding gate (Stanley 2026-12-25): numeric
         // perception + exact computation + draft verification run
         // deterministically inside this bottleneck on every answer.
@@ -981,22 +1077,54 @@ impl CentralExecutive {
         // Reasoning core inside the bottleneck (preset-gated): latent
         // plan/verification only; calculator-protected text is never
         // overridden by the core.
-        let reasoning_report = if self.reasoning_preset != crate::reasoning_core::ReasoningPreset::Off {
-            self.reasoning_core.as_ref().map(|core| {
-                let anchor = core.embed(&format!("{query} {raw}"), &bundle(query));
-                let expected = grounding.calculations.first().and_then(|t| t.value).map(|v| v as f32);
-                let out = core.reason(&anchor, self.reasoning_preset, expected, &[]);
-                self.reasoning_runs += 1;
-                out.report
-            })
-        } else {
-            None
+        // Off = 100M pure parameters, exactly one pass (Stanley preset
+        // ruling 2026-12-25); it still runs the core when installed.
+        // Negative-memory latents for branch rejection: embed each
+        // recorded failed action into core space (previously &[]
+        // was passed despite the store existing on this struct).
+        let negative_latents: Vec<Vec<f32>> = match &self.reasoning_core {
+            Some(core) => self
+                .negative
+                .entries
+                .iter()
+                .take(64)
+                .map(|(ctx, action)| core.embed(action, ctx))
+                .collect(),
+            None => Vec::new(),
         };
+        let reasoning_report = self.reasoning_core.as_ref().map(|core| {
+            let anchor = core.embed(&format!("{query} {raw}"), &bundle(query));
+            let expected = grounding.calculations.first().and_then(|t| t.value).map(|v| v as f32);
+            let out = core.reason(&anchor, effective_preset, expected, &negative_latents);
+            self.reasoning_runs += 1;
+            out.report
+        });
         let raw_owned;
         let raw = if grounded != raw {
             raw_owned = grounded;
             &raw_owned
         } else { raw };
+        // Code verification gate (Stanley Phase 2, 2026-12-26): fenced
+        // code blocks in the draft are verified inside this bottleneck
+        // with a bounded budget (full budgets via the direct API).
+        // Like calculator grounding this is active internal
+        // verification, not a callable tool. The draft text itself is
+        // a protected span and is never rewritten here; the verdict
+        // surfaces via attribution + trace code_checks.
+        let code_reports: Vec<crate::code_verify::CodeVerificationReport> =
+            if self.code_verification {
+                crate::code_verify::extract_code_blocks(raw)
+                    .into_iter()
+                    .filter(|(_, code)| !code.trim().is_empty())
+                    .take(3)
+                    .map(|(hint, code)| crate::code_verify::verify_code(
+                        &code, hint.as_deref(), None, None,
+                        &crate::code_verify::VerifyConfig::bounded()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        self.code_verifications += code_reports.len() as u64;
         self.finalized_answers += 1;
         self.discourse.turns += 1;
         let coreference = self.discourse.resolve_coreference(query).map(|(_, e)| e);
@@ -1036,6 +1164,15 @@ impl CentralExecutive {
             let key = bundle(&format!("calc {}", trace.source));
             let val = bundle(&format!("= {}", trace.result_text));
             self.titans.write(&key, &val, modulation.titans_gate);
+        }
+        // Verified code traces written to brain Titans the same way
+        // (UNVERIFIED code is never written as a verified trace).
+        for report in &code_reports {
+            if report.passed() {
+                let key = bundle(&format!("code {}", report.language.name()));
+                let val = bundle(&report.summary());
+                self.titans.write(&key, &val, modulation.titans_gate);
+            }
         }
         self.widening.observe_surprise(surprise, confidence >= 0.8);
 
@@ -1094,6 +1231,32 @@ impl CentralExecutive {
             .unwrap_or_else(|| raw.to_string());
         let varied = best != raw;
         let calibrated = self.calibration.calibrate(confidence, uncertainty);
+        // Architecture-additions outcome wiring: router learns from
+        // verified success (high confidence, no calculator
+        // correction/hedge, no UNVERIFIED code), the skill library
+        // records its hit outcome and learns verified traces, and
+        // the sleep consolidator receives a bounded memory trace.
+        // Skill templates are never substituted for the draft (a
+        // literal past answer would be stale for new inputs); the
+        // hit is attribution + outcome evidence only.
+        let verified_success = confidence >= 0.85
+            && grounding.corrected.is_empty()
+            && grounding.hedged.is_empty()
+            && code_reports.iter().all(|r| r.passed());
+        self.router.record(task_type, verified_success);
+        if let Some(name) = &skill_hit {
+            self.skills_library.record_outcome(name, verified_success);
+        }
+        if verified_success {
+            self.skills_library.learn_from_trace(task_type, query, &best);
+        }
+        self.consolidator.push_trace(crate::architecture_additions::MemoryTrace {
+            query: query.to_string(),
+            answer: best.clone(),
+            score: calibrated,
+            age_cycles: 0,
+        });
+        self.last_finalize_ms = finalize_started.elapsed().as_millis() as u64;
         if self.finalized_answers % 32 == 0 { self.consolidate_memory(); }
         FinalizedAnswer {
             text: best.clone(),
@@ -1107,16 +1270,28 @@ impl CentralExecutive {
                 grounding.status_line(),
                 crate::gpu_pseudo::status().summary())
                 + &reasoning_report.as_ref().map(|r| format!(" {}", r.status_line())).unwrap_or_default()
-                + &format!(" frontier-evidence[knowledge={} longdoc={}]", knowledge_hits, longdoc_hits),
+                + &format!(" frontier-evidence[knowledge={} longdoc={}]", knowledge_hits, longdoc_hits)
+                + &format!(" router[{} task={} preset={}]{}",
+                    route_choice.label(), task_type, effective_preset.label(),
+                    skill_hit.as_ref().map(|n| format!(" skill-hit={n}")).unwrap_or_default())
+                + &code_reports.iter().map(|r| format!(" {}", r.status_line()))
+                    .collect::<String>(),
             plan, style, calibrated_confidence: calibrated, uncertainty,
             deq_iterations: self.deq.last_iterations,
             protected_spans: protected_spans(raw).len(),
             candidates_scored: scored, varied, coreference,
             trace: {
                 let mut t = crate::architecture_additions::AnswerTrace::new(
-                    query, &best, "tier1-pseudo", mechanism, confidence, "brain");
+                    query, &best, trace_tier_for_mechanism(mechanism), mechanism, confidence, "brain");
                 t.calculator_checks = grounding.calculations.iter()
                     .map(|c| format!("{}={}", c.source, c.result_text)).collect();
+                t.code_checks = code_reports.iter()
+                    .map(|r| r.summary()).collect();
+                t.sources.push(format!(
+                    "router:{} task={}", route_choice.label(), task_type));
+                if let Some(name) = &skill_hit {
+                    t.sources.push(format!("skill-hit:{name}"));
+                }
                 if let Some(r) = &reasoning_report {
                     t.reasoning_preset = r.preset.to_string();
                     t.reasoning_passes = r.passes_executed;
@@ -1125,14 +1300,39 @@ impl CentralExecutive {
                 t
             },
             grounding, reasoning: reasoning_report,
+            code_reports,
         }
     }
 
     /// Memory consolidation (sleep cycle): dedupe teacher records by
     /// normalised prompt (keep longest verified), refresh anchors,
-    /// dedupe negative memory, cap elites. Returns items removed.
+    /// dedupe negative memory, cap elites, run one bounded
+    /// SleepConsolidator cycle over finalized-answer traces with a
+    /// canary (the highest-score trace must survive; a poisoned or
+    /// emptying candidate rolls back), and prune failing skills.
+    /// Returns items removed.
     pub fn consolidate_memory(&mut self) -> usize {
         let before = self.teacher.records.len() + self.negative.entries.len();
+        if !self.consolidator.traces.is_empty() {
+            let anchor = self.consolidator.traces.iter()
+                .max_by(|a, b| a.score.partial_cmp(&b.score)
+                    .unwrap_or(std::cmp::Ordering::Equal))
+                .map(|t| (t.query.clone(), t.answer.clone(), t.score, t.age_cycles));
+            self.consolidator.cycle(|candidate| {
+                // Anchor must survive unless the forgetting curve
+                // itself retires it (decayed below the 0.2 floor),
+                // in which case an empty candidate is legitimate.
+                match &anchor {
+                    Some((q, a, score, age)) => {
+                        let decayed = score * 0.95f32.powi((age + 1).min(10_000) as i32);
+                        decayed < 0.2
+                            || candidate.iter().any(|t| &t.query == q && &t.answer == a)
+                    }
+                    None => true,
+                }
+            });
+        }
+        self.skills_library.prune();
         let mut seen: HashMap<String, usize> = HashMap::new();
         let mut kept: Vec<TeacherRecord> = Vec::new();
         for rec in self.teacher.records.drain(..) {
@@ -1727,6 +1927,110 @@ mod tests {
         }
         assert!(api.contains("\"conversational\""), "conversational tier must finalize");
         assert!(cascade.contains("Tier::Ngram | Tier::Hdc | Tier::Retrieval"));
+    }
+    #[test] fn trace_tier_label_and_negative_memory_wiring() {
+        assert_eq!(trace_tier_for_mechanism("external-api:provider"), "tier2-noauth-byok-api");
+        assert_eq!(trace_tier_for_mechanism("tier3-gguf"), "tier3-local-gguf-final");
+        assert_eq!(trace_tier_for_mechanism("local-gguf-final"), "tier3-local-gguf-final");
+        assert_eq!(trace_tier_for_mechanism("keimkern-core"), "keimkern-core");
+        assert_eq!(trace_tier_for_mechanism("bm25"), "tier1-pseudo");
+        let mut brain = CentralExecutive::new();
+        let out = brain.finalize_answer("hard q", "api draft answer", "external-api:mock", 0.9);
+        assert_eq!(out.trace.tier, "tier2-noauth-byok-api");
+        assert!(out.trace.is_complete());
+        // Negative memory entries reach reason(): install tiny core,
+        // record failures, finalize must still run the core.
+        brain.reasoning_core = Some(std::sync::Arc::new(
+            crate::reasoning_core::ReasoningCore::new(crate::reasoning_core::ReasoningConfig::tiny()),
+        ));
+        brain.negative.record_failure("ctx", "bad answer shape");
+        let out = brain.finalize_answer("what is 2 + 2", "4", "symbolic-math", 0.95);
+        assert!(out.reasoning.is_some());
+        assert_eq!(out.trace.tier, "tier1-pseudo");
+    }
+    #[test]
+    fn code_verification_gate_in_finalize() {
+        let mut brain = CentralExecutive::new();
+        assert!(brain.code_verification, "default ON");
+        // Clean fenced Python: verified inside the bottleneck,
+        // attribution + trace carry the summary, code text untouched.
+        let draft = "Here is the function:\n```python\ndef add(a, b):\n    return a + b\n```\nDone.";
+        let out = brain.finalize_answer("write add", draft, "code-oracle", 0.9);
+        assert_eq!(out.code_reports.len(), 1);
+        assert_eq!(out.code_reports[0].label, "static-checked",
+            "{}", out.code_reports[0].summary());
+        assert!(out.attribution.contains("code-verify[python:static-checked"),
+            "{}", out.attribution);
+        assert_eq!(out.trace.code_checks.len(), 1);
+        assert!(out.text.contains("def add(a, b):"));
+        assert_eq!(brain.code_verifications, 1);
+        // Buggy fenced code is labeled UNVERIFIED, never silently passed.
+        let buggy = "Try:\n```python\ndef collect(x, acc=[]):\n    acc.append(x)\n    return acc\n```";
+        let out = brain.finalize_answer("write collect", buggy, "code-oracle", 0.9);
+        assert_eq!(out.code_reports[0].label, "UNVERIFIED");
+        assert!(out.attribution.contains("UNVERIFIED"), "{}", out.attribution);
+        // Static-only language: no execution claimed in the bottleneck.
+        let rust = "```rust\nfn add(a: i32, b: i32) -> i32 {\n    return a + b;\n}\n```";
+        let out = brain.finalize_answer("write add in rust", rust, "code-oracle", 0.9);
+        assert_eq!(out.code_reports[0].label, "static-checked");
+        assert!(!out.code_reports[0].execution_verified);
+        // Disabled gate: no reports, no attribution segment.
+        brain.code_verification = false;
+        let out = brain.finalize_answer("write add", draft, "code-oracle", 0.9);
+        assert!(out.code_reports.is_empty());
+        assert!(!out.attribution.contains("code-verify"));
+        // Prose without fences: gate is a no-op.
+        brain.code_verification = true;
+        let out = brain.finalize_answer("explain", "Plain prose answer here.", "bm25", 0.9);
+        assert!(out.code_reports.is_empty());
+    }
+    #[test] fn architecture_additions_production_wiring() {
+        // Router / consolidator / skill library must move on real
+        // finalize_answer + process call sites, not sit as fields.
+        let mut brain = CentralExecutive::new();
+        let decision = brain.process("what is 17 + 25", false);
+        assert_eq!(decision.task_type, "arithmetic");
+        assert!(decision.attribution.contains("router["), "{}", decision.attribution);
+        assert_eq!(brain.router.decisions, 1);
+        // Verified exact answers: outcome recorded, skill learned,
+        // consolidator trace pushed, attribution + trace carry it.
+        let out = brain.finalize_answer("what is 17 + 25", "42", "symbolic-math", 1.0);
+        assert!(out.attribution.contains("router["), "{}", out.attribution);
+        assert!(out.trace.sources.iter().any(|s| s.starts_with("router:")));
+        assert_eq!(brain.router.outcomes.get("arithmetic"), Some(&(1, 1)));
+        assert_eq!(brain.skills_library.skills.len(), 1);
+        assert_eq!(brain.consolidator.traces.len(), 1);
+        // Held-out numeric variant hits the learned skill pattern;
+        // template is NOT substituted for the new draft.
+        let out = brain.finalize_answer("what is 99 + 1", "100", "symbolic-math", 1.0);
+        assert!(out.attribution.contains("skill-hit=arithmetic"), "{}", out.attribution);
+        assert_eq!(out.text, "100");
+        assert_eq!(brain.skills_library.hits, 1);
+        assert_eq!(brain.router.outcomes.get("arithmetic"), Some(&(2, 2)));
+        // Low-confidence draft records a router failure and does
+        // not learn a skill.
+        let skills_before = brain.skills_library.skills.len();
+        brain.finalize_answer("obscure question here", "maybe", "bm25", 0.3);
+        assert_eq!(brain.skills_library.skills.len(), skills_before);
+        assert!(brain.router.outcomes.values().any(|(ok, n)| n > ok));
+        // Sleep consolidation runs through consolidate_memory with
+        // canary; traces survive, cycle counted.
+        let traces_before = brain.consolidator.traces.len();
+        brain.consolidate_memory();
+        assert_eq!(brain.consolidator.cycles, 1);
+        assert!(!brain.consolidator.traces.is_empty());
+        assert!(brain.consolidator.traces.len() <= traces_before);
+        // Resident accounting includes the three stores.
+        let stores = brain.router.resident_bytes()
+            + brain.consolidator.resident_bytes()
+            + brain.skills_library.resident_bytes();
+        assert!(stores > 0 && brain.resident_bytes() >= stores);
+        eprintln!(
+            "wiring: router decisions={} outcomes={:?} skills={} hits={} traces={} cycles={} stores={} B brain={} B",
+            brain.router.decisions, brain.router.outcomes,
+            brain.skills_library.skills.len(), brain.skills_library.hits,
+            brain.consolidator.traces.len(), brain.consolidator.cycles,
+            stores, brain.resident_bytes());
     }
     #[test] fn predictive_coding_negative_phase() {
         let mut s = [0f32; DIM];

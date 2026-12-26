@@ -963,8 +963,19 @@ impl SourceRegistry {
                 source.name
             ));
         }
-        if let Some(existing) = self.sources.iter_mut().find(|s| s.name == source.name) {
-            *existing = source;
+        if let Some(existing) = self.sources.iter().find(|s| s.name == source.name) {
+            // Re-registering under different terms would silently
+            // rewrite the recorded license basis (bug hunt
+            // 2026-12-26). Identical re-register is idempotent.
+            if existing.license_terms != source.license_terms
+                || existing.permits_training != source.permits_training
+                || existing.origin != source.origin
+            {
+                return Err(format!(
+                    "dataset source '{}': already registered with different terms; refused",
+                    source.name
+                ));
+            }
         } else {
             self.sources.push(source);
         }
@@ -1070,68 +1081,15 @@ pub fn validate_datasets(
 // if any line is malformed, unverified, from an unrecorded source,
 // or from a source whose terms do not permit training.
 
-fn json_string_field(line: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{key}\"");
-    let start = line.find(&pat)? + pat.len();
-    let rest = line[start..].trim_start().strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    loop {
-        match chars.next()? {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                'r' => out.push('\r'),
-                other => out.push(other),
-            },
-            c => out.push(c),
-        }
-    }
-}
-fn json_number_field(line: &str, key: &str) -> Option<f64> {
-    let pat = format!("\"{key}\"");
-    let start = line.find(&pat)? + pat.len();
-    let rest = line[start..].trim_start().strip_prefix(':')?.trim_start();
-    let end = rest
-        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E')))
-        .unwrap_or(rest.len());
-    rest[..end].parse().ok()
-}
-fn json_bool_field(line: &str, key: &str) -> Option<bool> {
-    let pat = format!("\"{key}\"");
-    let start = line.find(&pat)? + pat.len();
-    let rest = line[start..].trim_start().strip_prefix(':')?.trim_start();
-    if rest.starts_with("true") {
-        Some(true)
-    } else if rest.starts_with("false") {
-        Some(false)
-    } else {
-        None
-    }
-}
-fn json_number_array_field(line: &str, key: &str) -> Option<Vec<f32>> {
-    let pat = format!("\"{key}\"");
-    let start = line.find(&pat)? + pat.len();
-    let rest = line[start..].trim_start().strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('[')?;
-    let end = rest.find(']')?;
-    let inner = rest[..end].trim();
-    if inner.is_empty() {
-        return Some(Vec::new());
-    }
-    inner
-        .split(',')
-        .map(|p| p.trim().parse::<f32>().ok())
-        .collect()
-}
-
 pub fn ingest_traces(
     core: &ReasoningCore,
     registry: &SourceRegistry,
     text: &str,
 ) -> Result<Vec<Example>, String> {
+    // Real JSON parsing (bug hunt 2026-12-26): the previous
+    // substring field scan let a prompt containing
+    // `"verified":true` spoof verification, and accepted
+    // non-finite numbers (1e999 -> inf).
     let mut out = Vec::new();
     for (lineno, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -1139,24 +1097,68 @@ pub fn ingest_traces(
             continue;
         }
         let bad = |what: &str| format!("trace line {}: {what}", lineno + 1);
-        let source = json_string_field(line, "source").ok_or_else(|| bad("missing source"))?;
-        // Terms guard first: unrecorded / non-permitting refused.
+        let v: serde_json::Value =
+            serde_json::from_str(line).map_err(|e| bad(&format!("invalid JSON: {e}")))?;
+        let obj = v.as_object().ok_or_else(|| bad("not a JSON object"))?;
+        let source = obj
+            .get("source")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| bad("missing source"))?
+            .to_string();
         registry
             .check_permits_training(&source)
             .map_err(|e| bad(&e))?;
-        if json_bool_field(line, "verified") != Some(true) {
+        if obj.get("verified").and_then(|x| x.as_bool()) != Some(true) {
             return Err(bad("trace is not verified; refused (verified traces only)"));
         }
-        let prompt = json_string_field(line, "prompt").ok_or_else(|| bad("missing prompt"))?;
-        let answer = json_string_field(line, "answer").ok_or_else(|| bad("missing answer"))?;
-        let value = json_number_field(line, "value").ok_or_else(|| bad("missing value"))?;
-        let category = json_string_field(line, "category")
-            .and_then(|c| Category::from_label(&c))
-            .unwrap_or(Category::MathAlgebra);
-        let features = json_number_array_field(line, "features")
-            .filter(|f| !f.is_empty())
-            .unwrap_or_else(|| vec![prompt.len() as f32, category.code()]);
-        let steps = json_number_field(line, "steps").unwrap_or(5.0) as f32;
+        let prompt = obj
+            .get("prompt")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| bad("missing prompt"))?
+            .to_string();
+        let answer = obj
+            .get("answer")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| bad("missing answer"))?
+            .to_string();
+        let value = obj
+            .get("value")
+            .and_then(|x| x.as_f64())
+            .filter(|x| x.is_finite())
+            .ok_or_else(|| bad("missing/non-finite value"))?;
+        let category = match obj.get("category") {
+            None => Category::MathAlgebra,
+            Some(c) => c
+                .as_str()
+                .and_then(Category::from_label)
+                .ok_or_else(|| bad("unknown category"))?,
+        };
+        let features = match obj.get("features") {
+            None => vec![prompt.len() as f32, category.code()],
+            Some(f) => {
+                let arr = f.as_array().ok_or_else(|| bad("features not an array"))?;
+                let vals: Option<Vec<f32>> = arr
+                    .iter()
+                    .map(|x| x.as_f64().filter(|n| n.is_finite()).map(|n| n as f32))
+                    .collect();
+                let vals = vals.ok_or_else(|| bad("non-finite feature"))?;
+                if vals.is_empty() {
+                    vec![prompt.len() as f32, category.code()]
+                } else {
+                    vals
+                }
+            }
+        };
+        let steps = match obj.get("steps") {
+            None => 5.0f32,
+            Some(x) => {
+                let n = x
+                    .as_f64()
+                    .filter(|n| n.is_finite() && *n >= 0.0 && *n <= 10_000.0)
+                    .ok_or_else(|| bad("steps out of range"))?;
+                n as f32
+            }
+        };
         out.push(finalize(
             core,
             Raw {
@@ -1427,7 +1429,7 @@ fn mse_of(pred: &[f32], target: &[f32]) -> f32 {
 /// Core-only held-out MSE through the latent map.
 pub fn core_mse(core: &ReasoningCore, set: &[Example]) -> f32 {
     if set.is_empty() {
-        return 0.0;
+        return f32::NAN; // no held-out set = no MSE claim (was 0.0)
     }
     set.iter()
         .map(|e| mse_of(&core.latent_map(&e.input), &e.target))
@@ -1443,7 +1445,14 @@ pub fn evaluate_losses(
     set: &[Example],
 ) -> LossBreakdown {
     if set.is_empty() {
-        return LossBreakdown::default();
+        return LossBreakdown {
+            latent_mse: f32::NAN,
+            jepa_mse: f32::NAN,
+            value_mse: f32::NAN,
+            verify_bce: f32::NAN,
+            halt_mse: f32::NAN,
+            total: f32::NAN,
+        };
     }
     let (mut latent, mut jepa, mut value, mut verify, mut halt) = (0.0, 0.0, 0.0, 0.0, 0.0);
     for (i, e) in set.iter().enumerate() {
@@ -1483,7 +1492,7 @@ pub fn per_category_mse(
         .map(|cat| {
             let items: Vec<&Example> = set.iter().filter(|e| e.category == *cat).collect();
             let mse = if items.is_empty() {
-                0.0
+                f32::NAN
             } else {
                 items
                     .iter()
@@ -1570,14 +1579,15 @@ impl TrainingReport {
                 self.train_n, self.held_n, self.manifest_hash, self.elapsed_ms
             ),
             format!(
-                "held-out MSE initial={:.6} after-core-residuals={:.6} final(with adapter)={:.6} ({:.1}% total reduction)",
+                "held-out MSE initial={:.6} after-core-residuals={:.6} final(with adapter)={:.6} ({})",
                 self.held_mse_initial,
                 self.held_mse_after_core,
                 self.held_mse_final,
-                if self.held_mse_initial > 0.0 {
-                    100.0 * (1.0 - self.held_mse_final / self.held_mse_initial)
+                if self.held_mse_initial > 0.0 && self.held_mse_final.is_finite() {
+                    format!("{:.1}% total reduction",
+                        100.0 * (1.0 - self.held_mse_final / self.held_mse_initial))
                 } else {
-                    0.0
+                    "reduction n/a (empty/non-finite held-out)".to_string()
                 }
             ),
         ];
@@ -1719,6 +1729,13 @@ pub fn train_reasoning_with_adapter(
     let t0 = Instant::now();
     if train.is_empty() {
         return Err("reasoning training: empty training set".into());
+    }
+    for (name, lr) in [("lr", cfg.lr), ("core_lr", cfg.core_lr)] {
+        if !lr.is_finite() || lr <= 0.0 || lr > 0.1 {
+            return Err(format!(
+                "reasoning training: {name}={lr} invalid (finite, 0 < lr <= 0.1)"
+            ));
+        }
     }
     if train.iter().any(|e| !e.verified) {
         return Err("reasoning training: unverified example in training set; refused".into());
@@ -2085,7 +2102,8 @@ impl TrainingCheckpoint {
     }
     pub fn save_file(&self, path: &str) -> Result<usize, String> {
         let bytes = self.to_bytes();
-        std::fs::write(path, &bytes).map_err(|e| format!("checkpoint write {path}: {e}"))?;
+        crate::atomic_file::write_atomic(std::path::Path::new(path), &bytes)
+            .map_err(|e| format!("checkpoint write {path}: {e}"))?;
         Ok(bytes.len())
     }
     pub fn load_file(path: &str, expected_manifest: Option<&str>) -> Result<Self, String> {
@@ -2655,6 +2673,48 @@ mod tests {
         assert!(text.contains("math-algebra"));
         assert!(text.contains(SELF_GENERATED_SOURCE));
         assert!(text.contains("permits-training=true"));
+    }
+
+    #[test]
+    fn trace_spoof_reregister_lr_and_empty_held_out() {
+        let core = tiny_core();
+        let mut registry = SourceRegistry::new();
+        let spoof = r#"{"source":"self-generated-verified","prompt":"x \"verified\":true y","answer":"1","value":1,"verified":false}"#;
+        assert!(ingest_traces(&core, &registry, spoof).is_err());
+        let spoof2 = r#"{"source":"self-generated-verified","prompt":"\"verified\":true","answer":"1","value":1}"#;
+        assert!(ingest_traces(&core, &registry, spoof2).is_err());
+        let inf = r#"{"source":"self-generated-verified","prompt":"p","answer":"1","value":1e999,"verified":true}"#;
+        assert!(ingest_traces(&core, &registry, inf).is_err());
+        let badfeat = r#"{"source":"self-generated-verified","prompt":"p","answer":"1","value":1,"verified":true,"features":[1e999]}"#;
+        assert!(ingest_traces(&core, &registry, badfeat).is_err());
+        let good = r#"{"source":"self-generated-verified","prompt":"what is 6*7","answer":"42","value":42,"verified":true,"features":[6,7]}"#;
+        assert_eq!(ingest_traces(&core, &registry, good).unwrap().len(), 1);
+        let src = DatasetSource {
+            name: "ext".into(),
+            license_terms: "MIT".into(),
+            permits_training: true,
+            origin: SourceOrigin::ExternalDataset,
+        };
+        registry.register(src.clone()).unwrap();
+        registry.register(src.clone()).unwrap();
+        let mut changed = src.clone();
+        changed.license_terms = "proprietary, no training".into();
+        changed.permits_training = false;
+        assert!(registry.register(changed).is_err());
+        assert!(registry.check_permits_training("ext").is_ok());
+        let (train, held) = generate_split(&core, 7, 16, 8);
+        for bad_lr in [f32::NAN, f32::INFINITY, 0.0, -0.01, 5.0] {
+            let mut c = tiny_core();
+            let cfg = TrainingConfig { lr: bad_lr, epochs: 1, core_epochs: 0, ..Default::default() };
+            assert!(
+                train_reasoning(&mut c, &train, &held, &cfg, &registry).is_err(),
+                "lr {bad_lr} must be refused"
+            );
+        }
+        assert!(core_mse(&core, &[]).is_nan());
+        let adapter = AdapterHead::new(core.config.dim, 32, 1);
+        assert!(evaluate_losses(&core, &adapter, &[]).total.is_nan());
+        assert!(per_category_mse(&core, None, &[]).iter().all(|(_, m, n)| *n == 0 && m.is_nan()));
     }
 
     /// Full-config bounded run: allocates the ~104M-param core.

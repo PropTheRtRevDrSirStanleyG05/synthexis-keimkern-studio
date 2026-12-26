@@ -447,9 +447,8 @@ impl EditableTensor {
     pub fn effective_entry(&self, r: usize, c: usize) -> f32 {
         self.codes[r * self.cols + c] as f32 * self.scale + self.residual_entry(r, c)
     }
-    /// `||U V||_F^2` via Gram matrices (exact for small rank; the
-    /// stored rank is 4 at full size). Falls back to the
-    /// `||U||_F^2 ||V||_F^2` upper bound for large rank.
+    /// `||U V||_F^2` via Gram matrices, exact at every rank
+    /// (stored rank is 4 at full size, capped at 64 on parse).
     fn residual_frobenius_sq(&self) -> f32 {
         gram_frobenius_sq(&self.res_u, &self.res_v, self.rows, self.cols, self.rank)
     }
@@ -557,67 +556,69 @@ fn gram_frobenius_sq(u: &[f32], v: &[f32], rows: usize, cols: usize, rank: usize
     if rank == 0 || rows == 0 || cols == 0 {
         return 0.0;
     }
-    if rank > 16 {
-        let un: f32 = u.iter().map(|x| x * x).sum();
-        let vn: f32 = v.iter().map(|x| x * x).sum();
-        return un * vn;
-    }
-    // ||U V||_F^2 = trace((U^T U)(V V^T))
-    let mut gu = vec![0.0f32; rank * rank];
+    // Exact at every rank: ||U V||_F^2 = trace((U^T U)(V V^T)).
+    // (The old rank>16 `||U||_F^2 ||V||_F^2` fallback was only an
+    // upper bound.) f64 accumulation keeps the Gram sums accurate
+    // when components nearly cancel. Cost O((rows+cols)*rank^2);
+    // rank is capped at 64 on parse, 4 at full size.
+    let mut gu = vec![0.0f64; rank * rank];
     for r in 0..rows {
         for a in 0..rank {
             for b in 0..rank {
-                gu[a * rank + b] += u[r * rank + a] * u[r * rank + b];
+                gu[a * rank + b] += u[r * rank + a] as f64 * u[r * rank + b] as f64;
             }
         }
     }
-    let mut gv = vec![0.0f32; rank * rank];
+    let mut gv = vec![0.0f64; rank * rank];
     for a in 0..rank {
         for b in 0..rank {
             gv[a * rank + b] = v[a * cols..(a + 1) * cols]
                 .iter()
                 .zip(&v[b * cols..(b + 1) * cols])
-                .map(|(x, y)| x * y)
+                .map(|(x, y)| *x as f64 * *y as f64)
                 .sum();
         }
     }
-    (0..rank)
+    let total: f64 = (0..rank)
         .map(|a| {
             (0..rank)
                 .map(|b| gu[a * rank + b] * gv[b * rank + a])
-                .sum::<f32>()
+                .sum::<f64>()
         })
-        .sum()
+        .sum();
+    total.max(0.0) as f32
 }
 
-/// `||U V - U0 V0||_F^2` via Gram matrices (exact, small rank).
+/// `||U V - U0 V0||_F^2` via Gram matrices, exact at every rank:
+/// `||UV||^2 + ||U0V0||^2 - 2*trace((U^T U0)(V0 V^T))`, with the
+/// cross term computed in f64. (The old rank>16 fallback,
+/// `(||U,V|| - ||U0,V0||)^2` over concatenated factor norms, was
+/// NOT conservative: a sign flip `U -> -U` has identical factor
+/// norms, so it measured a `2||UV||` edit as zero and let it pass
+/// the `max_delta_norm` budget gate unmeasured.)
 fn residual_delta_sq(a: &EditableTensor, b: &EditableTensor) -> f32 {
     let rank = a.rank;
     if rank == 0 {
         return 0.0;
     }
-    if rank > 16 {
-        // Conservative proxy from factor-norm differences.
-        let d = a.residual_norm() - b.residual_norm();
-        return d * d;
-    }
-    let cross = {
+    let cross: f64 = {
         // trace((U^T U0)(V0 V^T))
-        let mut gu = vec![0.0f32; rank * rank];
+        let mut gu = vec![0.0f64; rank * rank];
         for r in 0..a.rows {
             for x in 0..rank {
                 for y in 0..rank {
-                    gu[x * rank + y] += a.res_u[r * rank + x] * b.res_u[r * rank + y];
+                    gu[x * rank + y] +=
+                        a.res_u[r * rank + x] as f64 * b.res_u[r * rank + y] as f64;
                 }
             }
         }
-        let mut gv = vec![0.0f32; rank * rank];
+        let mut gv = vec![0.0f64; rank * rank];
         for x in 0..rank {
             for y in 0..rank {
                 gv[x * rank + y] = b.res_v[x * a.cols..(x + 1) * a.cols]
                     .iter()
                     .zip(&a.res_v[y * a.cols..(y + 1) * a.cols])
-                    .map(|(p, q)| p * q)
+                    .map(|(p, q)| *p as f64 * *q as f64)
                     .sum();
             }
         }
@@ -625,11 +626,12 @@ fn residual_delta_sq(a: &EditableTensor, b: &EditableTensor) -> f32 {
             .map(|x| {
                 (0..rank)
                     .map(|y| gu[x * rank + y] * gv[y * rank + x])
-                    .sum::<f32>()
+                    .sum::<f64>()
             })
-            .sum::<f32>()
+            .sum()
     };
-    (a.residual_frobenius_sq() + b.residual_frobenius_sq() - 2.0 * cross).max(0.0)
+    (a.residual_frobenius_sq() as f64 + b.residual_frobenius_sq() as f64 - 2.0 * cross)
+        .max(0.0) as f32
 }
 
 // ------------------------------------------------------------------
@@ -2193,6 +2195,14 @@ impl VerifiedTask {
                 ));
             }
         }
+        if let Some(expected) = self.expected_numeric {
+            if !expected.is_finite() {
+                return Err(format!(
+                    "weight editor: task '{}' expected_numeric non-finite",
+                    self.label
+                ));
+            }
+        }
         if self.target_latent.is_none() && self.expected_numeric.is_none() {
             return Err(format!(
                 "weight editor: task '{}' has no target",
@@ -2904,8 +2914,9 @@ pub struct EditSessionReport {
     /// Edited bytes when committed; the original bytes byte-exact
     /// when rolled back.
     pub output_bytes: Vec<u8>,
-    /// Exported sparse delta for the best candidate (whether or not
-    /// it committed), when the candidate differs from base.
+    /// Exported sparse delta for the committed candidate. Withheld
+    /// (`None`) when the gate rolled back, so a rejected edit can
+    /// never be applied from the report.
     pub delta_bytes: Option<Vec<u8>>,
     pub snapshot: SnapshotManifest,
     pub search_objective_before: f32,
@@ -3363,6 +3374,22 @@ pub fn run_edit_session(
     if !budget.max_delta_norm.is_finite() || budget.max_delta_norm <= 0.0 {
         return Err("weight editor: max_delta_norm must be positive and finite".into());
     }
+    // Gate thresholds must be finite and non-negative: NaN would
+    // make every gate comparison false and silently commit, and
+    // +inf tolerance/improvement would disable the gate.
+    for (name, value) in [
+        ("min_canary_improvement", config.min_canary_improvement),
+        ("regression_tolerance", config.regression_tolerance),
+        ("latency_penalty", config.latency_penalty),
+        ("edit_norm_penalty", config.edit_norm_penalty),
+        ("initial_sigma", config.initial_sigma),
+    ] {
+        if !value.is_finite() || value < 0.0 {
+            return Err(format!(
+                "weight editor: {name} must be finite and >= 0"
+            ));
+        }
+    }
     let snapshot = SnapshotManifest::of(base_bytes)?;
     let base = EditableCore::parse(base_bytes)?;
     for task in search_tasks
@@ -3379,7 +3406,14 @@ pub fn run_edit_session(
     let mut trace: Vec<EditTraceEntry> = Vec::new();
     let mut step = 0usize;
     let mut evaluations = 0usize;
-    let search_eval_budget = budget.max_evaluations;
+    // Reserve the gate evaluations inside the budget so
+    // evaluations_used (which counts them) stays within it.
+    let gate_evals = (if canary_tasks.is_empty() { 0 } else { 2 })
+        + (if regression_tasks.is_empty() { 0 } else { 2 });
+    let search_eval_budget = budget
+        .max_evaluations
+        .saturating_sub(gate_evals)
+        .max(1);
     let over_time = |t0: &Instant| t0.elapsed().as_millis() as u64 >= budget.max_time_ms;
 
     // Candidate evaluator: apply params, serialize, load, score.
@@ -3450,7 +3484,8 @@ pub fn run_edit_session(
     let mut diag = vec![1.0f32; dim];
     let mut sigma = config.initial_sigma.clamp(0.05, 4.0);
     let mut rng = Rng(budget.seed | 1);
-    let pop = budget.population;
+    // Clamp before any population-sized allocation.
+    let pop = budget.population.min(4096);
     let mu = (pop / 2).max(1);
     let weights: Vec<f32> = {
         let raw: Vec<f32> = (0..mu)
@@ -3604,26 +3639,20 @@ pub fn run_edit_session(
     } else {
         None
     };
-    let canary_before = if canary_tasks.is_empty() {
-        None
-    } else {
-        Some(evaluate_objective(base_bytes, canary_tasks, config.preset)?.task_loss)
+    let mut gate_eval = |bytes: &[u8],
+                         tasks: &[VerifiedTask],
+                         evaluations: &mut usize|
+     -> Result<Option<f32>, String> {
+        if tasks.is_empty() {
+            return Ok(None);
+        }
+        *evaluations += 1;
+        Ok(Some(evaluate_objective(bytes, tasks, config.preset)?.task_loss))
     };
-    let canary_after = if canary_tasks.is_empty() {
-        None
-    } else {
-        Some(evaluate_objective(&candidate_bytes, canary_tasks, config.preset)?.task_loss)
-    };
-    let regression_before = if regression_tasks.is_empty() {
-        None
-    } else {
-        Some(evaluate_objective(base_bytes, regression_tasks, config.preset)?.task_loss)
-    };
-    let regression_after = if regression_tasks.is_empty() {
-        None
-    } else {
-        Some(evaluate_objective(&candidate_bytes, regression_tasks, config.preset)?.task_loss)
-    };
+    let canary_before = gate_eval(base_bytes, canary_tasks, &mut evaluations)?;
+    let canary_after = gate_eval(&candidate_bytes, canary_tasks, &mut evaluations)?;
+    let regression_before = gate_eval(base_bytes, regression_tasks, &mut evaluations)?;
+    let regression_after = gate_eval(&candidate_bytes, regression_tasks, &mut evaluations)?;
 
     let resident_after = working.resident_bytes();
     let mut reasons: Vec<String> = Vec::new();
@@ -3640,6 +3669,21 @@ pub fn run_edit_session(
         || candidate_bytes.len() != base.to_bytes().len()
     {
         reasons.push("resident/serialized size changed".into());
+    }
+    for (name, value) in [
+        ("canary_before", canary_before),
+        ("canary_after", canary_after),
+        ("regression_before", regression_before),
+        ("regression_after", regression_after),
+        ("search_loss_before", Some(base_loss)),
+        ("search_loss_after", Some(best_loss)),
+        ("edit_norm", Some(candidate_edit_norm)),
+    ] {
+        if let Some(v) = value {
+            if !v.is_finite() {
+                reasons.push(format!("{name} loss/value is non-finite ({v}); gate fails closed"));
+            }
+        }
     }
     match (canary_before, canary_after) {
         (Some(b), Some(a)) => {
@@ -3666,8 +3710,21 @@ pub fn run_edit_session(
     }
     let committed = reasons.is_empty();
     let gate_reason = if committed {
-        "canary improved, regression within tolerance, edit norm and resident size within bounds"
-            .to_string()
+        // Honest label: never claim a canary/regression check that
+        // did not run because its set was empty.
+        let canary_part = if canary_before.is_some() {
+            "canary improved"
+        } else {
+            "no canary set (canary not evaluated; search loss improved)"
+        };
+        let regression_part = if regression_before.is_some() {
+            "regression within tolerance"
+        } else {
+            "no regression set (regression not evaluated)"
+        };
+        format!(
+            "{canary_part}, {regression_part}, edit norm and resident size within bounds"
+        )
     } else {
         reasons.join("; ")
     };
@@ -3695,7 +3752,9 @@ pub fn run_edit_session(
         committed,
         gate_reason,
         output_bytes,
-        delta_bytes,
+        // Withhold the delta on rollback: a rejected candidate must
+        // not be applicable from the report.
+        delta_bytes: if committed { delta_bytes } else { None },
         snapshot,
         search_objective_before: base_total,
         search_objective_after: best_total,
@@ -3967,11 +4026,17 @@ impl TitansEditReport {
 /// MAG/MAC — layout private, so whole-outer scaling) and/or the
 /// online memory block, then present-write the search pairs
 /// `reps` times. Objective = associative loss on the search pairs
-/// after presenting; gate = the same procedure on held-out pairs
-/// (held-out pairs are never written into the committed memory).
-/// Commits only if held-out loss improves; otherwise `mem` is
-/// left exactly as found (rollback by construction: candidates
-/// are clones).
+/// after presenting. Gate = associative loss of the programmed
+/// candidate on held-out pairs **without presenting them**: held-out
+/// pairs are never written anywhere (not even a throwaway clone),
+/// so the gate measures generalization of the search programming,
+/// not recall-after-writing-the-answer. (Presenting held-out pairs
+/// before scoring, as an earlier version did, made the gate pass
+/// for any candidate that merely writes well, and compared a
+/// presented held-out loss against an unpresented baseline.)
+/// Commits only if both search and held-out loss improve;
+/// otherwise `mem` is left exactly as found (rollback by
+/// construction: candidates are clones).
 pub fn edit_titans_memory(
     mem: &mut TitansMemory,
     search_pairs: &[(Vec<f32>, Vec<f32>)],
@@ -4054,11 +4119,14 @@ pub fn edit_titans_memory(
     }
     let (search_after, outer_scale, memory_scale, reps, cand) =
         best.ok_or("weight editor: titans edit found no candidate")?;
-    // Gate on held-out: same scales, held-out pairs presented on a
-    // throwaway clone of the *base* (not the search-programmed
-    // candidate), so held-out facts never enter committed memory.
-    let (_, held_after) =
-        eval_candidate(mem, outer_scale, memory_scale, reps, held_out_pairs)?;
+    // Gate on held-out: score the search-programmed candidate
+    // directly. Held-out pairs are never presented — presenting
+    // them before scoring would leak the answers into the gate.
+    let held_after = held_out_pairs
+        .iter()
+        .map(|(k, v)| cand.loss(k, v))
+        .sum::<f32>()
+        / held_out_pairs.len() as f32;
     evaluations += 1;
     let base_params = mem.params_flat();
     let cand_params = cand.params_flat();
@@ -4070,7 +4138,7 @@ pub fn edit_titans_memory(
         .sqrt();
     let committed = held_after < held_before && search_after < search_before;
     let gate_reason = if committed {
-        "held-out associative loss improved; committing programmed memory".to_string()
+        "held-out associative loss improved without presenting held-out pairs; committing programmed memory".to_string()
     } else {
         format!(
             "held-out/search loss did not both improve (search {search_before:.6}->{search_after:.6}, held-out {held_before:.6}->{held_after:.6}); rolled back"
@@ -4960,4 +5028,244 @@ mod tests {
         }
         assert!(edit_titans_memory(&mut mem, &[], &held_pairs, &TitansEditConfig::default()).is_err());
     }
+
+    #[test]
+    fn residual_delta_sq_exact_above_rank_16() {
+        // Deterministic pseudo-random factors at ranks the old
+        // factor-norm proxy mishandled (>16).
+        let mk = |rows: usize, cols: usize, rank: usize, seed: u64| {
+            let mut state = seed | 1;
+            let mut next = move || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                ((state % 2000) as f32 / 1000.0) - 1.0
+            };
+            EditableTensor {
+                name: "t".into(),
+                role: TensorRole::Readout,
+                layer: None,
+                expert: None,
+                rows,
+                cols,
+                scale: 0.1,
+                codes: vec![0; rows * cols],
+                res_u: (0..rows * rank).map(|_| next() * 0.3).collect(),
+                res_v: (0..rank * cols).map(|_| next() * 0.3).collect(),
+                rank,
+            }
+        };
+        let brute_delta_sq = |a: &EditableTensor, b: &EditableTensor| -> f64 {
+            (0..a.rows)
+                .flat_map(|r| (0..a.cols).map(move |c| (r, c)))
+                .map(|(r, c)| {
+                    let d = a.residual_entry(r, c) as f64 - b.residual_entry(r, c) as f64;
+                    d * d
+                })
+                .sum()
+        };
+        for rank in [17usize, 24, 40, 64] {
+            let a = mk(12, 10, rank, 100 + rank as u64);
+            let b = mk(12, 10, rank, 900 + rank as u64);
+            let exact = brute_delta_sq(&a, &b);
+            let got = residual_delta_sq(&a, &b) as f64;
+            assert!(
+                (got - exact).abs() <= exact.max(1.0) * 1e-4,
+                "rank {rank}: delta_sq {got} vs brute {exact}"
+            );
+            // Identical tensors: zero (cross term cancels exactly).
+            assert!(residual_delta_sq(&a, &a) <= 1e-5);
+            // Sign flip U -> -U: factor norms are identical, so the
+            // old proxy measured 0; the true delta is 2||UV||, i.e.
+            // delta_sq = 4||UV||_F^2. Must not under-measure.
+            let mut flipped = a.clone();
+            flipped.res_u.iter_mut().for_each(|x| *x = -*x);
+            assert_eq!(flipped.residual_norm(), a.residual_norm());
+            let flip_exact = brute_delta_sq(&flipped, &a);
+            let flip_got = residual_delta_sq(&flipped, &a) as f64;
+            assert!(flip_exact > 0.0);
+            assert!(
+                (flip_got - flip_exact).abs() <= flip_exact.max(1.0) * 1e-4,
+                "rank {rank} sign flip: delta_sq {flip_got} vs brute {flip_exact}"
+            );
+            // gram_frobenius_sq exact above rank 16 too (no upper-bound
+            // fallback): compare against brute ||UV||_F^2.
+            let brute_frob: f64 = (0..a.rows)
+                .flat_map(|r| (0..a.cols).map(move |c| (r, c)))
+                .map(|(r, c)| {
+                    let e = a.residual_entry(r, c) as f64;
+                    e * e
+                })
+                .sum();
+            let got_frob = a.residual_frobenius_sq() as f64;
+            assert!(
+                (got_frob - brute_frob).abs() <= brute_frob.max(1.0) * 1e-4,
+                "rank {rank}: frobenius_sq {got_frob} vs brute {brute_frob}"
+            );
+        }
+    }
+
+    #[test]
+    fn titans_held_out_pairs_are_never_presented_before_scoring() {
+        // Search and held-out pairs are unrelated patterns. With a
+        // 3-evaluation budget the only candidate is scales (1,1),
+        // reps=1: present search pairs once. Presenting the held-out
+        // pairs before scoring (the old gate) would drop held-out
+        // loss sharply and commit; scoring the programmed candidate
+        // directly must not show that leak.
+        let mut mem = TitansMemory::new(7, crate::titans::TitansConfig::new(32)).unwrap();
+        let pairs = |offset: u64, n: usize| -> Vec<(Vec<f32>, Vec<f32>)> {
+            (0..n)
+                .map(|i| {
+                    (
+                        pattern_unit(32, offset + i as u64),
+                        pattern_unit(32, offset + 1000 + i as u64)
+                            .iter()
+                            .map(|v| v * 0.5)
+                            .collect(),
+                    )
+                })
+                .collect()
+        };
+        let search_pairs = pairs(10, 8);
+        let held_pairs = pairs(500, 8);
+        let params_before = mem.params_flat();
+        let config = TitansEditConfig {
+            max_evaluations: 3,
+            ..TitansEditConfig::default()
+        };
+        let report = edit_titans_memory(&mut mem, &search_pairs, &held_pairs, &config).unwrap();
+        eprintln!("held-out gate: {}", report.status_line());
+        assert!(report.search_loss_after < report.search_loss_before);
+        // No leak: held-out loss stays near baseline (unrelated
+        // search programming), it does not collapse the way
+        // present-then-score recall would.
+        assert!(
+            report.held_out_loss_after > report.held_out_loss_before * 0.5,
+            "held-out {:.6} -> {:.6} suggests held-out pairs were presented",
+            report.held_out_loss_before,
+            report.held_out_loss_after
+        );
+        if report.committed {
+            // Committed memory's held-out loss is exactly the gated
+            // number: nothing was presented after scoring either.
+            let held_now = held_pairs
+                .iter()
+                .map(|(k, v)| mem.loss(k, v))
+                .sum::<f32>()
+                / held_pairs.len() as f32;
+            assert_eq!(held_now, report.held_out_loss_after);
+        } else {
+            assert_eq!(mem.params_flat(), params_before, "rollback exact");
+        }
+    }
+
+    #[test]
+    fn nonfinite_config_rejected_and_population_clamped() {
+        let core = ReasoningCore::new(small_config());
+        let base_bytes = core.to_bytes();
+        let search = aligned_tasks(&core, 1.4, 8, 2100);
+        let canary = aligned_tasks(&core, 1.4, 4, 2200);
+        for mutate in [
+            (|c: &mut EditSearchConfig| c.min_canary_improvement = f32::NAN) as fn(&mut EditSearchConfig),
+            |c: &mut EditSearchConfig| c.min_canary_improvement = f32::INFINITY,
+            |c: &mut EditSearchConfig| c.regression_tolerance = f32::NAN,
+            |c: &mut EditSearchConfig| c.regression_tolerance = f32::INFINITY,
+            |c: &mut EditSearchConfig| c.budget.max_delta_norm = f32::NAN,
+            |c: &mut EditSearchConfig| c.regression_tolerance = -1.0,
+        ] {
+            let mut cfg = session_config(4, 2, 40);
+            mutate(&mut cfg);
+            assert!(
+                run_edit_session(&base_bytes, &search, &canary, &[], &cfg).is_err(),
+                "non-finite/negative gate config must error, not commit"
+            );
+        }
+        // Absurd population is clamped before allocation; a tiny
+        // evaluation budget still bounds the session.
+        let mut cfg = session_config(usize::MAX, 1, 6);
+        cfg.use_analytic_seed = false;
+        cfg.finite_diff_polish = false;
+        let report = run_edit_session(&base_bytes, &search, &canary, &[], &cfg).unwrap();
+        assert!(report.evaluations_used <= 6, "evals={}", report.evaluations_used);
+    }
+
+    #[test]
+    fn empty_gate_sets_labeled_honestly_and_gate_evals_counted() {
+        let core = ReasoningCore::new(small_config());
+        let base_bytes = core.to_bytes();
+        let search = aligned_tasks(&core, 1.4, 16, 2300);
+        // No canary, no regression: commit may happen on search
+        // improvement, but the reason must not claim canary success.
+        let report =
+            run_edit_session(&base_bytes, &search, &[], &[], &session_config(12, 7, 220))
+                .unwrap();
+        eprintln!("{}", report.status_line());
+        if report.committed {
+            assert!(
+                report.gate_reason.contains("no canary set"),
+                "gate_reason={}",
+                report.gate_reason
+            );
+            assert!(!report.gate_reason.contains("canary improved,"));
+            assert!(report.gate_reason.contains("no regression set"));
+        }
+        // Gate evaluations are counted: same search budget with a
+        // canary+regression gate reports more evaluations than the
+        // search-only run would allow, and stays within budget.
+        let canary = aligned_tasks(&core, 1.4, 6, 2400);
+        let regression = aligned_tasks(&core, 1.4, 6, 2500);
+        let gated = run_edit_session(
+            &base_bytes,
+            &search,
+            &canary,
+            &regression,
+            &session_config(6, 3, 40),
+        )
+        .unwrap();
+        assert!(gated.evaluations_used <= 40, "evals={}", gated.evaluations_used);
+        assert!(
+            gated.evaluations_used >= 5,
+            "gate evals must be counted: {}",
+            gated.evaluations_used
+        );
+        if gated.committed {
+            assert!(gated.gate_reason.contains("canary improved"));
+            assert!(gated.delta_bytes.is_some());
+        } else {
+            assert!(gated.delta_bytes.is_none(), "rollback withholds delta");
+        }
+    }
+
+    #[test]
+    fn nonfinite_canary_loss_fails_gate_and_withholds_delta() {
+        let core = ReasoningCore::new(small_config());
+        let base_bytes = core.to_bytes();
+        let search = aligned_tasks(&core, 1.4, 16, 2600);
+        // Finite but huge targets overflow MSE to +inf.
+        let dim = small_config().dim;
+        let canary = vec![VerifiedTask::latent(
+            "huge",
+            vec![0.1; dim],
+            vec![1e30; dim],
+        )];
+        let report = run_edit_session(
+            &base_bytes,
+            &search,
+            &canary,
+            &[],
+            &session_config(12, 7, 220),
+        )
+        .unwrap();
+        eprintln!("{}", report.status_line());
+        assert!(!report.committed, "non-finite canary must not commit");
+        assert_eq!(report.output_bytes, base_bytes);
+        assert!(report.delta_bytes.is_none(), "rolled-back delta withheld");
+        assert!(
+            report.gate_reason.contains("non-finite"),
+            "gate_reason={}",
+            report.gate_reason
+        );
+    }
+
 }

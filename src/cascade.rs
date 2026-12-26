@@ -1260,7 +1260,10 @@ impl<C: Responder, E: Responder> Cascade<C, E> {
         let (text, tier, conf, energy, sample) = self.resolve(q, &cache_ctx);
         // Bottleneck: ALL Pseudo-AI tiers (cache/rules/pseudo/ngram/
         // hdc/retrieval) pass symbolic2 conditioning + CfC+DEQ brain
-        // finalize before output. Generated core/expert do not.
+        // finalize before output. Generated core/expert answers get
+        // at minimum the calculator grounding gate + attribution
+        // (bug hunt 2026-12-26: they previously bypassed grounding
+        // entirely with empty brain attribution).
         let (text, brain_attr) = if matches!(tier,
             Tier::Pseudo | Tier::Cache | Tier::Rules | Tier::Ngram | Tier::Hdc | Tier::Retrieval)
         {
@@ -1271,7 +1274,14 @@ impl<C: Responder, E: Responder> Cascade<C, E> {
                 .finalize_answer(q, &conditioned, tier.name(), conf);
             (finalized.text, finalized.attribution)
         } else {
-            (text, String::new())
+            let mut brain = self.thresholds.brain.lock().unwrap();
+            let (grounded, grounding) = crate::calc_grounding::ground_answer(
+                q, &text, brain.calculator_grounding);
+            brain.grounding_calculations += grounding.calculations.len() as u64;
+            let attr = format!(
+                "cfc-deq-brain: tier={} calculator-grounding-gate {} (core/expert minimum gate; full finalize is Pseudo-AI tiers)",
+                tier.name(), grounding.status_line());
+            (grounded, attr)
         };
         // Online gate update: core-accepted requests train the predictor
         // and recalibrate the threshold. Expert escalations never train it
@@ -2154,6 +2164,21 @@ mod tests {
         assert_eq!(m.last_reason, Some(MixReason::CrossDomain));
         assert!(m.last_alpha > 0.0);
         assert_eq!(m.policy.stats.blend_direct, 1);
+    }
+    #[test]
+    fn core_expert_answers_get_grounding_gate() {
+        let mut c = build_bench_like();
+        let expert = c.ask("zyxwv quantum flux capacitor");
+        assert_eq!(expert.tier, Tier::Expert);
+        assert!(
+            expert.brain.contains("calculator-grounding-gate"),
+            "expert brain attribution: {}",
+            expert.brain
+        );
+        let core = c.ask("the water hydrogen");
+        if core.tier == Tier::Core {
+            assert!(core.brain.contains("calculator-grounding-gate"), "{}", core.brain);
+        }
     }
     #[test]
     fn gate_seed_deterministic() {

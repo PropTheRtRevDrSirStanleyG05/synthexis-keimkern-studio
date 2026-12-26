@@ -8,9 +8,19 @@
 //!
 //! Bounded RAM is a hard invariant, not a hint: [`LongDocMemory`]
 //! accounts every resident byte it holds (section text, summaries,
-//! paths, provenance, document metadata) and evicts sections under a
-//! configurable byte cap until `resident_bytes() <= byte_cap` holds
-//! again. Eviction is reported with provenance so the caller can page
+//! paths, provenance, document metadata, inverted index) and evicts
+//! sections under a configurable byte cap until
+//! `resident_bytes() <= byte_cap` holds again — on ingest (checked
+//! incrementally every 8 sections, so an oversized document never
+//! materializes whole before eviction; the sampled accounted peak
+//! is reported in [`IngestReport::peak_resident_bytes`]), on cap
+//! shrink, and on sidecar load. Ingest input is truncated at
+//! [`MAX_LONGDOC_BYTES`], headings/paths/doc ids/titles at
+//! [`MAX_ID_CHARS`] chars, and the byte cap itself is clamped to
+//! `MIN_BYTE_CAP..=MAX_LONGDOC_BYTES`. Accounted bytes are not
+//! literal process RSS (allocator arenas excluded; vectors/maps
+//! shrink-to-fit after eviction). Eviction is reported with
+//! provenance so the caller can page
 //! an evicted section back in later by re-ingesting the source slice
 //! at its recorded offsets. Policies: LRU, least-trust, or combined
 //! (least-trust band first, LRU inside the band).
@@ -106,7 +116,7 @@ impl LongDocConfig {
         .normalized()
     }
     fn normalized(mut self) -> Self {
-        self.byte_cap = self.byte_cap.max(MIN_BYTE_CAP);
+        self.byte_cap = self.byte_cap.clamp(MIN_BYTE_CAP, MAX_LONGDOC_BYTES);
         self.max_section_bytes = self
             .max_section_bytes
             .clamp(256, (self.byte_cap / 2).max(256));
@@ -195,6 +205,13 @@ pub struct IngestReport {
     /// Sections of a previous ingest of the same doc id, replaced.
     pub sections_replaced: usize,
     pub source_bytes: usize,
+    /// Input exceeded MAX_LONGDOC_BYTES and was truncated before
+    /// segmentation (counted here, never silent).
+    pub source_truncated: bool,
+    /// Highest accounted resident bytes sampled during ingest
+    /// (before each incremental eviction and at the end). Bounded
+    /// by roughly byte_cap * 5/4 + 8 sections + stale index.
+    pub peak_resident_bytes: usize,
     pub evicted: Vec<EvictedSection>,
     pub resident_bytes: usize,
     pub byte_cap: usize,
@@ -387,12 +404,23 @@ impl LongDocMemory {
         } else {
             0.5
         };
+        // Hard input bound: never segment/copy more than the
+        // sidecar ceiling, whatever the caller hands us.
+        let source_bytes = text.len();
+        let source_truncated = source_bytes > MAX_LONGDOC_BYTES;
+        let text = if source_truncated {
+            &text[..floor_char_boundary(text, MAX_LONGDOC_BYTES)]
+        } else {
+            text
+        };
         let replaced = self.sections.iter().filter(|s| s.doc_id == doc_id).count();
         self.sections.retain(|s| s.doc_id != doc_id);
         self.docs.retain(|d| d.doc_id != doc_id);
 
         let raw = segment_document(text, &title);
         let mut added = 0usize;
+        let mut evicted: Vec<EvictedSection> = Vec::new();
+        let mut peak_resident_bytes = self.resident_bytes();
         for raw_section in raw {
             let body = &text[raw_section.body_start..raw_section.body_end];
             for (part, (chunk_start, chunk)) in chunk_body(body, self.config.max_section_bytes)
@@ -410,8 +438,14 @@ impl LongDocMemory {
                 let entry = SectionEntry {
                     section_id: self.next_section_id,
                     doc_id: doc_id.clone(),
-                    path: raw_section.path.clone(),
-                    heading: raw_section.heading.clone(),
+                    // Heading/path caps: one giant heading line must
+                    // not inflate every section under it.
+                    path: raw_section
+                        .path
+                        .iter()
+                        .map(|h| truncate_chars(h, MAX_ID_CHARS))
+                        .collect(),
+                    heading: truncate_chars(&raw_section.heading, MAX_ID_CHARS),
                     level: raw_section.level,
                     part,
                     start_offset: if part == 0 {
@@ -431,22 +465,40 @@ impl LongDocMemory {
                 self.next_section_id = self.next_section_id.saturating_add(1);
                 self.sections.push(entry);
                 added += 1;
+                // Incremental cap enforcement: an oversized document
+                // is paged down as it streams in instead of being
+                // fully materialized first and evicted after.
+                if added % 8 == 0 {
+                    peak_resident_bytes =
+                        peak_resident_bytes.max(self.resident_bytes());
+                    // Hysteresis: page down at cap + cap/4 so index
+                    // rebuilds stay amortized; final evict_to_cap
+                    // below restores resident <= cap exactly.
+                    if self.resident_bytes()
+                        > self.config.byte_cap + self.config.byte_cap / 4
+                    {
+                        evicted.extend(self.evict_to_cap());
+                    }
+                }
             }
         }
         if added > 0 {
             self.docs.push(DocMeta {
                 doc_id: doc_id.clone(),
                 title,
-                source_bytes: text.len(),
+                source_bytes,
                 sections_ingested: added,
             });
         }
-        let evicted = self.evict_to_cap();
+        peak_resident_bytes = peak_resident_bytes.max(self.resident_bytes());
+        evicted.extend(self.evict_to_cap());
         IngestReport {
             doc_id,
             sections_added: added,
             sections_replaced: replaced,
-            source_bytes: text.len(),
+            source_bytes,
+            source_truncated,
+            peak_resident_bytes,
             evicted,
             resident_bytes: self.resident_bytes(),
             byte_cap: self.config.byte_cap,
@@ -498,25 +550,74 @@ impl LongDocMemory {
         // Index must reflect current sections before accounting.
         self.rebuild_index();
         let mut evicted = Vec::new();
+        // Batch eviction: policy order is static during a call, so
+        // sort victims once and remove a prefix covering the excess
+        // on conservative accounting (section bytes only; index
+        // shrinkage is extra). The old one-at-a-time loop recomputed
+        // resident_bytes() per victim — O(n^2) on a large sidecar
+        // load under a small cap.
         while self.resident_bytes() > self.config.byte_cap && !self.sections.is_empty() {
-            let victim = self.victim_index();
-            let s = self.sections.remove(victim);
-            let bytes_freed = s.resident_bytes();
-            self.remove_from_index(&s);
-            self.total_evicted = self.total_evicted.saturating_add(1);
-            evicted.push(EvictedSection {
-                section_id: s.section_id,
-                doc_id: s.doc_id,
-                path: s.path,
-                start_offset: s.start_offset,
-                end_offset: s.end_offset,
-                bytes_freed,
-                reason: match self.config.eviction {
-                    EvictionPolicy::Lru => "byte-cap LRU eviction",
-                    EvictionPolicy::LeastTrust => "byte-cap least-trust eviction",
-                    EvictionPolicy::Combined => "byte-cap least-trust/LRU eviction",
-                },
+            let excess = self.resident_bytes() - self.config.byte_cap;
+            let policy = self.config.eviction;
+            let mut order: Vec<usize> = (0..self.sections.len()).collect();
+            order.sort_by(|&a, &b| {
+                let (sa, sb) = (&self.sections[a], &self.sections[b]);
+                if evict_before(sa, sb, policy) {
+                    std::cmp::Ordering::Less
+                } else if evict_before(sb, sa, policy) {
+                    std::cmp::Ordering::Greater
+                } else {
+                    a.cmp(&b)
+                }
             });
+            let mut victims: std::collections::HashSet<usize> =
+                std::collections::HashSet::new();
+            let mut freed = 0usize;
+            for &i in &order {
+                if freed >= excess && !victims.is_empty() {
+                    break;
+                }
+                victims.insert(i);
+                // Freed estimate includes the section's index
+                // entries (unique terms x (len + 48)): counting
+                // section bytes only overshoots badly when the
+                // index dominates accounting and evicts everything.
+                // Overestimates (shared terms) are safe: the outer
+                // loop rechecks actual resident bytes.
+                let mut terms = content_terms(&self.sections[i].text);
+                terms.sort();
+                terms.dedup();
+                freed += self.sections[i].resident_bytes()
+                    + terms.iter().map(|t| t.len() + 48).sum::<usize>();
+            }
+            let mut kept = Vec::with_capacity(self.sections.len() - victims.len());
+            for (i, section) in std::mem::take(&mut self.sections).into_iter().enumerate() {
+                if victims.contains(&i) {
+                    self.remove_from_index(&section);
+                    self.total_evicted = self.total_evicted.saturating_add(1);
+                    let bytes_freed = section.resident_bytes();
+                    evicted.push(EvictedSection {
+                        section_id: section.section_id,
+                        doc_id: section.doc_id,
+                        path: section.path,
+                        start_offset: section.start_offset,
+                        end_offset: section.end_offset,
+                        bytes_freed,
+                        reason: match policy {
+                            EvictionPolicy::Lru => "byte-cap LRU eviction",
+                            EvictionPolicy::LeastTrust => {
+                                "byte-cap least-trust eviction"
+                            }
+                            EvictionPolicy::Combined => {
+                                "byte-cap least-trust/LRU eviction"
+                            }
+                        },
+                    });
+                } else {
+                    kept.push(section);
+                }
+            }
+            self.sections = kept;
         }
         // Metadata alone must not break the invariant under a tiny cap.
         while self.resident_bytes() > self.config.byte_cap && !self.docs.is_empty() {
@@ -531,18 +632,11 @@ impl LongDocMemory {
                 None => break,
             }
         }
+        // RSS-ish: return spare capacity after eviction.
+        self.sections.shrink_to_fit();
+        self.docs.shrink_to_fit();
+        self.index.shrink_to_fit();
         evicted
-    }
-
-    fn victim_index(&self) -> usize {
-        let policy = self.config.eviction;
-        let mut best = 0usize;
-        for i in 1..self.sections.len() {
-            if evict_before(&self.sections[i], &self.sections[best], policy) {
-                best = i;
-            }
-        }
-        best
     }
 
     /// Outline/summary hierarchy for one document (or all resident
@@ -833,27 +927,43 @@ impl LongDocMemory {
         let clock = r.u64()?;
         let next_section_id = r.u64()?;
         let total_evicted = r.u64()?;
-        let n_docs = r.count(100_000)?;
+        let n_docs = r.count_bounded(100_000, 24)?;
         let mut docs = Vec::with_capacity(n_docs);
+        let mut doc_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         for _ in 0..n_docs {
-            docs.push(DocMeta {
-                doc_id: r.string()?,
-                title: r.string()?,
+            let doc = DocMeta {
+                // Same metadata caps as ingest, so a crafted
+                // sidecar cannot inflate resident accounting.
+                doc_id: truncate_chars(&r.string()?, MAX_ID_CHARS),
+                title: truncate_chars(&r.string()?, MAX_ID_CHARS),
                 source_bytes: r.usize_capped(usize::MAX / 2)?,
                 sections_ingested: r.usize_capped(10_000_000)?,
-            });
+            };
+            if !doc_ids.insert(doc.doc_id.clone()) {
+                return Err("longdoc sidecar duplicate doc id".into());
+            }
+            docs.push(doc);
         }
-        let n_sections = r.count(1_000_000)?;
+        let n_sections = r.count_bounded(1_000_000, 89)?;
         let mut sections = Vec::with_capacity(n_sections);
+        let mut section_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut max_section_id = 0u64;
         for _ in 0..n_sections {
             let section_id = r.u64()?;
-            let doc_id = r.string()?;
-            let n_path = r.count(64)?;
+            if section_id == 0 || !section_ids.insert(section_id) {
+                return Err("longdoc sidecar duplicate/zero section id".into());
+            }
+            max_section_id = max_section_id.max(section_id);
+            let doc_id = truncate_chars(&r.string()?, MAX_ID_CHARS);
+            if !doc_ids.contains(&doc_id) {
+                return Err("longdoc sidecar section for unknown doc".into());
+            }
+            let n_path = r.count_bounded(64, 4)?;
             let mut path = Vec::with_capacity(n_path);
             for _ in 0..n_path {
-                path.push(r.string()?);
+                path.push(truncate_chars(&r.string()?, MAX_ID_CHARS));
             }
-            let heading = r.string()?;
+            let heading = truncate_chars(&r.string()?, MAX_ID_CHARS);
             let level = r.u8()?;
             if level > 6 {
                 return Err("longdoc sidecar bad heading level".into());
@@ -863,7 +973,7 @@ impl LongDocMemory {
             let body_start_offset = r.usize_capped(usize::MAX / 2)?;
             let end_offset = r.usize_capped(usize::MAX / 2)?;
             let text = r.string()?;
-            let summary = r.string()?;
+            let summary = truncate_chars(&r.string()?, config.summary_max_chars);
             let trust = r.f32()?;
             let last_access = r.u64()?;
             let access_count = r.u64()?;
@@ -893,13 +1003,18 @@ impl LongDocMemory {
             });
         }
         r.finish()?;
+        // next_section_id must stay ahead of every live id, or the
+        // next ingest would mint a duplicate section id.
+        if next_section_id == 0 || next_section_id <= max_section_id {
+            return Err("longdoc sidecar next_section_id not ahead of section ids".into());
+        }
         let mut mem = LongDocMemory {
             config,
             sections,
             docs,
             index: HashMap::new(),
             clock,
-            next_section_id: next_section_id.max(1),
+            next_section_id,
             total_evicted,
         };
         let evicted = mem.evict_to_cap();
@@ -934,38 +1049,36 @@ struct RawSection {
 }
 
 fn segment_document(text: &str, title: &str) -> Vec<RawSection> {
-    // (line_start, line_end_without_newline, next_line_start)
-    let mut lines: Vec<(usize, usize, usize)> = Vec::new();
-    let mut pos = 0usize;
-    for chunk in text.split_inclusive('\n') {
+    // Streaming line scan with one-line lookahead (setext headings):
+    // no per-line offset table, so a document of millions of tiny
+    // lines cannot inflate transient memory before eviction runs.
+    let mut line_iter = text.split_inclusive('\n').scan(0usize, |pos, chunk| {
+        let start = *pos;
+        *pos += chunk.len();
         let content_len = chunk.trim_end_matches(['\n', '\r']).len();
-        lines.push((pos, pos + content_len, pos + chunk.len()));
-        pos += chunk.len();
-    }
-    if lines.is_empty() {
-        return Vec::new();
-    }
-
+        Some((start, start + content_len, start + chunk.len()))
+    });
     let mut sections: Vec<RawSection> = Vec::new();
     let mut stack: Vec<(u8, String)> = Vec::new();
     // Current open section: (heading, level, path, start, body_start)
     let mut current: Option<(String, u8, Vec<String>, usize, usize)> = None;
-    let mut i = 0usize;
-    while i < lines.len() {
-        let (ls, le, next) = lines[i];
+    let mut lookahead = line_iter.next();
+    while let Some((ls, le, next)) = lookahead {
+        let following = line_iter.next();
         let line = &text[ls..le];
         let trimmed = line.trim();
         // Setext heading: text line underlined by === or ---.
-        let setext_level = if !trimmed.is_empty() && i + 1 < lines.len() {
-            let (ns, ne, _) = lines[i + 1];
-            let under = text[ns..ne].trim();
-            if under.len() >= 3 && under.chars().all(|c| c == '=') {
-                Some(1u8)
-            } else if under.len() >= 3 && under.chars().all(|c| c == '-') {
-                Some(2u8)
-            } else {
-                None
-            }
+        let setext_level = if !trimmed.is_empty() {
+            following.and_then(|(ns, ne, _)| {
+                let under = text[ns..ne].trim();
+                if under.len() >= 3 && under.chars().all(|c| c == '=') {
+                    Some(1u8)
+                } else if under.len() >= 3 && under.chars().all(|c| c == '-') {
+                    Some(2u8)
+                } else {
+                    None
+                }
+            })
         } else {
             None
         };
@@ -987,11 +1100,19 @@ fn segment_document(text: &str, title: &str) -> Vec<RawSection> {
             while stack.last().map(|(l, _)| *l >= level).unwrap_or(false) {
                 stack.pop();
             }
+            // Cap stored heading text at segmentation time too, so
+            // raw sections cannot carry megabyte heading clones.
+            let heading_text = truncate_chars(&heading_text, MAX_ID_CHARS);
             stack.push((level, heading_text.clone()));
             let path: Vec<String> = stack.iter().map(|(_, h)| h.clone()).collect();
-            let body_start = lines[i + consumed - 1].2;
+            let body_start = if consumed == 2 {
+                following.map(|(_, _, after)| after).unwrap_or(next)
+            } else {
+                next
+            };
             current = Some((heading_text, level, path, ls, body_start));
-            i += consumed;
+            // Consumed 2 lines: the underline is not re-scanned.
+            lookahead = if consumed == 2 { line_iter.next() } else { following };
             continue;
         }
         if current.is_none() && !trimmed.is_empty() {
@@ -1002,8 +1123,7 @@ fn segment_document(text: &str, title: &str) -> Vec<RawSection> {
             };
             current = Some((heading_text.clone(), 0, vec![heading_text], ls, ls));
         }
-        let _ = next;
-        i += 1;
+        lookahead = following;
     }
     if let Some((h, l, p, start, body_start)) = current.take() {
         sections.push(RawSection {
@@ -1419,6 +1539,20 @@ impl<'a> Reader<'a> {
         }
         Ok(n)
     }
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+    /// Count bounded by both an absolute cap and the bytes left:
+    /// each entry needs at least `min_entry_bytes` on the wire, so
+    /// a count that cannot fit is rejected *before* any
+    /// `Vec::with_capacity(count)` allocation.
+    fn count_bounded(&mut self, cap: usize, min_entry_bytes: usize) -> Result<usize, String> {
+        let n = self.count(cap)?;
+        if n > self.remaining() / min_entry_bytes.max(1) {
+            return Err("longdoc sidecar count exceeds remaining bytes".into());
+        }
+        Ok(n)
+    }
     fn usize_capped(&mut self, cap: usize) -> Result<usize, String> {
         let v = self.u64()?;
         if v > cap as u64 {
@@ -1613,6 +1747,65 @@ mod tests {
     }
 
     #[test]
+    fn oversized_ingest_and_load_stay_under_cap() {
+        // ~4 MiB of unique-vocabulary sections + a giant heading
+        // into a 64 KiB cap: resident and sampled peak stay bounded,
+        // evictions counted, heading truncated.
+        let cap = 64 * 1024;
+        let mut mem = LongDocMemory::new(LongDocConfig::with_byte_cap(cap));
+        let mut doc = format!("# {}\n\n", "H".repeat(200_000));
+        for i in 0..2000 {
+            doc.push_str(&format!(
+                "## Section{i} uniquetopic{i}\n\nBody{i} alpha{i} bravo{i} charlie{i} delta{i} echo{i} foxtrot{i} golf{i} hotel{i} india{i} juliet{i} kilo{i} lima{i} mike{i} november{i} oscar{i} papa{i} quebec{i} romeo{i} sierra{i} tango{i}.\n\n"
+            ));
+        }
+        assert!(doc.len() > 300_000, "fixture {} B", doc.len());
+        let report = mem.ingest("big", "Big", &doc, 0.9);
+        assert!(mem.resident_bytes() <= cap, "resident {} > {cap}", mem.resident_bytes());
+        assert_eq!(report.resident_bytes, mem.resident_bytes());
+        assert!(!report.evicted.is_empty());
+        assert!(mem.total_evicted() as usize >= report.evicted.len());
+        // Peak sampled during ingest: cap + one 32-section batch +
+        // stale-index accounting, far below the full document.
+        assert!(
+            report.peak_resident_bytes < doc.len(),
+            "peak {} not below doc {}",
+            report.peak_resident_bytes, doc.len()
+        );
+        assert!(mem.section_count() > 0, "eviction must retain, not degenerate to empty");
+        assert!(report.peak_resident_bytes <= cap * 2,
+            "peak {} over 2x cap {cap}", report.peak_resident_bytes);
+        assert!(mem.episodic_entries().iter().all(|e| {
+            e.heading.chars().count() <= MAX_ID_CHARS
+                && e.path.iter().all(|h| h.chars().count() <= MAX_ID_CHARS)
+        }));
+        eprintln!(
+            "longdoc oversized proof: doc={} cap={cap} resident={} peak={} evicted={} sections={}",
+            doc.len(), mem.resident_bytes(), report.peak_resident_bytes,
+            report.evicted.len(), mem.section_count()
+        );
+        // Load path: sidecar written under a large cap, then the
+        // stored cap is the enforcement target on load; shrinking
+        // after load also holds. Craft via a second memory whose
+        // cap is small but which ingests the same doc: its sidecar
+        // must load resident-under-cap with evictions reported.
+        let bytes = mem.to_bus_bytes();
+        let (restored, load_evicted) =
+            LongDocMemory::from_bus_bytes_with_report(&bytes).expect("load");
+        assert!(restored.resident_bytes() <= cap);
+        eprintln!(
+            "longdoc load proof: resident={} load_evicted={}",
+            restored.resident_bytes(), load_evicted.len()
+        );
+        // Hostile cap config is ceiling-clamped.
+        let hostile = LongDocMemory::new(LongDocConfig {
+            byte_cap: usize::MAX,
+            ..LongDocConfig::default()
+        });
+        assert_eq!(hostile.byte_cap(), MAX_LONGDOC_BYTES);
+    }
+
+    #[test]
     fn lru_touch_protects_useful_section() {
         let doc = synthetic_doc();
         let mut mem = LongDocMemory::new(LongDocConfig {
@@ -1798,4 +1991,81 @@ mod tests {
         assert_eq!(mem.section_count(), second.sections_added);
         assert!(mem.search("ZEPHYR vault", 3).is_empty());
     }
+    /// Craft a sidecar with the module Writer so structural
+    /// corruptions keep a valid CRC.
+    fn craft_sidecar(
+        next_section_id: u64,
+        docs: &[&str],
+        sections: &[(u64, &str)],
+        declared_docs: Option<u32>,
+        declared_sections: Option<u32>,
+    ) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.raw(b"KEIMDOC1");
+        w.u32(1);
+        w.u64(1_000_000);
+        w.u64(8192);
+        w.u64(280);
+        w.u8(EvictionPolicy::Combined.code());
+        w.u64(0); // clock
+        w.u64(next_section_id);
+        w.u64(0); // total_evicted
+        w.u32(declared_docs.unwrap_or(docs.len() as u32));
+        for doc in docs {
+            w.string(doc);
+            w.string("title");
+            w.u64(10);
+            w.u64(1);
+        }
+        w.u32(declared_sections.unwrap_or(sections.len() as u32));
+        for (id, doc) in sections {
+            w.u64(*id);
+            w.string(doc);
+            w.u32(0); // path
+            w.string("heading");
+            w.u8(1);
+            w.u64(0); // part
+            w.u64(0); // start
+            w.u64(0); // body start
+            w.u64(4); // end
+            w.string("body");
+            w.string("body");
+            w.f32(0.9);
+            w.u64(0);
+            w.u64(0);
+            w.u64(0);
+        }
+        w.finish()
+    }
+
+    #[test]
+    fn sidecar_counts_duplicates_and_next_id_validated() {
+        // Sane crafted sidecar loads.
+        let ok = craft_sidecar(3, &["doc"], &[(1, "doc"), (2, "doc")], None, None);
+        assert_eq!(LongDocMemory::from_bus_bytes(&ok).unwrap().section_count(), 2);
+        // Declared counts far beyond remaining bytes: rejected
+        // before with_capacity allocation.
+        let huge_docs = craft_sidecar(1, &[], &[], Some(100_000), Some(0));
+        assert!(LongDocMemory::from_bus_bytes(&huge_docs).is_err());
+        let huge_sections = craft_sidecar(1, &["doc"], &[], None, Some(1_000_000));
+        assert!(LongDocMemory::from_bus_bytes(&huge_sections).is_err());
+        // Duplicate doc / section ids, unknown doc, zero id.
+        let dup_doc = craft_sidecar(2, &["doc", "doc"], &[(1, "doc")], None, None);
+        assert!(LongDocMemory::from_bus_bytes(&dup_doc).is_err());
+        let dup_section = craft_sidecar(3, &["doc"], &[(1, "doc"), (1, "doc")], None, None);
+        assert!(LongDocMemory::from_bus_bytes(&dup_section).is_err());
+        let unknown = craft_sidecar(2, &["doc"], &[(1, "ghost")], None, None);
+        assert!(LongDocMemory::from_bus_bytes(&unknown).is_err());
+        let zero = craft_sidecar(2, &["doc"], &[(0, "doc")], None, None);
+        assert!(LongDocMemory::from_bus_bytes(&zero).is_err());
+        // next_section_id behind / equal to max live id, or zero.
+        for next in [0u64, 1, 2] {
+            let bad = craft_sidecar(next, &["doc"], &[(1, "doc"), (2, "doc")], None, None);
+            assert!(
+                LongDocMemory::from_bus_bytes(&bad).is_err(),
+                "next_section_id={next} must be rejected"
+            );
+        }
+    }
+
 }

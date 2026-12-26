@@ -1,5 +1,13 @@
 # CPU seedify optimization for the build host (Zen5) — 2026-12-12
 
+> **Historical (pre-2026-12-25 seed era).** Seed AI / seedification — the
+> seedify family, seeded flagship library, seedified-teacher pipeline,
+> conductor host, and keimseed CLI — was removed on 2026-12-25; the code
+> and GUI paths described below no longer exist in this repository.
+> Kept as dated research history only; do not follow as current
+> instructions. (The deterministic seeded ternary basis inside the
+> Chimera core is a separate mechanism and remains.)
+
 Stanley: optimize CPU seedification specifically for this host, general
 CPU fallback retained, so starting models can be seedified here for the
 release. Host: AMD EPYC 9D25 (Zen5), 4 vCPU but **1.5-CPU shared

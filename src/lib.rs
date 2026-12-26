@@ -7,6 +7,8 @@ mod alternatives;
 mod android_picker;
 pub mod api;
 mod architecture;
+pub mod additions_e;
+pub mod additions_f;
 pub mod architecture_additions;
 mod atomic_file;
 mod auto_learn;
@@ -21,6 +23,7 @@ pub mod chimera_state;
 pub mod cluster;
 #[cfg(not(target_os = "android"))]
 pub mod cloudflare_tunnel;
+pub mod code_verify;
 pub mod combined;
 pub mod community_contributions;
 pub mod community_contributions_ui;
@@ -1931,6 +1934,7 @@ impl SeedCoreApp {
         let sender = self.event_sender.clone();
         let pseudo_response_conditioner = self.pseudo_response_conditioner.clone();
         let pseudo_brain = self.pseudo_brain.clone();
+        let gui_reasoning_preset = self.reasoning_preset;
         if let Err(error) = thread::Builder::new()
             .name("seedcore-local-generation".to_string())
             .spawn(move || {
@@ -1956,7 +1960,11 @@ impl SeedCoreApp {
                                     answer.mechanism,
                                 );
                             // Brain bottleneck: GUI Pseudo-AI answers too.
-                            pseudo_brain.lock().unwrap().finalize_answer(
+                            // Install/sync reasoning core so the GUI
+                            // preset selection is real, not a no-op.
+                            let mut brain = pseudo_brain.lock().unwrap();
+                            install_gui_reasoning_core(&mut brain, gui_reasoning_preset);
+                            brain.finalize_answer(
                                 &pseudo_query, &conditioned,
                                 answer.mechanism, answer.confidence).text
                         })
@@ -7883,9 +7891,12 @@ impl SeedCoreApp {
                     },
                     backend,
                     reasoning_preset: self.reasoning_preset,
-                    escalation: crate::escalation::EscalationConfig {
-                        enabled: self.escalation_enabled,
-                        ..Default::default()
+                    // Preserve env-configured providers/timeout/etc;
+                    // GUI checkbox overrides only `enabled`.
+                    escalation: {
+                        let mut cfg = crate::escalation::EscalationConfig::from_env();
+                        cfg.enabled = self.escalation_enabled;
+                        cfg
                     },
                     gguf_model_path: {
                         #[cfg(not(target_os = "android"))]
@@ -9687,9 +9698,44 @@ impl eframe::App for SeedCoreApp {
     }
 }
 
+/// GUI reasoning-core install (bug hunt 2026-12-26: the GUI preset
+/// radio was a no-op — the GUI brain never got a core installed and
+/// never received the selected preset). Lazy: full core (~104M
+/// stored params) installs on first GUI finalize, not at startup;
+/// preset syncs on every finalize so radio changes take effect.
+pub(crate) fn install_gui_reasoning_core(
+    brain: &mut crate::pseudo_brain::CentralExecutive,
+    preset: crate::reasoning_core::ReasoningPreset,
+) {
+    brain.reasoning_preset = preset;
+    if brain.reasoning_core.is_none() {
+        brain.reasoning_core = Some(std::sync::Arc::new(
+            crate::reasoning_core::ReasoningCore::new(
+                crate::reasoning_core::ReasoningConfig::full(),
+            ),
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gui_reasoning_core_install_syncs_preset() {
+        let mut brain = crate::pseudo_brain::CentralExecutive::new();
+        brain.reasoning_core = Some(std::sync::Arc::new(
+            crate::reasoning_core::ReasoningCore::new(
+                crate::reasoning_core::ReasoningConfig::tiny(),
+            ),
+        ));
+        install_gui_reasoning_core(&mut brain, crate::reasoning_core::ReasoningPreset::NineB);
+        assert_eq!(brain.reasoning_preset, crate::reasoning_core::ReasoningPreset::NineB);
+        // Existing core is kept (lazy full install only when absent).
+        assert_eq!(brain.reasoning_core.as_ref().unwrap().config.dim, 64);
+        let out = brain.finalize_answer("what is 2 + 2", "4", "symbolic-math", 0.95);
+        assert_eq!(out.reasoning.unwrap().preset, "9b");
+    }
 
     fn auto_learn_test_model(seed: u64) -> training::SeededContextModel {
         training::SeededContextModel {

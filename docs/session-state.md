@@ -11,7 +11,7 @@ same state; neither side starts cold.
 
 ## What is shared
 
-- **Chimera recurrence** — serialized `KeimState` (KEIMST5: matrix
+- **Chimera recurrence** — serialized `KeimState` (KEIMST6 (CRC; KEIMST1-5 load): matrix
   fast-state per effective layer, LIV conv history, ROSA masks,
   conditioning, alpha gates, TTT-E2E fast-state matrix, JEPA latent
   history, and bounded Titans residual/momentum/surprise gate; cfg

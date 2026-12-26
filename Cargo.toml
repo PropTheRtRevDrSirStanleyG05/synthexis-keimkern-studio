@@ -1,6 +1,6 @@
 [package]
 name = "seedcore-lab"
-version = "0.3.12"
+version = "0.3.13"
 edition = "2021"
 license = "MIT"
 description = "Pseudo-AI + Chimera + recurrent reasoning core studio with No-Auth/BYOK API and local GGUF escalation"
@@ -42,7 +42,7 @@ jni = "0.22.4"
 
 [package.metadata.android]
 package = "com.synthexis.keimkernstudio"
-apk_name = "Synthexis-KeimKern-Studio-0.3.12"
+apk_name = "Synthexis-KeimKern-Studio-0.3.13"
 
 [package.metadata.android.sdk]
 min_sdk_version = 23

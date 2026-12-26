@@ -16,6 +16,46 @@ impl Responder for Decline {
 }
 
 fn make() -> Cascade<Decline, Decline> {
+    let mut thresholds = Thresholds::default();
+    {
+        let mut brain = thresholds.brain.lock().unwrap();
+        match std::env::var("KEIMKERN_REASONING_PRESET") {
+            Ok(v) => match seedcore_lab::reasoning_core::ReasoningPreset::from_label(&v) {
+                Some(preset) => brain.reasoning_preset = preset,
+                None => eprintln!(
+                    "warning: invalid KEIMKERN_REASONING_PRESET={v:?} (expected off/1b/4b/9b); keeping default"
+                ),
+            },
+            Err(_) => {}
+        }
+        // Benchmark protocol: full 104M core installed, preset from env
+        // (pre-memory Off, post-memory 9B). Calculator grounding stays
+        // default ON; escalation tiers are not present in this runner.
+        if let Ok(other) = std::env::var("KEIMKERN_REASONING_CORE") {
+            if other != "full" && other != "tiny" {
+                eprintln!(
+                    "warning: invalid KEIMKERN_REASONING_CORE={other:?} (expected full); no core installed"
+                );
+            }
+        }
+        if std::env::var("KEIMKERN_REASONING_CORE").as_deref() == Ok("full") {
+            // Weights are deterministic and reason() takes &self with
+            // ephemeral scratch, so one shared core across fresh
+            // per-case cascades preserves fresh-inference semantics
+            // without reconstructing 104M params per case.
+            static CORE: std::sync::OnceLock<
+                std::sync::Arc<seedcore_lab::reasoning_core::ReasoningCore>,
+            > = std::sync::OnceLock::new();
+            brain.reasoning_core = Some(
+                CORE.get_or_init(|| {
+                    std::sync::Arc::new(seedcore_lab::reasoning_core::ReasoningCore::new(
+                        seedcore_lab::reasoning_core::ReasoningConfig::full(),
+                    ))
+                })
+                .clone(),
+            );
+        }
+    }
     let mut cascade = Cascade {
         cache: ExactCache::new(1 << 20),
         suffix: SuffixModel::train(&[]),
@@ -24,7 +64,7 @@ fn make() -> Cascade<Decline, Decline> {
         familiar: HashSet::new(),
         core: Decline,
         expert: Decline,
-        thresholds: Thresholds::default(),
+        thresholds,
         stats: HashMap::new(),
         total: 0,
         last_tier: None,
