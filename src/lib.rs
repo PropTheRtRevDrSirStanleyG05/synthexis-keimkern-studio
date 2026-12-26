@@ -7,10 +7,17 @@ mod alternatives;
 mod android_picker;
 pub mod api;
 mod architecture;
+pub mod architecture_additions;
 mod atomic_file;
 mod auto_learn;
+pub mod calc;
+pub mod calc_grounding;
+pub mod calc_nl;
+pub mod calc_symbolic;
+pub mod calc_tools;
 pub mod calibration;
 pub mod cascade;
+pub mod chimera_state;
 pub mod cluster;
 #[cfg(not(target_os = "android"))]
 pub mod cloudflare_tunnel;
@@ -18,12 +25,13 @@ pub mod combined;
 pub mod community_contributions;
 pub mod community_contributions_ui;
 pub mod community_knowledge;
-pub mod conductor_host;
 pub mod conversational;
 pub mod core_multimodal;
 mod corpus_index;
 mod corpus_semantics;
 pub mod entity_graph;
+pub mod escalation;
+pub mod error_taxonomy;
 pub mod eval_harness;
 pub mod gated_delta;
 pub mod gguf_dequant;
@@ -39,25 +47,26 @@ pub mod gpu_liv_backward;
 pub mod gpu_pseudo;
 pub mod gpu_matrix_recurrence_backward;
 pub mod gpu_rosa_sulora_backward;
-pub mod gpu_seedify;
 pub mod gpu_ttt_hidden_backward;
 mod image_input;
 pub mod jepa;
 pub mod jepa_bridge;
 pub mod keimkern;
-pub mod library;
-pub mod library_tiering;
+pub mod latency;
+pub mod knowledge_coverage;
+pub mod model_file;
 pub mod lit_tech;
 mod low_rank;
 pub mod lowram_coding;
+pub mod longdoc_memory;
 mod mcp;
 mod media_input;
 mod micro_moe;
 pub mod mixing_policy;
 mod moslora;
 pub mod multimodal;
+pub mod multimodal_tiny;
 pub mod native_lowbit;
-pub mod native_seed;
 pub mod natural_intent;
 pub mod paradigms_dynamics;
 pub mod paradigms_memory;
@@ -102,16 +111,14 @@ mod reservoir;
 mod rosa;
 mod sandbox;
 mod saved_chats;
-pub mod seedify;
-pub mod seedify_frontier;
-pub mod seedify_g128;
-pub mod seedify_predict;
-pub mod seedify_shared_vocab;
-pub mod seedify_v3;
 pub mod self_improve;
 pub mod session_state;
 pub mod shrink_policies;
 mod skill_library;
+pub mod reasoning_core;
+pub mod reasoning_training;
+pub mod rma;
+pub mod repo_agent;
 pub mod speculative;
 pub mod state_matrix;
 mod streaming;
@@ -121,11 +128,13 @@ pub(crate) mod test_support;
 pub mod teacher;
 pub mod tokenizer;
 pub mod tool_sandbox;
+pub mod titans;
 mod training;
 pub mod ttt_bridge;
 mod ttt_e2e;
 mod ttt_hidden_state;
 pub mod universal_tokenizer;
+pub mod weight_editor;
 pub mod update_channel;
 pub mod update_security;
 mod update_ui;
@@ -282,11 +291,6 @@ pub fn desktop_main() -> Result<(), Box<dyn std::error::Error>> {
                         config.checkpoint =
                             rest.get(i).cloned().ok_or("--checkpoint needs a path")?;
                     }
-                    "--library" => {
-                        i += 1;
-                        config.library_dir =
-                            Some(rest.get(i).cloned().ok_or("--library needs a directory")?);
-                    }
                     "--token" => {
                         i += 1;
                         config.token = Some(rest.get(i).cloned().ok_or("--token needs a value")?);
@@ -299,14 +303,21 @@ pub fn desktop_main() -> Result<(), Box<dyn std::error::Error>> {
             api::serve(&config).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
             Ok(())
         }
+        Some("train-reasoning") => {
+            let rest: Vec<String> = args.collect();
+            let out = reasoning_training::run_training_cli(&rest)
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            println!("{out}");
+            Ok(())
+        }
         Some("--help") | Some("-h") => {
-            println!("Usage: seedcore-lab [--mcp | --serve [addr] [--checkpoint PATH] [--library DIR] [--token TOKEN]]");
+            println!("Usage: seedcore-lab [--mcp | --serve [addr] [--checkpoint PATH] [--token TOKEN] | train-reasoning [flags]]");
             println!("Without arguments, open Synthexis KeimKern Studio (SeedCore Lab).");
             println!(
                 "--mcp starts bounded project-context tools over stdio (no network listener)."
             );
             println!(
-                "--serve starts the OpenAI-compatible API (default loopback 127.0.0.1:8765; a non-loopback addr such as 0.0.0.0:8765 requires --token with at least 16 characters; checkpoint keimkern-scaled.ckpt; --library DIR of .keimseed/.keimnsd experts, else KEIMKERN_LIBRARY_DIR / ./seedify-library / ~/workspace/seedify-library)."
+                "--serve starts the OpenAI-compatible API (default loopback 127.0.0.1:8765; a non-loopback addr such as 0.0.0.0:8765 requires --token with at least 16 characters; checkpoint keimkern-scaled.ckpt)."
             );
             Ok(())
         }
@@ -631,7 +642,6 @@ struct SeedCoreApp {
         Arc<std::sync::Mutex<crate::pseudo_symbolic2::Symbolic2Engine>>,
     /// Central Executive CfC+DEQ brain bottleneck for GUI Pseudo-AI answers.
     pseudo_brain: Arc<std::sync::Mutex<crate::pseudo_brain::CentralExecutive>>,
-    seedify_path: String,
     teacher_path: String,
     teacher2_path: String,
     merge_path: String,
@@ -655,6 +665,8 @@ struct SeedCoreApp {
     chat_transcript_cache: (u64, String),
     chat_session: Arc<std::sync::Mutex<Option<(keimkern::KeimModel, keimkern::KeimState)>>>,
     assistant_backend: api::BackendMode,
+    reasoning_preset: crate::reasoning_core::ReasoningPreset,
+    escalation_enabled: bool,
     #[cfg(not(target_os = "android"))]
     gguf_device: gguf_runtime::GgufDevice,
     #[cfg(not(target_os = "android"))]
@@ -919,7 +931,6 @@ impl Default for SeedCoreApp {
             pseudo_brain: Arc::new(std::sync::Mutex::new(
                 crate::pseudo_brain::CentralExecutive::new(),
             )),
-            seedify_path: String::new(),
             teacher_path: String::new(),
             teacher2_path: String::new(),
             merge_path: String::new(),
@@ -939,6 +950,8 @@ impl Default for SeedCoreApp {
             chat_transcript_cache: (0, String::new()),
             chat_session: Arc::new(std::sync::Mutex::new(None)),
             assistant_backend: api::BackendMode::PseudoOnly,
+            reasoning_preset: crate::reasoning_core::ReasoningPreset::default(),
+            escalation_enabled: false,
             #[cfg(not(target_os = "android"))]
             gguf_device: gguf_runtime::GgufDevice::Auto,
             #[cfg(not(target_os = "android"))]
@@ -1865,7 +1878,7 @@ impl SeedCoreApp {
         } else {
             None
         };
-        let procedural_model = if backend == api::BackendMode::Seeded {
+        let procedural_model = if backend == api::BackendMode::Chimera {
             match self.trained_model.clone() {
                 Some(model) => Some(model),
                 None => {
@@ -1910,7 +1923,7 @@ impl SeedCoreApp {
         self.checked_patch = None;
         self.assistant_output.clear();
         self.assistant_status = match backend {
-            api::BackendMode::Seeded => "Trying Pseudo-AI first; unresolved tasks escalate to the selected Seeded AI model…".to_string(),
+            api::BackendMode::Chimera => "Trying Pseudo-AI first; unresolved tasks escalate to the Tier 1 Chimera core, then Tier 2 APIs if enabled, then Tier 3 GGUF…".to_string(),
             api::BackendMode::Gguf => "Trying Pseudo-AI first; unresolved text tasks use the loaded GGUF plus the Chimera logit bridge…".to_string(),
             api::BackendMode::PseudoOnly => "Pseudo-AI only; unresolved tasks return without model generation…".to_string(),
             api::BackendMode::ChimeraPseudoOnly => "Pseudo-AI only; Chimera recurrence is active and generation is disabled…".to_string(),
@@ -3477,6 +3490,10 @@ impl SeedCoreApp {
                 architecture::RunnableMixerKind::JepaPredictor => {
                     "JEPA latent predictor".to_string()
                 }
+                architecture::RunnableMixerKind::Titans => {
+                    "Titans neural long-term memory".to_string()
+                }
+                architecture::RunnableMixerKind::Rma => "RMA slot memory".to_string()
             })
             .collect::<Vec<_>>();
         if let Some(position) = runnable_architecture.sulora_stack_position {
@@ -4426,10 +4443,21 @@ impl SeedCoreApp {
                 "Wait for training to finish before locking a snapshot.".into();
             return;
         }
-        let Some(model) = self.trained_model.clone() else {
+        let trainer = self.trained_model.clone();
+        // Live core Chimera session, if loaded: clone under try_lock so
+        // a running generation turn never blocks the UI thread.
+        let core = match self.chat_session.try_lock() {
+            Ok(guard) => guard.clone(),
+            Err(_) => {
+                self.skill_library_status =
+                    "Chat generation is using the Chimera session; wait for the turn to finish before locking.".into();
+                return;
+            }
+        };
+        if trainer.is_none() && core.is_none() {
             self.skill_library_status = "Train or load a model before locking a snapshot.".into();
             return;
-        };
+        }
         let library_dir = match skill_library::default_skill_library_dir() {
             Ok(path) => path,
             Err(error) => {
@@ -4437,11 +4465,22 @@ impl SeedCoreApp {
                 return;
             }
         };
-        match skill_library::lock_model_snapshot(&library_dir, &self.skill_name, &model) {
+        let core_ref = core.as_ref().map(|(model, state)| (model, state));
+        match skill_library::lock_chimera_snapshot(
+            &library_dir,
+            &self.skill_name,
+            trainer.as_ref(),
+            core_ref,
+        ) {
             Ok(path) => {
                 self.skill_library_status = format!(
-                    "Locked an immutable model-only snapshot at {}. The active model was unchanged.",
-                    path.display()
+                    "Locked an immutable snapshot at {}{}. The active model was unchanged.",
+                    path.display(),
+                    if core.is_some() {
+                        " including core Chimera state, Titans residual, ChimeraState bus and TierWeights sidecars"
+                    } else {
+                        " (trainer model only; no live core Chimera session was loaded)"
+                    }
                 );
                 self.refresh_skill_library();
             }
@@ -4462,26 +4501,54 @@ impl SeedCoreApp {
                 return;
             }
         };
-        match skill_library::load_latest_model_snapshot(&library_dir, &self.skill_name) {
-            Ok((path, model)) => {
-                let context_unit = if model.tokenizer.is_some() {
-                    "tokens"
+        match skill_library::load_latest_chimera_snapshot(&library_dir, &self.skill_name) {
+            Ok(snapshot) => {
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(model) = snapshot.model.clone() {
+                    let context_unit = if model.tokenizer.is_some() {
+                        "tokens"
+                    } else {
+                        "chars"
+                    };
+                    parts.push(format!(
+                        "trainer seed {:016x} · {} symbols · context {} {context_unit}",
+                        model.seed,
+                        model.vocabulary.len(),
+                        model.context_length
+                    ));
+                    self.trained_model = Some(model);
+                    self.corpus_training_report = None;
+                    self.corpus_training_progress = None;
+                    self.prediction_output.clear();
+                }
+                if let Some(core) = snapshot.core {
+                    parts.push(format!(
+                        "core Chimera restored into chat session (Titans writes {}, bus revision {})",
+                        core.state.titans_writes(),
+                        core.bus.revision
+                    ));
+                    match self.chat_session.try_lock() {
+                        Ok(mut guard) => *guard = Some((core.model, core.state)),
+                        Err(_) => {
+                            self.skill_library_status =
+                                "Chat generation is using the Chimera session; wait for the turn to finish before loading.".into();
+                            return;
+                        }
+                    }
                 } else {
-                    "chars"
-                };
-                self.trained_model = Some(model.clone());
-                self.corpus_training_report = None;
-                self.corpus_training_progress = None;
-                self.prediction_output.clear();
+                    parts.push(
+                        "no core Chimera sidecars (legacy model-only snapshot); live chat session untouched"
+                            .into(),
+                    );
+                }
                 self.corpus_training_status =
-                    "Loaded a local model-only snapshot; no QA validation or Auto-Learn is implied."
+                    "Loaded a local Lock Skill snapshot; no QA validation or Auto-Learn is implied."
                         .into();
                 self.skill_library_status = format!(
-                    "Loaded latest snapshot from {} · seed {:016x} · {} symbols · context {} {context_unit}.",
-                    path.display(),
-                    model.seed,
-                    model.vocabulary.len(),
-                    model.context_length
+                    "Loaded latest snapshot v{} from {} · {}.",
+                    snapshot.version,
+                    snapshot.path.display(),
+                    parts.join(" · ")
                 );
             }
             Err(error) => self.skill_library_status = error,
@@ -5828,7 +5895,7 @@ impl SeedCoreApp {
                     self.architecture_draft = architecture::ArchitectureDraft::chimera_starter();
                 }
             });
-                            ui.small("The starter composes project-defined State Matrix → LIV → TTT-E2E Hidden State → SuLoRA → ROSA recurrence → Gated DeltaNet. SuLoRA is applied after the third recurrent block, so ROSA and Gated DeltaNet consume its residual; ROSA's hard suffix-automaton route then adds its learned binary embedding before Gated DeltaNet. The TTT hidden-state layer is a project-defined trainable recurrence inspired at a high level by RWKV-7, not a standalone RWKV layer or canonical TTT-E2E. Its GUI rate initializes a bounded effective rate that participates in full-stack support/query updates and outer meta-learning; that procedural method remains separate from the token-local state update.");
+                            ui.small("The starter composes project-defined State Matrix → LIV → TTT-E2E Hidden State → SuLoRA → ROSA recurrence → Gated DeltaNet → Titans (MAL) → RMA slot memory → JEPA latent predictor (a kept Chimera component, with EMA target + SIGReg auxiliary in BPTT). SuLoRA is applied after the third recurrent block, so ROSA and Gated DeltaNet consume its residual; ROSA's hard suffix-automaton route then adds its learned binary embedding before Gated DeltaNet. The TTT hidden-state layer is a project-defined trainable recurrence inspired at a high level by RWKV-7, not a standalone RWKV layer or canonical TTT-E2E. Its GUI rate initializes a bounded effective rate that participates in full-stack support/query updates and outer meta-learning; that procedural method remains separate from the token-local state update.");
             ui.small("TTT's inner/outer path spans continuous readout, observed embeddings, every configured recurrence block and enabled adapter; present-media projectors join media episodes. Inactive rows can stay unchanged. Seeds, fixed settings, SuLoRA's frozen basis and hard ROSA/SuLoRA route choices are not differentiated; ROSA's learned embeddings are. Inference adapts a temporary clone from up to seven prompt pairs.");
 
             let order = self
@@ -5893,6 +5960,9 @@ impl SeedCoreApp {
                                 | architecture::LayerKind::StateMatrix
                                 | architecture::LayerKind::LivConvolution
                                 | architecture::LayerKind::TttE2e
+                                | architecture::LayerKind::Jepa
+                                | architecture::LayerKind::Titans
+                                | architecture::LayerKind::Rma
                                 | architecture::LayerKind::GatedDeltaNet => (
                                     "hidden units",
                                     architecture::MAX_RUNNABLE_HIDDEN_DIM,
@@ -5964,6 +6034,38 @@ impl SeedCoreApp {
                                     "Initial value {:.3}; training meta-learns a bounded per-layer effective rate. Fast state is seed-initialized per sequence and discarded at the end.",
                                     layer.ttt_hidden_state_config.inner_learning_rate_micros as f32 / 1_000_000.0
                                 ));
+                            }
+                            if kind == architecture::LayerKind::Titans {
+                                egui::ComboBox::from_id_salt(("titans-mode", index))
+                                    .selected_text(layer.titans_mode.label())
+                                    .show_ui(ui, |ui| {
+                                        for mode in [
+                                            crate::titans::TitansMode::Mal,
+                                            crate::titans::TitansMode::Mag,
+                                            crate::titans::TitansMode::Mac,
+                                        ] {
+                                            ui.selectable_value(
+                                                &mut layer.titans_mode,
+                                                mode,
+                                                mode.label(),
+                                            );
+                                        }
+                                    });
+                                ui.small("MAL is the Chimera default; MAG/MAC are attention-free adaptations. Surprise-gated online writes train through exact BPTT.");
+                            }
+                            if kind == architecture::LayerKind::Rma {
+                                ui.add(
+                                    egui::DragValue::new(&mut layer.rma_slots)
+                                        .range(
+                                            architecture::MIN_RMA_SLOTS
+                                                ..=architecture::MAX_RMA_SLOTS,
+                                        )
+                                        .prefix("memory slots: "),
+                                );
+                                ui.small("Fixed slot array with learned keys; constant state, no growing KV cache.");
+                            }
+                            if kind == architecture::LayerKind::Jepa {
+                                ui.small("Kept Chimera component: causal latent predictor with EMA target + SIGReg auxiliary loss in ordinary BPTT.");
                             }
                             if kind == architecture::LayerKind::SubspaceLora {
                                 ui.add(
@@ -6048,6 +6150,8 @@ impl SeedCoreApp {
                         architecture::RunnableMixerKind::GatedDeltaNet => "Gated DeltaNet",
                         architecture::RunnableMixerKind::Rosa => "ROSA recurrence",
                         architecture::RunnableMixerKind::JepaPredictor => "JEPA latent predictor",
+                        architecture::RunnableMixerKind::Titans => "Titans neural long-term memory",
+                        architecture::RunnableMixerKind::Rma => "RMA slot memory",
                     })
                     .collect::<Vec<_>>()
                     .join(" → ");
@@ -6394,7 +6498,7 @@ impl SeedCoreApp {
             ui.small(&self.persistent_pin_status);
             ui.separator();
             ui.label("Local Skill Library · versioned model snapshots");
-            ui.small("Lock Skill saves a versioned snapshot of the complete active model: seed, vocabulary/context, learned readout and, for recurrent models, embeddings and mixer weights. It is still only a model snapshot—not an executable skill, Auto-Learn result, or compiler/linter/browser-QA-validated artifact.");
+            ui.small("Lock Skill saves a versioned snapshot bundle: trainer model (seed, vocabulary/context, learned readout, recurrent mixer weights incl. Titans) plus, when a core Chimera chat session is loaded, verified sidecars with the core checkpoint, session recurrence, Titans low-rank residual, ChimeraState bus and TierWeights. It is still only a model snapshot—not an executable skill, Auto-Learn result, or compiler/linter/browser-QA-validated artifact.");
             ui.horizontal_wrapped(|ui| {
                 ui.add_enabled(
                     !self.corpus_training_running,
@@ -6404,8 +6508,8 @@ impl SeedCoreApp {
                 );
                 if ui
                     .add_enabled(
-                        self.trained_model.is_some() && !self.corpus_training_running,
-                        egui::Button::new("Lock Skill · model snapshot"),
+                        !self.corpus_training_running,
+                        egui::Button::new("Lock Skill · snapshot bundle"),
                     )
                     .clicked()
                 {
@@ -7737,6 +7841,21 @@ impl SeedCoreApp {
         ui.heading("Network services");
         ui.label("Manage local endpoints here. Network exposure requires explicit configuration and strong authentication.");
         ui.add_space(8.0);
+        ui.heading("Reasoning core preset (effective reasoning compute, not stored knowledge)");
+        ui.horizontal(|ui| {
+            for (preset, label) in [
+                (crate::reasoning_core::ReasoningPreset::Off, "Off (single pass)"),
+                (crate::reasoning_core::ReasoningPreset::OneB, "1B (10 passes, default)"),
+                (crate::reasoning_core::ReasoningPreset::FourB, "4B (40 passes)"),
+                (crate::reasoning_core::ReasoningPreset::NineB, "9B (90 passes)"),
+            ] {
+                ui.radio_value(&mut self.reasoning_preset, preset, label);
+            }
+        });
+        ui.heading("Tier 2 No-Auth/BYOK API escalation (Tier 3 local GGUF is final)");
+        ui.checkbox(&mut self.escalation_enabled, "Enable outbound Tier 2 API escalation (OFF by default)");
+        ui.small("When enabled, only the current prompt is sent to the configured provider(s); private context/memory is never sent by default. BYOK keys are your own, read from a named environment variable, never stored or shared.");
+        ui.add_space(8.0);
         ui.heading("Local API · OpenAI-compatible (chat completions + completions + models)");
         ui.label("Local-only by default (127.0.0.1). Network access uses a non-loopback bind address and a strong bearer token.");
         ui.small(format!("Inference backend follows the Assistant selection: {:?}.", self.assistant_backend));
@@ -7763,6 +7882,11 @@ impl SeedCoreApp {
                         Some(self.api_token.trim().to_string())
                     },
                     backend,
+                    reasoning_preset: self.reasoning_preset,
+                    escalation: crate::escalation::EscalationConfig {
+                        enabled: self.escalation_enabled,
+                        ..Default::default()
+                    },
                     gguf_model_path: {
                         #[cfg(not(target_os = "android"))]
                         {
@@ -7832,7 +7956,7 @@ impl SeedCoreApp {
             ui.colored_label(egui::Color32::from_rgb(244, 190, 90), "Public endpoint warning: the optional tunnel exposes a separate unauthenticated API. Anyone with its public URL can call it.");
             ui.small(format!("Central Executive Brain: Titans + CfC + DEQ + ESN/RLS + hypernetwork routing, {} KiB resident (docs/pseudo-brain.md).", crate::pseudo_brain::resident_bytes() / 1024));
             ui.small("Pseudo-AI everywhere: unified per-surface tier attribution at GET /v1/orion-synthexis/everywhere (docs/pseudo-everywhere.md).");
-            ui.label("The service binds to 127.0.0.1:8766 and exposes only Pseudo-AI + Chimera recurrence; Seeded generation, GGUF, expert/library routes, and persistent public sessions are disabled.");
+            ui.label("The service binds to 127.0.0.1:8766 and exposes only Pseudo-AI + Chimera recurrence; Chimera generation, GGUF, Tier 2 API routes, and persistent public sessions are disabled.");
             ui.horizontal(|ui| {
                 ui.radio_value(
                     &mut self.cloudflare_tunnel_mode,
@@ -8274,642 +8398,8 @@ impl SeedCoreApp {
             }
 
             ui.separator();
-            ui.heading("Seedified teacher · library model trains the core");
-            ui.label("A seedified library model (sidecar dir with teacher.json + config.json + tokenizer.json) reconstructs and generates teacher answers natively; multi-teacher distillation then trains the core vs a no-teacher control. Teacher JSONL + report land in the working directory.");
-            if ui.button("Run seedified-teacher pipeline (SmolLM2-135M sidecar)").clicked()
-                && self.claim_core_lab_training_or_note()
-            {
-                let slot = self.keimkern_status.clone();
-                std::thread::spawn(move || {
-                    let _training_guard = TrainingJobGuard;
-                    let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
-                    set("Seedified teacher generating + distilling...".to_string());
-                    let cfg = teacher::PipelineConfig {
-                        sidecar_dir: "/home/hatch/workspace/seedify-library/teachers/SmolLM2-135M".into(),
-                        out_jsonl: "teacher-records.jsonl".into(),
-                        out_checkpoint: "keimkern-teacher-distilled.ckpt".into(),
-                        n_general: 32, n_procedural: 48, max_new_tokens: 48,
-                        steps: 200, student_vocab: 1024, reuse_records: false,
-                    };
-                    match teacher::run_teacher_pipeline(&cfg) {
-                        Ok(rep) => set(format!(
-                            "Teacher {}: {} records, {:.1} tok/s gen, held-out {:.3} -> {:.3} distilled (control {:.3}); saved keimkern-teacher-distilled.ckpt + teacher-records.jsonl.",
-                            rep.teacher, rep.records, rep.gen_tok_per_sec,
-                            rep.student_heldout_before, rep.student_heldout_after_distill,
-                            rep.student_heldout_control)),
-                        Err(e) => set(format!("Teacher pipeline failed: {e}")),
-                    }
-                });
-            }
-
-            ui.separator();
-            ui.heading("Seedify import · GGUF/Safetensors -> seeds + quantized coefficients");
-            ui.label("Compresses an existing model's weights per block (seed search + least-squares coefficients). Supported: Safetensors F32/F16/BF16, GGUF F32/F16/BF16/Q8_0; other quant types fail with a clear error. The seedified file is a derivative of the source weights — the source license travels with it. It reconstructs/exports back to Safetensors; arbitrary-architecture inference in KeimKern is not claimed.");
-            ui.horizontal(|ui| {
-                ui.label("Model file:");
-                ui.text_edit_singleline(&mut self.seedify_path);
-            });
-            ui.label("Tier default (Stanley 2026-12-12): flagship/teacher = entropy-4bit + G128 (generation-usable, ~3.24 effective bpw target); bulk archive = seed 3bpw v2; native binary/ternary = seeded at native bpw.");
-            if ui.button("Seedify FLAGSHIP tier (entropy-4bit + G128) -> seedified.keimf4g").clicked() && self.claim_core_lab_training_or_note() {
-                let slot = self.keimkern_status.clone();
-                let path = self.seedify_path.clone();
-                std::thread::spawn(move || {
-                    let _training_guard = TrainingJobGuard;
-                    let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
-                    match seedify::parse_model_file(&path) {
-                        Ok(tensors) => {
-                            let ft: Vec<seedify_frontier::FlagshipTensor> = tensors.into_iter()
-                                .map(|t| seedify_frontier::FlagshipTensor {
-                                    name: t.name, shape: t.shape, data: t.data }).collect();
-                            let (blob, rep) = seedify_frontier::flagship_encode(&ft);
-                            match std::fs::write("seedified.keimf4g", &blob) {
-                                Ok(()) => set(format!("Flagship tier: {} bytes, {:.3} effective bpw, cosine {:.4}, {} raw tensors. Saved seedified.keimf4g.", rep.file_bytes, rep.effective_bpw, rep.cosine, rep.raw_tensors)),
-                                Err(e) => set(format!("Flagship seedify write failed: {e}")),
-                            }
-                        }
-                        Err(e) => set(format!("Flagship seedify error: {e}")),
-                    }
-                });
-            }
-            if ui.button("Seedify archive tier (seed 3bpw) -> seedified.keimseed").clicked() && self.claim_core_lab_training_or_note() {
-                let slot = self.keimkern_status.clone();
-                let path = self.seedify_path.clone();
-                std::thread::spawn(move || {
-                    let _training_guard = TrainingJobGuard;
-                    let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
-                    let source_bytes = std::fs::metadata(&path).map(|m| m.len() as usize).unwrap_or(0);
-                    match seedify::parse_model_file(&path) {
-                        Ok(tensors) => {
-                            let (ckpt, report) = seedify::seedify(&tensors, &seedify::SeedifyConfig::default(), source_bytes);
-                            match std::fs::write("seedified.keimseed", seedify::serialize_seed_checkpoint(&ckpt)) {
-                                Ok(()) => set(format!("Seedified: {} -> {} bytes ({:.2} bits/weight), MSE {:.3e}, cosine {:.4}. Saved seedified.keimseed.", report.source_bytes, report.checkpoint_bytes, report.bits_per_weight, report.mse, report.cosine)),
-                                Err(e) => set(format!("Seedify write failed: {e}")),
-                            }
-                        }
-                        Err(e) => set(format!("Seedify error: {e}")),
-                    }
-                });
-            }
-            if ui.button("Reconstruct seedified.keimseed -> reconstructed.safetensors").clicked() {
-                let slot = self.keimkern_status.clone();
-                std::thread::spawn(move || {
-                    let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
-                    match std::fs::read("seedified.keimseed").map_err(|e| e.to_string())
-                        .and_then(|b| seedify::deserialize_seed_checkpoint(&b)) {
-                        Ok(ckpt) => {
-                            let tensors: Vec<seedify::Tensor> = (0..ckpt.tensors.len())
-                                .map(|i| seedify::reconstruct_tensor(&ckpt, i)).collect();
-                            match std::fs::write("reconstructed.safetensors", seedify::write_safetensors(&tensors)) {
-                                Ok(()) => set(format!("Reconstructed {} tensors -> reconstructed.safetensors", tensors.len())),
-                                Err(e) => set(format!("Reconstruct write failed: {e}")),
-                            }
-                        }
-                        Err(e) => set(format!("Reconstruct error: {e}")),
-                    }
-                });
-            }
-            ui.separator();
-            ui.heading("Seedified library + router · weight merging · multi-teacher");
-            ui.label("Library index (keimkern-library.json) lists seedified checkpoints with role tags (general/coding/reasoning/tool/multimodal), license, bpw and reconstruction error. The router selects per task for reconstruction/export/distillation-source/fit-source roles — KeimKern does not natively run arbitrary architectures. Weight merging is same-architecture only and refuses mismatches. Multi-teacher distillation mixes two teacher JSONL files with per-teacher held-out tracking in the status line.");
-            ui.horizontal(|ui| {
-                ui.label("Route role:");
-                ui.text_edit_singleline(&mut self.library_role);
-                ui.label("Merge partner / teacher 2 file:");
-                ui.text_edit_singleline(&mut self.merge_path);
-            });
-            if ui.button("Route from keimkern-library.json (under 8 GB)").clicked() {
-                let slot = self.keimkern_status.clone();
-                let role = self.library_role.clone();
-                std::thread::spawn(move || {
-                    let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
-                    match library::Library::load("keimkern-library.json") {
-                        Ok(lib) => match library::route(&lib, &library::RouteRequest {
-                            role: role.clone(), max_checkpoint_bytes: 8_000_000_000, min_context_tokens: 0,
-                        }) {
-                            Some((e, reason)) => set(format!("Routed role={role} -> {} ({}) [{}]", e.id, e.path, reason)),
-                            None => set(format!("No library entry fits role={role} under 8 GB.")),
-                        },
-                        Err(e) => set(format!("Library load error: {e} (seedify a model and add it, or run mechanisms-demo)")),
-                    }
-                });
-            }
-            if ui.button("Merge model file + merge partner (linear) -> merged.safetensors").clicked() {
-                let slot = self.keimkern_status.clone();
-                let a_path = self.seedify_path.clone();
-                let b_path = self.merge_path.clone();
-                std::thread::spawn(move || {
-                    let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
-                    let load = |p: &str| -> Result<Vec<seedify::Tensor>, String> {
-                        if p.ends_with(".keimseed") {
-                            let bytes = std::fs::read(p).map_err(|e| e.to_string())?;
-                            let ck = seedify::deserialize_seed_checkpoint(&bytes)?;
-                            Ok((0..ck.tensors.len()).map(|i| seedify::reconstruct_tensor(&ck, i)).collect())
-                        } else {
-                            seedify::parse_model_file(p)
-                        }
-                    };
-                    match (load(&a_path), load(&b_path)) {
-                        (Ok(a), Ok(b)) => match library::merge_tensors(&[a, b], &[1.0, 1.0], library::MergeMethod::Linear) {
-                            Ok((merged, rep)) => match std::fs::write("merged.safetensors", seedify::write_safetensors(&merged)) {
-                                Ok(()) => set(format!("Merged {} tensors / {} weights -> merged.safetensors; vs parents: {:?}", rep.tensors, rep.weights, rep.vs_parents)),
-                                Err(e) => set(format!("Merge write failed: {e}")),
-                            },
-                            Err(e) => set(format!("Merge refused: {e}")),
-                        },
-                        (Err(e), _) | (_, Err(e)) => set(format!("Merge import error: {e}")),
-                    }
-                });
-            }
-            if ui.button("Multi-teacher distill (teacher JSONL + merge-partner JSONL) -> keimkern-multi.ckpt").clicked() && self.claim_core_lab_training_or_note() {
-                let slot = self.keimkern_status.clone();
-                let p1 = self.teacher_path.clone();
-                let p2 = self.merge_path.clone();
-                std::thread::spawn(move || {
-                    let _training_guard = TrainingJobGuard;
-                    let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
-                    let read_records = |p: &str| -> Vec<(String, String)> {
-                        std::fs::read_to_string(p).unwrap_or_default().lines()
-                            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-                            .map(|v| (v["prompt"].as_str().unwrap_or("").to_string(),
-                                      v["answer"].as_str().unwrap_or("").to_string()))
-                            .collect()
-                    };
-                    let r1 = read_records(&p1);
-                    let r2 = read_records(&p2);
-                    if r1.is_empty() || r2.is_empty() {
-                        set("Multi-teacher needs two non-empty teacher JSONL files.".to_string());
-                        return;
-                    }
-                    let combined: Vec<(String, String, String)> = r1.iter().map(|(p, a)| ("teacher-1".into(), p.clone(), a.clone()))
-                        .chain(r2.iter().map(|(p, a)| ("teacher-2".into(), p.clone(), a.clone()))).collect();
-                    let (kept, dropped) = keimkern::dedup_teacher_records(combined);
-                    let tok_text: String = kept.iter().map(|(_, p, a)| format!("{p}{a}\n")).collect();
-                    let tok = match keimkern::train_tokenizer(&tok_text, 1024) {
-                        Ok(t) => t,
-                        Err(e) => { set(format!("Tokenizer failed: {e}")); return; }
-                    };
-                    let mut cfg = keimkern::KeimConfig::default();
-                    cfg.vocab = tok.vocabulary().len();
-                    let mut model = keimkern::KeimModel::new(cfg);
-                    model.tokenizer = Some(tok.clone());
-                    let mk_teacher = |name: &str, recs: &[(String, String)]| {
-                        let split = recs.len() / 5;
-                        let to_ex = |p: &String, a: &String| {
-                            let task = keimkern::Task { family: "distill", prompt: p.clone(), answer: a.clone(), role: keimkern::ROLE_CHAT };
-                            task.example(&tok)
-                        };
-                        keimkern::TeacherSpec {
-                            name: name.into(), source_type: "teacher-jsonl".into(), weight: 1.0,
-                            records: recs[split..].iter().map(|(p, a)| (to_ex(p, a), Vec::new())).collect(),
-                            heldout: recs[..split].iter().map(|(p, a)| to_ex(p, a)).collect(),
-                        }
-                    };
-                    let teachers = vec![mk_teacher("teacher-1", &r1), mk_teacher("teacher-2", &r2)];
-                    let rep = keimkern::train_multi_distill(&mut model, &teachers, 1.0, 300, 32, 4e-3, 5, 0);
-                    match keimkern::save_checkpoint(&model, "keimkern-multi.ckpt") {
-                        Ok(bytes) => set(format!("Multi-teacher distilled {} steps -> keimkern-multi.ckpt ({} bytes); conflicts dropped {}; per-teacher held-out: {:?}", rep.steps, bytes, dropped, rep.per_teacher)),
-                        Err(e) => set(format!("Multi-distill done but save failed: {e}")),
-                    }
-                });
-            }
-            ui.separator();
-            ui.heading("Teacher distillation + middle path (fit-then-fine-tune)");
-            ui.label("Teacher JSONL: one {\"prompt\": ..., \"answer\": ..., \"topk\": [[[token, prob], ...], ...]} per line (topk optional). External teachers (e.g. your Heretic/Huihui builds run elsewhere) teach via this file — no foreign inference engine is embedded. Loss = CE to teacher answers + KL to teacher top-k. Middle path fits alpha/U/V to tensors in the model file above whose names/shapes match core projections (sm.q, ttt.v, head, ...), then fine-tunes by distillation.");
-            ui.horizontal(|ui| {
-                ui.label("Teacher JSONL:");
-                ui.text_edit_singleline(&mut self.teacher_path);
-            });
-            if ui.button("Distill from teacher JSONL (300 steps) -> keimkern-distilled.ckpt").clicked() && self.claim_core_lab_training_or_note() {
-                let slot = self.keimkern_status.clone();
-                let path = self.teacher_path.clone();
-                std::thread::spawn(move || {
-                    let _training_guard = TrainingJobGuard;
-                    let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
-                    let text = match std::fs::read_to_string(&path) {
-                        Ok(t) => t,
-                        Err(e) => { set(format!("Teacher file error: {e}")); return; }
-                    };
-                    let mut records = Vec::new();
-                    for line in text.lines() {
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                            records.push((v["prompt"].as_str().unwrap_or("").to_string(),
-                                          v["answer"].as_str().unwrap_or("").to_string()));
-                        }
-                    }
-                    if records.is_empty() { set("Teacher file had no usable records.".to_string()); return; }
-                    let tok_text: String = records.iter().map(|(p, a)| format!("{p}{a}\n")).collect();
-                    let tok = match keimkern::train_tokenizer(&tok_text, 1024) {
-                        Ok(t) => t,
-                        Err(e) => { set(format!("Tokenizer failed: {e}")); return; }
-                    };
-                    let mut cfg = keimkern::KeimConfig::default();
-                    cfg.vocab = tok.vocabulary().len();
-                    let mut model = keimkern::KeimModel::new(cfg);
-                    model.tokenizer = Some(tok.clone());
-                    let pool: Vec<(keimkern::Example, keimkern::SoftTargets)> = records.iter().map(|(p, a)| {
-                        let task = keimkern::Task { family: "distill", prompt: p.clone(), answer: a.clone(), role: keimkern::ROLE_CHAT };
-                        (task.example(&tok), Vec::new())
-                    }).collect();
-                    let rep = keimkern::train_distill(&mut model, &pool, 1.0, 300, 32, 4e-3, 5, 0);
-                    match keimkern::save_checkpoint(&model, "keimkern-distilled.ckpt") {
-                        Ok(bytes) => set(format!("Distilled {} steps in {:.0}s from {} teacher records -> keimkern-distilled.ckpt ({} bytes).", rep.steps, rep.seconds, records.len(), bytes)),
-                        Err(e) => set(format!("Distill done but save failed: {e}")),
-                    }
-                });
-            }
-            if ui.button("Middle path: fit projections from model file + distill fine-tune").clicked() && self.claim_core_lab_training_or_note() {
-                let slot = self.keimkern_status.clone();
-                let model_path = self.seedify_path.clone();
-                let teacher_path = self.teacher_path.clone();
-                std::thread::spawn(move || {
-                    let _training_guard = TrainingJobGuard;
-                    let set = |msg: String| { if let Ok(mut g) = slot.lock() { *g = msg; } };
-                    let tensors = match seedify::parse_model_file(&model_path) {
-                        Ok(t) => t,
-                        Err(e) => { set(format!("Fit import error: {e}")); return; }
-                    };
-                    let tasks = keimkern::gen_tasks(2000, false, 111);
-                    let tok_text: String = tasks.iter().take(1000).map(|t| format!("{}{}\n", t.prompt, t.answer)).collect();
-                    let tok = match keimkern::train_tokenizer(&tok_text, 1024) {
-                        Ok(t) => t,
-                        Err(e) => { set(format!("Tokenizer failed: {e}")); return; }
-                    };
-                    let mut cfg = keimkern::KeimConfig::default();
-                    cfg.vocab = tok.vocabulary().len();
-                    let mut model = keimkern::KeimModel::new(cfg);
-                    model.tokenizer = Some(tok.clone());
-                    let mut notes = Vec::new();
-                    for t in &tensors {
-                        match model.fit_projection(&t.name, &t.data, 8) {
-                            Ok((before, after)) => notes.push(format!("{} MSE {:.3e}->{:.3e}", t.name, before, after)),
-                            Err(e) => notes.push(format!("skip {} ({e})", t.name)),
-                        }
-                    }
-                    if let Ok(text) = std::fs::read_to_string(&teacher_path) {
-                        let pool: Vec<(keimkern::Example, keimkern::SoftTargets)> = text.lines()
-                            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-                            .map(|v| {
-                                let task = keimkern::Task { family: "distill",
-                                    prompt: v["prompt"].as_str().unwrap_or("").to_string(),
-                                    answer: v["answer"].as_str().unwrap_or("").to_string(),
-                                    role: keimkern::ROLE_CHAT };
-                                (task.example(&tok), Vec::new())
-                            }).collect();
-                        if !pool.is_empty() {
-                            keimkern::train_distill(&mut model, &pool, 1.0, 300, 32, 4e-3, 5, 0);
-                            notes.push("fine-tuned 300 distill steps".to_string());
-                        }
-                    }
-                    match keimkern::save_checkpoint(&model, "keimkern-fitted.ckpt") {
-                        Ok(bytes) => set(format!("Middle path done -> keimkern-fitted.ckpt ({} bytes). {}", bytes, notes.join("; "))),
-                        Err(e) => set(format!("Fit done ({}) but save failed: {e}", notes.join("; "))),
-                    }
-                });
-            }
-        });
-        ui.add_space(8.0);
-        ui.group(|ui| {
-            ui.heading("1 · Seed-generated vs. 1.6-bit packed vs. dense weights");
-            ui.label("Runs one 256 × 192 ternary linear operation three ways: generate each weight from a seed, decode five packed ternary weights per byte, or use a stored f32 matrix.");
-            if ui.add_enabled(!self.benchmark_running, egui::Button::new(if self.benchmark_running { "Benchmark running…" } else { "Run three-way weight benchmark" })).clicked() {
-                self.spawn_weight_benchmark();
-            }
-            if let Some(report) = &self.benchmark_report {
-                ui.separator();
-                ui.monospace(format!("Operation: {} → {}   •   Weights: {}   •   Seed: {} B   •   Packed trits: {} B   •   Dense f32: {} B", report.input_width, report.output_width, report.generated_weight_count, report.seed_payload_bytes, report.packed_ternary_weight_bytes, report.dense_f32_weight_bytes));
-                ui.monospace(format!("5 trits/byte = 1.6 bits/weight   •   Active input/output vectors: {} B", report.activation_payload_bytes));
-                ui.monospace(format!("Max output difference vs dense: generated {:.6}   •   packed {:.6}", report.maximum_output_difference, report.maximum_packed_output_difference));
-                ui.monospace(format!("8 runs: generated {:.3} ms   •   packed {:.3} ms   •   dense {:.3} ms", report.procedural_elapsed.as_secs_f64() * 1000.0, report.packed_ternary_elapsed.as_secs_f64() * 1000.0, report.materialized_elapsed.as_secs_f64() * 1000.0));
-                ui.small("The packed representation is a toy codec, not a trained BitNet model or a claim that these runtimes match optimized low-bit kernels. Sizes count parameter/vector payloads only, not total RAM/VRAM.");
-            }
-        });
-        ui.add_space(8.0);
-        ui.group(|ui| {
-            ui.heading("2 · Evolve seeds on a toy reasoning task");
-            ui.label("A bounded evolutionary search mutates three u64 seeds for a tiny 2–8–1 network and scores the four XOR examples. The dense ternary weights are regenerated for every candidate evaluation.");
-            if ui.add_enabled(!self.seed_search_running, egui::Button::new(if self.seed_search_running { "Seed search running…" } else { "Run seed-only XOR search" })).clicked() {
-                self.spawn_seed_search();
-            }
-            if let Some(report) = &self.seed_report {
-                ui.separator();
-                ui.monospace(format!("Loss: {:.4} → {:.4}   •   XOR accuracy: {:.0}%   •   {} candidates across {} generations", report.initial_best_loss, report.final_loss, report.final_accuracy_percent, report.candidate_evaluations, report.generations));
-                ui.monospace(format!("Stored: {} seeds / {} bytes   •   Expanded connection weights: {}   •   Best seed set: {:016x}, {:016x}, {:016x}", report.seed_count, report.seed_payload_bytes, report.expanded_weight_count, report.best_seeds[0], report.best_seeds[1], report.best_seeds[2]));
-                ui.small("This only demonstrates that a seed parameterization can be searched on a four-example task; it says nothing about learning natural language, APIs, or multi-file code.");
-            }
-        });
-        ui.add_space(8.0);
-        ui.group(|ui| {
-            ui.heading("3 · Layer-at-a-time disk streaming with read-ahead");
-            ui.label("Creates a temporary file of packed ternary layers, then reads each layer through a bounded channel while a worker prepares the next layer. The temporary file is removed after the run.");
-            if ui.add_enabled(!self.streaming_running, egui::Button::new(if self.streaming_running { "Streaming…" } else { "Run bounded layer-stream demo" })).clicked() {
-                self.spawn_layer_streaming();
-            }
-            if let Some(report) = &self.streaming_report {
-                ui.separator();
-                ui.monospace(format!("{} layers × {} trits/layer   •   File: {} bytes   •   Layer payload: {} bytes   •   Max app-owned layer buffers: {} bytes", report.layer_count, report.weights_per_layer, report.total_file_bytes, report.bytes_per_layer, report.max_application_layer_buffer_bytes));
-                ui.monospace(format!("Read + touch: {:.3} ms   •   Checksum: {:016x}", report.elapsed.as_secs_f64() * 1000.0, report.checksum));
-                ui.small("This exercises bounded asynchronous file reads, not a full model inference loop. The OS page cache, thread stack, runtime, and allocator are outside the buffer count; repeated reads can be served from cache.");
-            }
-        });
-        ui.add_space(8.0);
-        ui.group(|ui| {
-            ui.heading("4 · Seed-approximation and hypernetwork diagnostics (bounded)");
-            ui.label("Deterministic local demos: compare seed-search MSE/payload across PRNG integer schemes, block-scaled quinary, and a coordinate hypernetwork; then measure hypernetwork on-the-fly vs row-block vs dense reconstruction. Not training, not a compression/model-quality claim.");
-            if ui.button("Run approximation comparison (16×12, 128 candidates)").clicked() {
-                match procedural::run_approximation_scheme_comparison() {
-                    Ok(report) => {
-                        self.approximation_comparison_report = Some(report);
-                        self.core_status = "Seed-approximation comparison complete (deterministic bounded demo).".to_string();
-                    }
-                    Err(error) => {
-                        self.core_status = format!("Seed-approximation comparison failed: {error}");
-                    }
-                }
-            }
-            if let Some(report) = &self.approximation_comparison_report {
-                ui.separator();
-                ui.monospace(format!(
-                    "Target: {}×{}   •   candidates/scheme: {}   •   seed payload: 8 B per family",
-                    report.input_width, report.output_width, report.candidates_per_scheme
-                ));
-                for candidate in &report.reports {
-                    ui.monospace(format!(
-                        "{}: best MSE {:.6} (initial {:.6})   •   dense {} B   •   seed {:016x}",
-                        candidate.name,
-                        candidate.best_mean_squared_error,
-                        candidate.initial_mean_squared_error,
-                        candidate.dense_f32_payload_bytes,
-                        candidate.best_seed
-                    ));
-                }
-            }
-            ui.add_space(6.0);
-            if ui.button("Run hypernetwork reconstruction benchmark (16×12, hidden=4)").clicked() {
-                match procedural::run_hypernetwork_reconstruction_benchmark(16, 12, 4, 4) {
-                    Ok(report) => {
-                        self.hypernetwork_benchmark_report = Some(report);
-                        self.core_status = "Hypernetwork reconstruction benchmark complete (local CPU microbenchmark).".to_string();
-                    }
-                    Err(error) => {
-                        self.core_status = format!("Hypernetwork reconstruction benchmark failed: {error}");
-                    }
-                }
-            }
-            if let Some(report) = &self.hypernetwork_benchmark_report {
-                ui.separator();
-                ui.monospace(format!(
-                    "Hypernetwork: {}→{} (hidden {}, features {})   •   weights {}   •   generator params {}   •   seed {} B   •   dense {} B",
-                    report.input_width,
-                    report.output_width,
-                    report.generator_hidden_width,
-                    report.coordinate_features.label(),
-                    report.weight_count,
-                    report.generator_parameter_count,
-                    report.seed_payload_bytes,
-                    report.dense_f32_payload_bytes
-                ));
-                ui.monospace(format!(
-                    "Row block {} ({} B transient)   •   max diff vs dense: on-the-fly {:.6}, row-block {:.6}",
-                    report.row_block,
-                    report.row_block_payload_bytes,
-                    report.maximum_on_the_fly_difference,
-                    report.maximum_row_block_difference
-                ));
-                ui.monospace(format!(
-                    "8 runs: on-the-fly {:.3} ms   •   row-block materialized {:.3} ms   •   dense materialized {:.3} ms",
-                    report.on_the_fly_elapsed.as_secs_f64() * 1000.0,
-                    report.row_block_elapsed.as_secs_f64() * 1000.0,
-                    report.dense_materialized_elapsed.as_secs_f64() * 1000.0
-                ));
-                ui.small("The hypernetwork generator is seed-derived and deterministic here (not trained meta-learning). Timings are local host measurements, not peak-RAM or model-quality evidence.");
-            }
-            ui.add_space(6.0);
-            let has_model = self.trained_model.is_some();
-            if ui.add_enabled(has_model, egui::Button::new("Run model-shaped readout-basis scheme comparison (64 candidates)")).clicked() {
-                if let Some(model) = self.trained_model.clone() {
-                    match training::compare_model_readout_basis_approximation_schemes(&model, 64, 0x5EED_0000_0000_0001) {
-                        Ok(report) => {
-                            self.model_readout_scheme_comparison_report = Some(report);
-                            self.core_status = "Model readout-basis scheme comparison complete (read-only diagnostic).".to_string();
-                        }
-                        Err(error) => {
-                            self.core_status = format!("Model readout-basis scheme comparison failed: {error}");
-                        }
-                    }
-                }
-            }
-            if let Some(report) = &self.model_readout_scheme_comparison_report {
-                ui.separator();
-                ui.monospace(format!(
-                    "Model readout basis: {}×{}   •   candidates/scheme: {}",
-                    report.input_width, report.output_width, report.candidates_per_scheme
-                ));
-                for candidate in &report.reports {
-                    ui.monospace(format!(
-                        "{}: best MSE {:.6} (initial {:.6})   •   dense {} B   •   seed {:016x}",
-                        candidate.name,
-                        candidate.best_mean_squared_error,
-                        candidate.initial_mean_squared_error,
-                        candidate.dense_f32_payload_bytes,
-                        candidate.best_seed
-                    ));
-                }
-            }
-            if ui.add_enabled(has_model, egui::Button::new("Run model-shaped projection-basis scheme comparison (64 candidates)")).clicked() {
-                if let Some(model) = self.trained_model.clone() {
-                    match training::compare_model_projection_basis_approximation_schemes(&model, 64, 0x5EED_0000_0000_0001) {
-                        Ok(report) => {
-                            self.model_projection_scheme_comparison_report = Some(report);
-                            self.core_status = "Model projection-basis scheme comparison complete (read-only diagnostic).".to_string();
-                        }
-                        Err(error) => {
-                            self.core_status = format!("Model projection-basis scheme comparison failed: {error}");
-                        }
-                    }
-                }
-            }
-            if let Some(report) = &self.model_projection_scheme_comparison_report {
-                ui.separator();
-                ui.monospace(format!(
-                    "Model projection basis: {}×{}   •   candidates/scheme: {}",
-                    report.input_width, report.output_width, report.candidates_per_scheme
-                ));
-                for candidate in &report.reports {
-                    ui.monospace(format!(
-                        "{}: best MSE {:.6} (initial {:.6})   •   dense {} B   •   seed {:016x}",
-                        candidate.name,
-                        candidate.best_mean_squared_error,
-                        candidate.initial_mean_squared_error,
-                        candidate.dense_f32_payload_bytes,
-                        candidate.best_seed
-                    ));
-                }
-            }
-            if ui.add_enabled(has_model, egui::Button::new("Run manifest-entry scheme comparison (up to 8 entries, 32 candidates)")).clicked() {
-                if let Some(model) = self.trained_model.clone() {
-                    let manifest = model.procedural_manifest();
-                    let mut reports = Vec::new();
-                    let mut errors = Vec::new();
-                    for entry in manifest.entries.iter().take(8) {
-                        match training::compare_model_manifest_entry_approximation_schemes(
-                            &model,
-                            &entry.name,
-                            32,
-                            0x5EED_0000_0000_0001,
-                        ) {
-                            Ok(report) => reports.push((entry.name.clone(), report)),
-                            Err(error) => errors.push(format!("{}: {error}", entry.name)),
-                        }
-                    }
-                    self.model_manifest_entry_scheme_comparison_reports = reports;
-                    if errors.is_empty() {
-                        self.core_status = "Manifest-entry scheme comparison complete (read-only diagnostic).".to_string();
-                    } else {
-                        self.core_status = format!("Manifest-entry comparison completed with errors: {}", errors.join(" | "));
-                    }
-                }
-            }
-            if !self.model_manifest_entry_scheme_comparison_reports.is_empty() {
-                ui.separator();
-                ui.monospace("Model manifest-entry scheme comparisons (real model-shaped targets):");
-                for (name, report) in &self.model_manifest_entry_scheme_comparison_reports {
-                    ui.monospace(format!(
-                        "  {name} ({}×{}, {} candidates):",
-                        report.input_width, report.output_width, report.candidates_per_scheme
-                    ));
-                    for candidate in &report.reports {
-                        ui.monospace(format!(
-                            "    {}: best MSE {:.6}   •   dense {} B   •   seed {} B",
-                            candidate.name,
-                            candidate.best_mean_squared_error,
-                            candidate.dense_f32_payload_bytes,
-                            candidate.seed_payload_bytes
-                        ));
-                    }
-                }
-            }
-            if ui.add_enabled(has_model, egui::Button::new("Run projection row-block benchmark (recurrent model)")).clicked() {
-                if let Some(model) = self.trained_model.clone() {
-                    match training::benchmark_projection_basis_row_block(&model, 8) {
-                        Ok(report) => {
-                            self.model_projection_row_block_benchmark_report = Some(report);
-                            self.core_status = "Projection row-block benchmark complete (read-only diagnostic).".to_string();
-                        }
-                        Err(error) => {
-                            self.core_status = format!("Projection row-block benchmark failed: {error}");
-                        }
-                    }
-                }
-            }
-            if let Some(report) = &self.model_projection_row_block_benchmark_report {
-                ui.separator();
-                ui.monospace(format!(
-                    "Projection row-block: hidden {} × rank {}   •   row block {}   •   transient {} B   •   dense {} B   •   max diff {:.6}",
-                    report.hidden_dim,
-                    report.rank,
-                    report.row_block,
-                    report.row_block_payload_bytes,
-                    report.dense_projection_f32_payload_bytes,
-                    report.max_difference
-                ));
-                ui.monospace(format!(
-                    "Timing (1 pass): on-the-fly {:.3} ms   •   row-block {:.3} ms",
-                    report.on_the_fly_elapsed.as_secs_f64() * 1000.0,
-                    report.row_block_elapsed.as_secs_f64() * 1000.0
-                ));
-            }
-            if ui.add_enabled(has_model, egui::Button::new("Run recurrent projection-row-block readout benchmark")).clicked() {
-                if let Some(model) = self.trained_model.clone() {
-                    match training::benchmark_recurrent_projection_row_block_readout(&model, 8, 16) {
-                        Ok(report) => {
-                            self.model_recurrent_projection_row_block_readout_benchmark_report = Some(report);
-                            self.core_status = "Recurrent projection-row-block readout benchmark complete (read-only diagnostic).".to_string();
-                        }
-                        Err(error) => {
-                            self.core_status = format!("Recurrent projection-row-block readout benchmark failed: {error}");
-                        }
-                    }
-                }
-            }
-            if let Some(report) = &self.model_recurrent_projection_row_block_readout_benchmark_report {
-                ui.separator();
-                ui.monospace(format!(
-                    "Recurrent projection row-block readout: hidden {} × rank {}   •   contexts {}   •   row block {}   •   transient {} B   •   dense {} B   •   max prob diff {:.6}",
-                    report.hidden_dim,
-                    report.rank,
-                    report.context_buckets_evaluated,
-                    report.row_block,
-                    report.row_block_payload_bytes,
-                    report.dense_projection_f32_payload_bytes,
-                    report.max_probability_difference
-                ));
-                ui.monospace(format!(
-                    "Timing: on-the-fly {:.3} ms   •   row-block {:.3} ms",
-                    report.on_the_fly_elapsed.as_secs_f64() * 1000.0,
-                    report.row_block_elapsed.as_secs_f64() * 1000.0
-                ));
-            }
-            let has_recurrent_model = self.trained_model.as_ref().is_some_and(|model| model.recurrent.is_some());
-            if ui.add_enabled(has_recurrent_model, egui::Button::new("Run recurrent projection-row-block generation benchmark")).clicked() {
-                if let Some(model) = self.trained_model.clone() {
-                    match training::benchmark_recurrent_projection_row_block_generation(&model, "the ", 16, 1.0, 42, 8) {
-                        Ok(report) => {
-                            self.model_recurrent_projection_row_block_generation_benchmark_report = Some(report);
-                            self.core_status = "Recurrent projection-row-block generation benchmark complete (read-only diagnostic).".to_string();
-                        }
-                        Err(error) => {
-                            self.core_status = format!("Recurrent projection-row-block generation benchmark failed: {error}");
-                        }
-                    }
-                }
-            }
-            if let Some(report) = &self.model_recurrent_projection_row_block_generation_benchmark_report {
-                ui.separator();
-                ui.monospace(format!(
-                    "Recurrent projection row-block generation: hidden {} × rank {}   •   row block {}   •   chars {}   •   matches {}   •   transient {} B   •   dense {} B",
-                    report.hidden_dim,
-                    report.rank,
-                    report.row_block,
-                    report.max_characters,
-                    report.output_matches,
-                    report.row_block_payload_bytes,
-                    report.dense_projection_f32_payload_bytes
-                ));
-                ui.monospace(format!(
-                    "Timing: standard {:.3} ms   •   row-block {:.3} ms",
-                    report.on_the_fly_elapsed.as_secs_f64() * 1000.0,
-                    report.row_block_elapsed.as_secs_f64() * 1000.0
-                ));
-            }
-            if ui.add_enabled(has_model, egui::Button::new("Run readout row-block generation benchmark (non-recurrent)")).clicked() {
-                if let Some(model) = self.trained_model.clone() {
-                    match training::benchmark_readout_row_block_generation(&model, "the ", 32, 1.0, 42, 4) {
-                        Ok(report) => {
-                            self.readout_row_block_generation_benchmark_report = Some(report);
-                            self.core_status = "Readout row-block generation benchmark complete (read-only diagnostic).".to_string();
-                        }
-                        Err(error) => {
-                            self.core_status = format!("Readout row-block generation benchmark failed: {error}");
-                        }
-                    }
-                }
-            }
-            if let Some(report) = &self.readout_row_block_generation_benchmark_report {
-                ui.separator();
-                ui.monospace(format!(
-                    "Readout row-block generation: row block {}   •   chars {}   •   matches {}   •   transient {} B   •   dense {} B",
-                    report.row_block,
-                    report.max_characters,
-                    report.output_matches,
-                    report.row_block_payload_bytes,
-                    report.dense_basis_f32_payload_bytes
-                ));
-                ui.monospace(format!(
-                    "Timing: default {:.3} ms   •   row-block {:.3} ms",
-                    report.default_elapsed.as_secs_f64() * 1000.0,
-                    report.row_block_elapsed.as_secs_f64() * 1000.0
-                ));
-            }
+            ui.heading("Escalation tiers · Tier 2 No-Auth/BYOK APIs, Tier 3 local GGUF");
+            ui.label("Tier 1 Pseudo-AI + Chimera + calculator grounding answers first. Tier 2 No-Auth and BYOK APIs share one escalation tier and are outbound OFF by default (explicit opt-in in settings; prompt/context disclosure shown before enabling). Tier 3 local GGUF is the final, offline last resort (lazy load). Verified escalation answers distill back into Tier 1 memory. Seed AI / seedification was removed 2026-12-25.");
         });
         ui.add_space(8.0);
         ui.label(&self.core_status);
@@ -9695,14 +9185,14 @@ ui.label("Training Studio: bounded 1 MiB local file/folder intake, hashed-contex
                 egui::ComboBox::from_id_salt("assistant-backend-toolbar")
                     .selected_text(match self.assistant_backend {
                         api::BackendMode::PseudoOnly => "Quick local",
-                        api::BackendMode::Seeded => "Seeded model",
+                        api::BackendMode::Chimera => "Chimera core (Tier 1)",
                         api::BackendMode::Gguf => "GGUF model",
                         api::BackendMode::ChimeraPseudoOnly => "Restricted local mode",
                     })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.assistant_backend, api::BackendMode::PseudoOnly,
                             "Quick local · no model needed");
-                        ui.selectable_value(&mut self.assistant_backend, api::BackendMode::Seeded,
+                        ui.selectable_value(&mut self.assistant_backend, api::BackendMode::Chimera,
                             "Seeded model · train or load first");
                         #[cfg(not(target_os = "android"))]
                         ui.selectable_value(&mut self.assistant_backend, api::BackendMode::Gguf,
@@ -9718,8 +9208,8 @@ ui.label("Training Studio: bounded 1 MiB local file/folder intake, hashed-contex
             .default_open(false)
             .show(ui, |ui| {
                 ui.small(match self.assistant_backend {
-                    api::BackendMode::PseudoOnly => "Quick local mode uses exact built-in/community knowledge. For open-ended generation, switch to a trained Seeded model or a local GGUF file.",
-                    api::BackendMode::Seeded => "Train or load a Seeded model in Training Studio before sending a request.",
+                    api::BackendMode::PseudoOnly => "Quick local mode uses exact built-in/community knowledge. For open-ended generation, enable Tier 2 APIs or load a local GGUF file (Tier 3 final).",
+                    api::BackendMode::Chimera => "Train or load a Chimera checkpoint in Training Studio before sending a request.",
                     api::BackendMode::Gguf => "Choose and load a GGUF model below. Model files stay at their current paths.",
                     api::BackendMode::ChimeraPseudoOnly => "This restricted mode is not available in the desktop chat UI.",
                 });
@@ -10390,6 +9880,8 @@ mod tests {
                 architecture::RunnableMixerKind::TttE2eHiddenState,
                 architecture::RunnableMixerKind::Rosa,
                 architecture::RunnableMixerKind::GatedDeltaNet,
+                architecture::RunnableMixerKind::Titans,
+                architecture::RunnableMixerKind::Rma,
                 architecture::RunnableMixerKind::JepaPredictor,
             ]
         );

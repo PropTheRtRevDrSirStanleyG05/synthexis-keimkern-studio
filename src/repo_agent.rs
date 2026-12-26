@@ -1,0 +1,1548 @@
+//! Repo-level coding agent loop (frontier-gap item 5).
+//!
+//! A multi-file candidate (full-content replacements, unified-diff
+//! patches, deletions) is applied to a **sandbox copy** of the target
+//! repository — never to the real repo — and the caller's test command
+//! runs there under hard resource limits. On failure, a bounded
+//! error-driven repair loop feeds the real test output back to a
+//! repair callback (plus small deterministic built-in repairs) and
+//! retries from a fresh sandbox copy each iteration, so test side
+//! effects never leak between attempts or into the real tree.
+//!
+//! Execution goes through the verified [`ToolSandbox`] API: argv-only
+//! allowlisted command, cleared environment, output cap, hard timeout
+//! with kill, and — when bubblewrap is available — a no-network
+//! namespace jail with the sandbox copy bound at `/work`. Honest
+//! bound: without bubblewrap and with `require_namespace = false`
+//! this degrades to cwd-jail + cleared env, which is *not* a kernel
+//! sandbox and does not by itself block network syscalls; the
+//! isolation actually used is reported on every iteration. With
+//! `require_namespace = true` (the default) a missing bubblewrap
+//! fails closed as UNVERIFIED instead of running unisolated.
+//!
+//! Only a candidate whose tests pass is returned as applicable
+//! ([`RepoAgentReport::applicable_edits`] is `Some` only then, label
+//! `verified-by-execution`). Anything else is a proposal carrying the
+//! honest `UNVERIFIED` label. This module deliberately has no
+//! apply-to-real-repo function: applying verified edits is the
+//! caller's explicit decision. Verified runs produce a
+//! [`VerifiedTrace`] the parent can feed to the skill library
+//! (`SkillLibrary::learn_from_trace`), sleep consolidation
+//! (`MemoryTrace`), or the ChimeraState bus (`record_text_trace`,
+//! presented to Titans by the existing bus paths).
+//!
+//! No safety filters; security guards only (path-escape refusal,
+//! size/file caps, symlink skipping, timeout, output caps).
+
+use crate::architecture_additions::{MemoryTrace, SkillLibrary};
+use crate::chimera_state::{ChimeraState, Tier};
+use crate::tool_sandbox::{ActionStatus, SandboxConfig, ToolSandbox};
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+static SANDBOX_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+// ------------------------------------------------------------ candidate
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum EditKind {
+    /// Replace the whole file (creating it if absent).
+    Replace(String),
+    /// Unified-diff patch for this one file (hunks with context).
+    Patch(String),
+    /// Delete the file in the sandbox copy.
+    Delete,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileEdit {
+    /// Repo-relative path. Absolute paths, `..`, and `.git/` are refused.
+    pub path: String,
+    pub kind: EditKind,
+}
+impl FileEdit {
+    pub fn replace(path: impl Into<String>, content: impl Into<String>) -> Self {
+        FileEdit {
+            path: path.into(),
+            kind: EditKind::Replace(content.into()),
+        }
+    }
+    pub fn patch(path: impl Into<String>, unified_diff: impl Into<String>) -> Self {
+        FileEdit {
+            path: path.into(),
+            kind: EditKind::Patch(unified_diff.into()),
+        }
+    }
+    pub fn delete(path: impl Into<String>) -> Self {
+        FileEdit {
+            path: path.into(),
+            kind: EditKind::Delete,
+        }
+    }
+    fn payload_bytes(&self) -> usize {
+        match &self.kind {
+            EditKind::Replace(s) | EditKind::Patch(s) => s.len(),
+            EditKind::Delete => 0,
+        }
+    }
+}
+
+/// A multi-file proposed change set.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Candidate {
+    pub description: String,
+    pub edits: Vec<FileEdit>,
+}
+impl Candidate {
+    pub fn new(description: impl Into<String>, edits: Vec<FileEdit>) -> Self {
+        Candidate {
+            description: description.into(),
+            edits,
+        }
+    }
+    pub fn resident_bytes(&self) -> usize {
+        self.description.len()
+            + self
+                .edits
+                .iter()
+                .map(|e| e.path.len() + e.payload_bytes() + 48)
+                .sum::<usize>()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RepoAgentConfig {
+    /// Hard per-iteration test-command timeout (kill on expiry).
+    pub timeout: Duration,
+    /// Total attempts including the first (repair iterations bounded).
+    pub max_iterations: usize,
+    pub max_output_bytes: usize,
+    /// Per-edit payload cap and per-file sandbox write cap.
+    pub max_file_bytes: usize,
+    pub max_total_edit_bytes: usize,
+    pub max_edits: usize,
+    /// Sandbox-copy caps for the source repo.
+    pub max_repo_files: usize,
+    pub max_repo_bytes: u64,
+    /// Fail closed when bubblewrap namespace isolation is unavailable.
+    pub require_namespace: bool,
+    /// Run tests once on the unmodified copy first (baseline record).
+    pub run_baseline: bool,
+    /// Keep the final sandbox copy on disk for inspection.
+    pub keep_sandbox: bool,
+}
+impl Default for RepoAgentConfig {
+    fn default() -> Self {
+        RepoAgentConfig {
+            timeout: Duration::from_secs(30),
+            max_iterations: 4,
+            max_output_bytes: 64 * 1024,
+            max_file_bytes: 1024 * 1024,
+            max_total_edit_bytes: 4 * 1024 * 1024,
+            max_edits: 64,
+            max_repo_files: 4096,
+            max_repo_bytes: 64 * 1024 * 1024,
+            require_namespace: true,
+            run_baseline: false,
+            keep_sandbox: false,
+        }
+    }
+}
+
+// ------------------------------------------------------------ reporting
+
+#[derive(Clone, Debug)]
+pub struct IterationRecord {
+    pub iteration: usize,
+    /// `None` = baseline run on the unmodified copy.
+    pub candidate_description: Option<String>,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub passed: bool,
+    /// Isolation actually used, e.g. `bwrap-namespace(no-net)`.
+    pub isolation: String,
+    pub stdout_tail: String,
+    pub stderr_tail: String,
+    pub elapsed_ms: u128,
+    /// Unified diff of this iteration's candidate vs the original repo.
+    pub diff: String,
+    pub error: String,
+}
+
+/// A verified (or honestly unverified) run trace for the parent to
+/// feed into the skill library / Titans / consolidation.
+#[derive(Clone, Debug)]
+pub struct VerifiedTrace {
+    pub task: String,
+    pub verified: bool,
+    pub test_command: Vec<String>,
+    pub files_changed: Vec<String>,
+    pub diff: String,
+    pub iterations: usize,
+    pub elapsed_ms: u128,
+    /// FNV-1a fingerprint of the source repo file list + sizes.
+    pub repo_fingerprint: String,
+}
+impl VerifiedTrace {
+    /// `(name, query, answer)` for `SkillLibrary::learn_from_trace`.
+    /// Only meaningful when `verified`; see [`VerifiedTrace::learn_into`].
+    pub fn skill_trace(&self) -> (String, String, String) {
+        (
+            format!("repo-fix: {}", self.task),
+            format!("{} [tests: {}]", self.task, self.test_command.join(" ")),
+            self.diff.clone(),
+        )
+    }
+    /// Learn into the skill library only if verified by execution.
+    pub fn learn_into(&self, library: &mut SkillLibrary) -> bool {
+        if !self.verified {
+            return false;
+        }
+        let (name, query, answer) = self.skill_trace();
+        library.learn_from_trace(&name, &query, &answer);
+        true
+    }
+    pub fn memory_trace(&self) -> MemoryTrace {
+        MemoryTrace {
+            query: self.task.clone(),
+            answer: self.diff.clone(),
+            score: if self.verified { 1.0 } else { 0.0 },
+            age_cycles: 0,
+        }
+    }
+    /// Record onto the ChimeraState bus (Titans presentation happens
+    /// through the bus's existing trace paths). Verified traces only.
+    pub fn publish_to_bus(&self, bus: &mut ChimeraState) -> bool {
+        if !self.verified {
+            return false;
+        }
+        bus.record_text_trace(&self.task, &self.diff, Tier::One);
+        true
+    }
+    pub fn resident_bytes(&self) -> usize {
+        self.task.len() + self.diff.len() + 256
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RepoAgentReport {
+    pub verified: bool,
+    /// `verified-by-execution` or the honest UNVERIFIED proposal label.
+    pub label: &'static str,
+    pub iterations: Vec<IterationRecord>,
+    pub baseline: Option<IterationRecord>,
+    /// Final candidate (the verified one, or the last proposal).
+    pub candidate: Candidate,
+    /// Unified diff of the final candidate vs the original repo.
+    pub diff: String,
+    pub trace: VerifiedTrace,
+    /// Final sandbox copy path, present only when `keep_sandbox`.
+    pub sandbox_path: Option<PathBuf>,
+    pub elapsed_ms: u128,
+}
+impl RepoAgentReport {
+    /// The edits, applicable **only** when tests passed in the sandbox.
+    /// Unverified proposals return `None` here by construction.
+    pub fn applicable_edits(&self) -> Option<&[FileEdit]> {
+        if self.verified {
+            Some(&self.candidate.edits)
+        } else {
+            None
+        }
+    }
+    pub fn resident_bytes(&self) -> usize {
+        self.candidate.resident_bytes()
+            + self.diff.len()
+            + self.trace.resident_bytes()
+            + self
+                .iterations
+                .iter()
+                .map(|i| i.stdout_tail.len() + i.stderr_tail.len() + i.diff.len() + 128)
+                .sum::<usize>()
+    }
+}
+
+/// Everything a repair callback needs: the failing candidate, the real
+/// test output, current sandbox contents of edited files, and the repo
+/// file list. Returning `None` stops the loop (proposal stays
+/// UNVERIFIED).
+#[derive(Clone, Debug)]
+pub struct RepairContext {
+    pub iteration: usize,
+    pub candidate: Candidate,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub error: String,
+    pub diff_so_far: String,
+    /// `(path, current content)` for files the candidate touched
+    /// (absent/deleted files omitted), each capped.
+    pub edited_files: Vec<(String, String)>,
+    pub repo_files: Vec<String>,
+}
+
+// ------------------------------------------------------------ main loop
+
+/// Verify a candidate with no repair attempts.
+pub fn verify_candidate(
+    repo: &Path,
+    candidate: Candidate,
+    test_argv: &[String],
+    config: &RepoAgentConfig,
+) -> RepoAgentReport {
+    let mut cfg = config.clone();
+    cfg.max_iterations = 1;
+    run_repo_agent(repo, candidate, test_argv, &cfg, |_| None)
+}
+
+/// Verify with the deterministic built-in repairs only.
+pub fn run_with_builtin_repair(
+    repo: &Path,
+    candidate: Candidate,
+    test_argv: &[String],
+    config: &RepoAgentConfig,
+) -> RepoAgentReport {
+    run_repo_agent(repo, candidate, test_argv, config, |ctx| {
+        builtin_repair(ctx)
+    })
+}
+
+/// Full loop: sandbox copy -> apply -> bounded test run -> on failure,
+/// `repair` proposes the next candidate -> fresh sandbox copy, until
+/// tests pass or `max_iterations` attempts are exhausted. The real
+/// repo is only ever read.
+pub fn run_repo_agent<F: FnMut(&RepairContext) -> Option<Candidate>>(
+    repo: &Path,
+    candidate: Candidate,
+    test_argv: &[String],
+    config: &RepoAgentConfig,
+    mut repair: F,
+) -> RepoAgentReport {
+    let started = Instant::now();
+    let max_iterations = config.max_iterations.max(1);
+    let fingerprint = repo_fingerprint(repo, config);
+    let repo_files = list_repo_files(repo, config);
+    let mut iterations: Vec<IterationRecord> = Vec::new();
+    let mut baseline: Option<IterationRecord> = None;
+    let mut current = candidate;
+    let mut verified = false;
+    let mut final_diff = String::new();
+    let mut sandbox_path: Option<PathBuf> = None;
+
+    if let Err(e) = validate_candidate(&current, config) {
+        iterations.push(rejected_record(1, Some(current.description.clone()), e));
+        return finish(
+            false,
+            iterations,
+            baseline,
+            current,
+            String::new(),
+            test_argv,
+            fingerprint,
+            None,
+            started,
+        );
+    }
+    if test_argv.is_empty() {
+        iterations.push(rejected_record(
+            1,
+            Some(current.description.clone()),
+            "empty test command".into(),
+        ));
+        return finish(
+            false,
+            iterations,
+            baseline,
+            current,
+            String::new(),
+            test_argv,
+            fingerprint,
+            None,
+            started,
+        );
+    }
+
+    if config.run_baseline {
+        let empty = Candidate::default();
+        let (record, _, path) = run_once(repo, &empty, test_argv, config, 0, true);
+        baseline = Some(record);
+        if let Some(p) = path {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
+
+    for iteration in 1..=max_iterations {
+        let (record, edited_files, path) =
+            run_once(repo, &current, test_argv, config, iteration, false);
+        final_diff = record.diff.clone();
+        let passed = record.passed;
+        let rejected = record.isolation == "none(rejected)" && !record.error.is_empty();
+        let ctx = RepairContext {
+            iteration,
+            candidate: current.clone(),
+            exit_code: record.exit_code,
+            timed_out: record.timed_out,
+            stdout: record.stdout_tail.clone(),
+            stderr: record.stderr_tail.clone(),
+            error: record.error.clone(),
+            diff_so_far: record.diff.clone(),
+            edited_files,
+            repo_files: repo_files.clone(),
+        };
+        iterations.push(record);
+        if config.keep_sandbox {
+            if let Some(old) = sandbox_path.take() {
+                let _ = std::fs::remove_dir_all(old);
+            }
+            sandbox_path = path;
+        } else if let Some(p) = path {
+            let _ = std::fs::remove_dir_all(p);
+        }
+        if passed {
+            verified = true;
+            break;
+        }
+        // A rejected command/edit cannot be repaired by new content.
+        if rejected || iteration == max_iterations {
+            break;
+        }
+        match repair(&ctx) {
+            Some(next) => {
+                if let Err(e) = validate_candidate(&next, config) {
+                    iterations.push(rejected_record(
+                        iteration + 1,
+                        Some(next.description.clone()),
+                        format!("repair candidate rejected: {e}"),
+                    ));
+                    current = next;
+                    break;
+                }
+                current = next;
+            }
+            None => break,
+        }
+    }
+
+    finish(
+        verified,
+        iterations,
+        baseline,
+        current,
+        final_diff,
+        test_argv,
+        fingerprint,
+        sandbox_path,
+        started,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish(
+    verified: bool,
+    iterations: Vec<IterationRecord>,
+    baseline: Option<IterationRecord>,
+    candidate: Candidate,
+    diff: String,
+    test_argv: &[String],
+    fingerprint: String,
+    sandbox_path: Option<PathBuf>,
+    started: Instant,
+) -> RepoAgentReport {
+    let elapsed_ms = started.elapsed().as_millis();
+    let trace = VerifiedTrace {
+        task: candidate.description.clone(),
+        verified,
+        test_command: test_argv.to_vec(),
+        files_changed: candidate.edits.iter().map(|e| e.path.clone()).collect(),
+        diff: diff.clone(),
+        iterations: iterations.len(),
+        elapsed_ms,
+        repo_fingerprint: fingerprint,
+    };
+    RepoAgentReport {
+        verified,
+        label: if verified {
+            "verified-by-execution"
+        } else {
+            "UNVERIFIED proposal (sandbox tests did not pass; not applicable)"
+        },
+        iterations,
+        baseline,
+        candidate,
+        diff,
+        trace,
+        sandbox_path,
+        elapsed_ms,
+    }
+}
+
+fn rejected_record(
+    iteration: usize,
+    description: Option<String>,
+    error: String,
+) -> IterationRecord {
+    IterationRecord {
+        iteration,
+        candidate_description: description,
+        exit_code: None,
+        timed_out: false,
+        passed: false,
+        isolation: "none(rejected)".into(),
+        stdout_tail: String::new(),
+        stderr_tail: String::new(),
+        elapsed_ms: 0,
+        diff: String::new(),
+        error,
+    }
+}
+
+/// One attempt: fresh sandbox copy, apply edits, run tests bounded.
+/// Returns the record, edited-file contents (for repair), and the
+/// sandbox path (caller deletes or keeps).
+fn run_once(
+    repo: &Path,
+    candidate: &Candidate,
+    test_argv: &[String],
+    config: &RepoAgentConfig,
+    iteration: usize,
+    is_baseline: bool,
+) -> (IterationRecord, Vec<(String, String)>, Option<PathBuf>) {
+    let started = Instant::now();
+    let description = if is_baseline {
+        None
+    } else {
+        Some(candidate.description.clone())
+    };
+    let fail = |error: String, path: Option<PathBuf>| {
+        let mut record = rejected_record(iteration, description.clone(), error);
+        record.elapsed_ms = started.elapsed().as_millis();
+        (record, Vec::new(), path)
+    };
+
+    let sandbox_dir = match make_sandbox_dir() {
+        Ok(d) => d,
+        Err(e) => return fail(e, None),
+    };
+    if let Err(e) = copy_repo(repo, &sandbox_dir, config) {
+        return fail(format!("sandbox copy failed: {e}"), Some(sandbox_dir));
+    }
+    // Original contents of edited files, for the unified diff.
+    let mut originals: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for edit in &candidate.edits {
+        originals
+            .entry(edit.path.clone())
+            .or_insert_with(|| std::fs::read_to_string(repo.join(&edit.path)).ok());
+    }
+
+    let program = test_argv[0]
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(&test_argv[0])
+        .to_string();
+    let mut sandbox = match ToolSandbox::with_jail(
+        sandbox_dir.clone(),
+        SandboxConfig {
+            allowlist: vec![program.clone()],
+            timeout: config.timeout,
+            max_output_bytes: config.max_output_bytes,
+            max_write_bytes: config.max_file_bytes,
+            require_namespace: config.require_namespace,
+        },
+    ) {
+        Ok(s) => s,
+        Err(e) => return fail(format!("sandbox jail failed: {e}"), Some(sandbox_dir)),
+    };
+
+    // Apply edits inside the jail only.
+    for edit in &candidate.edits {
+        let applied = apply_edit(&mut sandbox, edit, config);
+        if let Err(e) = applied {
+            let mut record = rejected_record(
+                iteration,
+                description,
+                format!("apply {} failed: {e}", edit.path),
+            );
+            record.elapsed_ms = started.elapsed().as_millis();
+            // Apply failures are content-repairable (e.g. stale patch
+            // context), unlike a rejected test command.
+            record.isolation = "not-run(apply-failed)".into();
+            record.diff = candidate_diff(&originals, &sandbox_dir, candidate);
+            return (record, Vec::new(), Some(sandbox_dir));
+        }
+    }
+
+    let diff = candidate_diff(&originals, &sandbox_dir, candidate);
+    let edited_files: Vec<(String, String)> = candidate
+        .edits
+        .iter()
+        .filter_map(|e| {
+            std::fs::read_to_string(sandbox_dir.join(&e.path))
+                .ok()
+                .map(|content| {
+                    (
+                        e.path.clone(),
+                        content.chars().take(config.max_file_bytes).collect(),
+                    )
+                })
+        })
+        .collect();
+
+    let mut argv: Vec<String> = Vec::with_capacity(test_argv.len());
+    argv.push(program);
+    argv.extend(test_argv[1..].iter().cloned());
+    let outcome = sandbox.exec(&argv);
+    let passed = outcome.status == ActionStatus::Verified && !outcome.timed_out;
+    let error = if passed {
+        String::new()
+    } else if outcome.timed_out {
+        format!(
+            "test command timed out after {:?} (contained)",
+            config.timeout
+        )
+    } else if outcome.status == ActionStatus::Rejected {
+        outcome.stderr.clone()
+    } else {
+        format!("tests failed with exit code {:?}", outcome.exit_code)
+    };
+    let record = IterationRecord {
+        iteration,
+        candidate_description: description,
+        exit_code: outcome.exit_code,
+        timed_out: outcome.timed_out,
+        passed,
+        isolation: outcome.isolation.name().to_string(),
+        stdout_tail: tail(&outcome.stdout, 4096),
+        stderr_tail: tail(&outcome.stderr, 4096),
+        elapsed_ms: started.elapsed().as_millis(),
+        diff,
+        error,
+    };
+    (record, edited_files, Some(sandbox_dir))
+}
+
+fn tail(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else {
+        s.chars().skip(count - max_chars).collect()
+    }
+}
+
+// ------------------------------------------------------------ validation
+
+fn validate_candidate(candidate: &Candidate, config: &RepoAgentConfig) -> Result<(), String> {
+    if candidate.edits.len() > config.max_edits {
+        return Err(format!(
+            "candidate has {} edits, cap is {}",
+            candidate.edits.len(),
+            config.max_edits
+        ));
+    }
+    let mut total = 0usize;
+    let mut seen: Vec<&str> = Vec::new();
+    for edit in &candidate.edits {
+        validate_rel_path(&edit.path)?;
+        if seen.contains(&edit.path.as_str()) {
+            return Err(format!("duplicate edit for {}", edit.path));
+        }
+        seen.push(&edit.path);
+        if edit.payload_bytes() > config.max_file_bytes {
+            return Err(format!(
+                "edit {} payload {} bytes over per-file cap {}",
+                edit.path,
+                edit.payload_bytes(),
+                config.max_file_bytes
+            ));
+        }
+        total = total.saturating_add(edit.payload_bytes());
+    }
+    if total > config.max_total_edit_bytes {
+        return Err(format!(
+            "candidate payload {total} bytes over cap {}",
+            config.max_total_edit_bytes
+        ));
+    }
+    Ok(())
+}
+
+fn validate_rel_path(path: &str) -> Result<(), String> {
+    if path.is_empty() || path.len() > 1024 || path.contains('\0') {
+        return Err(format!("invalid edit path {path:?}"));
+    }
+    let p = Path::new(path);
+    for comp in p.components() {
+        match comp {
+            Component::Normal(part) => {
+                if part == ".git" {
+                    return Err(format!("edit path {path:?} touches .git"));
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!("edit path {path:?} escapes the repo (..)"));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("edit path {path:?} is absolute"));
+            }
+        }
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------ sandbox fs
+
+fn make_sandbox_dir() -> Result<PathBuf, String> {
+    let n = SANDBOX_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "keimkern-repo-agent-{}-{nanos}-{n}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create sandbox dir: {e}"))?;
+    Ok(dir)
+}
+
+const SKIP_DIRS: &[&str] = &[".git", "target", "__pycache__", "node_modules", ".venv"];
+
+fn copy_repo(repo: &Path, dest: &Path, config: &RepoAgentConfig) -> Result<(), String> {
+    if !repo.is_dir() {
+        return Err(format!("repo {} is not a directory", repo.display()));
+    }
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    copy_dir(repo, dest, config, &mut files, &mut bytes)
+}
+
+fn copy_dir(
+    src: &Path,
+    dest: &Path,
+    config: &RepoAgentConfig,
+    files: &mut usize,
+    bytes: &mut u64,
+) -> Result<(), String> {
+    let entries = std::fs::read_dir(src).map_err(|e| format!("read {}: {e}", src.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let file_type = entry.file_type().map_err(|e| e.to_string())?;
+        // Symlinks are skipped, never followed out of the repo.
+        if file_type.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let src_path = entry.path();
+        let dest_path = dest.join(&name);
+        if file_type.is_dir() {
+            if SKIP_DIRS.iter().any(|d| name == *d) {
+                continue;
+            }
+            std::fs::create_dir_all(&dest_path)
+                .map_err(|e| format!("mkdir {}: {e}", dest_path.display()))?;
+            copy_dir(&src_path, &dest_path, config, files, bytes)?;
+        } else if file_type.is_file() {
+            *files += 1;
+            if *files > config.max_repo_files {
+                return Err(format!(
+                    "repo exceeds {} file cap for sandbox copy",
+                    config.max_repo_files
+                ));
+            }
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            *bytes = bytes.saturating_add(len);
+            if *bytes > config.max_repo_bytes {
+                return Err(format!(
+                    "repo exceeds {} byte cap for sandbox copy",
+                    config.max_repo_bytes
+                ));
+            }
+            std::fs::copy(&src_path, &dest_path)
+                .map_err(|e| format!("copy {}: {e}", src_path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn list_repo_files(repo: &Path, config: &RepoAgentConfig) -> Vec<String> {
+    fn walk(dir: &Path, base: &Path, out: &mut Vec<String>, cap: usize) {
+        if out.len() >= cap {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
+            if out.len() >= cap {
+                return;
+            }
+            let Ok(ft) = path.symlink_metadata().map(|m| m.file_type()) else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                let name = path.file_name().unwrap_or_default();
+                if SKIP_DIRS.iter().any(|d| name == *d) {
+                    continue;
+                }
+                walk(&path, base, out, cap);
+            } else if ft.is_file() {
+                if let Ok(rel) = path.strip_prefix(base) {
+                    out.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(repo, repo, &mut out, config.max_repo_files);
+    out
+}
+
+fn repo_fingerprint(repo: &Path, config: &RepoAgentConfig) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for rel in list_repo_files(repo, config) {
+        let len = std::fs::metadata(repo.join(&rel))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        for b in rel.bytes().chain(len.to_le_bytes()) {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    format!("fnv1a:{hash:016x}")
+}
+
+fn apply_edit(
+    sandbox: &mut ToolSandbox,
+    edit: &FileEdit,
+    config: &RepoAgentConfig,
+) -> Result<(), String> {
+    match &edit.kind {
+        EditKind::Replace(content) => {
+            let outcome = sandbox.write_file(&edit.path, content);
+            if outcome.status == ActionStatus::Verified {
+                Ok(())
+            } else {
+                Err(outcome.stderr)
+            }
+        }
+        EditKind::Delete => {
+            let path = sandbox.resolve_in_jail(&edit.path)?;
+            match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Err("delete target does not exist".into())
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        EditKind::Patch(patch) => {
+            let path = sandbox.resolve_in_jail(&edit.path)?;
+            let original = std::fs::read_to_string(&path)
+                .map_err(|e| format!("patch target unreadable: {e}"))?;
+            if original.len() > config.max_file_bytes {
+                return Err("patch target over per-file cap".into());
+            }
+            let patched = apply_unified_patch(&original, patch)?;
+            let outcome = sandbox.write_file(&edit.path, &patched);
+            if outcome.status == ActionStatus::Verified {
+                Ok(())
+            } else {
+                Err(outcome.stderr)
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------ diff/patch
+
+fn candidate_diff(
+    originals: &BTreeMap<String, Option<String>>,
+    sandbox_dir: &Path,
+    candidate: &Candidate,
+) -> String {
+    let mut out = String::new();
+    for edit in &candidate.edits {
+        let original = originals.get(&edit.path).cloned().flatten();
+        let current = std::fs::read_to_string(sandbox_dir.join(&edit.path)).ok();
+        out.push_str(&unified_diff(
+            &edit.path,
+            original.as_deref(),
+            current.as_deref(),
+        ));
+    }
+    out
+}
+
+/// Unified diff with 3 context lines (LCS line diff; whole-file hunk
+/// fallback for very large files to stay low-RAM).
+pub fn unified_diff(path: &str, original: Option<&str>, current: Option<&str>) -> String {
+    if original == current {
+        return String::new();
+    }
+    let a: Vec<&str> = original.map(|s| s.lines().collect()).unwrap_or_default();
+    let b: Vec<&str> = current.map(|s| s.lines().collect()).unwrap_or_default();
+    let mut out = String::new();
+    out.push_str(&format!(
+        "--- {}\n+++ {}\n",
+        if original.is_some() {
+            format!("a/{path}")
+        } else {
+            "/dev/null".to_string()
+        },
+        if current.is_some() {
+            format!("b/{path}")
+        } else {
+            "/dev/null".to_string()
+        }
+    ));
+    // ops: (tag, a_index, b_index) tag in {' ', '-', '+'}
+    let ops = diff_ops(&a, &b);
+    const CONTEXT: usize = 3;
+    let mut i = 0usize;
+    while i < ops.len() {
+        // Skip leading context beyond CONTEXT before a change.
+        let mut first_change = i;
+        while first_change < ops.len() && ops[first_change].0 == ' ' {
+            first_change += 1;
+        }
+        if first_change == ops.len() {
+            break;
+        }
+        let hunk_start = first_change.saturating_sub(CONTEXT).max(i);
+        // Extend until CONTEXT unchanged lines after the last change.
+        let mut hunk_end = first_change;
+        let mut trailing_context = 0usize;
+        while hunk_end < ops.len() {
+            if ops[hunk_end].0 == ' ' {
+                trailing_context += 1;
+                if trailing_context > CONTEXT {
+                    break;
+                }
+            } else {
+                trailing_context = 0;
+            }
+            hunk_end += 1;
+        }
+        let hunk = &ops[hunk_start..hunk_end];
+        let a_start = hunk.iter().find(|op| op.0 != '+').map(|op| op.1 + 1);
+        let b_start = hunk.iter().find(|op| op.0 != '-').map(|op| op.2 + 1);
+        let a_count = hunk.iter().filter(|op| op.0 != '+').count();
+        let b_count = hunk.iter().filter(|op| op.0 != '-').count();
+        out.push_str(&format!(
+            "@@ -{},{} +{},{} @@\n",
+            a_start.unwrap_or(0),
+            a_count,
+            b_start.unwrap_or(0),
+            b_count
+        ));
+        for (tag, ai, bi) in hunk {
+            match tag {
+                ' ' => out.push_str(&format!(" {}\n", a[*ai])),
+                '-' => out.push_str(&format!("-{}\n", a[*ai])),
+                _ => out.push_str(&format!("+{}\n", b[*bi])),
+            }
+        }
+        i = hunk_end;
+    }
+    out
+}
+
+fn diff_ops(a: &[&str], b: &[&str]) -> Vec<(char, usize, usize)> {
+    // DP LCS is O(n*m); cap it and fall back to replace-all beyond.
+    if a.len().saturating_mul(b.len()) > 4_000_000 {
+        let mut ops: Vec<(char, usize, usize)> =
+            a.iter().enumerate().map(|(i, _)| ('-', i, 0)).collect();
+        ops.extend(b.iter().enumerate().map(|(j, _)| ('+', 0, j)));
+        return ops;
+    }
+    let (n, m) = (a.len(), b.len());
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if a[i] == b[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+    let mut ops = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            ops.push((' ', i, j));
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            ops.push(('-', i, j));
+            i += 1;
+        } else {
+            ops.push(('+', i, j));
+            j += 1;
+        }
+    }
+    while i < n {
+        ops.push(('-', i, j));
+        i += 1;
+    }
+    while j < m {
+        ops.push(('+', i, j));
+        j += 1;
+    }
+    ops
+}
+
+/// Apply a unified-diff patch (one file) to `original`. Context must
+/// match exactly; hunks may land at an offset from their stated line
+/// (searched). Fail-closed on any mismatch.
+pub fn apply_unified_patch(original: &str, patch: &str) -> Result<String, String> {
+    let mut lines: Vec<String> = original.lines().map(|s| s.to_string()).collect();
+    let had_trailing_newline = original.ends_with('\n') || original.is_empty();
+    let patch_lines: Vec<&str> = patch.lines().collect();
+    let mut i = 0usize;
+    let mut hunks_applied = 0usize;
+    let mut offset: i64 = 0;
+    while i < patch_lines.len() {
+        let line = patch_lines[i];
+        if !line.starts_with("@@") {
+            i += 1;
+            continue;
+        }
+        let (a_start, _a_count) = parse_hunk_header(line)?;
+        i += 1;
+        let mut old_block: Vec<String> = Vec::new();
+        let mut new_block: Vec<String> = Vec::new();
+        while i < patch_lines.len() && !patch_lines[i].starts_with("@@") {
+            let l = patch_lines[i];
+            if l.starts_with("---") || l.starts_with("+++") {
+                break;
+            }
+            match l.chars().next() {
+                Some(' ') => {
+                    old_block.push(l[1..].to_string());
+                    new_block.push(l[1..].to_string());
+                }
+                Some('-') => old_block.push(l[1..].to_string()),
+                Some('+') => new_block.push(l[1..].to_string()),
+                Some('\\') => {} // "\ No newline at end of file"
+                None => {
+                    // Blank line in a patch is a context empty line in
+                    // some producers; treat as context "".
+                    old_block.push(String::new());
+                    new_block.push(String::new());
+                }
+                _ => break,
+            }
+            i += 1;
+        }
+        if old_block.is_empty() && new_block.is_empty() {
+            return Err("patch hunk is empty".into());
+        }
+        let expected = (a_start as i64 - 1 + offset).max(0) as usize;
+        let pos = find_block(&lines, &old_block, expected)
+            .ok_or_else(|| format!("patch context does not match near line {a_start}"))?;
+        offset += new_block.len() as i64 - old_block.len() as i64;
+        lines.splice(pos..pos + old_block.len(), new_block);
+        hunks_applied += 1;
+    }
+    if hunks_applied == 0 {
+        return Err("patch contains no hunks".into());
+    }
+    let mut out = lines.join("\n");
+    if had_trailing_newline && !out.is_empty() {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn parse_hunk_header(line: &str) -> Result<(usize, usize), String> {
+    // @@ -a,b +c,d @@
+    let mut parts = line.split_whitespace();
+    let _ = parts.next();
+    let minus = parts.next().ok_or("bad hunk header")?;
+    let spec = minus.strip_prefix('-').ok_or("bad hunk header")?;
+    let mut nums = spec.split(',');
+    let start: usize = nums
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or("bad hunk header")?;
+    let count: usize = nums.next().and_then(|s| s.parse().ok()).unwrap_or(1);
+    Ok((start, count))
+}
+
+fn find_block(lines: &[String], block: &[String], expected: usize) -> Option<usize> {
+    if block.is_empty() {
+        return Some(expected.min(lines.len()));
+    }
+    let matches = |pos: usize| {
+        pos + block.len() <= lines.len()
+            && lines[pos..pos + block.len()]
+                .iter()
+                .zip(block)
+                .all(|(a, b)| a == b)
+    };
+    if matches(expected) {
+        return Some(expected);
+    }
+    (0..=lines.len().saturating_sub(block.len())).find(|&pos| matches(pos))
+}
+
+// ------------------------------------------------------------ built-in repair
+
+/// Small deterministic repairs from real error text. Returns a new
+/// candidate or `None` when no built-in applies (the caller's repair
+/// callback is the general path; these cover mechanical breakage):
+///
+/// * Python `IndentationError`/`TabError` in an edited file that mixes
+///   tabs and spaces -> expand leading tabs to 4 spaces.
+/// * Python `SyntaxError` with unbalanced brackets in an edited file
+///   -> append the missing closers.
+/// * Edited file missing a trailing newline when the error mentions
+///   `no newline`/`unexpected end of file` -> add it.
+pub fn builtin_repair(ctx: &RepairContext) -> Option<Candidate> {
+    let error_text = format!("{}\n{}\n{}", ctx.stderr, ctx.stdout, ctx.error);
+    let mut edits: Vec<FileEdit> = Vec::new();
+    let mut changed = false;
+    for edit in &ctx.candidate.edits {
+        let current = ctx
+            .edited_files
+            .iter()
+            .find(|(p, _)| p == &edit.path)
+            .map(|(_, c)| c.clone());
+        let Some(content) = current else {
+            edits.push(edit.clone());
+            continue;
+        };
+        let mut fixed = content.clone();
+        if (error_text.contains("IndentationError") || error_text.contains("TabError"))
+            && fixed.contains('\t')
+        {
+            fixed = fixed
+                .lines()
+                .map(|line| {
+                    let mut out = String::new();
+                    for ch in line.chars() {
+                        if ch == '\t' && out.trim().is_empty() {
+                            out.push_str("    ");
+                        } else {
+                            out.push(ch);
+                        }
+                    }
+                    out
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if content.ends_with('\n') {
+                fixed.push('\n');
+            }
+        }
+        if error_text.contains("SyntaxError") {
+            let closers = unbalanced_closers(&fixed);
+            if !closers.is_empty() {
+                if !fixed.ends_with('\n') {
+                    fixed.push('\n');
+                }
+                fixed.push_str(&closers);
+                fixed.push('\n');
+            }
+        }
+        if (error_text.contains("no newline") || error_text.contains("unexpected end of file"))
+            && !fixed.ends_with('\n')
+        {
+            fixed.push('\n');
+        }
+        if fixed != content {
+            changed = true;
+            edits.push(FileEdit::replace(edit.path.clone(), fixed));
+        } else {
+            edits.push(edit.clone());
+        }
+    }
+    if changed {
+        Some(Candidate::new(
+            format!("{} (builtin repair)", ctx.candidate.description),
+            edits,
+        ))
+    } else {
+        None
+    }
+}
+
+/// Missing bracket closers, ignoring brackets in simple quoted strings
+/// and `#` comments. Empty when balanced (or over-closed, which a
+/// mechanical append cannot fix).
+fn unbalanced_closers(code: &str) -> String {
+    let mut stack: Vec<char> = Vec::new();
+    let mut chars = code.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == '\\' {
+                    let _ = chars.next();
+                } else if ch == q {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '\'' | '"' => quote = Some(ch),
+                '#' => {
+                    for c in chars.by_ref() {
+                        if c == '\n' {
+                            break;
+                        }
+                    }
+                }
+                '(' | '[' | '{' => stack.push(ch),
+                ')' | ']' | '}' => {
+                    let want = match ch {
+                        ')' => '(',
+                        ']' => '[',
+                        _ => '{',
+                    };
+                    if stack.last() == Some(&want) {
+                        stack.pop();
+                    } else {
+                        return String::new();
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    stack
+        .iter()
+        .rev()
+        .map(|open| match open {
+            '(' => ')',
+            '[' => ']',
+            _ => '}',
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn python_available() -> bool {
+        std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    struct Fixture {
+        dir: PathBuf,
+    }
+    impl Fixture {
+        fn new(name: &str, files: &[(&str, &str)]) -> Fixture {
+            let dir = make_sandbox_dir().expect("fixture dir");
+            let dir = dir.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            for (rel, content) in files {
+                let path = dir.join(rel);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
+                std::fs::write(&path, content).unwrap();
+            }
+            Fixture { dir }
+        }
+        fn read(&self, rel: &str) -> String {
+            std::fs::read_to_string(self.dir.join(rel)).unwrap()
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            if let Some(parent) = self.dir.parent() {
+                let _ = std::fs::remove_dir_all(parent);
+            }
+        }
+    }
+
+    fn test_config() -> RepoAgentConfig {
+        RepoAgentConfig {
+            timeout: Duration::from_secs(10),
+            max_iterations: 4,
+            // Namespace when available; cwd-jail fallback keeps the
+            // test meaningful on hosts without bubblewrap.
+            require_namespace: false,
+            run_baseline: true,
+            ..RepoAgentConfig::default()
+        }
+    }
+
+    #[test]
+    fn failing_tests_repaired_to_pass_real_repo_untouched() {
+        if !python_available() {
+            eprintln!("repo_agent: python3 unavailable, skipping");
+            return;
+        }
+        let fixture = Fixture::new(
+            "calc-repo",
+            &[
+                ("calc.py", "def add(a, b):\n    return a - b\n"),
+                (
+                    "test_calc.py",
+                    "from calc import add\nassert add(2, 3) == 5, f'add(2,3)={add(2, 3)}'\nprint('ALL_TESTS_PASSED')\n",
+                ),
+            ],
+        );
+        // First candidate is still wrong (a * b); repair reads the
+        // real assertion output and fixes it.
+        let candidate = Candidate::new(
+            "fix add",
+            vec![FileEdit::replace(
+                "calc.py",
+                "def add(a, b):\n    return a * b\n",
+            )],
+        );
+        let argv = vec!["python3".to_string(), "test_calc.py".to_string()];
+        let report = run_repo_agent(&fixture.dir, candidate, &argv, &test_config(), |ctx| {
+            assert!(
+                ctx.stderr.contains("AssertionError") || ctx.stdout.contains("add(2,3)=6"),
+                "repair must see real error: stderr={} stdout={}",
+                ctx.stderr,
+                ctx.stdout
+            );
+            Some(Candidate::new(
+                "fix add (repaired)",
+                vec![FileEdit::replace(
+                    "calc.py",
+                    "def add(a, b):\n    return a + b\n",
+                )],
+            ))
+        });
+        eprintln!(
+            "repo_agent measured: verified={} iterations={} elapsed_ms={} isolation={} resident_bytes={} diff_bytes={}",
+            report.verified,
+            report.iterations.len(),
+            report.elapsed_ms,
+            report.iterations.last().map(|i| i.isolation.as_str()).unwrap_or("-"),
+            report.resident_bytes(),
+            report.diff.len()
+        );
+        assert!(
+            report.verified,
+            "label={} iterations={:?}",
+            report.label, report.iterations
+        );
+        assert_eq!(report.label, "verified-by-execution");
+        assert_eq!(report.iterations.len(), 2);
+        assert!(!report.iterations[0].passed);
+        assert!(report.iterations[1].passed);
+        // Baseline (unmodified repo) also failed: pre-existing bug.
+        assert!(report.baseline.as_ref().map(|b| !b.passed).unwrap_or(false));
+        assert!(report.diff.contains("-    return a - b"));
+        assert!(report.diff.contains("+    return a + b"));
+        assert!(report.applicable_edits().is_some());
+        // Real repo never touched.
+        assert_eq!(
+            fixture.read("calc.py"),
+            "def add(a, b):\n    return a - b\n"
+        );
+        // Verified trace feeds skill library + bus.
+        let mut library = SkillLibrary::default();
+        assert!(report.trace.learn_into(&mut library));
+        assert_eq!(library.skills.len(), 1);
+        let mut bus = ChimeraState::new(0);
+        assert!(report.trace.publish_to_bus(&mut bus));
+        assert_eq!(bus.traces.len(), 1);
+        assert!(report.trace.repo_fingerprint.starts_with("fnv1a:"));
+    }
+
+    #[test]
+    fn unverified_proposal_is_labeled_and_not_applicable() {
+        if !python_available() {
+            eprintln!("repo_agent: python3 unavailable, skipping");
+            return;
+        }
+        let fixture = Fixture::new(
+            "bad-repo",
+            &[
+                ("calc.py", "def add(a, b):\n    return a - b\n"),
+                (
+                    "test_calc.py",
+                    "from calc import add\nassert add(2, 3) == 5\n",
+                ),
+            ],
+        );
+        let candidate = Candidate::new(
+            "still wrong",
+            vec![FileEdit::replace(
+                "calc.py",
+                "def add(a, b):\n    return a * b\n",
+            )],
+        );
+        let argv = vec!["python3".to_string(), "test_calc.py".to_string()];
+        let report = run_repo_agent(&fixture.dir, candidate, &argv, &test_config(), |_| None);
+        assert!(!report.verified);
+        assert!(report.label.starts_with("UNVERIFIED"));
+        assert!(report.applicable_edits().is_none());
+        let mut library = SkillLibrary::default();
+        assert!(!report.trace.learn_into(&mut library));
+        assert!(library.skills.is_empty());
+        assert_eq!(
+            fixture.read("calc.py"),
+            "def add(a, b):\n    return a - b\n"
+        );
+    }
+
+    #[test]
+    fn timeout_is_contained() {
+        if !python_available() {
+            eprintln!("repo_agent: python3 unavailable, skipping");
+            return;
+        }
+        let fixture = Fixture::new(
+            "slow-repo",
+            &[("sleep.py", "import time\ntime.sleep(60)\nprint('done')\n")],
+        );
+        let candidate =
+            Candidate::new("no-op edit", vec![FileEdit::replace("note.txt", "hello\n")]);
+        let argv = vec!["python3".to_string(), "sleep.py".to_string()];
+        let config = RepoAgentConfig {
+            timeout: Duration::from_millis(400),
+            max_iterations: 1,
+            require_namespace: false,
+            ..RepoAgentConfig::default()
+        };
+        let started = Instant::now();
+        let report = verify_candidate(&fixture.dir, candidate, &argv, &config);
+        let wall = started.elapsed();
+        eprintln!(
+            "repo_agent timeout measured: wall_ms={} timed_out={}",
+            wall.as_millis(),
+            report.iterations[0].timed_out
+        );
+        assert!(!report.verified);
+        assert!(report.iterations[0].timed_out);
+        assert!(
+            wall < Duration::from_secs(10),
+            "timeout not contained: {wall:?}"
+        );
+    }
+
+    #[test]
+    fn patch_edit_and_multi_file_candidate() {
+        if !python_available() {
+            eprintln!("repo_agent: python3 unavailable, skipping");
+            return;
+        }
+        let fixture = Fixture::new(
+            "patch-repo",
+            &[
+                ("calc.py", "def add(a, b):\n    return a - b\n\ndef sub(a, b):\n    return a - b\n"),
+                (
+                    "test_calc.py",
+                    "from calc import add, sub\nassert add(2, 3) == 5\nassert sub(5, 2) == 3\nprint('ok')\n",
+                ),
+            ],
+        );
+        let patch = "--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n";
+        let candidate = Candidate::new(
+            "patch add + add readme",
+            vec![
+                FileEdit::patch("calc.py", patch),
+                FileEdit::replace("docs/readme.txt", "calc module\n"),
+            ],
+        );
+        let argv = vec!["python3".to_string(), "test_calc.py".to_string()];
+        let report = verify_candidate(&fixture.dir, candidate, &argv, &test_config());
+        assert!(report.verified, "iterations={:?}", report.iterations);
+        assert!(report.diff.contains("+    return a + b"));
+        assert!(report.diff.contains("docs/readme.txt"));
+        assert!(
+            !fixture.dir.join("docs/readme.txt").exists(),
+            "real repo untouched"
+        );
+    }
+
+    #[test]
+    fn path_escape_and_bad_patch_rejected_unverified() {
+        let fixture = Fixture::new("escape-repo", &[("a.py", "x = 1\n")]);
+        let argv = vec!["python3".to_string(), "a.py".to_string()];
+        let escape = Candidate::new("escape", vec![FileEdit::replace("../evil.py", "pwned\n")]);
+        let report = verify_candidate(&fixture.dir, escape, &argv, &test_config());
+        assert!(!report.verified);
+        assert!(report.applicable_edits().is_none());
+        assert!(!fixture.dir.parent().unwrap().join("evil.py").exists());
+
+        let bad_patch = Candidate::new(
+            "bad patch",
+            vec![FileEdit::patch("a.py", "@@ -1,1 +1,1 @@\n-y = 2\n+y = 3\n")],
+        );
+        let report = verify_candidate(&fixture.dir, bad_patch, &argv, &test_config());
+        assert!(!report.verified);
+        assert!(report.iterations[0].error.contains("patch"));
+    }
+
+    #[test]
+    fn builtin_repair_fixes_tab_indentation() {
+        if !python_available() {
+            eprintln!("repo_agent: python3 unavailable, skipping");
+            return;
+        }
+        let fixture = Fixture::new(
+            "tab-repo",
+            &[
+                ("mod.py", "def f():\n    return 1\n"),
+                (
+                    "test_mod.py",
+                    "from mod import f\nassert f() == 2\nprint('ok')\n",
+                ),
+            ],
+        );
+        // Candidate mixes a tab-indented line with space-indented
+        // lines: IndentationError/TabError, mechanically repairable.
+        let candidate = Candidate::new(
+            "change f",
+            vec![FileEdit::replace(
+                "mod.py",
+                "def f():\n    x = 1\n\treturn x + 1\n",
+            )],
+        );
+        let argv = vec!["python3".to_string(), "test_mod.py".to_string()];
+        let report = run_with_builtin_repair(&fixture.dir, candidate, &argv, &test_config());
+        assert!(
+            report.verified,
+            "builtin repair iterations={:?}",
+            report.iterations
+        );
+        assert!(report.iterations.len() >= 2);
+    }
+
+    #[test]
+    fn unified_diff_and_patch_roundtrip() {
+        let original = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n";
+        let current = "one\nTWO\nthree\nfour\nfive\nsix\nSEVEN\neight\n";
+        let diff = unified_diff("f.txt", Some(original), Some(current));
+        assert!(diff.contains("--- a/f.txt"));
+        assert!(diff.contains("-two"));
+        assert!(diff.contains("+TWO"));
+        assert!(diff.contains("+eight"));
+        let patched = apply_unified_patch(original, &diff).expect("roundtrip patch");
+        assert_eq!(patched, current);
+        // Creation and deletion diffs.
+        let created = unified_diff("new.txt", None, Some("hello\n"));
+        assert!(created.contains("--- /dev/null"));
+        assert!(created.contains("+hello"));
+        let deleted = unified_diff("old.txt", Some("hello\n"), None);
+        assert!(deleted.contains("+++ /dev/null"));
+        assert!(deleted.contains("-hello"));
+        assert_eq!(unified_diff("same.txt", Some("x\n"), Some("x\n")), "");
+    }
+}

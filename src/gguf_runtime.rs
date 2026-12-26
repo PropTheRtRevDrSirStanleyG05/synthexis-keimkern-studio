@@ -560,7 +560,7 @@ impl LlamaRuntime {
             }
         }
 
-        let source = crate::seedify::open_model(
+        let source = crate::model_file::open_model(
             self.model_path
                 .to_str()
                 .ok_or("GGUF model path is not valid UTF-8")?,
@@ -724,7 +724,7 @@ impl LlamaRuntime {
         row_ids.extend(anchor_candidates.iter().map(|(id, _, _)| *id));
         row_ids.sort_unstable();
         row_ids.dedup();
-        let source_rows = crate::seedify::read_tensor_rows(embedding, &row_ids)?;
+        let source_rows = crate::model_file::read_tensor_rows(embedding, &row_ids)?;
         let source_rows = source_rows
             .into_iter()
             .collect::<std::collections::HashMap<_, _>>();
@@ -1906,7 +1906,7 @@ pub fn inspect_gguf(path: impl AsRef<Path>) -> Result<GgufFileInfo, String> {
     let source_path = path
         .to_str()
         .ok_or_else(|| format!("GGUF path is not valid UTF-8: {}", path.display()))?;
-    let source = crate::seedify::open_model(source_path)
+    let source = crate::model_file::open_model(source_path)
         .map_err(|error| format!("invalid GGUF {}: {error}", path.display()))?;
     if source.format != "gguf" {
         return Err(format!("expected GGUF metadata, got {}", source.format));

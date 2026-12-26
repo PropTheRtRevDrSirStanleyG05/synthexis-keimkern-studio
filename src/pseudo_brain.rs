@@ -3,7 +3,9 @@
 //! One dense-f32 cortex (no seeded/PRNG weights, no attention, no KV
 //! cache, resident well under 2 MiB) that every symbolic solver, memory
 //! and search loop reports structured latent facts to. It owns: Titans
-//! neural memory in the Chimera stack, ESN+RLS interface, CfC liquid
+//! neural memory (Tier-1 Pseudo-AI executive-brain memory, companion
+//! to — not inside — the Chimera recurrence; this brain contains no
+//! Gated DeltaNet), ESN+RLS interface, CfC liquid
 //! neurons, DEQ fixed-point thinking with test-time compute scaling,
 //! hypernetwork modulation, elastic widening, Forward-Forward /
 //! predictive-coding local updates, teacher distillation with anchor
@@ -60,9 +62,13 @@ pub fn cosine(a: &[f32; DIM], b: &[f32; DIM]) -> f32 {
 }
 
 // ---------------------------------------------------------------- Titans
-/// Attention-free Titans Memory-as-a-Layer: compact SwiGLU MLP updated at
-/// test time by surprise (prediction-error gradient) with momentum and
-/// adaptive forgetting. Sits after Gated DeltaNet, before JEPA readout.
+/// Attention-free Titans neural memory for the Tier-1 Pseudo-AI
+/// executive brain: compact SwiGLU MLP (no biases: h = silu(w1 x),
+/// y = w2 h) updated at test time by surprise (prediction-error
+/// gradient) with momentum and adaptive forgetting. Both w1 and w2
+/// train online on every ungated write. This is executive-brain
+/// memory, a companion to the Chimera recurrence — it is not a layer
+/// inside that stack and this brain contains no Gated DeltaNet.
 pub struct TitansMemory {
     w1: Vec<f32>, // HIDDEN x DIM
     w2: Vec<f32>, // DIM x HIDDEN
@@ -89,18 +95,38 @@ impl TitansMemory {
         out
     }
     /// Surprise-gated write. Returns surprise (MSE); predictable inputs
-    /// (surprise below gate) skip the gradient step entirely.
+    /// (surprise below gate) skip the gradient step entirely. Ungated
+    /// writes train the full MLP: gradient flows through the SwiGLU
+    /// hidden layer into both w2 and w1.
     pub fn write(&mut self, x: &[f32; DIM], target: &[f32; DIM], gate: f32) -> f32 {
         let y = self.read(x);
         let surprise = y.iter().zip(target).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() / DIM as f32;
         if surprise < gate { self.skipped += 1; return surprise; }
-        // Gradient wrt w2 (outer product of error and hidden), momentum
-        // S = eta*S - theta*grad, forgetting M = (1-alpha)*M + S.
+        // Forward pre-activations/hidden, matching the read path
+        // (gpu_pseudo::titans_read): s = w1 x, h = silu(s), y = w2 h.
+        let mut s = [0f32; TITANS_HIDDEN];
         let mut h = [0f32; TITANS_HIDDEN];
         for j in 0..TITANS_HIDDEN {
-            let s: f32 = (0..DIM).map(|i| self.w1[j * DIM + i] * x[i]).sum();
-            h[j] = s * sigmoid(s);
+            s[j] = (0..DIM).map(|i| self.w1[j * DIM + i] * x[i]).sum();
+            h[j] = s[j] * sigmoid(s[j]);
         }
+        // Hidden delta dL/ds_j, computed with w2 BEFORE its update so
+        // both gradients are taken at the same (pre-write) parameters.
+        // Same loss convention as the w2 gradient below (MSE gradient
+        // with the factor 2 absorbed into theta):
+        //   dL/dh_j = sum_i (y_i - target_i) * w2[i,j] / DIM
+        //   d silu(s)/ds = sigmoid(s) * (1 + s * (1 - sigmoid(s)))
+        let mut delta = [0f32; TITANS_HIDDEN];
+        for j in 0..TITANS_HIDDEN {
+            let dh: f32 = (0..DIM)
+                .map(|i| (y[i] - target[i]) * self.w2[i * TITANS_HIDDEN + j])
+                .sum::<f32>() / DIM as f32;
+            let sig = sigmoid(s[j]);
+            delta[j] = dh * sig * (1.0 + s[j] * (1.0 - sig));
+        }
+        // Momentum surprise S = eta*S - theta*grad, forgetting
+        // M = (1-alpha)*M + S, applied identically to w2 and w1. The
+        // momentum buffer is [w1 half | w2 half].
         let (eta, theta, alpha) = (0.9f32, 0.05f32, 0.001f32);
         let off = TITANS_HIDDEN * DIM;
         for i in 0..DIM {
@@ -112,12 +138,40 @@ impl TitansMemory {
                 self.w2[idx] = (1.0 - alpha) * self.w2[idx] + self.momentum[off + idx];
             }
         }
+        for j in 0..TITANS_HIDDEN {
+            for k in 0..DIM {
+                let idx = j * DIM + k;
+                let grad = delta[j] * x[k];
+                self.momentum[idx] = eta * self.momentum[idx] - theta * grad;
+                self.w1[idx] = (1.0 - alpha) * self.w1[idx] + self.momentum[idx];
+            }
+        }
         self.updates += 1;
         surprise
     }
     pub fn resident_bytes(&self) -> usize {
         (self.w1.len() + self.w2.len() + self.momentum.len()) * 4
     }
+    /// Tiny dense Tier 1 weights (w1, w2) — TierWeights, not bus state.
+    pub fn weights(&self) -> (Vec<f32>, Vec<f32>) { (self.w1.clone(), self.w2.clone()) }
+    pub fn set_weights(&mut self, w1: &[f32], w2: &[f32]) -> Result<(), String> {
+        if w1.len() != self.w1.len() || w2.len() != self.w2.len() {
+            return Err("brain titans weights shape mismatch".into());
+        }
+        if w1.iter().chain(w2.iter()).any(|x| !x.is_finite()) {
+            return Err("brain titans weights must be finite".into());
+        }
+        self.w1.copy_from_slice(w1); self.w2.copy_from_slice(w2); Ok(())
+    }
+    pub fn momentum(&self) -> Vec<f32> { self.momentum.clone() }
+    pub fn set_online_state(&mut self, momentum: &[f32], updates: u64, skipped: u64) -> Result<(), String> {
+        if momentum.len() != self.momentum.len() || momentum.iter().any(|x| !x.is_finite()) {
+            return Err("brain titans online state invalid".into());
+        }
+        self.momentum.copy_from_slice(momentum);
+        self.updates = updates; self.skipped = skipped; Ok(())
+    }
+    pub fn dims(&self) -> (usize, usize) { (DIM, TITANS_HIDDEN) }
 }
 
 // ---------------------------------------------------------------- ESN+RLS
@@ -609,6 +663,29 @@ pub struct CentralExecutive {
     pub finalized_answers: u64,
     pub calibration: Calibration,
     pub discourse: DiscourseState,
+    /// Calculator grounding (Stanley 2026-12-25): active internal
+    /// exact computation inside this bottleneck, default ON. Not a
+    /// callable tool; see crate::calc_grounding.
+    pub calculator_grounding: bool,
+    /// Reasoning core preset (Stanley 2026-12-25): default 1B
+    /// effective reasoning compute. Core weights lazy-load on first
+    /// use when installed via `install_reasoning_core`.
+    pub reasoning_preset: crate::reasoning_core::ReasoningPreset,
+    pub reasoning_core: Option<std::sync::Arc<crate::reasoning_core::ReasoningCore>>,
+    pub reasoning_runs: u64,
+    /// Architecture additions (2026-12-25): calibrated router,
+    /// sleep consolidator, skill library — all KB-scale resident.
+    pub router: crate::architecture_additions::UncertaintyRouter,
+    pub consolidator: crate::architecture_additions::SleepConsolidator,
+    pub skills_library: crate::architecture_additions::SkillLibrary,
+    /// Frontier-gap (2026-12-25): knowledge coverage index +
+    /// long-document hierarchical memory, consulted in the bottleneck
+    /// for cited evidence accounting (never overrides calculator gate).
+    pub knowledge: crate::knowledge_coverage::KnowledgeIndex,
+    pub longdoc: crate::longdoc_memory::LongDocMemory,
+    pub frontier_evidence_hits: u64,
+    /// Cumulative verified calculations performed by the gate.
+    pub grounding_calculations: u64,
 }
 impl Default for CentralExecutive { fn default() -> Self { Self::new() } }
 impl std::fmt::Debug for CentralExecutive {
@@ -627,7 +704,18 @@ impl CentralExecutive {
                rsi: RsiLoop::default(), skills: SkillGraph::default(),
                elites: MapElites::default(), mcts: JepaMcts::default(),
                finalized_answers: 0, calibration: Calibration::default(),
-               discourse: DiscourseState::default() }
+               discourse: DiscourseState::default(),
+               calculator_grounding: true, grounding_calculations: 0,
+               reasoning_preset: crate::reasoning_core::ReasoningPreset::default(),
+               reasoning_core: None, reasoning_runs: 0,
+               router: crate::architecture_additions::UncertaintyRouter::default(),
+               consolidator: crate::architecture_additions::SleepConsolidator::new(Vec::new()),
+               skills_library: crate::architecture_additions::SkillLibrary::default(),
+               knowledge: crate::knowledge_coverage::KnowledgeIndex::new(
+                   crate::knowledge_coverage::KnowledgeConfig::default()),
+               longdoc: crate::longdoc_memory::LongDocMemory::new(
+                   crate::longdoc_memory::LongDocConfig::default()),
+               frontier_evidence_hits: 0 }
     }
     /// Structured latent facts in, routing/uncertainty/action out.
     /// Exact symbolic answers remain authoritative upstream (Gate 0);
@@ -667,7 +755,8 @@ impl CentralExecutive {
             + self.deq.resident_bytes() + self.hyper.resident_bytes()
             + self.widening.resident_bytes() + self.teacher.resident_bytes()
             + self.negative.resident_bytes() + self.skills.resident_bytes()
-            + self.elites.resident_bytes() + self.discourse.resident_bytes() + 256
+            + self.elites.resident_bytes() + self.discourse.resident_bytes()
+            + self.knowledge.resident_bytes() + self.longdoc.resident_bytes() + 256
     }
 }
 pub fn resident_bytes() -> usize { CentralExecutive::new().resident_bytes() }
@@ -865,6 +954,13 @@ pub struct FinalizedAnswer {
     pub candidates_scored: usize,
     pub varied: bool,
     pub coreference: Option<String>,
+    /// Calculator grounding report for this answer (calculations
+    /// performed, verified numerals, corrections, hedges).
+    pub grounding: crate::calc_grounding::GroundingReport,
+    /// Reasoning-core report for this answer (preset, passes, halt).
+    pub reasoning: Option<crate::reasoning_core::ReasoningReport>,
+    /// Proof-carrying trace for this answer.
+    pub trace: crate::architecture_additions::AnswerTrace,
 }
 
 impl CentralExecutive {
@@ -874,6 +970,33 @@ impl CentralExecutive {
     /// scoring (raw vs denoised vs fluency variants; protected-span and
     /// semantic-similarity gates), and confidence calibration.
     pub fn finalize_answer(&mut self, query: &str, raw: &str, mechanism: &str, confidence: f32) -> FinalizedAnswer {
+        // Calculator grounding gate (Stanley 2026-12-25): numeric
+        // perception + exact computation + draft verification run
+        // deterministically inside this bottleneck on every answer.
+        // Corrected/hedged text replaces the draft before fluency;
+        // calculator results join the protected-span set verbatim.
+        let (grounded, grounding) = crate::calc_grounding::ground_answer(
+            query, raw, self.calculator_grounding);
+        self.grounding_calculations += grounding.calculations.len() as u64;
+        // Reasoning core inside the bottleneck (preset-gated): latent
+        // plan/verification only; calculator-protected text is never
+        // overridden by the core.
+        let reasoning_report = if self.reasoning_preset != crate::reasoning_core::ReasoningPreset::Off {
+            self.reasoning_core.as_ref().map(|core| {
+                let anchor = core.embed(&format!("{query} {raw}"), &bundle(query));
+                let expected = grounding.calculations.first().and_then(|t| t.value).map(|v| v as f32);
+                let out = core.reason(&anchor, self.reasoning_preset, expected, &[]);
+                self.reasoning_runs += 1;
+                out.report
+            })
+        } else {
+            None
+        };
+        let raw_owned;
+        let raw = if grounded != raw {
+            raw_owned = grounded;
+            &raw_owned
+        } else { raw };
         self.finalized_answers += 1;
         self.discourse.turns += 1;
         let coreference = self.discourse.resolve_coreference(query).map(|(_, e)| e);
@@ -898,15 +1021,30 @@ impl CentralExecutive {
         let mut input = [0f32; DIM];
         for i in 0..DIM { input[i] = 0.4 * cfc_q[i] + 0.3 * cfc_a[i] + 0.15 * titans_read[i] + 0.15 * esn_pred[i]; }
         let scratch = scratchpad_microcall(query);
-        let scratch_val = scratch.as_ref().map(|(_, v)| *v);
+        // Calculator result enters the DEQ latent (grounding
+        // injection); scratchpad microcall is the fallback.
+        let scratch_val = grounding.latent_value()
+            .or_else(|| scratch.as_ref().map(|(_, v)| (v / (1.0 + v.abs())).clamp(-1.0, 1.0)));
         let latent = self.deq.solve(&input, budget, &mut |k, z| {
-            if k == 0 { if let Some(v) = scratch_val { z[0] = (v / (1.0 + v.abs())).clamp(-1.0, 1.0); } }
+            if k == 0 { if let Some(v) = scratch_val { z[0] = v; } }
         });
         let (uncertainty, _action) =
             active_inference(&[cfc_q, cfc_a, titans_read, esn_pred, latent], true);
         let surprise = self.titans.write(&ax, &latent, modulation.titans_gate);
+        // Verified calculations written to brain Titans as traces.
+        for trace in &grounding.calculations {
+            let key = bundle(&format!("calc {}", trace.source));
+            let val = bundle(&format!("= {}", trace.result_text));
+            self.titans.write(&key, &val, modulation.titans_gate);
+        }
         self.widening.observe_surprise(surprise, confidence >= 0.8);
 
+        // Frontier-gap evidence accounting: knowledge coverage +
+        // long-document memory hits for this query (cited evidence is
+        // surfaced via attribution; answer text stays calculator-gated).
+        let knowledge_hits = self.knowledge.search(query, 3).len();
+        let longdoc_hits = self.longdoc.query(query, 3).len();
+        self.frontier_evidence_hits += (knowledge_hits + longdoc_hits) as u64;
         // Candidate self-consistency: score variants, protected gate first.
         let mut candidates: Vec<String> = vec![raw.to_string()];
         if plan != DiscoursePlan::Exact {
@@ -958,19 +1096,35 @@ impl CentralExecutive {
         let calibrated = self.calibration.calibrate(confidence, uncertainty);
         if self.finalized_answers % 32 == 0 { self.consolidate_memory(); }
         FinalizedAnswer {
-            text: best,
+            text: best.clone(),
             attribution: format!(
-                "cfc-deq-brain: plan={} deq={}it resid={:.4} uncertainty={:.3} style(f={:.2},w={:.2},v={:.2}{}) protected={} candidates={} varied={}{} compute[{}]",
+                "cfc-deq-brain: plan={} deq={}it resid={:.4} uncertainty={:.3} style(f={:.2},w={:.2},v={:.2}{}) protected={} candidates={} varied={}{} {} compute[{}]",
                 plan.name(), self.deq.last_iterations, self.deq.last_residual, uncertainty,
                 style.formality, style.warmth, style.verbosity,
                 if style.technical { ",technical" } else { "" },
                 protected_spans(raw).len(), scored, varied,
                 coreference.as_ref().map(|e| format!(" coref={e}")).unwrap_or_default(),
-                crate::gpu_pseudo::status().summary()),
+                grounding.status_line(),
+                crate::gpu_pseudo::status().summary())
+                + &reasoning_report.as_ref().map(|r| format!(" {}", r.status_line())).unwrap_or_default()
+                + &format!(" frontier-evidence[knowledge={} longdoc={}]", knowledge_hits, longdoc_hits),
             plan, style, calibrated_confidence: calibrated, uncertainty,
             deq_iterations: self.deq.last_iterations,
             protected_spans: protected_spans(raw).len(),
             candidates_scored: scored, varied, coreference,
+            trace: {
+                let mut t = crate::architecture_additions::AnswerTrace::new(
+                    query, &best, "tier1-pseudo", mechanism, confidence, "brain");
+                t.calculator_checks = grounding.calculations.iter()
+                    .map(|c| format!("{}={}", c.source, c.result_text)).collect();
+                if let Some(r) = &reasoning_report {
+                    t.reasoning_preset = r.preset.to_string();
+                    t.reasoning_passes = r.passes_executed;
+                    t.halt_reason = r.halt_reason.clone();
+                }
+                t
+            },
+            grounding, reasoning: reasoning_report,
         }
     }
 
@@ -1050,7 +1204,13 @@ pub const PARAPHRASE_ANCHORS: &[(&str, &str)] = &[
 
 
 // ---------------------------------------------------------------- Persistence / hardening
-const STATE_MAGIC: &[u8; 8] = b"KEIMBRN1";
+/// Current brain-state format. KEIMBRN2 stores Titans w1, w2 and the
+/// full momentum buffer (w1 trains online, so all three are learned
+/// state). Legacy KEIMBRN1 stored only w2; it still loads, with w1
+/// reset to its deterministic init and momentum zeroed — exactly the
+/// w1/momentum those files were written under.
+const STATE_MAGIC: &[u8; 8] = b"KEIMBRN2";
+const STATE_MAGIC_V1: &[u8; 8] = b"KEIMBRN1";
 const MAX_QUERY_BYTES: usize = 64 * 1024;
 fn fnv(data: &[u8]) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
@@ -1065,8 +1225,9 @@ impl CentralExecutive {
         if query.chars().any(|c| c == '\0') { return Err("query contains NUL".into()); }
         Ok(self.process(query, retrieved))
     }
-    /// Serialise learned state (Titans w2, ESN readout, teacher records,
-    /// negative memory, skills) with checksum. Atomic via tmp+rename.
+    /// Serialise learned state (KEIMBRN2: Titans w1 + w2 + momentum,
+    /// ESN readout, teacher records, negative memory, skills,
+    /// calibration/discourse tail) with checksum. Atomic via tmp+rename.
     pub fn save_state(&self, path: &std::path::Path) -> std::io::Result<()> {
         let mut buf = Vec::new();
         buf.extend_from_slice(STATE_MAGIC);
@@ -1074,7 +1235,9 @@ impl CentralExecutive {
             buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
             for x in v { buf.extend_from_slice(&x.to_le_bytes()); }
         };
+        put_f32s(&mut buf, &self.titans.w1);
         put_f32s(&mut buf, &self.titans.w2);
+        put_f32s(&mut buf, &self.titans.momentum);
         put_f32s(&mut buf, &self.esn.readout);
         let put_strs = |buf: &mut Vec<u8>, items: &[String]| {
             buf.extend_from_slice(&(items.len() as u64).to_le_bytes());
@@ -1091,8 +1254,8 @@ impl CentralExecutive {
         let skills: Vec<String> = self.skills.skills.iter()
             .map(|(k, v)| format!("{}\t{}", k, v.join("\t"))).collect();
         put_strs(&mut buf, &skills);
-        // Optional tail (older loaders ignore): calibration bins,
-        // discourse entities, finalized count.
+        // Tail (mandatory in KEIMBRN2; optional in legacy KEIMBRN1):
+        // calibration bins, discourse entities, finalized count.
         for (n, correct) in self.calibration.bins {
             buf.extend_from_slice(&n.to_le_bytes());
             buf.extend_from_slice(&correct.to_le_bytes());
@@ -1106,10 +1269,16 @@ impl CentralExecutive {
         std::fs::write(&tmp, &buf)?;
         std::fs::rename(&tmp, path)
     }
-    /// Load state; fails closed on bad magic/checksum/truncation/non-finite.
+    /// Load state (KEIMBRN2, or legacy KEIMBRN1 with w1 reset to its
+    /// deterministic init and momentum zeroed); fails closed on bad
+    /// magic/checksum/truncation/trailing bytes/non-finite values.
+    /// Nothing is committed unless the whole file validates.
     pub fn load_state(&mut self, path: &std::path::Path) -> Result<(), String> {
         let data = std::fs::read(path).map_err(|e| format!("read brain state: {e}"))?;
-        if data.len() < 16 || &data[..8] != STATE_MAGIC { return Err("bad brain state magic".into()); }
+        if data.len() < 16 { return Err("bad brain state magic".into()); }
+        let legacy = if &data[..8] == STATE_MAGIC { false }
+            else if &data[..8] == STATE_MAGIC_V1 { true }
+            else { return Err("bad brain state magic".into()); };
         let (body, tail) = data.split_at(data.len() - 8);
         let stored = u64::from_le_bytes(tail.try_into().unwrap());
         if fnv(body) != stored { return Err("brain state checksum mismatch".into()); }
@@ -1128,9 +1297,24 @@ impl CentralExecutive {
             *pos += n * 4;
             Ok(v)
         };
-        let w2 = get_f32s(&mut pos)?;
-        let readout = get_f32s(&mut pos)?;
-        if w2.len() != self.titans.w2.len() || readout.len() != self.esn.readout.len() {
+        // KEIMBRN2: w1, w2, momentum, readout. Legacy KEIMBRN1: w2,
+        // readout only — w1 falls back to deterministic init and
+        // momentum to zero, matching the state those files held.
+        let (w1, w2, momentum, readout) = if legacy {
+            let w2 = get_f32s(&mut pos)?;
+            let readout = get_f32s(&mut pos)?;
+            let fresh = TitansMemory::new();
+            (fresh.w1, w2, vec![0.0; fresh.momentum.len()], readout)
+        } else {
+            let w1 = get_f32s(&mut pos)?;
+            let w2 = get_f32s(&mut pos)?;
+            let momentum = get_f32s(&mut pos)?;
+            let readout = get_f32s(&mut pos)?;
+            (w1, w2, momentum, readout)
+        };
+        if w1.len() != self.titans.w1.len() || w2.len() != self.titans.w2.len()
+            || momentum.len() != self.titans.momentum.len()
+            || readout.len() != self.esn.readout.len() {
             return Err("brain state dimension mismatch".into());
         }
         let get_strs = |pos: &mut usize| -> Result<Vec<String>, String> {
@@ -1153,11 +1337,18 @@ impl CentralExecutive {
         let teacher = get_strs(&mut pos)?;
         let negative = get_strs(&mut pos)?;
         let skills = get_strs(&mut pos)?;
-        // Optional tail: absent in older state files.
+        // Tail: calibration bins, discourse entities, finalized count.
+        // Mandatory and exact in KEIMBRN2. Legacy KEIMBRN1 files may
+        // omit the tail entirely, or end after the entities (finalized
+        // count absent); anything else is truncation/trailing bytes
+        // and fails closed.
         let mut calibration = Calibration::default();
         let mut entities: Vec<String> = Vec::new();
         let mut finalized = 0u64;
-        if pos + 80 <= body.len() {
+        if pos == body.len() {
+            if !legacy { return Err("truncated brain state tail".into()); }
+        } else {
+            if pos + 80 > body.len() { return Err("truncated brain state tail".into()); }
             for bin in calibration.bins.iter_mut() {
                 let n = u32::from_le_bytes(body[pos..pos + 4].try_into().unwrap());
                 let correct = u32::from_le_bytes(body[pos + 4..pos + 8].try_into().unwrap());
@@ -1167,12 +1358,20 @@ impl CentralExecutive {
             }
             entities = get_strs(&mut pos)?;
             if entities.len() > 16 { return Err("discourse entities out of bounds".into()); }
-            if pos + 8 <= body.len() {
+            if pos == body.len() {
+                if !legacy { return Err("truncated brain state tail".into()); }
+            } else if pos + 8 == body.len() {
                 finalized = u64::from_le_bytes(body[pos..pos + 8].try_into().unwrap());
+                pos += 8;
+            } else {
+                return Err("trailing bytes in brain state".into());
             }
         }
+        if pos != body.len() { return Err("trailing bytes in brain state".into()); }
         // All validated: commit.
+        self.titans.w1 = w1;
         self.titans.w2 = w2;
+        self.titans.momentum = momentum;
         self.esn.readout = readout;
         self.teacher.records = teacher.iter().filter_map(|line| {
             let (prompt, response) = line.split_once('\t')?;
@@ -1206,8 +1405,31 @@ mod tests {
         let after = t.write(&x, &y, 0.0);
         assert!(after < first, "{after} !< {first}");
         let before = t.skipped;
+        let (w1_before, w2_before) = (t.w1.clone(), t.w2.clone());
         t.write(&x, &t.read(&x), 1.0); // predictable: gated skip
         assert_eq!(t.skipped, before + 1);
+        assert_eq!(t.w1, w1_before, "gated write must not touch w1");
+        assert_eq!(t.w2, w2_before, "gated write must not touch w2");
+    }
+    #[test] fn titans_full_mlp_write_trains_w1_and_w2() {
+        // Regression: w1 was frozen forever (only w2 updated) and the
+        // w1 half of the momentum buffer was never used.
+        let mut t = TitansMemory::new();
+        let (w1_init, w2_init) = (t.w1.clone(), t.w2.clone());
+        let x = bundle("capital of france");
+        let y = bundle("paris");
+        let first = t.write(&x, &y, 0.0);
+        for _ in 0..40 { t.write(&x, &y, 0.0); }
+        let after = t.write(&x, &y, 0.0);
+        assert!(after < first, "loss must drop: {after} !< {first}");
+        assert_ne!(t.w1, w1_init, "w1 must train online, not stay frozen");
+        assert_ne!(t.w2, w2_init, "w2 must train online");
+        let off = TITANS_HIDDEN * DIM;
+        assert!(t.momentum[..off].iter().any(|v| *v != 0.0),
+            "w1 half of momentum buffer must be used");
+        assert!(t.momentum[off..].iter().any(|v| *v != 0.0),
+            "w2 half of momentum buffer must be used");
+        assert!(t.w1.iter().chain(&t.w2).all(|v| v.is_finite()));
     }
     #[test] fn esn_rls_adapts() {
         let mut e = EsnRls::new();
@@ -1325,6 +1547,108 @@ mod tests {
         assert!(loaded.skills.expand("ship").is_some());
         let mut bytes = std::fs::read(&path).unwrap();
         bytes[20] ^= 0xff;
+        std::fs::write(&path, bytes).unwrap();
+        assert!(CentralExecutive::new().load_state(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test] fn persistence_v2_round_trips_titans_w1_w2_momentum() {
+        let dir = crate::test_support::unique_temp_path("keim-brain-v2");
+        let path = dir.join("brain.state");
+        let mut brain = CentralExecutive::new();
+        // Train so w1/w2/momentum all differ from init/zero.
+        for _ in 0..10 {
+            brain.titans.write(&bundle("capital of france"), &bundle("paris"), 0.0);
+        }
+        assert_ne!(brain.titans.w1, TitansMemory::new().w1);
+        brain.save_state(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[..8], b"KEIMBRN2");
+        let mut loaded = CentralExecutive::new();
+        loaded.load_state(&path).unwrap();
+        assert_eq!(loaded.titans.w1, brain.titans.w1, "w1 must round-trip");
+        assert_eq!(loaded.titans.w2, brain.titans.w2, "w2 must round-trip");
+        assert_eq!(loaded.titans.momentum, brain.titans.momentum,
+            "momentum must round-trip");
+        assert_eq!(loaded.esn.readout, brain.esn.readout);
+        // Trailing byte with a repaired checksum still fails closed.
+        let mut trailed = bytes[..bytes.len() - 8].to_vec();
+        trailed.push(0xAB);
+        let checksum = fnv(&trailed);
+        trailed.extend_from_slice(&checksum.to_le_bytes());
+        std::fs::write(&path, &trailed).unwrap();
+        assert!(CentralExecutive::new().load_state(&path).is_err(),
+            "trailing bytes must be rejected");
+        // Truncation fails closed.
+        std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(CentralExecutive::new().load_state(&path).is_err(),
+            "truncated state must be rejected");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test] fn persistence_v1_legacy_loads_with_deterministic_w1() {
+        // Hand-build KEIMBRN1 bytes exactly as the old writer did:
+        // magic, w2, ESN readout, teacher/negative/skills strings,
+        // optional tail, FNV checksum. No w1/momentum on disk.
+        let dir = crate::test_support::unique_temp_path("keim-brain-v1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("brain.state");
+        let w2: Vec<f32> = (0..DIM * TITANS_HIDDEN).map(|i| i as f32 * 0.001 - 1.0).collect();
+        let readout: Vec<f32> = (0..DIM * RESERVOIR).map(|i| i as f32 * -0.0005).collect();
+        let build = |with_tail: bool| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"KEIMBRN1");
+            let put_f32s = |buf: &mut Vec<u8>, v: &[f32]| {
+                buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                for x in v { buf.extend_from_slice(&x.to_le_bytes()); }
+            };
+            let put_strs = |buf: &mut Vec<u8>, items: &[String]| {
+                buf.extend_from_slice(&(items.len() as u64).to_le_bytes());
+                for it in items {
+                    buf.extend_from_slice(&(it.len() as u64).to_le_bytes());
+                    buf.extend_from_slice(it.as_bytes());
+                }
+            };
+            put_f32s(&mut buf, &w2);
+            put_f32s(&mut buf, &readout);
+            put_strs(&mut buf, &["capital of france\tParis".to_string()]);
+            put_strs(&mut buf, &["clone everything".to_string()]);
+            put_strs(&mut buf, &["ship\tbuild\ttag".to_string()]);
+            if with_tail {
+                for _ in 0..10 {
+                    buf.extend_from_slice(&0u32.to_le_bytes());
+                    buf.extend_from_slice(&0u32.to_le_bytes());
+                }
+                put_strs(&mut buf, &["Rust".to_string()]);
+                buf.extend_from_slice(&7u64.to_le_bytes());
+            }
+            let checksum = fnv(&buf);
+            buf.extend_from_slice(&checksum.to_le_bytes());
+            buf
+        };
+        for with_tail in [true, false] {
+            std::fs::write(&path, build(with_tail)).unwrap();
+            // Load into a brain whose w1/momentum were already trained:
+            // legacy load must reset both, not keep the trained values.
+            let mut loaded = CentralExecutive::new();
+            for _ in 0..5 {
+                loaded.titans.write(&bundle("hello world"), &bundle("greeting"), 0.0);
+            }
+            assert_ne!(loaded.titans.w1, TitansMemory::new().w1);
+            loaded.load_state(&path).unwrap();
+            assert_eq!(loaded.titans.w2, w2, "legacy w2 must be restored");
+            assert_eq!(loaded.esn.readout, readout);
+            assert_eq!(loaded.titans.w1, TitansMemory::new().w1,
+                "legacy w1 must fall back to deterministic init");
+            assert!(loaded.titans.momentum.iter().all(|v| *v == 0.0),
+                "legacy momentum must be zeroed");
+            assert_eq!(loaded.teacher.records[0].response, "Paris");
+            if with_tail {
+                assert_eq!(loaded.discourse.entities, vec!["Rust".to_string()]);
+                assert_eq!(loaded.finalized_answers, 7);
+            }
+        }
+        // Corrupt legacy bytes fail closed too.
+        let mut bytes = build(true);
+        bytes[30] ^= 0xff;
         std::fs::write(&path, bytes).unwrap();
         assert!(CentralExecutive::new().load_state(&path).is_err());
         let _ = std::fs::remove_dir_all(&dir);

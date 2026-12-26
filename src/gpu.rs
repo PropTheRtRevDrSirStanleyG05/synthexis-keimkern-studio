@@ -2744,7 +2744,6 @@ pub struct GpuPanelState {
     pub choice: DeviceChoice,
     pub info: Option<GpuInfo>,
     pub report: Option<SelfTestReport>,
-    pub seedify_report: Option<String>,
     pub status: String,
     // Per-frame render caches. The panel used to construct a whole
     // KeimModel and re-format every summary on every egui frame;
@@ -2765,7 +2764,6 @@ impl Default for GpuPanelState {
             choice: DeviceChoice::Auto,
             info: None,
             report: None,
-            seedify_report: None,
             status: String::new(),
             cached_budget_label: None,
             cached_estimate_label: None,
@@ -2851,10 +2849,6 @@ pub fn gpu_panel(ui: &mut eframe::egui::Ui, st: &mut GpuPanelState) {
             st.set_report(self_test());
             st.status = "self-test done".into();
         }
-        if ui.button("Run GPU seedify self-test").clicked() {
-            st.seedify_report = Some(crate::gpu_seedify::panel_self_test());
-            st.status = "seedify self-test done".into();
-        }
     });
     ui.label("Device choice applies to Chimera Layers, the Pseudo-AI brain, and seedification (keimseed --gpu auto/cpu/gpu): candidate screening + least-squares + quantization on GPU, ~16 MiB VRAM streaming chunks, clean CPU fallback. Explicit CPU forces every CPU reference path.");
     if let Some(summary) = &st.cached_info_summary {
@@ -2867,9 +2861,6 @@ pub fn gpu_panel(ui: &mut eframe::egui::Ui, st: &mut GpuPanelState) {
     }
     if let Some(summary) = &st.cached_report_summary {
         ui.label(summary);
-    }
-    if let Some(r) = &st.seedify_report {
-        ui.label(r);
     }
     if !st.status.is_empty() {
         ui.label(&st.status);

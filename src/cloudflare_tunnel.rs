@@ -57,7 +57,6 @@ impl CloudflareTunnel {
             checkpoint: checkpoint.to_string(),
             token: None,
             session_dir: None,
-            library_dir: None,
             backend: BackendMode::ChimeraPseudoOnly,
             public_api: true,
             gguf_model_path: None,

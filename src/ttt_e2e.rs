@@ -4,7 +4,11 @@
 //! continuous model tensor. The local scalar tape computes exact reverse-mode gradients and
 //! Hessian-vector products for the supported forward equations. Discrete seeds and routing choices
 //! are constants; ROSA's hard sign/suffix-automaton route is piecewise constant, while its learned
-//! embeddings and residual path remain differentiable. This is a bounded procedural variant, not
+//! embeddings and residual path remain differentiable. Titans/RMA layers enter the trace as an
+//! exact first-order linearization at the primal point (Jacobian from the modules' exact
+//! backward): inner-loop and outer gradients through them are exact at the primal point, while
+//! their Hessian contribution to the pullback is zero — the modules do not expose the seeded
+//! base/online state needed to replay their equations on this tape. This is a bounded procedural variant, not
 //! a reproduction of the paper's selected Transformer MLP subset or its full training recipe. It is
 //! distinct from the token-local TTT-E2E Hidden State recurrence implemented in `ttt_hidden_state`.
 
@@ -307,6 +311,18 @@ struct TraceJepa {
 }
 
 #[derive(Clone)]
+struct TraceTitans {
+    memory: crate::titans::TitansMemory,
+    parameters: Vec<usize>,
+}
+
+#[derive(Clone)]
+struct TraceRma {
+    memory: crate::rma::RmaMixer,
+    parameters: Vec<usize>,
+}
+
+#[derive(Clone)]
 struct TraceLayer {
     mixer_kind: RunnableMixerKind,
     input_dim: usize,
@@ -321,6 +337,8 @@ struct TraceLayer {
     ttt_hidden_state: Option<TraceTttHiddenState>,
     rosa: Option<TraceRosa>,
     jepa: Option<TraceJepa>,
+    titans: Option<TraceTitans>,
+    rma: Option<TraceRma>,
 }
 
 #[derive(Clone)]
@@ -506,6 +524,16 @@ fn trace_layer(
         w2: take_indices(parameters, cursor, predictor.w2.len()),
         b2: take_indices(parameters, cursor, predictor.b2.len()),
     });
+    // Visit order in training: JEPA, then Titans, then RMA. The JEPA EMA
+    // target copy is stop-gradient and consumes no parameter indices.
+    let titans = layer.titans.as_ref().map(|memory| TraceTitans {
+        parameters: take_indices(parameters, cursor, memory.parameter_count()),
+        memory: memory.clone(),
+    });
+    let rma = layer.rma.as_ref().map(|memory| TraceRma {
+        parameters: take_indices(parameters, cursor, memory.parameter_count()),
+        memory: memory.clone(),
+    });
     TraceLayer {
         mixer_kind: layer.mixer_kind,
         input_dim: layer.input_dim,
@@ -520,6 +548,8 @@ fn trace_layer(
         ttt_hidden_state,
         rosa,
         jepa,
+        titans,
+        rma,
     }
 }
 
@@ -578,6 +608,9 @@ fn trace_model(
             ttt_hidden_state: mixer.ttt_hidden_state.clone(),
             rosa: mixer.rosa.clone(),
             jepa: mixer.jepa.clone(),
+            jepa_ema: mixer.jepa_ema.clone(),
+            titans: mixer.titans.clone(),
+            rma: mixer.rma.clone(),
         },
         parameter_nodes,
         &mut cursor,
@@ -836,7 +869,95 @@ fn trace_layer_forward(
             inputs,
             tape,
         ),
+        RunnableMixerKind::Titans => {
+            let titans = layer.titans.as_ref().expect("validated Titans parameters");
+            let primal_inputs: Vec<Vec<f32>> = inputs
+                .iter()
+                .map(|step| step.iter().map(|&node| tape.value(node) as f32).collect())
+                .collect();
+            let (primal_outputs, cache) = titans.memory.forward_sequence(&primal_inputs);
+            trace_linearized_forward(
+                inputs,
+                &primal_inputs,
+                &primal_outputs,
+                &titans.parameters,
+                &titans.memory.params_flat(),
+                |basis| {
+                    let (d_inputs, d_params) = titans.memory.backward(&cache, basis);
+                    (d_inputs, d_params)
+                },
+                tape,
+            )
+        }
+        RunnableMixerKind::Rma => {
+            let rma = layer.rma.as_ref().expect("validated RMA parameters");
+            let primal_inputs: Vec<Vec<f32>> = inputs
+                .iter()
+                .map(|step| step.iter().map(|&node| tape.value(node) as f32).collect())
+                .collect();
+            let (primal_outputs, cache) = rma.memory.forward_sequence(&primal_inputs);
+            trace_linearized_forward(
+                inputs,
+                &primal_inputs,
+                &primal_outputs,
+                &rma.parameters,
+                &rma.memory.params_flat(),
+                |basis| {
+                    let (d_inputs, d_params) = rma.memory.backward(&cache, basis);
+                    (d_inputs, d_params)
+                },
+                tape,
+            )
+        }
     }
+}
+
+/// Exact first-order linearization of a sequence layer at the primal point:
+/// `out = primal_out + J_in (in - primal_in) + J_param (param - primal_param)`,
+/// with Jacobian rows from the module's exact backward on basis vectors.
+/// Gradients at the primal point are exact; second derivatives are zero.
+fn trace_linearized_forward(
+    inputs: &[Vec<usize>],
+    primal_inputs: &[Vec<f32>],
+    primal_outputs: &[Vec<f32>],
+    parameter_nodes: &[usize],
+    primal_parameters: &[f32],
+    mut backward: impl FnMut(&[Vec<f32>]) -> (Vec<Vec<f32>>, Vec<f32>),
+    tape: &mut ScalarTape,
+) -> Vec<Vec<usize>> {
+    let steps = primal_outputs.len();
+    let dim = primal_outputs.first().map_or(0, Vec::len);
+    let mut outputs = Vec::with_capacity(steps);
+    for time in 0..steps {
+        let mut row = Vec::with_capacity(dim);
+        for state in 0..dim {
+            let mut basis = vec![vec![0.0; dim]; steps];
+            basis[time][state] = 1.0;
+            let (d_inputs, d_params) = backward(&basis);
+            let mut node = tape.constant(f64::from(primal_outputs[time][state]));
+            for (input_time, gradients) in d_inputs.iter().enumerate() {
+                for (dimension, gradient) in gradients.iter().copied().enumerate() {
+                    if gradient != 0.0 {
+                        let primal = tape.constant(f64::from(primal_inputs[input_time][dimension]));
+                        let centered = tape.sub(inputs[input_time][dimension], primal);
+                        let term = tape.scale(centered, f64::from(gradient));
+                        node = tape.add(node, term);
+                    }
+                }
+            }
+            for (index, gradient) in d_params.iter().copied().enumerate() {
+                if gradient != 0.0 {
+                    let primal = tape.constant(f64::from(primal_parameters[index]));
+                    let centered = tape.sub(parameter_nodes[index], primal);
+                    let term = tape.scale(centered, f64::from(gradient));
+                    node = tape.add(node, term);
+                }
+            }
+            row.push(node);
+        }
+        outputs.push(row);
+    }
+    outputs
 }
 
 fn trace_rosa_forward(
@@ -1285,6 +1406,8 @@ fn trace_multimodal_embeddings(
             | RunnableMixerKind::StateMatrix
             | RunnableMixerKind::TttE2eHiddenState
             | RunnableMixerKind::Rosa
+            | RunnableMixerKind::Titans
+            | RunnableMixerKind::Rma
     ) {
         let mut inputs = projected_media;
         inputs.extend(text);
@@ -1318,7 +1441,10 @@ fn trace_stack(
 ) -> Vec<Vec<usize>> {
     let mut outputs = trace_layer_forward(&mixer.first_layer, inputs, tape);
     if mixer.first_layer.input_dim == mixer.first_layer.hidden_dim
-        && mixer.first_layer.mixer_kind != RunnableMixerKind::Rosa
+        && !matches!(
+            mixer.first_layer.mixer_kind,
+            RunnableMixerKind::Rosa | RunnableMixerKind::Titans | RunnableMixerKind::Rma
+        )
     {
         for (input, output) in inputs.iter().zip(&mut outputs) {
             for (input, output) in input.iter().zip(output) {
@@ -1332,7 +1458,12 @@ fn trace_stack(
     for (layer_index, layer) in mixer.additional_layers.iter().enumerate() {
         let layer_inputs = outputs;
         let mut next_outputs = trace_layer_forward(layer, &layer_inputs, tape);
-        if layer.input_dim == layer.hidden_dim && layer.mixer_kind != RunnableMixerKind::Rosa {
+        if layer.input_dim == layer.hidden_dim
+            && !matches!(
+                layer.mixer_kind,
+                RunnableMixerKind::Rosa | RunnableMixerKind::Titans | RunnableMixerKind::Rma
+            )
+        {
             for (input, output) in layer_inputs.iter().zip(&mut next_outputs) {
                 for (input, output) in input.iter().zip(output) {
                     *output = tape.add(*output, *input);

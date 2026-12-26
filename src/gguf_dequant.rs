@@ -17,7 +17,7 @@
 //! types from this set, so they work as long as every tensor type is
 //! in the table.
 
-use crate::seedify::f16_to_f32;
+use crate::model_file::f16_to_f32;
 
 /// (gguf type id, name, elements per block, bytes per block)
 pub const GGUF_QUANT_TYPES: &[(u32, &str, usize, usize)] = &[
@@ -277,7 +277,7 @@ pub fn min_source_quant(tier: &str) -> (&'static str, &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::seedify::f32_to_f16;
+    use crate::model_file::f32_to_f16;
 
     fn blk(ty: u32) -> Vec<u8> {
         let (_, _, bytes) = quant_type(ty).unwrap();

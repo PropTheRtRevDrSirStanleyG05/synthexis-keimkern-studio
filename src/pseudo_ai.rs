@@ -3668,6 +3668,15 @@ impl PseudoEngine {
         if let Some(a) = date_answer(&n) {
             return Some(a);
         }
+        // Calculator grounding NL tier (Stanley 2026-12-25): word
+        // numbers, percent/unit/symbolic phrasings the tiers above
+        // miss, computed exactly by the ported calculator engines.
+        // Fail-closed: ask() Err means no answer from this tier.
+        if crate::calc_nl::looks_like_math_question(q) {
+            if let Ok(a) = crate::calc_nl::ask(q) {
+                return ans(a.text, 1.0, "calculator-grounding");
+            }
+        }
         if let Some(a) = planner_answer(&n) {
             return Some(a);
         }
@@ -3844,6 +3853,7 @@ impl PseudoEngine {
                             GenerationSource::Gguf => "generation-memory-gguf",
                             GenerationSource::FrontierAgent => "generation-memory-frontier-agent",
                             GenerationSource::HumanAuthored => "generation-memory-human-authored",
+                            GenerationSource::ExternalApi => "generation-memory-external-api",
                             GenerationSource::Other => "generation-memory-other",
                         },
                     })
@@ -3983,7 +3993,10 @@ mod tests {
         assert_eq!(ask(&e, "derivative of 3x^2 + 2x - 5"), "6x^1 + 2");
         assert_eq!(ask(&e, "what is 5!"), "120");
         assert!(e.answer("what is the meaning of life").is_none());
-        assert!(e.answer("solve x^2 = 4").is_none()); // nonlinear: decline
+        // Nonlinear solve now answered by calculator-grounding NL tier
+        // (bisection root, verified): x = -2 (one of the two roots).
+        let solved = ask(&e, "solve x^2 = 4");
+        assert!(solved.contains("x = -2") || solved.contains("x = 2"), "{solved}");
     }
     #[test]
     fn units_dates() {

@@ -20,6 +20,7 @@ const MEMORY_FILE_VERSION: u32 = 1;
 pub enum GenerationSource {
     Seeded,
     Gguf,
+    ExternalApi,
     FrontierAgent,
     HumanAuthored,
     Other,
@@ -30,6 +31,7 @@ impl GenerationSource {
         match self {
             Self::Seeded => "seeded",
             Self::Gguf => "gguf",
+            Self::ExternalApi => "external_api",
             Self::FrontierAgent => "frontier_agent",
             Self::HumanAuthored => "human_authored",
             Self::Other => "other",
@@ -40,6 +42,7 @@ impl GenerationSource {
         match label {
             "seeded" => Some(Self::Seeded),
             "gguf" => Some(Self::Gguf),
+            "external_api" => Some(Self::ExternalApi),
             "frontier_agent" => Some(Self::FrontierAgent),
             "human_authored" => Some(Self::HumanAuthored),
             "other" => Some(Self::Other),

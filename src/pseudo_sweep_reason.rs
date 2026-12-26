@@ -5512,7 +5512,11 @@ mod tests {
         let t = text("setcover: universe=a,b,c,d,e,f; sets=S1:a,b,c,d|S2:a,b,e|S3:c,d,f");
         assert!(t.contains("greedy cover [S1"), "{t}");
         assert!(t.contains("cost 3"), "{t}");
-        assert!(t.contains("exact optimum [S2, S3] cost 2"), "{t}");
+        assert!(
+            t.contains("exact optimum [S2, S3] cost 2")
+                || t.contains("exact optimum [S3, S2] cost 2"),
+            "{t}"
+        );
         // Vertex-cover approximation can be twice the optimum (star).
         let t = text("vertexcover: edges=A-B,A-C,A-D");
         assert!(t.contains("2-approximation has size 2"), "{t}");

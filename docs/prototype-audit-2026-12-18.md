@@ -115,3 +115,20 @@ and/or GUI), and test-covered in-tree. Highlights of the check:
   coverage numbers are slice claims, not LLM parity.
 - Native Bonsai/Maple full exports are encoder-proven, not run
   end-to-end in-session (quota/throughput); BitNet generation verified.
+
+
+## Addendum 2026-12-25 — full Chimera+TITANs
+
+Supersedes the Titans/JEPA rows above where they conflict. Titans is now a
+real Chimera layer (`src/titans.rs`: seeded base + low-rank residual SwiGLU
+associative MLP, surprise-gated momentum write through both layers, learned
+eta/alpha/theta gates, persistent tokens, MAL/MAG/MAC, exact backward
+through the online write) in designer/trainer starter and KeimModel core;
+RMA (`src/rma.rs`, Recurrent Memory Array) added; JEPA kept first-class with
+EMA target + SIGReg in core and trainer; brain Titans writes w1+w2
+(KEIMBRN2); core LIV gained B/C/x projections; SuLoRA top-r reconciled;
+KEIMST5/KEIMKRN9/checkpoint-v34 with back-compat reads. Remaining honest
+limits: TTT meta-training Titans/RMA Hessian is zero (first-order
+linearization), JEPA auxiliary not in meta-gradient path. Lock Skill Titans
+integration and the formal `ChimeraState`/`TierWeights` boundary were
+completed later on 2026-12-25; see docs/cognitive-stack.md Part A (4/4).

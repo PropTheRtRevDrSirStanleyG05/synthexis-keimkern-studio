@@ -91,8 +91,9 @@ use crate::gguf_runtime::{
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BackendMode {
+    /// Tier 1 Chimera core generation (stored weights; Seed AI removed).
     #[default]
-    Seeded,
+    Chimera,
     Gguf,
     /// Pseudo-AI only; no checkpoint or generative escalation is loaded.
     PseudoOnly,
@@ -112,14 +113,13 @@ pub struct ApiConfig {
     /// (KEIMSES1 files) and Pseudo-AI generation memory.
     /// Env KEIMKERN_SESSION_DIR also honored.
     pub session_dir: Option<String>,
-    /// Directory of seeded experts (.keimseed/.keimnsd), scanned
-    /// header-only at startup for /v1/orion-synthexis/experts.
-    /// Env KEIMKERN_LIBRARY_DIR also honored; otherwise a few
-    /// conventional locations are probed (see resolve_library_dir).
-    pub library_dir: Option<String>,
     /// Experimental task-conditioned Pseudo-AI specialist mixing.
     /// Disabled by default until paired held-out results support enabling it.
     pub pseudo_hypernetwork: bool,
+    /// Tier 2 No-Auth/BYOK API escalation. Outbound OFF by default.
+    pub escalation: crate::escalation::EscalationConfig,
+    /// Reasoning-core preset (effective compute): off/1b(default)/4b/9b.
+    pub reasoning_preset: crate::reasoning_core::ReasoningPreset,
     /// The API exposes one combined model; this selects only its escalation backend.
     pub backend: BackendMode,
     /// Apply anonymous web-service limits and privacy boundaries.
@@ -138,8 +138,8 @@ impl std::fmt::Debug for ApiConfig {
             .field("checkpoint", &self.checkpoint)
             .field("token", &self.token.as_ref().map(|_| "[redacted]"))
             .field("session_dir", &self.session_dir)
-            .field("library_dir", &self.library_dir)
             .field("pseudo_hypernetwork", &self.pseudo_hypernetwork)
+            .field("escalation_enabled", &self.escalation.enabled)
             .field("backend", &self.backend)
             .field("public_api", &self.public_api)
             .field("gguf_model_path", &self.gguf_model_path)
@@ -154,9 +154,12 @@ impl Default for ApiConfig {
             checkpoint: "keimkern-scaled.ckpt".to_string(),
             token: None,
             session_dir: None,
-            library_dir: None,
             pseudo_hypernetwork: false,
-            backend: BackendMode::Seeded,
+            escalation: crate::escalation::EscalationConfig::from_env(),
+            reasoning_preset: std::env::var("KEIMKERN_REASONING_PRESET").ok()
+                .and_then(|v| crate::reasoning_core::ReasoningPreset::from_label(&v))
+                .unwrap_or_default(),
+            backend: BackendMode::Chimera,
             public_api: false,
             gguf_model_path: None,
             #[cfg(not(target_os = "android"))]
@@ -219,10 +222,8 @@ struct Shared {
     /// Unified pseudo<->real session state per (model id, session id).
     store: Mutex<SessionStore>,
     stats: Mutex<ApiStats>,
-    library_dir: Option<String>,
-    library_error: Option<String>,
-    experts: Vec<ExpertInfo>,
     pseudo_hypernetwork: bool,
+    escalation: crate::escalation::EscalationConfig,
     public_api: bool,
     public_request_times: Mutex<VecDeque<Instant>>,
     /// Actual bound address; drives Host/Origin policy (loopback
@@ -332,7 +333,6 @@ impl Shared {
             "hdc" => "hdc",
             "retrieval" => "retrieval",
             "keimkern-core" => "keimkern-core",
-            "seeded-experts" => "seeded-experts",
             _ => "orion-synthexis",
         };
         let mut attribution = crate::pseudo_everywhere::Attribution::pseudo(
@@ -591,271 +591,6 @@ impl Shared {
         let grounding = self.pseudo.lock().unwrap().grounding_sources(query);
         crate::pseudo_longform::answer(query, &grounding)
     }
-}
-
-/// One seeded expert in the library directory. Header-only metadata:
-/// scanning never loads weights, so listing/selecting a multi-GB
-/// flagship costs kilobytes of RAM (docs/demo.md).
-#[derive(Clone, Debug)]
-struct ExpertInfo {
-    id: String,
-    file: String,
-    path: String,
-    kind: &'static str, // "keimseed" | "keimnsd-native"
-    bytes: u64,
-    tensors: Option<usize>,
-    layers: Option<usize>,
-    hidden: Option<usize>,
-    weights: Option<u64>,
-    mlp_only: bool,
-    conductor_compatible: bool,
-    runnable_via: &'static str,
-    run_command: String,
-    error: Option<String>,
-}
-impl ExpertInfo {
-    fn to_json(&self) -> Value {
-        json!({
-            "id": self.id, "file": self.file, "path": self.path,
-            "kind": self.kind, "bytes": self.bytes,
-            "gib": (self.bytes as f64 / 1073741824.0 * 1000.0).round() / 1000.0,
-            "tensors": self.tensors, "layers": self.layers,
-            "hidden": self.hidden, "weights": self.weights,
-            "approx_bpw": self.weights.filter(|w| *w > 0)
-                .map(|w| (self.bytes as f64 * 8.0 / w as f64 * 1000.0).round() / 1000.0),
-            "mlp_only": self.mlp_only,
-            "conductor_compatible": self.conductor_compatible,
-            "runnable_via": self.runnable_via,
-            "run_command": self.run_command,
-            "error": self.error,
-        })
-    }
-}
-
-fn resolve_library_dir(config: &ApiConfig) -> Option<String> {
-    if let Some(d) = &config.library_dir {
-        return Some(d.clone());
-    }
-    if let Ok(d) = std::env::var("KEIMKERN_LIBRARY_DIR") {
-        if !d.is_empty() {
-            return Some(d);
-        }
-    }
-    let mut cands = vec![
-        "seedify-library".to_string(),
-        "../seedify-library".to_string(),
-    ];
-    if let Ok(home) = std::env::var("HOME") {
-        cands.push(format!("{home}/workspace/seedify-library"));
-    }
-    cands.into_iter().find(|d| std::path::Path::new(d).is_dir())
-}
-
-/// Cheap .keimnsd header peek: magic/version + tensor count via seek
-/// past the metadata section (open_native_seed would read up to
-/// 64 MiB of front matter per file; listing must stay near-free).
-fn native_tensor_count(path: &str) -> Result<usize, String> {
-    use std::io::{Seek, SeekFrom};
-    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut head = [0u8; 28];
-    f.read_exact(&mut head).map_err(|e| e.to_string())?;
-    if &head[..8] != b"KEIMNSD1" {
-        return Err("bad KEIMNSD1 magic".into());
-    }
-    let meta_len = u64::from_le_bytes(head[20..28].try_into().unwrap());
-    f.seek(SeekFrom::Start(28 + meta_len))
-        .map_err(|e| e.to_string())?;
-    let mut n = [0u8; 8];
-    f.read_exact(&mut n).map_err(|e| e.to_string())?;
-    Ok(u64::from_le_bytes(n) as usize)
-}
-
-fn scan_library(dir: &str) -> Result<Vec<ExpertInfo>, String> {
-    let mut names: Vec<String> = std::fs::read_dir(dir)
-        .map_err(|e| format!("cannot read library dir {dir}: {e}"))?
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.ends_with(".keimseed") || n.ends_with(".keimnsd"))
-        .collect();
-    names.sort();
-    let mut out = Vec::new();
-    for file in names {
-        let path = format!("{}/{}", dir.trim_end_matches('/'), file);
-        let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let id = file
-            .trim_end_matches(".keimseed")
-            .trim_end_matches(".keimnsd")
-            .to_string();
-        let mut info = ExpertInfo {
-            id: id.clone(),
-            file: file.clone(),
-            path: path.clone(),
-            kind: if file.ends_with(".keimnsd") {
-                "keimnsd-native"
-            } else {
-                "keimseed"
-            },
-            bytes,
-            tensors: None,
-            layers: None,
-            hidden: None,
-            weights: None,
-            mlp_only: false,
-            conductor_compatible: false,
-            runnable_via: "unavailable",
-            run_command: String::new(),
-            error: None,
-        };
-        if info.kind == "keimnsd-native" {
-            match native_tensor_count(&path) {
-                Ok(n) => info.tensors = Some(n),
-                Err(e) => info.error = Some(e),
-            }
-            if id.to_ascii_lowercase().contains("bitnet") {
-                info.runnable_via = "native-bitnet-runner";
-                info.run_command = format!(
-                    "rustc --edition=2021 -O examples/native_export.rs -o /tmp/native_export && /tmp/native_export run-bitnet {path} \"The capital of France is\" 16");
-            } else {
-                // No Bonsai/Maple native runner is claimed
-                // (docs/native-runners.md): exact/stock GGUF export
-                // is the runnable path.
-                info.runnable_via = "gguf-export (no native runner claimed)";
-                info.run_command = format!(
-                    "rustc --edition=2021 -O examples/native_export.rs -o /tmp/native_export && /tmp/native_export export {path} /tmp/{id}.gguf stock");
-            }
-        } else {
-            match crate::seedify::open_seed_file(&path) {
-                Ok(seed) => {
-                    info.tensors = Some(seed.tensors.len());
-                    let mut weights: u64 = 0;
-                    let mut max_layer: Option<usize> = None;
-                    let (mut has_mlp, mut has_attn_or_embed) = (false, false);
-                    for t in &seed.tensors {
-                        weights = weights.saturating_add(
-                            t.shape
-                                .iter()
-                                .fold(1u64, |a, d| a.saturating_mul(*d as u64)),
-                        );
-                        let n = t.name.to_ascii_lowercase();
-                        if n.contains("ffn") || n.contains("mlp") {
-                            has_mlp = true;
-                        }
-                        if n.contains("attn")
-                            || n.contains("embed")
-                            || n.contains("token_embd")
-                            || n.contains("lm_head")
-                            || n == "output.weight"
-                        {
-                            has_attn_or_embed = true;
-                        }
-                        for prefix in ["blk.", "model.layers."] {
-                            if let Some(rest) = n.strip_prefix(prefix) {
-                                if let Some((num, _)) = rest.split_once('.') {
-                                    if let Ok(l) = num.parse::<usize>() {
-                                        max_layer = Some(max_layer.map_or(l, |m: usize| m.max(l)));
-                                    }
-                                }
-                            }
-                        }
-                        if (n.ends_with("output_norm.weight")
-                            || n.ends_with("ffn_norm.weight")
-                            || n.ends_with("post_attention_layernorm.weight"))
-                            && t.shape.len() == 1
-                        {
-                            info.hidden = Some(t.shape[0]);
-                        }
-                    }
-                    info.weights = Some(weights);
-                    info.layers = max_layer.map(|l| l + 1);
-                    info.mlp_only = has_mlp && !has_attn_or_embed;
-                    info.conductor_compatible = seed.tensors.iter().any(|t| {
-                        t.name == "blk.0.ffn_gate.weight"
-                            || t.name == "blk.0.ffn_gate_exps.weight"
-                            || t.name == "model.layers.0.mlp.gate_proj.weight"
-                    });
-                    if info.conductor_compatible {
-                        info.runnable_via = "conductor-host (streamed MLP expert)";
-                        info.run_command = format!(
-                            "cargo run --release --example conductor_host -- gen --expert {path} --mix 2 --alpha 0.1 --max-new 8");
-                    } else {
-                        info.runnable_via = "seed-archive (no conductor MLP layout)";
-                        info.run_command =
-                            format!("cargo run --release --bin keimseed -- info --input {path}");
-                    }
-                }
-                Err(e) => info.error = Some(e),
-            }
-        }
-        out.push(info);
-    }
-    Ok(out)
-}
-
-/// Single-best expert selection (Stanley: blend only when needed).
-/// Explicit id wins; else keyword match on the id; else the largest
-/// conductor-compatible MLP expert within the byte budget (flagship
-/// first), falling back to the largest expert of any kind in budget.
-/// Selection loads no weights.
-fn select_expert<'a>(
-    experts: &'a [ExpertInfo],
-    body: &Value,
-) -> Result<(&'a ExpertInfo, String, Vec<&'a ExpertInfo>), String> {
-    if experts.is_empty() {
-        return Err(
-            "no seeded experts in library (set --library DIR or KEIMKERN_LIBRARY_DIR)".into(),
-        );
-    }
-    if let Some(want) = body.get("expert_id").and_then(Value::as_str) {
-        let hit = experts
-            .iter()
-            .find(|e| e.id == want || e.file == want)
-            .ok_or_else(|| format!("unknown expert_id {want:?}"))?;
-        return Ok((hit, "explicit expert_id".into(), Vec::new()));
-    }
-    let max_bytes = body.get("max_bytes").and_then(Value::as_u64);
-    let in_budget = |e: &ExpertInfo| max_bytes.map_or(true, |m| e.bytes <= m);
-    let query = body
-        .get("query")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let tokens: Vec<&str> = query
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| t.len() >= 3)
-        .collect();
-    let scored: Vec<(i64, &ExpertInfo)> = experts
-        .iter()
-        .filter(|e| in_budget(e) && e.error.is_none())
-        .map(|e| {
-            let id = e.id.to_ascii_lowercase();
-            let mut score: i64 = tokens.iter().filter(|t| id.contains(**t)).count() as i64 * 1000;
-            if e.conductor_compatible && e.mlp_only {
-                score += 100;
-            } else if e.conductor_compatible {
-                score += 50;
-            }
-            // Largest-first tiebreak, capped so keywords dominate.
-            score += ((e.bytes / 100_000_000).min(40)) as i64;
-            (score, e)
-        })
-        .collect();
-    if scored.is_empty() {
-        return Err("no expert within max_bytes budget".into());
-    }
-    let mut ranked = scored;
-    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.id.cmp(&b.1.id)));
-    let reason = if tokens
-        .iter()
-        .any(|t| ranked[0].1.id.to_ascii_lowercase().contains(t))
-    {
-        format!("keyword match for query {query:?}, single-best")
-    } else if ranked[0].1.mlp_only && ranked[0].1.conductor_compatible {
-        "largest conductor-compatible MLP expert in budget, single-best".into()
-    } else {
-        "largest expert in budget, single-best".into()
-    };
-    let alternates = ranked.iter().skip(1).take(3).map(|(_, e)| *e).collect();
-    Ok((ranked[0].1, reason, alternates))
 }
 
 fn read_bounded_state_file(path: &std::path::Path, max_bytes: u64) -> Result<Vec<u8>, String> {
@@ -1198,13 +933,16 @@ pub fn start_server(config: &ApiConfig) -> Result<ApiServer, String> {
             "public API mode requires Pseudo-AI-only or Chimera + Pseudo-AI-only backend".into(),
         );
     }
+    if public_api && config.escalation.enabled {
+        return Err("public/tunnel profile must not enable Tier 2 API escalation (anonymous callers must not spend the user's quota/key)".into());
+    }
     if config.backend == BackendMode::ChimeraPseudoOnly && !public_api {
         return Err(
             "Chimera + Pseudo-AI-only mode is reserved for the isolated public/tunnel API".into(),
         );
     }
     let model = match config.backend {
-        BackendMode::Seeded | BackendMode::ChimeraPseudoOnly => {
+        BackendMode::Chimera | BackendMode::ChimeraPseudoOnly => {
             let mut model = load_checkpoint(&config.checkpoint).map_err(|e| {
                 format!(
                     "could not load Chimera checkpoint {}: {e}",
@@ -1220,9 +958,9 @@ pub fn start_server(config: &ApiConfig) -> Result<ApiServer, String> {
             model.enable_common_input_v1(32, 0.03).map_err(|error| {
                 format!("could not initialize common byte/event input: {error}")
             })?;
-            if public_api {
-                model.set_titans_mal_enabled(false);
-            }
+            // Tier consistency: Titans/RMA/JEPA are first-class Chimera
+            // stages wherever KeimModel runs, including the public API
+            // path; nothing disables them here.
             Some(model)
         }
         BackendMode::Gguf => {
@@ -1241,7 +979,13 @@ pub fn start_server(config: &ApiConfig) -> Result<ApiServer, String> {
             model.enable_common_input_v1(32, 0.03).map_err(|error| {
                 format!("could not initialize common byte/event input: {error}")
             })?;
-            model.set_titans_mal_enabled(false);
+            // GGUF boundary: the GGUF backend runs raw external weights
+            // (a different model); the KeimModel here provides Chimera
+            // state synchronization and logit fusion around it. When
+            // that KeimModel state is stepped for sync, its full Chimera
+            // stack steps too, including Titans/RMA/JEPA — they are not
+            // silently disabled. The GGUF weights themselves gain no
+            // Chimera layers; that is the documented boundary.
             Some(model)
         }
         BackendMode::PseudoOnly => None,
@@ -1249,19 +993,19 @@ pub fn start_server(config: &ApiConfig) -> Result<ApiServer, String> {
     if let Some(model) = model.as_ref() {
         if !model.jepa_enabled() {
             return Err(format!(
-                "checkpoint {} is a legacy model without JEPA; upgrade it and jointly train JEPA + TTT-E2E before combined Seeded or GGUF serving",
+                "checkpoint {} is a legacy model without JEPA; upgrade it and jointly train JEPA + TTT-E2E before combined Chimera or GGUF serving",
                 config.checkpoint
             ));
         }
         if model.jepa_training_steps() == 0 {
             return Err(format!(
-                "checkpoint {} contains an initialized but untrained JEPA predictor; jointly train and save the JEPA + TTT-E2E checkpoint before combined Seeded or GGUF inference",
+                "checkpoint {} contains an initialized but untrained JEPA predictor; jointly train and save the JEPA + TTT-E2E checkpoint before combined Chimera or GGUF inference",
                 config.checkpoint
             ));
         }
         if !model.ttt_e2e_enabled() || model.ttt_e2e_training_steps() == 0 {
             return Err(format!(
-                "checkpoint {} does not contain trained TTT-E2E Hidden State; upgrade it and jointly train JEPA + TTT-E2E before combined Seeded or GGUF inference",
+                "checkpoint {} does not contain trained TTT-E2E Hidden State; upgrade it and jointly train JEPA + TTT-E2E before combined Chimera or GGUF inference",
                 config.checkpoint
             ));
         }
@@ -1284,21 +1028,6 @@ pub fn start_server(config: &ApiConfig) -> Result<ApiServer, String> {
     let addr = listener
         .local_addr()
         .map_err(|e| format!("local_addr failed: {e}"))?;
-    let library_dir = if public_api {
-        None
-    } else {
-        resolve_library_dir(config)
-    };
-    let (experts, library_error) = match &library_dir {
-        Some(dir) => match scan_library(dir) {
-            Ok(list) => (list, None),
-            Err(e) => (Vec::new(), Some(e)),
-        },
-        None => (
-            Vec::new(),
-            Some("no library dir found (set --library DIR or KEIMKERN_LIBRARY_DIR)".to_string()),
-        ),
-    };
     let generation_memory_path = generation_memory_path(config);
     let pseudo_symbolic2_state_path = pseudo_symbolic2_state_path(config);
     let pseudo_symbolic2_aux_state_path = pseudo_symbolic2_aux_state_path(config);
@@ -1351,7 +1080,28 @@ pub fn start_server(config: &ApiConfig) -> Result<ApiServer, String> {
         pseudo_symbolic: Mutex::new(pseudo_more_symbolic::SymbolicEngine::new()),
         pseudo_symbolic2: Mutex::new(pseudo_symbolic2_engine),
         tools: Mutex::new(pseudo_tools::ToolRouter::with_builtins()),
-        brain: Mutex::new(crate::pseudo_brain::CentralExecutive::new()),
+        brain: Mutex::new({
+            let mut brain = crate::pseudo_brain::CentralExecutive::new();
+            brain.reasoning_preset = config.reasoning_preset;
+            match std::env::var("KEIMKERN_REASONING_CORE").as_deref() {
+                Ok("tiny") => {
+                    brain.reasoning_core = Some(std::sync::Arc::new(
+                        crate::reasoning_core::ReasoningCore::new(
+                            crate::reasoning_core::ReasoningConfig::tiny(),
+                        ),
+                    ));
+                }
+                Ok("full") => {
+                    brain.reasoning_core = Some(std::sync::Arc::new(
+                        crate::reasoning_core::ReasoningCore::new(
+                            crate::reasoning_core::ReasoningConfig::full(),
+                        ),
+                    ));
+                }
+                _ => {}
+            }
+            brain
+        }),
         cache: Mutex::new(ExactCache::new(256 * 1024)),
         sessions: Mutex::new(HashMap::new()),
         store: Mutex::new(SessionStore::new(
@@ -1368,10 +1118,8 @@ pub fn start_server(config: &ApiConfig) -> Result<ApiServer, String> {
         )),
         stats: Mutex::new(ApiStats::default()),
         everywhere: Mutex::new(crate::pseudo_everywhere::TierRegistry::default()),
-        library_dir,
-        library_error,
-        experts,
         pseudo_hypernetwork: config.pseudo_hypernetwork,
+        escalation: config.escalation.clone(),
         public_api,
         public_request_times: Mutex::new(VecDeque::new()),
         bind_addr: addr,
@@ -1500,7 +1248,7 @@ pub fn start_server(config: &ApiConfig) -> Result<ApiServer, String> {
 pub fn serve(config: &ApiConfig) -> Result<(), String> {
     let server = start_server(config)?;
     let backend = match config.backend {
-        BackendMode::Seeded => format!("seeded checkpoint {}", config.checkpoint),
+        BackendMode::Chimera => format!("chimera checkpoint {}", config.checkpoint),
         BackendMode::Gguf => config
             .gguf_model_path
             .as_deref()
@@ -1561,7 +1309,7 @@ fn role_from(model_id: &str, body: &Value) -> usize {
 
 fn backend_mode_label(backend: BackendMode) -> &'static str {
     match backend {
-        BackendMode::Seeded => "seeded",
+        BackendMode::Chimera => "chimera",
         BackendMode::Gguf => "gguf",
         BackendMode::PseudoOnly => "pseudo-only",
         BackendMode::ChimeraPseudoOnly => "chimera-pseudo-only",
@@ -2179,6 +1927,79 @@ fn restore_chimera(model: &KeimModel, session: &UnifiedSession, role: usize) -> 
         .unwrap_or_else(|| model.new_state(role))
 }
 
+
+/// Load the session ChimeraState bus (fresh bus when absent/corrupt —
+/// fail closed to empty, never half-apply; KEIMST chimera bytes remain
+/// the recurrence source of truth for restore).
+fn load_bus(shared: &Shared, model_id: &str, session: &str, dim: usize) -> crate::chimera_state::ChimeraState {
+    let bytes = {
+        let mut store = shared.store.lock().unwrap();
+        store.get_or_insert(model_id, session).chimera_bus.clone()
+    };
+    bytes
+        .as_deref()
+        .and_then(|b| crate::chimera_state::ChimeraState::from_bytes(b).ok())
+        .filter(|bus| bus.dim == 0 || bus.dim == dim)
+        .unwrap_or_else(|| crate::chimera_state::ChimeraState::new(dim))
+}
+
+/// Capture core recurrence + Tier 1 brain online state + a shared
+/// associative trace onto the session bus; returns serialized bus.
+/// Every tier (pseudo/seeded/GGUF) synchronizes through this.
+fn capture_bus_bytes(
+    shared: &Shared,
+    model_id: &str,
+    session: &str,
+    model: &KeimModel,
+    state: &KeimState,
+    tier: crate::chimera_state::Tier,
+    query: &str,
+    answer: &str,
+    tokens: usize,
+) -> Vec<u8> {
+    let mut bus = load_bus(shared, model_id, session, model.cfg.hidden);
+    bus.capture_core(model, state, tier);
+    {
+        let brain = shared.brain.lock().unwrap();
+        bus.capture_brain(&brain);
+    }
+    if !query.trim().is_empty() && !answer.trim().is_empty() {
+        bus.record_text_trace(query, answer, tier);
+    }
+    bus.tokens_absorbed = bus.tokens_absorbed.saturating_add(tokens as u64);
+    bus.to_bytes()
+}
+
+/// Present shared bus traces into core Titans before generation, so
+/// Tier 1/2 memory is in the stack when the prompt steps through it.
+fn present_bus_traces(
+    shared: &Shared,
+    model_id: &str,
+    session: &str,
+    model: &KeimModel,
+    state: &mut KeimState,
+) {
+    let bus = load_bus(shared, model_id, session, model.cfg.hidden);
+    if bus.dim == model.cfg.hidden && !bus.traces.is_empty() {
+        bus.present_traces_to_core(state);
+    }
+}
+
+fn bus_attribution(bytes: Option<&Vec<u8>>) -> Value {
+    match bytes
+        .and_then(|b| crate::chimera_state::ChimeraState::from_bytes(b).ok())
+    {
+        Some(bus) => json!({
+            "bytes": bytes.map_or(0, |b| b.len()),
+            "revision": bus.revision,
+            "last_tier": bus.last_tier.map(|t| t.label()),
+            "traces": bus.traces.len(),
+            "tokens_absorbed": bus.tokens_absorbed,
+        }),
+        None => json!({"bytes": 0, "revision": 0, "last_tier": null, "traces": 0, "tokens_absorbed": 0}),
+    }
+}
+
 /// Pseudo turn -> Chimera: absorb the transcript delta into the
 /// shared recurrence and record the turn in unified memory.
 fn absorb_pseudo_turn(
@@ -2216,14 +2037,20 @@ fn absorb_pseudo_turn(
     let mut state = restore_chimera(model, &probe, role);
     let jepa_steps_before = state.jepa_steps();
     let ttt_steps_before = state.ttt_e2e_steps();
+    present_bus_traces(shared, model_id, session, model, &mut state);
     let tokens = model.absorb_text(&mut state, &delta);
     let jepa_steps_this_turn = state.jepa_steps().saturating_sub(jepa_steps_before);
     let ttt_steps_this_turn = state.ttt_e2e_steps().saturating_sub(ttt_steps_before);
     let bytes = state.to_bytes(model);
+    let bus_bytes = capture_bus_bytes(
+        shared, model_id, session, model, &state,
+        crate::chimera_state::Tier::One, query, &hit.text, tokens,
+    );
     drop(model_guard);
     let mut store = shared.store.lock().unwrap();
     let unified = store.get_or_insert(model_id, session);
     unified.chimera = Some(bytes);
+    unified.chimera_bus = Some(bus_bytes);
     unified.mark_absorbed(transcript_after, tokens);
     unified.record_pseudo(query, &hit.text, hit.tier, &hit.mechanism);
     bound_unified_session(unified);
@@ -2266,12 +2093,16 @@ fn finalize_generated(
     query: &str,
     answer: &str,
     chimera_bytes: Vec<u8>,
+    bus_bytes: Option<Vec<u8>>,
     tokens: usize,
 ) -> bool {
     let (score, _why) = verify_candidate(shared, query, answer);
     let mut store = shared.store.lock().unwrap();
     let unified = store.get_or_insert(model_id, session);
     unified.chimera = Some(chimera_bytes);
+    if bus_bytes.is_some() {
+        unified.chimera_bus = bus_bytes;
+    }
     unified.mark_absorbed(transcript_after, tokens);
     let learned = unified.record_generated(query, answer, score);
     bound_unified_session(unified);
@@ -2455,6 +2286,7 @@ fn session_attribution(shared: &Shared, model_id: &str, session: &str) -> Value 
     json!({
         "session_id": s.id, "model_id": s.model_id,
         "chimera_bytes": s.chimera.as_ref().map_or(0, |b| b.len()),
+        "chimera_bus": bus_attribution(s.chimera_bus.as_ref()),
         "chimera_tokens_absorbed": s.chimera_tokens_absorbed,
         "pseudo_turns": s.pseudo_turns,
         "generated_turns": s.generated_turns,
@@ -3522,6 +3354,7 @@ fn call_tool_raw(
                     "session_id": unified.id, "model_id": unified.model_id,
                     "chimera_bytes": unified.chimera.as_ref()
                         .map_or(0, |b| b.len()),
+                    "chimera_bus": bus_attribution(unified.chimera_bus.as_ref()),
                     "chimera_tokens_absorbed":
                         unified.chimera_tokens_absorbed,
                     "pseudo_turns": unified.pseudo_turns,
@@ -3991,7 +3824,7 @@ fn public_chat_response(shared: &Shared, body: &Value, model_id: &str) -> Result
             "mechanism": mechanism,
             "confidence": confidence, "brain": brain_attr,
             "escalation": "disabled",
-            "seeded_generation": "disabled",
+            "chimera_generation": "disabled",
             "gguf": "disabled",
             "chimera_active": shared.backend == BackendMode::ChimeraPseudoOnly,
             "chimera_jepa_steps_this_turn": chimera_jepa_steps,
@@ -4251,7 +4084,7 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                         "model_id": COMBINED_MODEL_ID,
                         "backend": backend_mode_label(shared.backend),
                         "chimera_active": shared.backend == BackendMode::ChimeraPseudoOnly,
-                        "seeded_generation": "disabled",
+                        "chimera_generation": "disabled",
                         "gguf": "disabled"
                     }),
                 );
@@ -4299,7 +4132,7 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                     if shared.backend == BackendMode::Gguf {
                         CHIMERA_LOGIT_BRIDGE_STATUS
                     } else {
-                        "Seeded backend session recurrence is active."
+                        "Chimera backend session recurrence is active."
                     },
                 )
             };
@@ -4348,11 +4181,6 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                     "requests": requests,
                     "expert_wakes": expert_wakes,
                     "tiers": tiers,
-                    "library_dir": shared.library_dir,
-                    "library_error": shared.library_error,
-                    "expert_count": shared.experts.len(),
-                    "library_bytes": shared.experts.iter().map(|e| e.bytes).sum::<u64>(),
-                    "experts_url": "/v1/orion-synthexis/experts",
                 }),
             )
         }
@@ -4629,6 +4457,77 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                 );
             }
 
+            // Tier 2 (No-Auth + BYOK APIs, same tier) — only when the
+            // user explicitly enabled outbound escalation. Tier 1 has
+            // declined; on Tier 2 failure we fall through to Tier 3
+            // local GGUF (final) / Chimera generation. Only the current
+            // query leaves the machine unless send_context was opted in.
+            if shared.escalation.enabled && !shared.public_api && !stream_mode && !has_media(&body) {
+                if let Some(query) = cascade_query.as_deref() {
+                    let providers = crate::escalation::http_providers(&shared.escalation);
+                    let req = crate::escalation::EscalationRequest {
+                        prompt: query.to_string(),
+                        context: None,
+                    };
+                    let t0 = std::time::Instant::now();
+                    let mut tier2_answer: Option<(String, String)> = None;
+                    for provider in &providers {
+                        use crate::escalation::EscalationProvider as _;
+                        if let Ok(text) = provider.complete(&req) {
+                            if !text.trim().is_empty() {
+                                tier2_answer = Some((text, provider.name().to_string()));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some((draft, provider_name)) = tier2_answer {
+                        let (score, _why) = verify_candidate(shared, query, &draft);
+                        // Deterministic mismatch: reject draft, fall to Tier 3.
+                        if score >= 0.5 {
+                            let finalized = shared.brain.lock().unwrap().finalize_answer(
+                                query,
+                                &draft,
+                                &format!("external-api:{provider_name}"),
+                                score,
+                            );
+                            shared.record("tier2-noauth-byok-api", 0);
+                            let distilled = score >= 0.8
+                                && generation_memory_on
+                                && learn_generated_after_delivery(
+                                    shared,
+                                    query,
+                                    &finalized.text,
+                                    GenerationSource::ExternalApi,
+                                );
+                            let meta = json!({
+                                "tier": "tier2-noauth-byok-api",
+                                "provider": provider_name,
+                                "verifier_score": score,
+                                "distilled_to_tier1": distilled,
+                                "disclosure": shared.escalation.disclosure(),
+                                "latency_us": t0.elapsed().as_micros() as u64,
+                                "grounding": finalized.grounding.status_line(),
+                            });
+                            let value = if chat {
+                                json!({"id": id, "object": "chat.completion", "created": created,
+                                    "model": model_id,
+                                    "choices": [{"index": 0, "message": {"role": "assistant",
+                                        "content": finalized.text}, "finish_reason": "stop"}],
+                                    "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                                    "orion_synthexis": meta})
+                            } else {
+                                json!({"id": id, "object": "text_completion", "created": created,
+                                    "model": model_id,
+                                    "choices": [{"index": 0, "text": finalized.text, "finish_reason": "stop"}],
+                                    "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                                    "orion_synthexis": meta})
+                            };
+                            return write_json(&mut stream, 200, &value);
+                        }
+                    }
+                }
+            }
+
             #[cfg(not(target_os = "android"))]
             if shared.backend == BackendMode::Gguf {
                 if has_media(&body) {
@@ -4685,6 +4584,13 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                 } else {
                     (chimera_model.new_state(role), prompt.clone())
                 };
+                if session_state_on {
+                    // Tier 3 sync, before generation: shared bus traces
+                    // enter core Titans; the bridge then steps the
+                    // prompt through Chimera before the first token and
+                    // each generated token after it.
+                    present_bus_traces(shared, &model_id, &sid, chimera_model, &mut chimera_state);
+                }
                 let messages = gguf_messages(&body, chat, &prompt);
                 let gguf_temperature =
                     gguf_sampling_override(&body, "temperature", params.temperature);
@@ -4879,6 +4785,11 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                         &query,
                         &generated.text,
                         chimera_state.to_bytes(chimera_model),
+                        Some(capture_bus_bytes(
+                            shared, &model_id, &sid, chimera_model, &chimera_state,
+                            crate::chimera_state::Tier::Three, &query, &generated.text,
+                            generated.prompt_tokens + generated.completion_tokens,
+                        )),
                         generated.prompt_tokens + generated.completion_tokens,
                     )
                 } else {
@@ -5094,7 +5005,7 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                 return Ok(());
             }
 
-            if shared.backend == BackendMode::Seeded && requested_context_limit.is_some() {
+            if shared.backend == BackendMode::Chimera && requested_context_limit.is_some() {
                 return error_json(
                     &mut stream,
                     400,
@@ -5106,7 +5017,7 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                 return error_json(
                     &mut stream,
                     503,
-                    "Seeded backend is selected but no procedural checkpoint is loaded",
+                    "Chimera backend is selected but no checkpoint is loaded",
                 );
             };
             let media = match media_tokens(&body, model.cfg.seed, model.cfg.hidden) {
@@ -5151,6 +5062,9 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
             } else {
                 (model.new_state(role), prompt.clone())
             };
+            if session_state_on {
+                present_bus_traces(shared, &model_id, &sid, &model, &mut state);
+            }
             let mut refinement_draft_tokens = 0usize;
             let mut refinement_draft_prompt_tokens = 0usize;
             let generation_prompt = if prompt_self_refinement {
@@ -5242,7 +5156,7 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                 } else if pseudo_refinement_draft.is_some() {
                     "pseudo-ai"
                 } else {
-                    "seeded"
+                    "chimera"
                 },
                 "prompt_self_refinement_pseudo_draft_tier": pseudo_refinement_draft
                     .as_ref()
@@ -5348,6 +5262,11 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                         &query,
                         &report.text,
                         chimera_bytes,
+                        Some(capture_bus_bytes(
+                            shared, &model_id, &sid, &model, &state,
+                            crate::chimera_state::Tier::Two, &query, &report.text,
+                            prompt_tokens + report.tokens,
+                        )),
                         prompt_tokens + report.tokens,
                     );
                 }
@@ -5500,6 +5419,11 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                         &query,
                         &report.text,
                         chimera_bytes,
+                        Some(capture_bus_bytes(
+                            shared, &model_id, &sid, &model, &state,
+                            crate::chimera_state::Tier::Two, &query, &report.text,
+                            prompt_tokens + report.tokens,
+                        )),
                         prompt_tokens + report.tokens,
                     )
                 } else {
@@ -5787,71 +5711,13 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                             "extractive-qa", "extractive-summary",
                             "paraphrase-template", "intent-classifier"]},
                         {"tier": "keimkern-core", "kind": "generated",
-                         "note": "escalation; seeded experts join this tier at integration"},
+                         "note": "Tier 1 Pseudo-AI/Chimera; Tier 2 No-Auth/BYOK APIs (opt-in); Tier 3 local GGUF final"},
                     ],
                     "pseudo_resident_bytes": shared.pseudo_bytes(),
                     "requests": requests, "expert_wakes": expert_wakes,
                     "tier_counts": tiers,
                 }),
             )
-        }
-        ("GET", "/v1/orion-synthexis/experts") => {
-            let t0 = std::time::Instant::now();
-            shared.record("seeded-experts", 0);
-            write_json(
-                &mut stream,
-                200,
-                &json!({
-                    "object": "orion_synthexis.experts",
-                    "library_dir": shared.library_dir,
-                    "library_error": shared.library_error,
-                    "count": shared.experts.len(),
-                    "library_bytes": shared.experts.iter().map(|e| e.bytes).sum::<u64>(),
-                    "note": "header-only scan; listing/selection loads no weights. \
-                             Seeded experts run via conductor-host/native-export \
-                             (run_command per expert), not inside this API process; \
-                             in-API generation tier is keimkern-core.",
-                    "data": shared.experts.iter().map(|e| e.to_json()).collect::<Vec<_>>(),
-                    "orion_synthexis": {
-                        "service": "orion-synthexis", "tier": "seeded-experts",
-                        "mechanism": "library-header-scan", "expert_wakes": 0,
-                        "resident_bytes": shared.pseudo_bytes(),
-                        "latency_us": t0.elapsed().as_micros() as u64,
-                    },
-                }),
-            )
-        }
-        ("POST", "/v1/orion-synthexis/experts/select")
-        | ("POST", "/v1/orion-synthexis/experts") => {
-            let body: Value = match serde_json::from_slice(&body_bytes) {
-                Ok(v) => v,
-                Err(e) => return error_json(&mut stream, 400, &format!("invalid JSON: {e}")),
-            };
-            let t0 = std::time::Instant::now();
-            match select_expert(&shared.experts, &body) {
-                Ok((hit, reason, alternates)) => {
-                    shared.record("seeded-experts", 0);
-                    write_json(
-                        &mut stream,
-                        200,
-                        &json!({
-                            "object": "orion_synthexis.expert_selection",
-                            "selected": hit.to_json(),
-                            "reason": reason,
-                            "alternates": alternates.iter().map(|e| e.to_json()).collect::<Vec<_>>(),
-                            "policy": "single-best; blend only when needed",
-                            "note": "selection loads no weights; run via selected.run_command",
-                            "orion_synthexis": {
-                                "service": "orion-synthexis", "tier": "seeded-experts",
-                                "mechanism": "single-best-selection", "expert_wakes": 0,
-                                "resident_bytes": shared.pseudo_bytes(),
-                                "latency_us": t0.elapsed().as_micros() as u64,
-                            },
-                        }),
-                    )
-                }
-                Err(e) => error_json(&mut stream, 400, &e),
-            }
         }
         ("POST", path) if path.starts_with("/v1/orion-synthexis/") => {
             let body: Value = match serde_json::from_slice(&body_bytes) {
@@ -6397,7 +6263,6 @@ mod tests {
             backend: BackendMode::PseudoOnly,
             public_api: true,
             session_dir: Some(private_session_dir.to_string_lossy().into_owned()),
-            library_dir: Some("missing-private-library".into()),
             ..Default::default()
         })
         .expect("PseudoOnly must start without a checkpoint");
@@ -6657,7 +6522,7 @@ mod tests {
                 "keimkern-api-jepa-guard-untrained.ckpt"
             });
             save_checkpoint(&model, path.to_str().unwrap()).expect("save fixture");
-            for backend in [BackendMode::Seeded, BackendMode::Gguf] {
+            for backend in [BackendMode::Chimera, BackendMode::Gguf] {
                 let error = start_server(&ApiConfig {
                     addr: "127.0.0.1:0".into(),
                     checkpoint: path.to_string_lossy().into_owned(),
@@ -6701,7 +6566,7 @@ mod tests {
         assert!(!model.ttt_e2e_enabled());
         let path = crate::test_support::unique_temp_path("keimkern-api-jepa-only.ckpt");
         save_checkpoint(&model, path.to_str().unwrap()).expect("save JEPA-only fixture");
-        for backend in [BackendMode::Seeded, BackendMode::Gguf] {
+        for backend in [BackendMode::Chimera, BackendMode::Gguf] {
             let error = start_server(&ApiConfig {
                 addr: "127.0.0.1:0".into(),
                 checkpoint: path.to_string_lossy().into_owned(),
@@ -6733,7 +6598,7 @@ mod tests {
         .expect("Chimera + Pseudo-AI-only must be restricted to the public profile");
         assert!(local_tunnel_backend.contains("reserved for the isolated public/tunnel API"));
 
-        for backend in [BackendMode::Seeded, BackendMode::Gguf] {
+        for backend in [BackendMode::Chimera, BackendMode::Gguf] {
             let public_backend = start_server(&ApiConfig {
                 addr: "127.0.0.1:0".into(),
                 backend,
@@ -6811,7 +6676,7 @@ mod tests {
             ),
             ROLE_TEXT
         );
-        assert_eq!(backend_mode_label(BackendMode::Seeded), "seeded");
+        assert_eq!(backend_mode_label(BackendMode::Chimera), "chimera");
         assert_eq!(backend_mode_label(BackendMode::Gguf), "gguf");
         assert_eq!(
             validate_model_id(&json!({"model":"orion-synthexis"}), "model").unwrap(),
@@ -6842,7 +6707,7 @@ mod tests {
             addr,
             "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token\r\n\r\n",
         );
-        assert!(health.contains("\"backend\":\"seeded\""), "{health}");
+        assert!(health.contains("\"backend\":\"chimera\""), "{health}");
         assert!(health.contains("\"gguf_runtime_loaded\":false"), "{health}");
         let denied = http(addr, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         assert!(denied.contains("401"), "{denied}");
@@ -7554,6 +7419,8 @@ mod tests {
         assert!(resp.contains("\"expert_wakes\":0"), "{resp}");
         assert!(resp.contains("\"pseudo_turns\":1"), "{resp}");
         assert!(!resp.contains("\"chimera_bytes\":0"), "{resp}");
+        assert!(resp.contains("\"chimera_bus\""), "bus attribution: {resp}");
+        assert!(resp.contains("\"last_tier\":\"tier1-pseudo\""), "pseudo turn syncs bus as Tier 1: {resp}");
         assert!(resp.contains("\"chimera_jepa_active\":true"), "{resp}");
         assert!(resp.contains("JEPA StatePredictor"), "{resp}");
         assert!(
@@ -7634,7 +7501,7 @@ mod tests {
             "{resp}"
         );
         assert!(
-            resp.contains("\"prompt_self_refinement_draft_source\":\"seeded\""),
+            resp.contains("\"prompt_self_refinement_draft_source\":\"chimera\""),
             "{resp}"
         );
         assert!(resp.contains("\"generated_turns\":1"), "{resp}");
@@ -7793,117 +7660,6 @@ mod tests {
         let _ = std::fs::remove_file(ckpt);
     }
 
-    #[test]
-    fn api_experts_scan_and_single_best_selection() {
-        // Temp library: one valid MLP-only .keimseed (header-built),
-        // one native .keimnsd header, one corrupt seed, one ignored file.
-        let dir = crate::test_support::unique_temp_path("keimkern-api-lib");
-        std::fs::create_dir_all(&dir).unwrap();
-        // v2 header: block16 basis3 cand256 coeff4 -> bytes/block =
-        // ceil((8+8+3*4)/8)=4; tensors: norm raw 64, gate [128,64]
-        // numel 8192 -> 512 blocks * 4 = 2048 bytes payload.
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"KEIMSEED");
-        for v in [2u32, 16, 3, 256, 4] {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        buf.extend_from_slice(&7u64.to_le_bytes()); // master seed
-        buf.extend_from_slice(&2u64.to_le_bytes()); // tensor count
-        let header_len = buf.len()
-            + (4 + 18 + 4 + 8 + 1 + 8 + 8)   // output_norm.weight [64]
-            + (4 + 21 + 4 + 16 + 1 + 8 + 8); // blk.0.ffn_gate.weight [128,64]
-        let mut tensor =
-            |buf: &mut Vec<u8>, name: &str, shape: &[u64], raw: u8, offset: u64, byte_len: u64| {
-                buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
-                buf.extend_from_slice(name.as_bytes());
-                buf.extend_from_slice(&(shape.len() as u32).to_le_bytes());
-                for d in shape {
-                    buf.extend_from_slice(&d.to_le_bytes());
-                }
-                buf.push(raw);
-                buf.extend_from_slice(&offset.to_le_bytes());
-                buf.extend_from_slice(&byte_len.to_le_bytes());
-            };
-        tensor(
-            &mut buf,
-            "output_norm.weight",
-            &[64],
-            1,
-            header_len as u64,
-            128,
-        );
-        tensor(
-            &mut buf,
-            "blk.0.ffn_gate.weight",
-            &[128, 64],
-            0,
-            (header_len + 128) as u64,
-            2048,
-        );
-        buf.resize(header_len + 128 + 2048, 0);
-        std::fs::write(dir.join("Tiny-mlp.keimseed"), &buf).unwrap();
-        let mut nsd = Vec::new();
-        nsd.extend_from_slice(b"KEIMNSD1");
-        nsd.extend_from_slice(&1u32.to_le_bytes());
-        nsd.extend_from_slice(&0u64.to_le_bytes());
-        nsd.extend_from_slice(&0u64.to_le_bytes()); // meta_len
-        nsd.extend_from_slice(&3u64.to_le_bytes()); // tensors
-        std::fs::write(dir.join("BitNet-tiny.keimnsd"), &nsd).unwrap();
-        std::fs::write(dir.join("Broken.keimseed"), b"nope").unwrap();
-        std::fs::write(dir.join("notes.txt"), b"ignored").unwrap();
-
-        let ckpt = tiny_checkpoint();
-        let server = start_server(&ApiConfig {
-            addr: "127.0.0.1:0".to_string(),
-            checkpoint: ckpt.clone(),
-            library_dir: Some(dir.to_string_lossy().into_owned()),
-            ..Default::default()
-        })
-        .expect("start server");
-        let addr = server.addr;
-        let list = http(
-            addr,
-            "GET /v1/orion-synthexis/experts HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-        );
-        assert!(list.contains("\"count\":3"), "{list}");
-        assert!(list.contains("\"id\":\"Tiny-mlp\""), "{list}");
-        assert!(list.contains("\"mlp_only\":true"), "{list}");
-        assert!(list.contains("\"conductor_compatible\":true"), "{list}");
-        assert!(list.contains("\"hidden\":64"), "{list}");
-        assert!(list.contains("native-bitnet-runner"), "{list}");
-        // Single-best default: conductor MLP expert beats native/corrupt.
-        let sel = post(addr, "/v1/orion-synthexis/experts/select", json!({}));
-        assert!(sel.contains("\"id\":\"Tiny-mlp\""), "{sel}");
-        assert!(sel.contains("\"expert_wakes\":0"), "{sel}");
-        // Explicit id + keyword + budget + unknown id.
-        let sel = post(
-            addr,
-            "/v1/orion-synthexis/experts/select",
-            json!({"expert_id": "BitNet-tiny"}),
-        );
-        assert!(sel.contains("explicit expert_id"), "{sel}");
-        let sel = post(
-            addr,
-            "/v1/orion-synthexis/experts/select",
-            json!({"query": "bitnet ternary"}),
-        );
-        assert!(sel.contains("\"id\":\"BitNet-tiny\""), "{sel}");
-        let sel = post(
-            addr,
-            "/v1/orion-synthexis/experts/select",
-            json!({"max_bytes": 10}),
-        );
-        assert!(sel.contains("400"), "{sel}");
-        let sel = post(
-            addr,
-            "/v1/orion-synthexis/experts/select",
-            json!({"expert_id": "nope"}),
-        );
-        assert!(sel.contains("unknown expert_id"), "{sel}");
-        server.stop();
-        let _ = std::fs::remove_file(ckpt);
-        let _ = std::fs::remove_dir_all(dir);
-    }
     #[test]
     fn bind_policy_fails_closed_for_network_and_public_profiles() {
         let config = |addr: &str, token: Option<&str>, public_api: bool| ApiConfig {

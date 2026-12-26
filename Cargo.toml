@@ -3,7 +3,7 @@ name = "seedcore-lab"
 version = "0.3.11"
 edition = "2021"
 license = "MIT"
-description = "Standalone procedural seed AI research prototype with a GUI-first development harness"
+description = "Pseudo-AI + Chimera + recurrent reasoning core studio with No-Auth/BYOK API and local GGUF escalation"
 build = "build.rs"
 
 [lib]

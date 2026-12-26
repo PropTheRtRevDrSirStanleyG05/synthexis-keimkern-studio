@@ -11,11 +11,11 @@ same state; neither side starts cold.
 
 ## What is shared
 
-- **Chimera recurrence** — serialized `KeimState` (KEIMST4: matrix
+- **Chimera recurrence** — serialized `KeimState` (KEIMST5: matrix
   fast-state per effective layer, LIV conv history, ROSA masks,
   conditioning, alpha gates, TTT-E2E fast-state matrix, JEPA latent
   history, and bounded Titans residual/momentum/surprise gate; cfg
-  fingerprint validated, fail-closed on mismatch/corruption). KEIMST1–3
+  fingerprint validated, fail-closed on mismatch/corruption). KEIMST1–4
   remain loadable; Titans state initializes cold from an older snapshot.
   The seeded SwiGLU projection is Tier 2 only; public/Tier 1 and raw-GGUF
   API sessions synchronize the shared state without executing that projection.
@@ -76,15 +76,20 @@ same state; neither side starts cold.
 `SessionStore`: LRU-bounded (64 sessions), keyed by
 (model id, session id) — different model ids never leak state into
 each other. Optional disk persistence: `ApiConfig.session_dir` or
-env `KEIMKERN_SESSION_DIR`; per-session KEIMSES2 files (CRC-32,
+env `KEIMKERN_SESSION_DIR`; per-session KEIMSES3 files (CRC-32,
 atomic temp-file replacement, SHA-256-derived filenames, fail-closed caps on load;
 corrupt files restart fresh). Evicted sessions persist before drop.
 
-Serialization: KEIMSES2 (dialogue snapshot, Chimera blob,
+Serialization: KEIMSES3 (dialogue snapshot, Chimera blob,
 absorbed prefix ≤ 64 KiB tail, facts, TTT/JEPA blobs ≤ 8 MiB,
-counters, graph payload ≤ 1 MiB) with CRC-32; truncation/corruption/trailing
+counters, graph payload ≤ 1 MiB, and the serialized `ChimeraState`
+recurrence bus blob) with CRC-32; truncation/corruption/trailing
 bytes refuse. KEIMSES1 session files remain readable and load with an empty
-graph; subsequent persistence writes KEIMSES2.
+graph and no bus; KEIMSES2 files remain readable and load with no bus;
+subsequent persistence writes KEIMSES3. The bus blob is `KEIMBUS1`
+(see `src/chimera_state.rs`); session attribution and the `session_state`
+tool expose its byte length, revision, last tier, trace count, and absorbed
+token count.
 
 ## Honest limits
 

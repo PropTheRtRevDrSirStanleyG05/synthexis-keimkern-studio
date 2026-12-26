@@ -24,8 +24,10 @@
 //!     transcript do not double-step tokens already in the recurrence;
 //!   - per-tier counters + verifier log for attribution.
 //!
-//! Serialization KEIMSES2 with CRC-32, fail-closed caps on load; KEIMSES1
-//! files remain readable and initialize an empty graph.
+//! Serialization KEIMSES3 with CRC-32, fail-closed caps on load; KEIMSES1
+//! and KEIMSES2 files remain readable (KEIMSES3 adds the serialized
+//! ChimeraState bus blob, crate::chimera_state; older files load with
+//! an empty bus and migrate on next capture).
 //! `SessionStore` is LRU-bounded (default 64) with optional atomic
 //! per-session disk persistence. See docs/session-state.md.
 
@@ -127,6 +129,10 @@ pub struct UnifiedSession {
     /// Serialized Chimera recurrence (KEIMST1); None until first absorb
     /// or generation. Opaque here; KeimState validates on restore.
     pub chimera: Option<Vec<u8>>,
+    /// Serialized ChimeraState recurrence bus (KEIMBUS1); None until
+    /// first tier sync captures it. Opaque here; chimera_state
+    /// validates on restore.
+    pub chimera_bus: Option<Vec<u8>>,
     pub chimera_tokens_absorbed: u64,
     /// Transcript prefix already stepped into the recurrence; the next
     /// full-transcript request steps only the suffix past this.
@@ -154,6 +160,7 @@ impl UnifiedSession {
             model_id: model_id.to_string(),
             dialogue: DialogueSnapshot::default(),
             chimera: None,
+            chimera_bus: None,
             chimera_tokens_absorbed: 0,
             absorbed_prefix: String::new(),
             facts: Vec::new(),
@@ -296,6 +303,7 @@ impl UnifiedSession {
             + self.model_id.len()
             + self.absorbed_prefix.len()
             + self.chimera.as_ref().map_or(0, |b| b.len())
+            + self.chimera_bus.as_ref().map_or(0, |b| b.len())
             + self.ttt_blob.as_ref().map_or(0, |b| b.len())
             + self.jepa_blob.as_ref().map_or(0, |b| b.len())
             + strs(&self.facts)
@@ -314,7 +322,7 @@ impl UnifiedSession {
     // ---------- serialization KEIMSES1 ----------
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(b"KEIMSES2");
+        out.extend_from_slice(b"KEIMSES3");
         let put_str = |out: &mut Vec<u8>, s: &str| {
             out.extend_from_slice(&(s.len() as u32).to_le_bytes());
             out.extend_from_slice(s.as_bytes());
@@ -395,6 +403,7 @@ impl UnifiedSession {
         out.extend_from_slice(b"GRPH");
         out.extend_from_slice(&(graph.len() as u32).to_le_bytes());
         out.extend_from_slice(&graph);
+        put_blob(&mut out, &self.chimera_bus);
         let crc = crc32(&out);
         out.extend_from_slice(&crc.to_le_bytes());
         out
@@ -484,10 +493,12 @@ impl UnifiedSession {
         }
         let mut rd = Rd { buf: body, pos: 0 };
         let magic = rd.take(8)?;
-        let has_graph = if magic == b"KEIMSES1" {
-            false
+        let (has_graph, has_bus) = if magic == b"KEIMSES1" {
+            (false, false)
         } else if magic == b"KEIMSES2" {
-            true
+            (true, false)
+        } else if magic == b"KEIMSES3" {
+            (true, true)
         } else {
             return Err("keimses bad magic".into());
         };
@@ -548,6 +559,7 @@ impl UnifiedSession {
         } else {
             EntityEventGraph::default()
         };
+        let chimera_bus = if has_bus { rd.blob()? } else { None };
         if rd.pos != body.len() {
             return Err("keimses trailing bytes".into());
         }
@@ -568,6 +580,7 @@ impl UnifiedSession {
                 verified_qa,
             },
             chimera,
+            chimera_bus,
             chimera_tokens_absorbed,
             absorbed_prefix,
             facts,
@@ -780,16 +793,29 @@ mod tests {
 
     #[test]
     fn old_session_format_loads_with_empty_graph() {
-        let session = UnifiedSession::new("legacy", "orion-synthexis");
+        let mut session = UnifiedSession::new("legacy", "orion-synthexis");
+        session.chimera_bus = Some(vec![9, 8, 7]);
         let bytes = session.to_bytes();
+        // KEIMSES3 round-trips the bus blob.
+        let back = UnifiedSession::from_bytes(&bytes).expect("keimses3 roundtrip");
+        assert_eq!(back.chimera_bus.as_deref(), Some(&[9, 8, 7][..]));
         let graph_bytes = session.graph.to_bytes();
-        let graph_trailer = 8 + graph_bytes.len();
+        // Trailer: GRPH section + bus blob (tag + len + bytes).
+        let graph_trailer = 8 + graph_bytes.len() + 1 + 4 + 3;
         let mut legacy = bytes[..bytes.len() - 4 - graph_trailer].to_vec();
         legacy[..8].copy_from_slice(b"KEIMSES1");
         legacy.extend_from_slice(&crc32(&legacy).to_le_bytes());
         let loaded = UnifiedSession::from_bytes(&legacy).expect("legacy session read");
         assert_eq!(loaded.id, "legacy");
         assert!(loaded.graph.is_empty());
+        assert!(loaded.chimera_bus.is_none());
+        // KEIMSES2: graph present, no bus blob.
+        let mut v2 = bytes[..bytes.len() - 4 - (1 + 4 + 3)].to_vec();
+        v2[..8].copy_from_slice(b"KEIMSES2");
+        v2.extend_from_slice(&crc32(&v2).to_le_bytes());
+        let loaded2 = UnifiedSession::from_bytes(&v2).expect("keimses2 read");
+        assert_eq!(loaded2.id, "legacy");
+        assert!(loaded2.chimera_bus.is_none());
     }
 
     #[test]

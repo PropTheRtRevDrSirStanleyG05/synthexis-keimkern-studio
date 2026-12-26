@@ -1,7 +1,8 @@
 use crate::architecture::{
-    PostStackAdapterKind, RunnableArchitecture, RunnableMixerKind, TttHiddenStateConfig,
-    DEFAULT_LIV_CONVOLUTION_WIDTH, MAX_LIV_CONVOLUTION_WIDTH, MAX_RUNNABLE_EMBEDDING_DIM,
-    MAX_RUNNABLE_HIDDEN_DIM, MAX_RUNNABLE_READOUT_RANK, MIN_LIV_CONVOLUTION_WIDTH,
+    PostStackAdapterKind, RmaLayerConfig, RunnableArchitecture, RunnableMixerKind,
+    TitansLayerConfig, TttHiddenStateConfig, DEFAULT_LIV_CONVOLUTION_WIDTH,
+    MAX_LIV_CONVOLUTION_WIDTH, MAX_RUNNABLE_EMBEDDING_DIM, MAX_RUNNABLE_HIDDEN_DIM,
+    MAX_RUNNABLE_READOUT_RANK, MIN_LIV_CONVOLUTION_WIDTH,
 };
 use crate::gated_delta::{GatedDeltaForwardCache, GatedDeltaMixer};
 use crate::jepa::StatePredictor;
@@ -16,9 +17,11 @@ use crate::multimodal::{
 use crate::procedural::{
     mix64, ReadoutTensorRecipe, ReconstructionPlan, WeightScheme, RNN_PROJECTION_SEED_SALT,
 };
+use crate::rma::{RmaForwardCache, RmaMixer};
 use crate::rosa::{RosaForwardCache, RosaGradients, RosaInspiredAdapter, MAX_ROSA_SEQUENCE_STEPS};
 use crate::state_matrix::{StateMatrixForwardCache, StateMatrixMixer};
 use crate::sulora::{SuLoraAdapter, SuLoraConfig, SuLoraForwardCache, SuLoraGradients};
+use crate::titans::{TitansForwardCache, TitansMemory};
 use crate::tokenizer::BpeTokenizer;
 use crate::ttt_hidden_state::{TttHiddenStateForwardCache, TttHiddenStateMixer};
 use serde_json::{json, Value};
@@ -68,6 +71,17 @@ const MAX_MEDIA_PAIR_PROMPT_CHARS: usize = 1024;
 const MAX_MEDIA_PAIR_TARGET_CHARS: usize = 4096;
 const MAX_MEDIA_PAIR_TOTAL_TARGET_CHARS: usize = 8192;
 pub const MAX_MEDIA_PARTS_PER_EXAMPLE: usize = MAX_MULTIMODAL_PARTS;
+/// Weight of the auxiliary JEPA latent-prediction loss (online output vs
+/// stop-gradient EMA next-step target) inside ordinary BPTT.
+pub const JEPA_AUXILIARY_LOSS_WEIGHT: f32 = 0.5;
+/// Weight of the SIGReg random-projection moment penalty on JEPA online
+/// outputs inside ordinary BPTT.
+pub const JEPA_SIGREG_LOSS_WEIGHT: f32 = 0.01;
+/// EMA decay for the JEPA target predictor copy, updated after each
+/// ordinary BPTT step that trains a JEPA layer.
+pub const JEPA_EMA_DECAY: f32 = 0.99;
+const JEPA_SIGREG_PROJECTIONS: usize = 16;
+const JEPA_SIGREG_SEED: u64 = 0x4a45_5041_5349_4752;
 
 #[derive(Debug, Clone)]
 pub struct TrainingProgress {
@@ -1078,6 +1092,13 @@ pub struct DifferentiableRecurrentMixer {
     pub rosa: Option<RosaInspiredAdapter>,
     /// Active causal JEPA-inspired latent predictor at the first recurrence position, if selected.
     pub jepa: Option<StatePredictor>,
+    /// EMA target copy of `jepa` for the auxiliary latent-prediction loss.
+    /// Stop-gradient: never visited as a trainable parameter.
+    pub jepa_ema: Option<StatePredictor>,
+    /// Titans neural long-term memory at the first recurrence position, if selected.
+    pub titans: Option<TitansMemory>,
+    /// RMA slot memory at the first recurrence position, if selected.
+    pub rma: Option<RmaMixer>,
     /// Additional blocks after the legacy first-mixer fields, in execution order.
     pub additional_layers: Vec<RecurrentMixerLayer>,
     pub adapter: Option<SeededLowRankAdapter>,
@@ -1108,6 +1129,12 @@ pub struct RecurrentMixerLayer {
     pub rosa: Option<RosaInspiredAdapter>,
     /// Active causal JEPA-inspired latent predictor at this ordered recurrence position.
     pub jepa: Option<StatePredictor>,
+    /// EMA target copy of `jepa` (stop-gradient, not trainable).
+    pub jepa_ema: Option<StatePredictor>,
+    /// Titans neural long-term memory at this ordered recurrence position.
+    pub titans: Option<TitansMemory>,
+    /// RMA slot memory at this ordered recurrence position.
+    pub rma: Option<RmaMixer>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1155,6 +1182,11 @@ impl RecurrentMixerLayer {
                 .as_ref()
                 .map_or(0, RosaInspiredAdapter::parameter_count)
             + self.jepa.as_ref().map_or(0, StatePredictor::params)
+            + self
+                .titans
+                .as_ref()
+                .map_or(0, TitansMemory::parameter_count)
+            + self.rma.as_ref().map_or(0, RmaMixer::parameter_count)
     }
 }
 
@@ -1405,6 +1437,11 @@ impl SeededContextModel {
                         .map_or(0, RosaInspiredAdapter::parameter_count)
                     + mixer.jepa.as_ref().map_or(0, StatePredictor::params)
                     + mixer
+                        .titans
+                        .as_ref()
+                        .map_or(0, TitansMemory::parameter_count)
+                    + mixer.rma.as_ref().map_or(0, RmaMixer::parameter_count)
+                    + mixer
                         .additional_layers
                         .iter()
                         .map(RecurrentMixerLayer::parameter_count)
@@ -1528,6 +1565,8 @@ impl SeededContextModel {
                     }
                     RunnableMixerKind::Rosa => "bounded ordered ROSA-inspired recurrence",
                     RunnableMixerKind::JepaPredictor => "JEPA-inspired causal latent predictor",
+                    RunnableMixerKind::Titans => "Titans neural long-term memory layer",
+                    RunnableMixerKind::Rma => "RMA recurrent memory array slot memory",
                 };
                 format!("{input_representation} embedding + {recurrent} + seed-generated ternary readout")
             }
@@ -2825,6 +2864,10 @@ pub struct RecurrentCompositionConfig {
     /// LIV kernel widths aligned with each mixer; empty means the documented default width 3.
     pub liv_convolution_widths: Vec<Option<usize>>,
     pub ttt_hidden_state_configs: Vec<Option<TttHiddenStateConfig>>,
+    /// Titans settings aligned with each mixer; empty means MAL defaults.
+    pub titans_configs: Vec<Option<TitansLayerConfig>>,
+    /// RMA settings aligned with each mixer; empty means default slot count.
+    pub rma_configs: Vec<Option<RmaLayerConfig>>,
     pub adapter: Option<SeededAdapterConfig>,
     pub moslora_adapter: Option<MosLoraConfig>,
     pub sulora_adapter: Option<SuLoraConfig>,
@@ -2844,6 +2887,8 @@ impl From<&RunnableArchitecture> for RecurrentCompositionConfig {
             mixer_kinds: architecture.mixer_kinds.clone(),
             liv_convolution_widths: architecture.liv_convolution_widths.clone(),
             ttt_hidden_state_configs: architecture.ttt_hidden_state_configs.clone(),
+            titans_configs: architecture.titans_configs.clone(),
+            rma_configs: architecture.rma_configs.clone(),
             adapter: architecture.adapter,
             moslora_adapter: architecture.moslora_adapter,
             sulora_adapter: architecture.sulora_adapter,
@@ -2880,6 +2925,8 @@ impl From<RecurrentArchitectureConfig> for RecurrentCompositionConfig {
             mixer_kinds: vec![config.mixer_kind],
             liv_convolution_widths: Vec::new(),
             ttt_hidden_state_configs: Vec::new(),
+            titans_configs: Vec::new(),
+            rma_configs: Vec::new(),
             adapter: config.adapter,
             moslora_adapter: config.moslora_adapter,
             sulora_adapter: config.sulora_adapter,
@@ -2927,6 +2974,30 @@ impl RecurrentCompositionConfig {
                 .collect()
         } else {
             self.ttt_hidden_state_configs.clone()
+        }
+    }
+
+    fn effective_titans_configs(&self) -> Vec<Option<TitansLayerConfig>> {
+        if self.titans_configs.is_empty() {
+            self.mixer_kinds
+                .iter()
+                .map(|kind| {
+                    (*kind == RunnableMixerKind::Titans).then_some(TitansLayerConfig::default())
+                })
+                .collect()
+        } else {
+            self.titans_configs.clone()
+        }
+    }
+
+    fn effective_rma_configs(&self) -> Vec<Option<RmaLayerConfig>> {
+        if self.rma_configs.is_empty() {
+            self.mixer_kinds
+                .iter()
+                .map(|kind| (*kind == RunnableMixerKind::Rma).then_some(RmaLayerConfig::default()))
+                .collect()
+        } else {
+            self.rma_configs.clone()
         }
     }
 
@@ -2988,6 +3059,45 @@ impl RecurrentCompositionConfig {
             })
         {
             return Err("TTT-E2E Hidden State settings must align with TTT-E2E Hidden State layers only and remain within the bounded update-rate range.".into());
+        }
+        let titans_configs = self.effective_titans_configs();
+        if self
+            .mixer_kinds
+            .iter()
+            .zip(&titans_configs)
+            .any(|(kind, config)| match (kind, config) {
+                (RunnableMixerKind::Titans, Some(_)) => false,
+                (RunnableMixerKind::Titans, None) | (_, Some(_)) => true,
+                (_, None) => false,
+            })
+        {
+            return Err("Titans settings must align with Titans layers only.".into());
+        }
+        let rma_configs = self.effective_rma_configs();
+        if self
+            .mixer_kinds
+            .iter()
+            .zip(&rma_configs)
+            .any(|(kind, config)| match (kind, config) {
+                (RunnableMixerKind::Rma, Some(config)) => config.validate().is_err(),
+                (RunnableMixerKind::Rma, None) | (_, Some(_)) => true,
+                (_, None) => false,
+            })
+        {
+            return Err(
+                "RMA settings must align with RMA layers only and keep the slot count in range."
+                    .into(),
+            );
+        }
+        if matches!(
+            self.mixer_kinds[0],
+            RunnableMixerKind::Titans | RunnableMixerKind::Rma
+        ) && self.embedding_dim != self.hidden_dim
+        {
+            return Err(
+                "Titans/RMA layers consume hidden-width inputs; as the first block, the embedding and hidden widths must match."
+                    .into(),
+            );
         }
         let rosa_recurrence_count = self
             .mixer_kinds
@@ -6323,6 +6433,8 @@ enum RecurrentLayerCache {
     StateMatrix(StateMatrixForwardCache),
     TttHiddenState(TttHiddenStateForwardCache),
     Jepa(JepaForwardCache),
+    Titans(TitansForwardCache),
+    Rma(RmaForwardCache),
     Rosa {
         input_start: usize,
         cache: RosaForwardCache,
@@ -6648,7 +6760,7 @@ fn initialize_recurrent_mixer_with_shape(
     )
 }
 
-fn initialize_recurrent_mixer_with_composition(
+pub(crate) fn initialize_recurrent_mixer_with_composition(
     seed: u64,
     vocabulary_size: usize,
     architecture: &RecurrentCompositionConfig,
@@ -6671,6 +6783,8 @@ fn initialize_recurrent_mixer_with_composition_and_projection_mode(
     let hidden_dim = architecture.hidden_dim;
     let liv_convolution_widths = architecture.effective_liv_convolution_widths();
     let ttt_hidden_state_configs = architecture.effective_ttt_hidden_state_configs();
+    let titans_configs = architecture.effective_titans_configs();
+    let rma_configs = architecture.effective_rma_configs();
     let first_kind = architecture.mixer_kinds[0];
     let first = initialize_recurrent_layer_with_projection_mode(
         seed,
@@ -6679,6 +6793,8 @@ fn initialize_recurrent_mixer_with_composition_and_projection_mode(
         hidden_dim,
         liv_convolution_widths[0],
         ttt_hidden_state_configs[0],
+        titans_configs[0],
+        rma_configs[0],
         architecture.rosa_input_gradient_tau_micros,
         projection_mode,
     );
@@ -6697,6 +6813,8 @@ fn initialize_recurrent_mixer_with_composition_and_projection_mode(
                 hidden_dim,
                 liv_convolution_widths[index],
                 ttt_hidden_state_configs[index],
+                titans_configs[index],
+                rma_configs[index],
                 architecture.rosa_input_gradient_tau_micros,
                 projection_mode,
             );
@@ -6714,6 +6832,9 @@ fn initialize_recurrent_mixer_with_composition_and_projection_mode(
                 ttt_hidden_state: layer.ttt_hidden_state,
                 rosa: layer.rosa,
                 jepa: layer.jepa,
+                jepa_ema: layer.jepa_ema,
+                titans: layer.titans,
+                rma: layer.rma,
             }
         })
         .collect();
@@ -6734,6 +6855,9 @@ fn initialize_recurrent_mixer_with_composition_and_projection_mode(
         ttt_hidden_state: first.ttt_hidden_state,
         rosa: first.rosa,
         jepa: first.jepa,
+        jepa_ema: first.jepa_ema,
+        titans: first.titans,
+        rma: first.rma,
         additional_layers,
         adapter: architecture.adapter.map(|config| {
             SeededLowRankAdapter::new(seed, hidden_dim, hidden_dim, config)
@@ -6766,6 +6890,8 @@ fn initialize_recurrent_layer_with_projection_mode(
     hidden_dim: usize,
     liv_convolution_width: Option<usize>,
     ttt_hidden_state_config: Option<TttHiddenStateConfig>,
+    titans_config: Option<TitansLayerConfig>,
+    rma_config: Option<RmaLayerConfig>,
     rosa_input_gradient_tau_micros: u32,
     projection_mode: TanhRnnProjectionMode,
 ) -> RecurrentMixerLayer {
@@ -6783,6 +6909,9 @@ fn initialize_recurrent_layer_with_projection_mode(
         ttt_hidden_state: None,
         rosa: None,
         jepa: None,
+        jepa_ema: None,
+        titans: None,
+        rma: None,
     };
     match mixer_kind {
         RunnableMixerKind::TanhRnn => {
@@ -6852,13 +6981,36 @@ fn initialize_recurrent_layer_with_projection_mode(
             );
         }
         RunnableMixerKind::JepaPredictor => {
-            layer.jepa = Some(StatePredictor::new(
+            let predictor = StatePredictor::new(
                 hidden_dim,
                 input_dim,
                 hidden_dim.saturating_mul(2),
                 false,
                 seed ^ crate::jepa::STATE_PREDICTOR_SEED_SALT,
-            ));
+            );
+            // EMA target starts as an exact copy of the online predictor.
+            layer.jepa_ema = Some(predictor.clone());
+            layer.jepa = Some(predictor);
+        }
+        RunnableMixerKind::Titans => {
+            debug_assert_eq!(input_dim, hidden_dim);
+            let config = titans_config
+                .expect("validated Titans configuration")
+                .to_titans_config(hidden_dim);
+            layer.titans = Some(
+                TitansMemory::new(seed ^ 0x7469_7461_6e73_5f6c, config)
+                    .expect("validated Titans dimensions"),
+            );
+        }
+        RunnableMixerKind::Rma => {
+            debug_assert_eq!(input_dim, hidden_dim);
+            let config = rma_config
+                .expect("validated RMA configuration")
+                .to_rma_config(hidden_dim);
+            layer.rma = Some(
+                RmaMixer::new(seed ^ 0x726d_615f_6c61_7965, config)
+                    .expect("validated RMA dimensions"),
+            );
         }
     }
     layer
@@ -7340,6 +7492,36 @@ fn visit_layer_parameters(layer: &mut RecurrentMixerLayer, visit: &mut impl FnMu
     if let Some(jepa) = &mut layer.jepa {
         visit_jepa_parameters(jepa, visit);
     }
+    if let Some(titans) = &mut layer.titans {
+        visit_titans_parameters(titans, visit);
+    }
+    if let Some(rma) = &mut layer.rma {
+        visit_rma_parameters(rma, visit);
+    }
+}
+
+/// Titans parameters live in a private flat vector; visit a copy in
+/// `params_flat` order and write it back, preserving count and order for
+/// the optimizer / parameter-vector machinery.
+fn visit_titans_parameters(titans: &mut TitansMemory, visit: &mut impl FnMut(&mut f32)) {
+    let mut parameters = titans.params_flat();
+    for parameter in &mut parameters {
+        visit(parameter);
+    }
+    titans
+        .set_params_flat(&parameters)
+        .expect("visited Titans parameters keep shape and finiteness");
+}
+
+/// RMA parameters likewise visit in `params_flat` order; `set_params_flat`
+/// preserves the online-written slot delta over the learned initial slots.
+fn visit_rma_parameters(rma: &mut RmaMixer, visit: &mut impl FnMut(&mut f32)) {
+    let mut parameters = rma.params_flat();
+    for parameter in &mut parameters {
+        visit(parameter);
+    }
+    rma.set_params_flat(&parameters)
+        .expect("visited RMA parameters keep shape and finiteness");
 }
 
 fn visit_jepa_parameters(predictor: &mut StatePredictor, visit: &mut impl FnMut(&mut f32)) {
@@ -7427,6 +7609,12 @@ fn visit_trainable_parameters_with_media(
         }
         if let Some(jepa) = &mut mixer.jepa {
             visit_jepa_parameters(jepa, visit);
+        }
+        if let Some(titans) = &mut mixer.titans {
+            visit_titans_parameters(titans, visit);
+        }
+        if let Some(rma) = &mut mixer.rma {
+            visit_rma_parameters(rma, visit);
         }
         for layer in &mut mixer.additional_layers {
             visit_layer_parameters(layer, visit);
@@ -7680,11 +7868,20 @@ fn mixer_forward_sequence_with_projection_cache(
         mixer.ttt_hidden_state.as_ref(),
         mixer.rosa.as_ref(),
         mixer.jepa.as_ref(),
+        mixer.titans.as_ref(),
+        mixer.rma.as_ref(),
         embeddings,
         projection_cache.and_then(|cache| cache.layer(0)),
     );
-    let residual =
-        mixer.embedding_dim == mixer.hidden_dim && mixer.mixer_kind != RunnableMixerKind::Rosa;
+    // Titans (all modes) and RMA already combine the input into their
+    // output (MAL: x + read; MAG: gated x/y mix; MAC: [x; y] projection;
+    // RMA: x + Wo·context), and ROSA returns adapted inputs, so none of
+    // them take the outer residual — adding it would double-count x.
+    let residual = mixer.embedding_dim == mixer.hidden_dim
+        && !matches!(
+            mixer.mixer_kind,
+            RunnableMixerKind::Rosa | RunnableMixerKind::Titans | RunnableMixerKind::Rma
+        );
     let mut outputs = if residual {
         embeddings
             .iter()
@@ -7728,11 +7925,16 @@ fn mixer_forward_sequence_with_projection_cache(
             layer.ttt_hidden_state.as_ref(),
             layer.rosa.as_ref(),
             layer.jepa.as_ref(),
+            layer.titans.as_ref(),
+            layer.rma.as_ref(),
             &inputs,
             projection_cache.and_then(|cache| cache.layer(layer_index + 1)),
         );
-        let residual =
-            layer.input_dim == layer.hidden_dim && layer.mixer_kind != RunnableMixerKind::Rosa;
+        let residual = layer.input_dim == layer.hidden_dim
+            && !matches!(
+                layer.mixer_kind,
+                RunnableMixerKind::Rosa | RunnableMixerKind::Titans | RunnableMixerKind::Rma
+            );
         outputs = if residual {
             inputs
                 .iter()
@@ -7802,6 +8004,8 @@ fn forward_recurrent_layer(
     ttt_hidden_state: Option<&TttHiddenStateMixer>,
     rosa: Option<&RosaInspiredAdapter>,
     jepa: Option<&StatePredictor>,
+    titans: Option<&TitansMemory>,
+    rma: Option<&RmaMixer>,
     inputs: &[Vec<f32>],
     inference_projection_cache: Option<&MaterializedTanhRnnProjection>,
 ) -> (Vec<Vec<f32>>, RecurrentLayerCache) {
@@ -7904,6 +8108,18 @@ fn forward_recurrent_layer(
                 outputs,
                 RecurrentLayerCache::Jepa(JepaForwardCache { steps }),
             )
+        }
+        RunnableMixerKind::Titans => {
+            let (outputs, cache) = titans
+                .expect("validated Titans parameters required")
+                .forward_sequence(inputs);
+            (outputs, RecurrentLayerCache::Titans(cache))
+        }
+        RunnableMixerKind::Rma => {
+            let (outputs, cache) = rma
+                .expect("validated RMA parameters required")
+                .forward_sequence(inputs);
+            (outputs, RecurrentLayerCache::Rma(cache))
         }
         RunnableMixerKind::Rosa => {
             let adapter = rosa.expect("ROSA recurrence parameters required");
@@ -8132,6 +8348,8 @@ fn mixer_multimodal_inputs(
             | RunnableMixerKind::TttE2eHiddenState
             | RunnableMixerKind::Rosa
             | RunnableMixerKind::JepaPredictor
+            | RunnableMixerKind::Titans
+            | RunnableMixerKind::Rma
     ) || multimodal_embeddings.is_empty()
     {
         return multimodal_embeddings
@@ -8228,6 +8446,8 @@ fn train_recurrent_one_raw(
                     | RunnableMixerKind::TttE2eHiddenState
                     | RunnableMixerKind::Rosa
                     | RunnableMixerKind::JepaPredictor
+                    | RunnableMixerKind::Titans
+                    | RunnableMixerKind::Rma
             ),
         )
     };
@@ -8397,6 +8617,9 @@ fn train_recurrent_one_raw(
                 &mut mixer.ttt_hidden_state,
                 &mut mixer.rosa,
                 &mut mixer.jepa,
+                &mut mixer.jepa_ema,
+                &mut mixer.titans,
+                &mut mixer.rma,
                 cache,
                 &output_gradients,
                 learning_rate,
@@ -8417,6 +8640,9 @@ fn train_recurrent_one_raw(
                 &mut layer.ttt_hidden_state,
                 &mut layer.rosa,
                 &mut layer.jepa,
+                &mut layer.jepa_ema,
+                &mut layer.titans,
+                &mut layer.rma,
                 cache,
                 &output_gradients,
                 learning_rate,
@@ -8647,6 +8873,95 @@ fn train_recurrent_ttt_episode(
     );
 }
 
+/// Auxiliary JEPA loss and its exact gradient w.r.t. the online outputs.
+///
+/// Loss = `JEPA_AUXILIARY_LOSS_WEIGHT * mean_{t<T-1} MSE(o_t, sg(ema_{t+1}))`
+///      + `JEPA_SIGREG_LOSS_WEIGHT * SIGReg(o_0..o_{T-1})`
+/// where `ema` outputs come from running the EMA target predictor over the
+/// same inputs with its own previous-state chain (stop-gradient: no
+/// gradient flows into the EMA copy or into the target), and SIGReg is the
+/// random-projection moment penalty of `crate::jepa::sigreg_penalty`
+/// (mean^2 + (std-1)^2 per unit-norm projection, averaged). The returned
+/// gradients are d(loss)/d(o_t) for every step.
+fn jepa_auxiliary_output_gradients(
+    predictor: &StatePredictor,
+    ema: &StatePredictor,
+    inputs: &[Vec<f32>],
+    online_outputs: &[Vec<f32>],
+) -> (f32, Vec<Vec<f32>>) {
+    let steps = online_outputs.len();
+    let dim = predictor.state_dim;
+    let mut gradients = vec![vec![0.0; dim]; steps];
+    if steps == 0 || dim == 0 {
+        return (0.0, gradients);
+    }
+    // EMA target chain over the same inputs.
+    let mut ema_outputs = Vec::with_capacity(steps);
+    let mut previous = vec![0.0; ema.state_dim];
+    for input in inputs {
+        let output = ema.predict(&previous, input);
+        previous = output.clone();
+        ema_outputs.push(output);
+    }
+    let mut loss = 0.0f32;
+    if steps > 1 {
+        let pairs = (steps - 1) as f32;
+        let scale = JEPA_AUXILIARY_LOSS_WEIGHT * 2.0 / (dim as f32 * pairs);
+        for time in 0..steps - 1 {
+            for state in 0..dim {
+                let difference = online_outputs[time][state] - ema_outputs[time + 1][state];
+                loss += JEPA_AUXILIARY_LOSS_WEIGHT * difference * difference / (dim as f32 * pairs);
+                gradients[time][state] += scale * difference;
+            }
+        }
+    }
+    // SIGReg moment penalty + exact gradient (same projections as
+    // crate::jepa::sigreg_penalty with JEPA_SIGREG_SEED).
+    let flat: Vec<f32> = online_outputs.iter().flatten().copied().collect();
+    let (penalty, _code_std) =
+        crate::jepa::sigreg_penalty(&flat, steps, dim, JEPA_SIGREG_PROJECTIONS, JEPA_SIGREG_SEED);
+    loss += JEPA_SIGREG_LOSS_WEIGHT * penalty as f32;
+    if steps > 1 {
+        let mut rng = crate::jepa::Rng::new(JEPA_SIGREG_SEED);
+        let weight = JEPA_SIGREG_LOSS_WEIGHT / JEPA_SIGREG_PROJECTIONS as f32;
+        for _ in 0..JEPA_SIGREG_PROJECTIONS {
+            let projection: Vec<f32> = (0..dim).map(|_| rng.gauss()).collect();
+            let norm = projection
+                .iter()
+                .map(|value| value * value)
+                .sum::<f32>()
+                .sqrt()
+                .max(1e-9);
+            let unit: Vec<f32> = projection.iter().map(|value| value / norm).collect();
+            let values: Vec<f32> = online_outputs
+                .iter()
+                .map(|output| {
+                    output
+                        .iter()
+                        .zip(&unit)
+                        .map(|(value, coefficient)| value * coefficient)
+                        .sum()
+                })
+                .collect();
+            let mean = values.iter().sum::<f32>() / steps as f32;
+            let variance = values
+                .iter()
+                .map(|value| (value - mean) * (value - mean))
+                .sum::<f32>()
+                / steps as f32;
+            let std = variance.sqrt().max(1e-9);
+            for (time, value) in values.iter().enumerate() {
+                let d_penalty_d_value = 2.0 * mean / steps as f32
+                    + 2.0 * (std - 1.0) * (value - mean) / (steps as f32 * std);
+                for state in 0..dim {
+                    gradients[time][state] += weight * d_penalty_d_value * unit[state];
+                }
+            }
+        }
+    }
+    (loss, gradients)
+}
+
 #[allow(clippy::too_many_arguments)] // This manual BPTT boundary receives one layer's independent tensors.
 fn train_recurrent_layer_parameters(
     mixer_kind: RunnableMixerKind,
@@ -8662,6 +8977,9 @@ fn train_recurrent_layer_parameters(
     ttt_hidden_state: &mut Option<TttHiddenStateMixer>,
     rosa: &mut Option<RosaInspiredAdapter>,
     jepa: &mut Option<StatePredictor>,
+    jepa_ema: &mut Option<StatePredictor>,
+    titans: &mut Option<TitansMemory>,
+    rma: &mut Option<RmaMixer>,
     forward: &RecurrentLayerForward,
     output_gradients: &[Vec<f32>],
     learning_rate: f32,
@@ -8856,6 +9174,30 @@ fn train_recurrent_layer_parameters(
             gradients.inputs
         }
         (RecurrentLayerCache::Jepa(cache), RunnableMixerKind::JepaPredictor) => {
+            // Auxiliary JEPA objective (ordinary BPTT only): online output
+            // o_t is pulled toward the stop-gradient EMA predictor's
+            // next-step output, plus a SIGReg moment penalty on the online
+            // outputs. Its gradient is added to the per-step output
+            // gradients before the BPTT sweep; the EMA copy is updated
+            // toward the online predictor after the optimizer step below.
+            if jepa_ema.is_none() {
+                *jepa_ema = jepa.clone();
+            }
+            let auxiliary_gradients = {
+                let predictor = jepa
+                    .as_ref()
+                    .expect("JEPA forward cache requires predictor parameters");
+                let ema = jepa_ema
+                    .as_ref()
+                    .expect("JEPA EMA target initialized above");
+                jepa_auxiliary_output_gradients(
+                    predictor,
+                    ema,
+                    &forward.inputs,
+                    &forward.mixer_outputs,
+                )
+                .1
+            };
             let predictor = jepa
                 .as_mut()
                 .expect("JEPA forward cache requires predictor parameters");
@@ -8871,7 +9213,9 @@ fn train_recurrent_layer_parameters(
                 let mut previous_gradient = vec![0.0; hidden_dim];
                 let mut hidden_gradient = vec![0.0; predictor.hid];
                 for state in 0..hidden_dim {
-                    let total_gradient = output_gradients[time][state] + next_state_gradient[state];
+                    let total_gradient = output_gradients[time][state]
+                        + auxiliary_gradients[time][state]
+                        + next_state_gradient[state];
                     b2_gradients[state] += total_gradient;
                     for unit in 0..predictor.hid {
                         let index = state * predictor.hid + unit;
@@ -8910,6 +9254,42 @@ fn train_recurrent_layer_parameters(
             for (parameter, gradient) in predictor.b2.iter_mut().zip(b2_gradients) {
                 *parameter -= learning_rate * gradient.clamp(-5.0, 5.0);
             }
+            if let Some(ema) = jepa_ema.as_mut() {
+                crate::jepa::ema_update(&mut ema.w1, &predictor.w1, JEPA_EMA_DECAY);
+                crate::jepa::ema_update(&mut ema.b1, &predictor.b1, JEPA_EMA_DECAY);
+                crate::jepa::ema_update(&mut ema.w2, &predictor.w2, JEPA_EMA_DECAY);
+                crate::jepa::ema_update(&mut ema.b2, &predictor.b2, JEPA_EMA_DECAY);
+            }
+            input_gradients
+        }
+        (RecurrentLayerCache::Titans(cache), RunnableMixerKind::Titans) => {
+            let (input_gradients, parameter_gradients) = titans
+                .as_ref()
+                .expect("Titans cache requires memory parameters")
+                .backward(cache, output_gradients);
+            let memory = titans.as_mut().expect("Titans parameters remain present");
+            let mut parameters = memory.params_flat();
+            for (parameter, gradient) in parameters.iter_mut().zip(parameter_gradients) {
+                *parameter -= learning_rate * gradient.clamp(-5.0, 5.0);
+            }
+            memory
+                .set_params_flat(&parameters)
+                .expect("Titans BPTT update keeps parameters finite");
+            input_gradients
+        }
+        (RecurrentLayerCache::Rma(cache), RunnableMixerKind::Rma) => {
+            let (input_gradients, parameter_gradients) = rma
+                .as_ref()
+                .expect("RMA cache requires slot-memory parameters")
+                .backward(cache, output_gradients);
+            let memory = rma.as_mut().expect("RMA parameters remain present");
+            let mut parameters = memory.params_flat();
+            for (parameter, gradient) in parameters.iter_mut().zip(parameter_gradients) {
+                *parameter -= learning_rate * gradient.clamp(-5.0, 5.0);
+            }
+            memory
+                .set_params_flat(&parameters)
+                .expect("RMA BPTT update keeps parameters finite");
             input_gradients
         }
         (RecurrentLayerCache::Rosa { input_start, cache }, RunnableMixerKind::Rosa) => {
@@ -10868,7 +11248,7 @@ fn encode_checkpoint(model: &SeededContextModel) -> Result<Vec<u8>, String> {
     validate_model(model)?;
     let value = json!({
         "format": "synthexis-keimkern-seeded-context",
-        "version": 33,
+        "version": 34,
         "seed": model.seed,
         "rank": model.rank,
         "context_length": model.context_length,
@@ -10914,6 +11294,9 @@ fn encode_checkpoint(model: &SeededContextModel) -> Result<Vec<u8>, String> {
             "ttt_hidden_state": mixer.ttt_hidden_state.as_ref().map(ttt_hidden_state_checkpoint_value),
             "rosa_recurrence": mixer.rosa.as_ref().map(rosa_checkpoint_value),
             "jepa_predictor": mixer.jepa.as_ref().map(jepa_checkpoint_value),
+            "jepa_ema_predictor": mixer.jepa_ema.as_ref().map(jepa_checkpoint_value),
+            "titans": mixer.titans.as_ref().map(titans_checkpoint_value),
+            "rma": mixer.rma.as_ref().map(rma_checkpoint_value),
             "additional_layers": mixer.additional_layers.iter().map(|layer| json!({
                 "mixer_kind": recurrent_mixer_kind_name(layer.mixer_kind),
                 "input_dim": layer.input_dim,
@@ -10943,6 +11326,9 @@ fn encode_checkpoint(model: &SeededContextModel) -> Result<Vec<u8>, String> {
                 "ttt_hidden_state": layer.ttt_hidden_state.as_ref().map(ttt_hidden_state_checkpoint_value),
                 "rosa_recurrence": layer.rosa.as_ref().map(rosa_checkpoint_value),
                 "jepa_predictor": layer.jepa.as_ref().map(jepa_checkpoint_value),
+                "jepa_ema_predictor": layer.jepa_ema.as_ref().map(jepa_checkpoint_value),
+                "titans": layer.titans.as_ref().map(titans_checkpoint_value),
+                "rma": layer.rma.as_ref().map(rma_checkpoint_value),
             })).collect::<Vec<_>>(),
             "adapter": mixer.adapter.as_ref().map(|adapter| json!({
                 "rank": adapter.rank,
@@ -11005,6 +11391,8 @@ fn recurrent_mixer_kind_name(kind: RunnableMixerKind) -> &'static str {
         RunnableMixerKind::TttE2eHiddenState => "ttt_e2e_hidden_state",
         RunnableMixerKind::Rosa => "rosa_recurrence",
         RunnableMixerKind::JepaPredictor => "jepa_predictor",
+        RunnableMixerKind::Titans => "titans",
+        RunnableMixerKind::Rma => "rma",
     }
 }
 
@@ -11018,6 +11406,38 @@ fn jepa_checkpoint_value(predictor: &StatePredictor) -> Value {
         "b1": predictor.b1,
         "w2": predictor.w2,
         "b2": predictor.b2,
+    })
+}
+
+/// Titans checkpoint component: structured config + flat params for
+/// inspection, plus the module's exact state bytes (seed, online momentum/
+/// EMA/counters) so the seeded base and online state round-trip exactly.
+fn titans_checkpoint_value(titans: &TitansMemory) -> Value {
+    let config = titans.config();
+    json!({
+        "dim": config.dim,
+        "mem_hidden": config.mem_hidden,
+        "rank": config.rank,
+        "persistent_tokens": config.persistent_tokens,
+        "mode": config.mode.label(),
+        "surprise_threshold": config.surprise_threshold,
+        "gate_frac": config.gate_frac,
+        "write_enabled": config.write_enabled,
+        "params": titans.params_flat(),
+        "state": titans.to_bytes(),
+    })
+}
+
+/// RMA checkpoint component: structured config + flat params, plus exact
+/// state bytes (seed, slot contents, usage, controller) for round-trip.
+fn rma_checkpoint_value(rma: &RmaMixer) -> Value {
+    let config = rma.config();
+    json!({
+        "dim": config.dim,
+        "slots": config.slots,
+        "write_enabled": config.write_enabled,
+        "params": rma.params_flat(),
+        "state": rma.to_bytes(),
     })
 }
 
@@ -11206,7 +11626,9 @@ pub fn load_checkpoint(path: &Path) -> Result<SeededContextModel, String> {
     let is_context_v27 = format == Some("synthexis-keimkern-seeded-context") && version == Some(27);
     let is_context_v29 = format == Some("synthexis-keimkern-seeded-context") && version == Some(29);
     let is_context_v30 = format == Some("synthexis-keimkern-seeded-context") && version == Some(30);
-    let is_context_v33 = format == Some("synthexis-keimkern-seeded-context") && version == Some(33);
+    let is_context_v34 = format == Some("synthexis-keimkern-seeded-context") && version == Some(34);
+    let is_context_v33 = format == Some("synthexis-keimkern-seeded-context")
+        && (version == Some(33) || is_context_v34);
     let is_context_v32 = format == Some("synthexis-keimkern-seeded-context")
         && (version == Some(32) || is_context_v33);
     let is_context_v31 = format == Some("synthexis-keimkern-seeded-context")
@@ -11371,6 +11793,7 @@ pub fn load_checkpoint(path: &Path) -> Result<SeededContextModel, String> {
                 is_context_v29 || is_context_v30 || is_context_v31,
                 is_context_v31,
                 is_context_v33,
+                is_context_v34,
             )?),
         }
     } else {
@@ -11452,6 +11875,7 @@ fn parse_recurrent_mixer(
     require_state_matrix: bool,
     require_seeded_tanh_projection: bool,
     require_jepa: bool,
+    require_titans_rma: bool,
 ) -> Result<DifferentiableRecurrentMixer, String> {
     let dimension = |name: &str| {
         value
@@ -11572,6 +11996,12 @@ fn parse_recurrent_mixer(
         Some("jepa_predictor") => {
             return Err("JEPA predictors require checkpoint schema v33 or newer.".into())
         }
+        Some("titans") if require_titans_rma => RunnableMixerKind::Titans,
+        Some("titans") => {
+            return Err("Titans layers require checkpoint schema v34 or newer.".into())
+        }
+        Some("rma") if require_titans_rma => RunnableMixerKind::Rma,
+        Some("rma") => return Err("RMA layers require checkpoint schema v34 or newer.".into()),
         Some(_) => return Err("Checkpoint recurrent mixer kind is unsupported.".into()),
         None if !require_mixer_kind => RunnableMixerKind::TanhRnn,
         None => return Err("Checkpoint recurrent mixer kind is missing.".into()),
@@ -11611,6 +12041,7 @@ fn parse_recurrent_mixer(
                     require_state_matrix,
                     require_seeded_tanh_projection,
                     require_jepa,
+                    require_titans_rma,
                 )
             })
             .collect::<Result<Vec<_>, _>>()?
@@ -11630,6 +12061,9 @@ fn parse_recurrent_mixer(
     let embedding_dim = dimension("embedding_dim")?;
     let hidden_dim = dimension("hidden_dim")?;
     let jepa = parse_jepa_component(value, mixer_kind, require_jepa, hidden_dim, embedding_dim)?;
+    let jepa_ema = parse_jepa_ema_component(value, &jepa, require_titans_rma)?;
+    let titans = parse_titans_component(value, mixer_kind, require_titans_rma, hidden_dim)?;
+    let rma = parse_rma_component(value, mixer_kind, require_titans_rma, hidden_dim)?;
     Ok(DifferentiableRecurrentMixer {
         mixer_kind,
         embedding_dim,
@@ -11645,6 +12079,9 @@ fn parse_recurrent_mixer(
         ttt_hidden_state,
         rosa,
         jepa,
+        jepa_ema,
+        titans,
+        rma,
         additional_layers,
         adapter,
         moslora_adapter,
@@ -11869,6 +12306,176 @@ fn parse_jepa_component(
     }
 }
 
+fn parse_state_bytes(component: &Value, name: &str) -> Result<Vec<u8>, String> {
+    component
+        .get("state")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("Checkpoint {name} state bytes are missing or invalid."))?
+        .iter()
+        .map(|byte| {
+            byte.as_u64()
+                .and_then(|value| u8::try_from(value).ok())
+                .ok_or_else(|| format!("Checkpoint {name} state bytes are invalid."))
+        })
+        .collect()
+}
+
+/// JEPA EMA target copy. Schema v34 stores it explicitly; older checkpoints
+/// (or a missing/null field) restart the EMA from the online predictor.
+fn parse_jepa_ema_component(
+    value: &Value,
+    jepa: &Option<StatePredictor>,
+    required: bool,
+) -> Result<Option<StatePredictor>, String> {
+    let component = value.get("jepa_ema_predictor");
+    if required && component.is_none() {
+        return Err("Checkpoint JEPA EMA predictor field is missing.".into());
+    }
+    if !required && component.is_some_and(|component| !component.is_null()) {
+        return Err("JEPA EMA predictors require checkpoint schema v34 or newer.".into());
+    }
+    match (jepa, component) {
+        (Some(predictor), Some(component)) if !component.is_null() => {
+            let dimension = |name: &str| {
+                component
+                    .get(name)
+                    .and_then(Value::as_u64)
+                    .and_then(|value| usize::try_from(value).ok())
+                    .ok_or_else(|| format!("Checkpoint JEPA EMA {name} is missing or invalid."))
+            };
+            let ema = StatePredictor {
+                state_dim: dimension("state_dim")?,
+                input_dim: dimension("input_dim")?,
+                hid: dimension("hid")?,
+                residual: component
+                    .get("residual")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| {
+                        "Checkpoint JEPA EMA residual flag is missing or invalid.".to_string()
+                    })?,
+                w1: parse_float_array(component.get("w1"), "JEPA EMA first projection")?,
+                b1: parse_float_array(component.get("b1"), "JEPA EMA first bias")?,
+                w2: parse_float_array(component.get("w2"), "JEPA EMA output projection")?,
+                b2: parse_float_array(component.get("b2"), "JEPA EMA output bias")?,
+            };
+            if ema.state_dim != predictor.state_dim
+                || ema.input_dim != predictor.input_dim
+                || ema.hid != predictor.hid
+                || ema.residual != predictor.residual
+                || ema.w1.len() != predictor.w1.len()
+                || ema.b1.len() != predictor.b1.len()
+                || ema.w2.len() != predictor.w2.len()
+                || ema.b2.len() != predictor.b2.len()
+            {
+                return Err(
+                    "Checkpoint JEPA EMA dimensions do not match the online predictor.".into(),
+                );
+            }
+            Ok(Some(ema))
+        }
+        (Some(predictor), _) => Ok(Some(predictor.clone())),
+        (None, None | Some(Value::Null)) => Ok(None),
+        (None, Some(_)) => {
+            Err("Checkpoint contains JEPA EMA tensors without an online JEPA predictor.".into())
+        }
+    }
+}
+
+fn parse_titans_component(
+    value: &Value,
+    mixer_kind: RunnableMixerKind,
+    required: bool,
+    expected_dim: usize,
+) -> Result<Option<TitansMemory>, String> {
+    let component = value.get("titans");
+    if required && component.is_none() {
+        return Err("Checkpoint Titans field is missing.".into());
+    }
+    if !required && component.is_some_and(|component| !component.is_null()) {
+        return Err("Titans layers require checkpoint schema v34 or newer.".into());
+    }
+    match (mixer_kind, component) {
+        (RunnableMixerKind::Titans, Some(component)) if !component.is_null() => {
+            let memory = TitansMemory::from_bytes(&parse_state_bytes(component, "Titans")?)
+                .map_err(|error| format!("Checkpoint Titans state is invalid: {error}"))?;
+            let config = memory.config();
+            let dimension = |name: &str| {
+                component
+                    .get(name)
+                    .and_then(Value::as_u64)
+                    .and_then(|value| usize::try_from(value).ok())
+            };
+            let params = parse_float_array(component.get("params"), "Titans parameters")?;
+            if config.dim != expected_dim
+                || dimension("dim") != Some(config.dim)
+                || dimension("mem_hidden") != Some(config.mem_hidden)
+                || dimension("rank") != Some(config.rank)
+                || dimension("persistent_tokens") != Some(config.persistent_tokens)
+                || component.get("mode").and_then(Value::as_str) != Some(config.mode.label())
+                || component.get("write_enabled").and_then(Value::as_bool)
+                    != Some(config.write_enabled)
+                || params != memory.params_flat()
+            {
+                return Err(
+                    "Checkpoint Titans config/params do not match the stored state.".into(),
+                );
+            }
+            Ok(Some(memory))
+        }
+        (RunnableMixerKind::Titans, _) => {
+            Err("Checkpoint Titans tensors are missing or malformed.".into())
+        }
+        (_, None | Some(Value::Null)) => Ok(None),
+        (_, Some(_)) => {
+            Err("Checkpoint contains Titans tensors for a different mixer kind.".into())
+        }
+    }
+}
+
+fn parse_rma_component(
+    value: &Value,
+    mixer_kind: RunnableMixerKind,
+    required: bool,
+    expected_dim: usize,
+) -> Result<Option<RmaMixer>, String> {
+    let component = value.get("rma");
+    if required && component.is_none() {
+        return Err("Checkpoint RMA field is missing.".into());
+    }
+    if !required && component.is_some_and(|component| !component.is_null()) {
+        return Err("RMA layers require checkpoint schema v34 or newer.".into());
+    }
+    match (mixer_kind, component) {
+        (RunnableMixerKind::Rma, Some(component)) if !component.is_null() => {
+            let memory = RmaMixer::from_bytes(&parse_state_bytes(component, "RMA")?)
+                .map_err(|error| format!("Checkpoint RMA state is invalid: {error}"))?;
+            let config = memory.config();
+            let dimension = |name: &str| {
+                component
+                    .get(name)
+                    .and_then(Value::as_u64)
+                    .and_then(|value| usize::try_from(value).ok())
+            };
+            let params = parse_float_array(component.get("params"), "RMA parameters")?;
+            if config.dim != expected_dim
+                || dimension("dim") != Some(config.dim)
+                || dimension("slots") != Some(config.slots)
+                || component.get("write_enabled").and_then(Value::as_bool)
+                    != Some(config.write_enabled)
+                || params != memory.params_flat()
+            {
+                return Err("Checkpoint RMA config/params do not match the stored state.".into());
+            }
+            Ok(Some(memory))
+        }
+        (RunnableMixerKind::Rma, _) => {
+            Err("Checkpoint RMA tensors are missing or malformed.".into())
+        }
+        (_, None | Some(Value::Null)) => Ok(None),
+        (_, Some(_)) => Err("Checkpoint contains RMA tensors for a different mixer kind.".into()),
+    }
+}
+
 fn parse_rosa_component(
     value: &Value,
     mixer_kind: RunnableMixerKind,
@@ -11926,6 +12533,7 @@ fn parse_recurrent_layer(
     require_state_matrix: bool,
     require_seeded_tanh_projection: bool,
     require_jepa: bool,
+    require_titans_rma: bool,
 ) -> Result<RecurrentMixerLayer, String> {
     let dimension = |name: &str| {
         value
@@ -11945,6 +12553,12 @@ fn parse_recurrent_layer(
         Some("jepa_predictor") => {
             return Err("JEPA predictors require checkpoint schema v33 or newer.".into())
         }
+        Some("titans") if require_titans_rma => RunnableMixerKind::Titans,
+        Some("titans") => {
+            return Err("Titans layers require checkpoint schema v34 or newer.".into())
+        }
+        Some("rma") if require_titans_rma => RunnableMixerKind::Rma,
+        Some("rma") => return Err("RMA layers require checkpoint schema v34 or newer.".into()),
         _ => return Err("Checkpoint recurrence layer kind is unsupported.".into()),
     };
     let liv = match value.get("liv") {
@@ -11981,6 +12595,9 @@ fn parse_recurrent_layer(
     let input_dim = dimension("input_dim")?;
     let hidden_dim = dimension("hidden_dim")?;
     let jepa = parse_jepa_component(value, mixer_kind, require_jepa, hidden_dim, input_dim)?;
+    let jepa_ema = parse_jepa_ema_component(value, &jepa, require_titans_rma)?;
+    let titans = parse_titans_component(value, mixer_kind, require_titans_rma, hidden_dim)?;
+    let rma = parse_rma_component(value, mixer_kind, require_titans_rma, hidden_dim)?;
     Ok(RecurrentMixerLayer {
         mixer_kind,
         input_dim,
@@ -11998,6 +12615,9 @@ fn parse_recurrent_layer(
         ttt_hidden_state,
         rosa,
         jepa,
+        jepa_ema,
+        titans,
+        rma,
     })
 }
 
@@ -12295,6 +12915,9 @@ fn recurrent_layer_shapes_valid(
     ttt_hidden_state: Option<&TttHiddenStateMixer>,
     rosa: Option<&RosaInspiredAdapter>,
     jepa: Option<&StatePredictor>,
+    jepa_ema: Option<&StatePredictor>,
+    titans: Option<&TitansMemory>,
+    rma: Option<&RmaMixer>,
 ) -> bool {
     let jepa_valid = match jepa {
         Some(predictor) if kind == RunnableMixerKind::JepaPredictor => {
@@ -12313,6 +12936,47 @@ fn recurrent_layer_shapes_valid(
         _ => false,
     };
     if !jepa_valid {
+        return false;
+    }
+    let jepa_ema_valid = match (jepa, jepa_ema) {
+        (Some(predictor), Some(ema)) => {
+            ema.state_dim == predictor.state_dim
+                && ema.input_dim == predictor.input_dim
+                && ema.hid == predictor.hid
+                && ema.residual == predictor.residual
+                && ema.w1.len() == predictor.w1.len()
+                && ema.b1.len() == predictor.b1.len()
+                && ema.w2.len() == predictor.w2.len()
+                && ema.b2.len() == predictor.b2.len()
+        }
+        (None, None) => true,
+        // A JEPA layer without an EMA copy is repaired at training time by
+        // cloning the online predictor; an EMA without JEPA is invalid.
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+    };
+    if !jepa_ema_valid {
+        return false;
+    }
+    let titans_valid = match titans {
+        Some(memory) if kind == RunnableMixerKind::Titans => {
+            input_dim == hidden_dim
+                && memory.config().dim == hidden_dim
+                && memory.config().validate().is_ok()
+        }
+        None if kind != RunnableMixerKind::Titans => true,
+        _ => false,
+    };
+    let rma_valid = match rma {
+        Some(memory) if kind == RunnableMixerKind::Rma => {
+            input_dim == hidden_dim
+                && memory.config().dim == hidden_dim
+                && memory.config().validate().is_ok()
+        }
+        None if kind != RunnableMixerKind::Rma => true,
+        _ => false,
+    };
+    if !titans_valid || !rma_valid {
         return false;
     }
     if !(1..=MAX_RUNNABLE_HIDDEN_DIM).contains(&input_dim)
@@ -12425,6 +13089,18 @@ fn recurrent_layer_shapes_valid(
                 && ttt_hidden_state.is_none()
                 && rosa.is_none()
         }
+        RunnableMixerKind::Titans | RunnableMixerKind::Rma => {
+            input_dim == hidden_dim
+                && input_weights.is_empty()
+                && recurrent_weights.is_empty()
+                && seeded_tanh_projection.is_none()
+                && hidden_bias.is_empty()
+                && liv.is_none()
+                && gated_delta.is_none()
+                && state_matrix.is_none()
+                && ttt_hidden_state.is_none()
+                && rosa.is_none()
+        }
     }
 }
 
@@ -12503,6 +13179,11 @@ fn validate_model(model: &SeededContextModel) -> Result<(), String> {
                 .map_or(0, RosaInspiredAdapter::parameter_count)
             + mixer.jepa.as_ref().map_or(0, StatePredictor::params)
             + mixer
+                .titans
+                .as_ref()
+                .map_or(0, TitansMemory::parameter_count)
+            + mixer.rma.as_ref().map_or(0, RmaMixer::parameter_count)
+            + mixer
                 .additional_layers
                 .iter()
                 .map(RecurrentMixerLayer::parameter_count)
@@ -12537,6 +13218,9 @@ fn validate_model(model: &SeededContextModel) -> Result<(), String> {
             mixer.ttt_hidden_state.as_ref(),
             mixer.rosa.as_ref(),
             mixer.jepa.as_ref(),
+            mixer.jepa_ema.as_ref(),
+            mixer.titans.as_ref(),
+            mixer.rma.as_ref(),
         );
         let additional_layers_valid = mixer.additional_layers.len()
             < crate::architecture::MAX_RUNNABLE_RECURRENCE_LAYERS
@@ -12557,6 +13241,9 @@ fn validate_model(model: &SeededContextModel) -> Result<(), String> {
                         layer.ttt_hidden_state.as_ref(),
                         layer.rosa.as_ref(),
                         layer.jepa.as_ref(),
+                        layer.jepa_ema.as_ref(),
+                        layer.titans.as_ref(),
+                        layer.rma.as_ref(),
                     )
             });
         let tensors_are_finite =
@@ -12595,6 +13282,14 @@ fn validate_model(model: &SeededContextModel) -> Result<(), String> {
                         .flat_map(|rosa| rosa.embedding_zero.iter().chain(&rosa.embedding_one)),
                 )
                 .chain(mixer.jepa.iter().flat_map(|predictor| {
+                    predictor
+                        .w1
+                        .iter()
+                        .chain(&predictor.b1)
+                        .chain(&predictor.w2)
+                        .chain(&predictor.b2)
+                }))
+                .chain(mixer.jepa_ema.iter().flat_map(|predictor| {
                     predictor
                         .w1
                         .iter()
@@ -12643,6 +13338,14 @@ fn validate_model(model: &SeededContextModel) -> Result<(), String> {
                                 .chain(&predictor.w2)
                                 .chain(&predictor.b2)
                         }))
+                        .chain(layer.jepa_ema.iter().flat_map(|predictor| {
+                            predictor
+                                .w1
+                                .iter()
+                                .chain(&predictor.b1)
+                                .chain(&predictor.w2)
+                                .chain(&predictor.b2)
+                        }))
                 }))
                 .chain(mixer.rosa_adapter.iter().flat_map(|adapter| {
                     adapter.embedding_zero.iter().chain(&adapter.embedding_one)
@@ -12660,7 +13363,27 @@ fn validate_model(model: &SeededContextModel) -> Result<(), String> {
                         .iter()
                         .flat_map(|adapter| adapter.subspaces.iter().chain(&adapter.router)),
                 )
-                .all(|value| value.is_finite());
+                .all(|value| value.is_finite())
+                && mixer
+                    .titans
+                    .iter()
+                    .chain(
+                        mixer
+                            .additional_layers
+                            .iter()
+                            .filter_map(|layer| layer.titans.as_ref()),
+                    )
+                    .all(|memory| memory.params_flat().iter().all(|value| value.is_finite()))
+                && mixer
+                    .rma
+                    .iter()
+                    .chain(
+                        mixer
+                            .additional_layers
+                            .iter()
+                            .filter_map(|layer| layer.rma.as_ref()),
+                    )
+                    .all(|memory| memory.params_flat().iter().all(|value| value.is_finite()));
         if !(1..=RECURRENT_EMBEDDING_DIM).contains(&mixer.embedding_dim)
             || !(1..=RECURRENT_HIDDEN_DIM).contains(&mixer.hidden_dim)
             || mixer.embeddings.len() != vocabulary_size * mixer.embedding_dim
@@ -12782,6 +13505,8 @@ mod tests {
             mixer_kinds: vec![RunnableMixerKind::JepaPredictor],
             liv_convolution_widths: Vec::new(),
             ttt_hidden_state_configs: Vec::new(),
+            titans_configs: Vec::new(),
+            rma_configs: Vec::new(),
             adapter: None,
             moslora_adapter: None,
             sulora_adapter: None,
@@ -12807,6 +13532,8 @@ mod tests {
             mixer_kinds: vec![RunnableMixerKind::TanhRnn, RunnableMixerKind::JepaPredictor],
             liv_convolution_widths: vec![None, None],
             ttt_hidden_state_configs: vec![None, None],
+            titans_configs: Vec::new(),
+            rma_configs: Vec::new(),
             adapter: None,
             moslora_adapter: None,
             sulora_adapter: None,
@@ -12913,8 +13640,415 @@ mod tests {
         );
     }
 
+    fn chimera_starter_test_model() -> SeededContextModel {
+        let draft = crate::architecture::ArchitectureDraft::chimera_starter();
+        let runnable = draft.runnable_architecture().expect("starter runnable");
+        let composition = RecurrentCompositionConfig::from(&runnable);
+        let mut model = recurrent_test_model();
+        model.rank = composition.readout_rank;
+        model.coefficients = vec![0.19; model.context_buckets * model.rank];
+        model.recurrent = Some(initialize_recurrent_mixer_with_composition(
+            0xc41a_3e2a,
+            model.vocabulary.len(),
+            &composition,
+        ));
+        model
+    }
+
     #[test]
-    fn jepa_checkpoint_v33_round_trips_and_v32_without_jepa_remains_loadable() {
+    fn chimera_starter_bptt_trains_titans_rma_and_jepa_with_loss_decrease() {
+        let mut model = chimera_starter_test_model();
+        validate_model(&model).unwrap();
+        let mixer = model.recurrent.as_ref().unwrap();
+        // Starter order: StateMatrix, LIV, TTT, ROSA, GatedDelta, Titans,
+        // RMA, JEPA (SuLoRA in-stack after block 3).
+        let titans_before = mixer.additional_layers[4]
+            .titans
+            .as_ref()
+            .expect("starter Titans layer")
+            .params_flat();
+        let rma_before = mixer.additional_layers[5]
+            .rma
+            .as_ref()
+            .expect("starter RMA layer")
+            .params_flat();
+        let jepa_layer = &mixer.additional_layers[6];
+        assert!(jepa_layer.jepa.is_some(), "JEPA kept in Chimera starter");
+        assert!(jepa_layer.jepa_ema.is_some(), "JEPA EMA target present");
+        assert_eq!(
+            jepa_layer.jepa.as_ref().unwrap(),
+            jepa_layer.jepa_ema.as_ref().unwrap(),
+            "EMA target starts as a copy of the online predictor"
+        );
+        let example = RecurrentExample {
+            context_ids: vec![1, 2, 1, 2, 1],
+            context_bucket: 0,
+            target: 2,
+        };
+        let initial_loss = recurrent_cross_entropy_loss(&model, &example, None);
+        for _ in 0..60 {
+            train_recurrent_one_raw(&mut model, &example, 0.05, None);
+        }
+        let final_loss = recurrent_cross_entropy_loss(&model, &example, None);
+        assert!(
+            final_loss < initial_loss,
+            "starter BPTT loss should decrease: {initial_loss} -> {final_loss}"
+        );
+        let mixer = model.recurrent.as_ref().unwrap();
+        assert_ne!(
+            titans_before,
+            mixer.additional_layers[4]
+                .titans
+                .as_ref()
+                .unwrap()
+                .params_flat(),
+            "Titans parameters must change under BPTT (gradient flows)"
+        );
+        assert_ne!(
+            rma_before,
+            mixer.additional_layers[5]
+                .rma
+                .as_ref()
+                .unwrap()
+                .params_flat(),
+            "RMA parameters must change under BPTT (gradient flows)"
+        );
+        assert_ne!(
+            mixer.additional_layers[6].jepa.as_ref().unwrap(),
+            mixer.additional_layers[6].jepa_ema.as_ref().unwrap(),
+            "JEPA EMA target must track the online predictor after BPTT steps"
+        );
+        validate_model(&model).unwrap();
+    }
+
+    #[test]
+    fn titans_rma_jepa_ema_checkpoint_v34_round_trips_and_v33_remains_loadable() {
+        let checkpoint = temporary_path("chimera-v34.seedcore.json");
+        let legacy_checkpoint = temporary_path("jepa-v33-legacy.seedcore.json");
+        let mut model = chimera_starter_test_model();
+        let example = RecurrentExample {
+            context_ids: vec![1, 2, 1],
+            context_bucket: 1,
+            target: 1,
+        };
+        // Train a few steps so online JEPA and its EMA copy diverge and
+        // Titans/RMA params move away from initialization.
+        for _ in 0..5 {
+            train_recurrent_one_raw(&mut model, &example, 0.05, None);
+        }
+        save_checkpoint(&checkpoint, &model).unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
+        assert_eq!(payload["version"], 34);
+        let layers = payload["recurrent"]["additional_layers"]
+            .as_array()
+            .unwrap();
+        assert_eq!(layers[4]["mixer_kind"], "titans");
+        assert_eq!(layers[4]["titans"]["mode"], "MAL");
+        assert!(layers[4]["titans"]["params"].is_array());
+        assert!(layers[4]["titans"]["state"].is_array());
+        assert_eq!(layers[5]["mixer_kind"], "rma");
+        assert_eq!(
+            layers[5]["rma"]["slots"],
+            crate::architecture::DEFAULT_RMA_SLOTS
+        );
+        assert!(layers[6]["jepa_ema_predictor"]["w1"].is_array());
+        assert_eq!(
+            load_checkpoint(&checkpoint).unwrap(),
+            model,
+            "v34 checkpoint must round-trip Titans/RMA/JEPA-EMA exactly"
+        );
+
+        // A v33 checkpoint (JEPA present, no Titans/RMA/EMA fields) loads
+        // with the EMA restarted from the online predictor.
+        let jepa_model = jepa_test_model();
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&encode_checkpoint(&jepa_model).unwrap()).unwrap();
+        legacy["version"] = json!(33);
+        {
+            let recurrent = legacy["recurrent"].as_object_mut().unwrap();
+            recurrent.remove("jepa_ema_predictor");
+            recurrent.remove("titans");
+            recurrent.remove("rma");
+        }
+        for layer in legacy["recurrent"]["additional_layers"]
+            .as_array_mut()
+            .unwrap()
+        {
+            let object = layer.as_object_mut().unwrap();
+            object.remove("jepa_ema_predictor");
+            object.remove("titans");
+            object.remove("rma");
+        }
+        std::fs::write(&legacy_checkpoint, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(load_checkpoint(&legacy_checkpoint).unwrap(), jepa_model);
+
+        // Titans in a pre-v34 payload is rejected, not silently dropped.
+        let mut downgraded = payload.clone();
+        downgraded["version"] = json!(33);
+        std::fs::write(&legacy_checkpoint, serde_json::to_vec(&downgraded).unwrap()).unwrap();
+        assert!(load_checkpoint(&legacy_checkpoint)
+            .unwrap_err()
+            .contains("v34"));
+        let _ = std::fs::remove_file(checkpoint);
+        let _ = std::fs::remove_file(legacy_checkpoint);
+    }
+
+    #[test]
+    fn jepa_auxiliary_gradient_matches_finite_differences() {
+        let model = jepa_test_model();
+        let mixer = model.recurrent.as_ref().unwrap();
+        let predictor = mixer.jepa.as_ref().unwrap();
+        let ema = mixer.jepa_ema.as_ref().unwrap();
+        let inputs = vec![
+            vec![0.3, -0.2],
+            vec![-0.1, 0.4],
+            vec![0.2, 0.2],
+            vec![-0.3, 0.1],
+        ];
+        let outputs = vec![
+            vec![0.2, -0.1, 0.05],
+            vec![-0.15, 0.25, 0.1],
+            vec![0.05, 0.05, -0.2],
+            vec![0.3, -0.05, 0.15],
+        ];
+        let (loss, gradients) = jepa_auxiliary_output_gradients(predictor, ema, &inputs, &outputs);
+        assert!(loss.is_finite() && loss > 0.0);
+        let epsilon = 1.0e-3;
+        for time in 0..outputs.len() {
+            for state in 0..outputs[time].len() {
+                let mut plus = outputs.clone();
+                let mut minus = outputs.clone();
+                plus[time][state] += epsilon;
+                minus[time][state] -= epsilon;
+                let numeric = (jepa_auxiliary_output_gradients(predictor, ema, &inputs, &plus).0
+                    - jepa_auxiliary_output_gradients(predictor, ema, &inputs, &minus).0)
+                    / (2.0 * epsilon);
+                assert!(
+                    (gradients[time][state] - numeric).abs() < 1.0e-3,
+                    "JEPA aux gradient[{time}][{state}] {} vs finite difference {numeric}",
+                    gradients[time][state]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn jepa_latent_prediction_improves_and_sigreg_resists_collapse() {
+        // Latent prediction: auxiliary loss (online vs EMA next-step target
+        // + SIGReg) decreases under ordinary BPTT on a repeated example.
+        let mut model = jepa_test_model();
+        // Perturb the online predictor away from its EMA target so the
+        // auxiliary objective has a real latent-prediction error to reduce
+        // (at initialization EMA == online and the error is near zero).
+        model.recurrent.as_mut().unwrap().jepa.as_mut().unwrap().b2[0] += 0.5;
+        let example = RecurrentExample {
+            context_ids: vec![1, 2, 1, 2],
+            context_bucket: 0,
+            target: 2,
+        };
+        // Latent prediction error: MSE between online output o_t and the
+        // EMA target's next-step output (the SIGReg term is a near-constant
+        // moment penalty at this scale, so it is measured separately below).
+        let aux_loss = |model: &SeededContextModel| {
+            let forward = recurrent_forward(model, &example);
+            let mixer = model.recurrent.as_ref().unwrap();
+            let ema = mixer.jepa_ema.as_ref().unwrap();
+            let inputs = &forward.layer_caches[0].inputs;
+            let outputs = &forward.layer_caches[0].mixer_outputs;
+            let mut ema_outputs = Vec::new();
+            let mut previous = vec![0.0; ema.state_dim];
+            for input in inputs {
+                let output = ema.predict(&previous, input);
+                previous = output.clone();
+                ema_outputs.push(output);
+            }
+            let pairs = outputs.len() - 1;
+            (0..pairs)
+                .map(|time| {
+                    outputs[time]
+                        .iter()
+                        .zip(&ema_outputs[time + 1])
+                        .map(|(online, target)| (online - target) * (online - target))
+                        .sum::<f32>()
+                        / outputs[time].len() as f32
+                })
+                .sum::<f32>()
+                / pairs as f32
+        };
+        let initial_aux = aux_loss(&model);
+        for _ in 0..80 {
+            train_recurrent_one_raw(&mut model, &example, 0.05, None);
+        }
+        let final_aux = aux_loss(&model);
+        assert!(
+            final_aux < initial_aux,
+            "JEPA latent prediction error should improve: {initial_aux} -> {final_aux}"
+        );
+        // Predicted states have not collapsed to a constant.
+        let forward = recurrent_forward(&model, &example);
+        let outputs = &forward.layer_caches[0].mixer_outputs;
+        let dim = outputs[0].len();
+        let mean_variance = (0..dim)
+            .map(|state| {
+                let mean =
+                    outputs.iter().map(|output| output[state]).sum::<f32>() / outputs.len() as f32;
+                outputs
+                    .iter()
+                    .map(|output| (output[state] - mean) * (output[state] - mean))
+                    .sum::<f32>()
+                    / outputs.len() as f32
+            })
+            .sum::<f32>()
+            / dim as f32;
+        assert!(
+            mean_variance > 1.0e-6,
+            "JEPA predicted-state variance collapsed: {mean_variance}"
+        );
+
+        // SIGReg ablation at the gradient level: with a zero EMA target the
+        // MSE term alone shrinks a small-variance output batch toward zero;
+        // the SIGReg term measurably resists that shrinkage.
+        let predictor = StatePredictor {
+            state_dim: 3,
+            input_dim: 2,
+            hid: 2,
+            residual: false,
+            w1: vec![0.0; 2 * 5],
+            b1: vec![0.0; 2],
+            w2: vec![0.0; 3 * 2],
+            b2: vec![0.0; 3],
+        };
+        let inputs = vec![vec![0.0, 0.0]; 4];
+        let outputs = vec![
+            vec![0.10, -0.05, 0.02],
+            vec![-0.08, 0.06, -0.03],
+            vec![0.04, 0.03, -0.06],
+            vec![-0.02, -0.04, 0.05],
+        ];
+        let variance = |batch: &[Vec<f32>]| {
+            (0..3)
+                .map(|state| {
+                    let mean = batch.iter().map(|row| row[state]).sum::<f32>() / batch.len() as f32;
+                    batch
+                        .iter()
+                        .map(|row| (row[state] - mean) * (row[state] - mean))
+                        .sum::<f32>()
+                        / batch.len() as f32
+                })
+                .sum::<f32>()
+                / 3.0
+        };
+        let (_, gradients) =
+            jepa_auxiliary_output_gradients(&predictor, &predictor, &inputs, &outputs);
+        let step = 2.0;
+        let with_sigreg: Vec<Vec<f32>> = outputs
+            .iter()
+            .zip(&gradients)
+            .map(|(row, gradient)| {
+                row.iter()
+                    .zip(gradient)
+                    .map(|(value, gradient)| value - step * gradient)
+                    .collect()
+            })
+            .collect();
+        // MSE-only gradient toward the zero EMA target (no SIGReg).
+        let mse_scale = JEPA_AUXILIARY_LOSS_WEIGHT * 2.0 / (3.0 * 3.0);
+        let without_sigreg: Vec<Vec<f32>> = outputs
+            .iter()
+            .enumerate()
+            .map(|(time, row)| {
+                row.iter()
+                    .map(|value| {
+                        let gradient = if time < 3 { mse_scale * value } else { 0.0 };
+                        value - step * gradient
+                    })
+                    .collect()
+            })
+            .collect();
+        assert!(
+            variance(&with_sigreg) > variance(&without_sigreg),
+            "SIGReg should resist variance collapse: {} vs {}",
+            variance(&with_sigreg),
+            variance(&without_sigreg)
+        );
+    }
+
+    #[test]
+    fn titans_modes_and_rma_first_layer_train_through_bptt() {
+        for mode in [
+            crate::titans::TitansMode::Mal,
+            crate::titans::TitansMode::Mag,
+            crate::titans::TitansMode::Mac,
+        ] {
+            let composition = RecurrentCompositionConfig {
+                embedding_dim: 3,
+                hidden_dim: 3,
+                readout_rank: 2,
+                mixer_kinds: vec![RunnableMixerKind::Titans, RunnableMixerKind::Rma],
+                liv_convolution_widths: vec![None, None],
+                ttt_hidden_state_configs: vec![None, None],
+                titans_configs: vec![Some(TitansLayerConfig { mode }), None],
+                rma_configs: vec![None, Some(RmaLayerConfig { slots: 8 })],
+                adapter: None,
+                moslora_adapter: None,
+                sulora_adapter: None,
+                sulora_stack_position: None,
+                rosa_adapter: false,
+                rosa_input_gradient_tau_micros: crate::rosa::DEFAULT_ROSA_INPUT_GRADIENT_TAU_MICROS,
+                adapter_order: Vec::new(),
+            };
+            composition.validate().unwrap();
+            let mut model = recurrent_test_model();
+            model.recurrent = Some(initialize_recurrent_mixer_with_composition(
+                0x717a_6e73,
+                model.vocabulary.len(),
+                &composition,
+            ));
+            validate_model(&model).unwrap();
+            let titans_before = model
+                .recurrent
+                .as_ref()
+                .unwrap()
+                .titans
+                .as_ref()
+                .unwrap()
+                .params_flat();
+            let example = RecurrentExample {
+                context_ids: vec![1, 2, 1],
+                context_bucket: 0,
+                target: 2,
+            };
+            train_recurrent_one_raw(&mut model, &example, 0.03, None);
+            assert_ne!(
+                titans_before,
+                model
+                    .recurrent
+                    .as_ref()
+                    .unwrap()
+                    .titans
+                    .as_ref()
+                    .unwrap()
+                    .params_flat(),
+                "Titans {mode:?} parameters must update under BPTT"
+            );
+            assert_eq!(
+                model
+                    .recurrent
+                    .as_ref()
+                    .unwrap()
+                    .titans
+                    .as_ref()
+                    .unwrap()
+                    .config()
+                    .mode,
+                mode
+            );
+        }
+    }
+
+    #[test]
+    fn jepa_checkpoint_v34_round_trips_and_v32_without_jepa_remains_loadable() {
         let checkpoint = temporary_path("jepa-v33.seedcore.json");
         let stacked_checkpoint = temporary_path("jepa-stacked-v33.seedcore.json");
         let legacy_checkpoint = temporary_path("jepa-legacy-v32.seedcore.json");
@@ -12923,7 +14057,7 @@ mod tests {
         save_checkpoint(&checkpoint, &model).unwrap();
         let payload: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(payload["version"], 33);
+        assert_eq!(payload["version"], 34);
         assert!(payload["recurrent"]["jepa_predictor"]["w1"].is_array());
         assert_eq!(load_checkpoint(&checkpoint).unwrap(), model);
 
@@ -12945,7 +14079,7 @@ mod tests {
         .unwrap();
         assert!(load_checkpoint(&malformed_checkpoint)
             .unwrap_err()
-            .contains("shape or values failed validation"));
+            .contains("JEPA EMA dimensions do not match"));
 
         let legacy_model = recurrent_test_model();
         let mut legacy: serde_json::Value =
@@ -13557,7 +14691,7 @@ mod tests {
         let checkpoint = temporary_path("seeded-tanh-projection-v31.json");
         save_checkpoint(&checkpoint, &compact).unwrap();
         let payload: Value = serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(payload["version"], 33);
+        assert_eq!(payload["version"], 34);
         assert_eq!(
             payload["recurrent"]["seeded_tanh_projection"]["generator_version"],
             1
@@ -13611,6 +14745,8 @@ mod tests {
             mixer_kinds: vec![RunnableMixerKind::LivConvolution],
             liv_convolution_widths: vec![Some(convolution_width)],
             ttt_hidden_state_configs: Vec::new(),
+            titans_configs: Vec::new(),
+            rma_configs: Vec::new(),
             adapter: None,
             moslora_adapter: None,
             sulora_adapter: None,
@@ -13654,6 +14790,8 @@ mod tests {
             mixer_kinds: kinds,
             liv_convolution_widths: Vec::new(),
             ttt_hidden_state_configs: Vec::new(),
+            titans_configs: Vec::new(),
+            rma_configs: Vec::new(),
             adapter: None,
             moslora_adapter: None,
             sulora_adapter: None,
@@ -13689,6 +14827,8 @@ mod tests {
             mixer_kinds: vec![RunnableMixerKind::TanhRnn],
             liv_convolution_widths: Vec::new(),
             ttt_hidden_state_configs: Vec::new(),
+            titans_configs: Vec::new(),
+            rma_configs: Vec::new(),
             adapter: None,
             moslora_adapter: Some(MosLoraConfig { rank: 2, alpha: 4 }),
             sulora_adapter: None,
@@ -13725,6 +14865,8 @@ mod tests {
             mixer_kinds: vec![RunnableMixerKind::TanhRnn],
             liv_convolution_widths: Vec::new(),
             ttt_hidden_state_configs: Vec::new(),
+            titans_configs: Vec::new(),
+            rma_configs: Vec::new(),
             adapter: None,
             moslora_adapter: None,
             sulora_adapter: Some(SuLoraConfig {
@@ -14685,6 +15827,8 @@ mod tests {
             mixer_kinds: vec![RunnableMixerKind::TanhRnn, RunnableMixerKind::TanhRnn],
             liv_convolution_widths: Vec::new(),
             ttt_hidden_state_configs: Vec::new(),
+            titans_configs: Vec::new(),
+            rma_configs: Vec::new(),
             adapter: None,
             moslora_adapter: None,
             sulora_adapter: Some(SuLoraConfig {
@@ -14747,6 +15891,8 @@ mod tests {
             mixer_kinds: vec![RunnableMixerKind::TanhRnn, RunnableMixerKind::TanhRnn],
             liv_convolution_widths: Vec::new(),
             ttt_hidden_state_configs: Vec::new(),
+            titans_configs: Vec::new(),
+            rma_configs: Vec::new(),
             adapter: None,
             moslora_adapter: None,
             sulora_adapter: Some(SuLoraConfig {
@@ -14929,6 +16075,8 @@ mod tests {
             ],
             liv_convolution_widths: Vec::new(),
             ttt_hidden_state_configs: Vec::new(),
+            titans_configs: Vec::new(),
+            rma_configs: Vec::new(),
             adapter: Some(SeededAdapterConfig {
                 rank: 1,
                 seed_count: 1,
@@ -15040,6 +16188,8 @@ mod tests {
             mixer_kinds: vec![RunnableMixerKind::TanhRnn],
             liv_convolution_widths: Vec::new(),
             ttt_hidden_state_configs: Vec::new(),
+            titans_configs: Vec::new(),
+            rma_configs: Vec::new(),
             adapter: None,
             moslora_adapter: None,
             sulora_adapter: None,
@@ -15165,7 +16315,7 @@ mod tests {
         assert_eq!(config.sulora_stack_position, Some(3));
         assert_eq!(
             config.liv_convolution_widths,
-            vec![None, Some(5), None, None, None, None]
+            vec![None, Some(5), None, None, None, None, None, None]
         );
         let mut model = recurrent_test_model();
         model.rank = config.readout_rank;
@@ -15204,7 +16354,7 @@ mod tests {
             "the starter episode uses two causal updates"
         );
         let mixer = model.recurrent.as_ref().unwrap();
-        assert_eq!(mixer.additional_layers.len(), 5);
+        assert_eq!(mixer.additional_layers.len(), 7);
         assert_eq!(mixer.adapter_order, config.adapter_order);
         assert!(
             mixer.additional_layers[3]
@@ -15240,6 +16390,9 @@ mod tests {
             ttt_hidden_state: mixer.ttt_hidden_state.clone(),
             rosa: mixer.rosa.clone(),
             jepa: mixer.jepa.clone(),
+            jepa_ema: mixer.jepa_ema.clone(),
+            titans: mixer.titans.clone(),
+            rma: mixer.rma.clone(),
         };
         let layers = std::iter::once(first_layer)
             .chain(mixer.additional_layers.iter().cloned())
@@ -15531,7 +16684,7 @@ mod tests {
         let checkpoint = temporary_path("chimera-ordered-sulora-v27.json");
         save_checkpoint(&checkpoint, &model).unwrap();
         let payload: Value = serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(payload["version"], 33);
+        assert_eq!(payload["version"], 34);
         assert_eq!(payload["recurrent"]["sulora_stack_position"], 3);
         assert_eq!(
             payload["recurrent"]["additional_layers"][2]["mixer_kind"],
@@ -15815,6 +16968,8 @@ mod tests {
             mixer_kinds: vec![RunnableMixerKind::TanhRnn],
             liv_convolution_widths: Vec::new(),
             ttt_hidden_state_configs: Vec::new(),
+            titans_configs: Vec::new(),
+            rma_configs: Vec::new(),
             adapter: None,
             moslora_adapter: None,
             sulora_adapter: None,
@@ -16260,6 +17415,8 @@ mod tests {
             ],
             liv_convolution_widths: Vec::new(),
             ttt_hidden_state_configs: Vec::new(),
+            titans_configs: Vec::new(),
+            rma_configs: Vec::new(),
             adapter: None,
             moslora_adapter: None,
             sulora_adapter: None,
@@ -16345,7 +17502,7 @@ mod tests {
         let malformed_v28 = temporary_path("chimera-malformed-current-rate.json");
         save_checkpoint(&checkpoint, &model).unwrap();
         let payload: Value = serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(payload["version"], 33);
+        assert_eq!(payload["version"], 34);
         assert!(
             payload["recurrent"]["additional_layers"][1]["ttt_hidden_state"]
                 ["learned_inner_learning_rate"]
@@ -16434,6 +17591,8 @@ mod tests {
                 RunnableMixerKind::TttE2eHiddenState,
                 RunnableMixerKind::Rosa,
                 RunnableMixerKind::GatedDeltaNet,
+                RunnableMixerKind::Titans,
+                RunnableMixerKind::Rma,
                 RunnableMixerKind::JepaPredictor,
             ]
         );
@@ -16508,7 +17667,7 @@ mod tests {
             target: token_id('m'),
         };
         let forward = recurrent_forward(&trained, &example);
-        assert_eq!(forward.layer_caches.len(), 6);
+        assert_eq!(forward.layer_caches.len(), 8);
         assert!(matches!(
             forward.layer_caches[0].cache,
             RecurrentLayerCache::StateMatrix(_)
@@ -16531,6 +17690,14 @@ mod tests {
         ));
         assert!(matches!(
             forward.layer_caches[5].cache,
+            RecurrentLayerCache::Titans(_)
+        ));
+        assert!(matches!(
+            forward.layer_caches[6].cache,
+            RecurrentLayerCache::Rma(_)
+        ));
+        assert!(matches!(
+            forward.layer_caches[7].cache,
             RecurrentLayerCache::Jepa(_)
         ));
         assert!(forward.logits.iter().all(|logit| logit.is_finite()));
@@ -17140,7 +18307,7 @@ mod tests {
         save_checkpoint(&checkpoint, &model).unwrap();
         let payload: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(payload["version"], 33);
+        assert_eq!(payload["version"], 34);
         assert_eq!(payload["recurrent"]["liv"]["convolution_width"], 5);
         assert_eq!(load_checkpoint(&checkpoint).unwrap(), model);
 
@@ -17220,7 +18387,7 @@ mod tests {
         save_checkpoint(&checkpoint, &trained).unwrap();
         let payload: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(payload["version"], 33);
+        assert_eq!(payload["version"], 34);
         assert_eq!(payload["recurrent"]["mixer_kind"], "liv_convolution");
         let loaded = load_checkpoint(&checkpoint).unwrap();
         assert_eq!(loaded, trained);
@@ -17308,7 +18475,7 @@ mod tests {
         save_checkpoint(&checkpoint, &trained).unwrap();
         let payload: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(payload["version"], 33);
+        assert_eq!(payload["version"], 34);
         assert_eq!(payload["recurrent"]["mixer_kind"], "gated_delta_net");
         assert_eq!(
             payload["recurrent"]["gated_delta"]["qk_l2_normalization"],
@@ -17852,7 +19019,7 @@ mod tests {
         assert!(mixer.state_matrix.is_some());
         save_checkpoint(&checkpoint, &model).unwrap();
         let payload: Value = serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(payload["version"], 33);
+        assert_eq!(payload["version"], 34);
         assert_eq!(payload["recurrent"]["mixer_kind"], "state_matrix_v1");
         assert!(payload["recurrent"]["state_matrix"].is_object());
         assert_eq!(load_checkpoint(&checkpoint).unwrap(), model);
@@ -17910,6 +19077,8 @@ mod tests {
             mixer_kinds: vec![RunnableMixerKind::TanhRnn, RunnableMixerKind::StateMatrix],
             liv_convolution_widths: Vec::new(),
             ttt_hidden_state_configs: Vec::new(),
+            titans_configs: Vec::new(),
+            rma_configs: Vec::new(),
             adapter: None,
             moslora_adapter: None,
             sulora_adapter: None,
@@ -18437,7 +19606,7 @@ mod tests {
         );
         save_checkpoint(&checkpoint, &trained.model).unwrap();
         let payload: Value = serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(payload["version"], 33);
+        assert_eq!(payload["version"], 34);
         assert_eq!(
             payload["recurrent"]["seeded_tanh_projection"]["residual_rank"],
             1
@@ -19109,7 +20278,7 @@ mod tests {
         model.ttt_e2e = true;
         save_checkpoint(&checkpoint, &model).unwrap();
         let payload: Value = serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(payload["version"], 33);
+        assert_eq!(payload["version"], 34);
         assert_eq!(payload["recurrent"]["moslora_adapter"]["rank"], 2);
         assert_eq!(payload["recurrent"]["moslora_adapter"]["alpha"], 4);
         assert_eq!(
@@ -19173,7 +20342,7 @@ mod tests {
         }
         save_checkpoint(&checkpoint, &model).unwrap();
         let payload: Value = serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(payload["version"], 33);
+        assert_eq!(payload["version"], 34);
         assert_eq!(payload["recurrent"]["sulora_adapter"]["rank"], 2);
         assert_eq!(payload["recurrent"]["sulora_adapter"]["expert_count"], 4);
         assert_eq!(payload["recurrent"]["sulora_adapter"]["alpha"], 4);
@@ -19220,7 +20389,7 @@ mod tests {
         let model = sulora_test_model();
         let mut payload: Value =
             serde_json::from_slice(&encode_checkpoint(&model).unwrap()).unwrap();
-        assert_eq!(payload["version"], 33);
+        assert_eq!(payload["version"], 34);
         payload["version"] = json!(26);
         payload["recurrent"]
             .as_object_mut()
@@ -19321,7 +20490,7 @@ mod tests {
 
         save_checkpoint(&checkpoint, &trained).unwrap();
         let payload: Value = serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(payload["version"], 33);
+        assert_eq!(payload["version"], 34);
         assert!(payload["recurrent"]["rosa_adapter"]["embedding_zero"].is_array());
         assert_eq!(
             payload["recurrent"]["rosa_adapter"]["input_gradient_tau_micros"],
@@ -19445,6 +20614,8 @@ mod tests {
             mixer_kinds: vec![RunnableMixerKind::TanhRnn],
             liv_convolution_widths: Vec::new(),
             ttt_hidden_state_configs: Vec::new(),
+            titans_configs: Vec::new(),
+            rma_configs: Vec::new(),
             adapter: None,
             moslora_adapter: None,
             sulora_adapter: None,
@@ -19520,6 +20691,8 @@ mod tests {
             mixer_kinds: vec![RunnableMixerKind::TanhRnn],
             liv_convolution_widths: Vec::new(),
             ttt_hidden_state_configs: Vec::new(),
+            titans_configs: Vec::new(),
+            rma_configs: Vec::new(),
             adapter: Some(SeededAdapterConfig {
                 rank: 2,
                 seed_count: 2,
@@ -19661,7 +20834,7 @@ mod tests {
 
         save_checkpoint(&checkpoint, &trained).unwrap();
         let payload: Value = serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(payload["version"], 33);
+        assert_eq!(payload["version"], 34);
         assert_eq!(
             payload["recurrent"]["adapter_order"],
             json!(["moslora", "rosa", "seeded_legacy"])
@@ -20241,7 +21414,7 @@ mod tests {
         let loaded = load_checkpoint(&checkpoint).unwrap();
         assert_eq!(loaded, red.model);
         let payload: Value = serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
-        assert_eq!(payload["version"], json!(33));
+        assert_eq!(payload["version"], json!(34));
 
         let continued_from_memory = train_paired_media_text_cancellable(
             red.model,
@@ -20274,7 +21447,7 @@ mod tests {
         let checkpoint = temporary_path("legacy-v17-no-media-projectors.json");
         let mut payload: Value =
             serde_json::from_slice(&encode_checkpoint(&model).unwrap()).unwrap();
-        assert_eq!(payload["version"], 33);
+        assert_eq!(payload["version"], 34);
         payload["version"] = json!(17);
         payload.as_object_mut().unwrap().remove("media_projectors");
         std::fs::write(&checkpoint, serde_json::to_vec(&payload).unwrap()).unwrap();

@@ -447,7 +447,7 @@ pub fn bpw_policy(native_bpw: Option<f64>, requested_bpw: f64) -> Result<BpwDeci
 /// `native_detected` = detect_native() found binary/ternary structure,
 /// or the source format declares a native type (Q1_0/PTQ1_0/PQ2_0/
 /// TQ2_0/I2_S GGUF types, Maple/Bonsai/BitNet manifests).
-pub fn guard_seedify_bpw(requested_bpw: f64, native_detected: bool) -> Result<(), String> {
+pub fn guard_packed_bpw(requested_bpw: f64, native_detected: bool) -> Result<(), String> {
     if native_detected {
         return Err(
             "seedify refused: native binary/ternary source detected — store via \
@@ -1059,12 +1059,10 @@ pub fn native_matvec_folded(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_seed::gguf_tensor_byte_len;
 
     #[test]
     fn tensor_byte_length_arithmetic_is_checked() {
         assert!(GgufNativeType::I2S.byte_len(usize::MAX).is_err());
-        assert!(gguf_tensor_byte_len(0, usize::MAX).is_err());
         assert!(payload_bytes(NativeKind::RawF32, 0, usize::MAX).is_err());
     }
 
@@ -1217,8 +1215,8 @@ mod tests {
         // Fake native declaration at/above 3bpw refused.
         assert!(bpw_policy(Some(3.0), 3.0).is_err());
         // Seedify guard: native source must not be seedified at all.
-        assert!(guard_seedify_bpw(3.0, true).is_err());
-        assert!(guard_seedify_bpw(1.0, false).is_err());
-        assert!(guard_seedify_bpw(3.0, false).is_ok());
+        assert!(guard_packed_bpw(3.0, true).is_err());
+        assert!(guard_packed_bpw(1.0, false).is_err());
+        assert!(guard_packed_bpw(3.0, false).is_ok());
     }
 }

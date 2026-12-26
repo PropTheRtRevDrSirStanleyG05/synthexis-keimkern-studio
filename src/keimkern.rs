@@ -3,27 +3,47 @@
 //!
 //! Native BPE remains the output vocabulary and legacy training target
 //! (`crate::tokenizer::BpeTokenizer`, merges learned from training data only).
-//! Migrated KEIMKRN6 inference uses a trainable shared byte/event encoder at
+//! Migrated KEIMKRN6+ inference uses a trainable shared byte/event encoder at
 //! the model input boundary; this is not the full learned universal byte-BPE.
 //!
 //! Hierarchy (Stanley's design): the procedural seed core is the core; Chimera
-//! recurrence layers live *inside* it. The Chimera stack in this core has six
-//! heterogeneous components scheduled across effective (looped) layers:
-//! State Matrix (Mamba-inspired, project-defined), LIV convolution (LFM2-style),
-//! TTT-E2E Hidden State (RWKV-7-inspired fast-weight matrix,
-//! prediction-error rank-one update), ROSA recurrence (RWKV-8-inspired 1-bit
-//! suffix routes), Gated DeltaNet (gated delta-rule matrix state, q/k
-//! normalization), and SuLoRA (routed subspace residual, shared seeded basis).
-//! After that stack, an attention-free seeded SwiGLU Titans-style runtime
-//! memory runs before causal JEPA. Its current bounded residual update is a
-//! prototype: sequence-loss training uses a straight-through identity
-//! derivative and does not update its seeded projection weights. All
-//! components remain project-defined; matrix states are counted in
-//! state_bytes_per_agent(). State carry across tokens is stop-gradient
-//! (truncated BPTT through the fast-state update is not claimed); gradients
-//! flow through each step's q/k/v/gate/eta/route-embedding paths, but do not
-//! train the current Titans SwiGLU projections. Core learned projections are
-//! parameterized as
+//! recurrence layers live *inside* it. The full Chimera stack in this core, in
+//! reconciled order (docs/cognitive-stack.md), is: State Matrix
+//! (Mamba-inspired, project-defined), LIV convolution with B/C/x projections
+//! (LFM2-style), TTT-E2E Hidden State (RWKV-7-inspired fast-weight matrix,
+//! prediction-error rank-one update), SuLoRA (top-r routed subspace residual,
+//! shared seeded basis), ROSA recurrence (RWKV-8-inspired 1-bit suffix
+//! routes), Gated DeltaNet (gated delta-rule matrix state, q/k
+//! normalization), Titans neural long-term memory (`crate::titans`, MAL by
+//! default; MAG/MAC selectable), RMA recurrent memory array (`crate::rma`,
+//! fixed slot array), and JEPA (`crate::jepa` causal StatePredictor with an
+//! EMA target predictor and SIGReg anti-collapse auxiliary in training).
+//! JEPA is a kept, first-class Chimera component (Stanley, 2026-12-25): it
+//! runs inside the stack after Titans -> RMA and before the readout, with
+//! trained parameters and persisted session state; it is not a removable
+//! post-stack extra. The scheduled matrix/route components are distributed
+//! across effective (looped) layers, each preceded by LIV; TTT-E2E mixer,
+//! Titans, RMA, and JEPA then run as scheduled stages before the readout.
+//! `runtime_layer_order` / `chimera_schedule` report this order exactly, and
+//! explicitly mark any scheduled component missing when `layers * loops < 4`
+//! (see `KeimModel::validate_chimera_schedule`).
+//!
+//! Titans/RMA are the real mechanisms at tiny-model scale (associative MLP
+//! memory written online by gradient descent with momentum surprise,
+//! data-dependent forgetting and persistent tokens; content-addressed fixed
+//! slot array), with the bounded adaptations documented in their modules:
+//! MAG's local branch is the identity path and MAC feeds a learned
+//! projection, because this core is attention-free (no attention, no KV
+//! cache anywhere; all recurrent state is constant-size in sequence length).
+//! No paper-parity claim is made for any component. RWKV-7 / Mamba-2 / LFM2
+//! are inspiration only; every component here is project-defined. Sequence
+//! training backpropagates exact gradients through Titans and RMA, including
+//! the meta-gradient through Titans' online writes (no straight-through
+//! identity). Matrix fast-state carry across tokens in the scheduled
+//! components remains stop-gradient (truncated BPTT through that carry is
+//! not claimed); JEPA state carry is differentiated within the sequence.
+//!
+//! Core learned projections are parameterized as
 //!
 //! ```text
 //! W = sum_k alpha[row,k] * B_k(seed)  +  U V^T  +  bias
@@ -34,14 +54,23 @@
 //! is generated row-by-row inside the matvec and discarded; no whole matrix is
 //! materialized. A small hypernetwork conditioner maps a learned role latent
 //! to per-layer gate-bias offsets and candidate scales only (never matrices).
+//! LIV B/C/x/output projections, Titans, RMA, and the JEPA EMA target copy
+//! are dense learned parameters appended to `params` after the JEPA predictor
+//! (see `liv_proj_off` / `titans_off` / `rma_off` / `jepa_ema_off`), so every
+//! trainer that optimizes `params` trains them; owned Titans/RMA template
+//! structs are synced from those parameter slices.
 //!
 //! Embeddings are factorized: a token has a learned `emb_dim` code expanded by
 //! a seeded ternary basis, so the embedding table cannot eat the RAM budget.
 //!
 //! Checkpoint = config + seeds + learned f32 payload (alpha/U/V/scales/...).
+//! KEIMKRN9 is the full-Chimera format; KEIMKRN2-8 load with the appended
+//! Titans/RMA/LIV-projection/JEPA-EMA parameters default-initialized.
 //! Logical generated weight count is reported separately from learned bytes.
 
 use crate::architecture::TttHiddenStateConfig;
+use crate::rma::{RmaConfig, RmaMixer};
+use crate::titans::{TitansConfig, TitansMemory, TitansMode};
 use crate::tokenizer::BpeTokenizer;
 use crate::ttt_hidden_state::{TttHiddenStateGradients, TttHiddenStateMixer};
 use crate::universal_tokenizer::{
@@ -383,9 +412,25 @@ pub const SULORA_EXPERTS: usize = 8;
 pub const ROSA_CHANNELS: usize = 16;
 pub const ROSA_PATTERNS: usize = 16;
 pub const ROSA_CODE_DIM: usize = 8;
-const TITANS_SURPRISE_THRESHOLD_DEFAULT: f32 = 0.02;
-const TITANS_MOMENTUM_DECAY_BASE: f32 = 0.85;
-const TITANS_WRITE_RATE: f32 = 0.015;
+/// SuLoRA top-r routing width in the core: the r highest-probability of
+/// SULORA_EXPERTS experts contribute, with selected softmax probabilities
+/// NOT renormalized (mirrors `crate::sulora` top-r semantics). r=2 keeps
+/// routing selective (2 of 8) while retaining a gradient path through more
+/// than one expert subspace per token.
+pub const SULORA_TOP_R: usize = 2;
+/// JEPA EMA target-predictor decay, applied after each training step:
+/// `ema = decay * ema + (1 - decay) * online` (`crate::jepa::ema_update`).
+pub const JEPA_EMA_DECAY: f32 = 0.999;
+/// Weight of the JEPA auxiliary latent-prediction MSE (online predicted
+/// state vs stop-gradient EMA target next state) in sequence training.
+pub const JEPA_AUX_MSE_WEIGHT: f32 = 0.01;
+/// Weight of the SIGReg anti-collapse penalty over per-token predicted
+/// JEPA states in sequence training (`crate::jepa::sigreg_penalty` value;
+/// gradient is the analytic moment-matching gradient, see batch_grad).
+pub const JEPA_SIGREG_WEIGHT: f32 = 0.001;
+/// Titans/RMA module dimension bound (their configs validate dim <= 512);
+/// wider cores run without those two stages, documented in layer order.
+pub const CHIMERA_MEMORY_MAX_DIM: usize = 512;
 
 /// Common-input v1 has separate trainable rows for literal text bytes, opaque
 /// model-token bytes, typed controls/EOG, and an empty opaque token.
@@ -438,6 +483,55 @@ fn jepa_parameter_count(hidden: usize) -> usize {
         .saturating_add(hidden)
 }
 
+/// Titans config for this core: dim = hidden, rank = cfg.rank clamped to
+/// the TitansConfig bounds (1..=64), MAL default mode.
+fn titans_config(cfg: &KeimConfig, mode: TitansMode, write_enabled: bool) -> TitansConfig {
+    let mut config = TitansConfig::new(cfg.hidden);
+    config.rank = cfg.rank.clamp(1, 64);
+    config.mode = mode;
+    config.write_enabled = write_enabled;
+    config
+}
+
+fn rma_config(cfg: &KeimConfig, write_enabled: bool) -> RmaConfig {
+    let mut config = RmaConfig::new(cfg.hidden);
+    config.write_enabled = write_enabled;
+    config
+}
+
+/// LIV B/C/x projection parameter count: B (h x h) + b_b (h), C (h x h) +
+/// b_c (h), content X (h x h), output Wo (h x h).
+fn liv_proj_parameter_count(hidden: usize) -> usize {
+    4 * hidden * hidden + 2 * hidden
+}
+
+fn titans_parameter_count(cfg: &KeimConfig) -> usize {
+    TitansMemory::new(cfg.seed, titans_config(cfg, TitansMode::Mal, true))
+        .map(|memory| memory.parameter_count())
+        .unwrap_or(0)
+}
+
+fn rma_parameter_count(cfg: &KeimConfig) -> usize {
+    RmaMixer::new(cfg.seed, rma_config(cfg, true))
+        .map(|mixer| mixer.parameter_count())
+        .unwrap_or(0)
+}
+
+/// Whether the full appended Chimera block (LIV projections + Titans + RMA
+/// + JEPA EMA copy) fits this config. Titans/RMA validate dim <= 512.
+fn full_chimera_fits(cfg: &KeimConfig) -> bool {
+    (1..=CHIMERA_MEMORY_MAX_DIM).contains(&cfg.hidden)
+}
+
+/// Length of the Titans online-written memory block at the head of
+/// `params_flat` (layout documented in crate::titans: a1, b1r, bias1, a2,
+/// b2r, bias2). Session sync preserves this block (the online-written
+/// memory) while refreshing outer parameters from the model.
+fn titans_memory_block_len(config: &TitansConfig) -> usize {
+    let (d, h, r) = (config.dim, config.mem_hidden, config.rank);
+    2 * h * r + r * d + 2 * h + d * r + r * h + d
+}
+
 #[derive(Clone, Debug)]
 struct CompSpec {
     q: MatSpec,
@@ -476,9 +570,22 @@ pub struct KeimModel {
     /// Versioned byte/event ingress adapter. Kept outside the legacy dense
     /// parameter prefix so KEIMKRN2–5 layouts remain byte-for-byte compatible.
     common_input_encoder: Option<CommonInputEncoder>,
-    /// Enabled only for the Tier 2 seeded backend; raw Tier 3 GGUF bridges
-    /// keep recurrence synchronization but do not consume seed-generated MAL weights.
-    titans_mal_enabled: bool,
+    /// Appended full-Chimera parameter block, after the JEPA predictor:
+    /// LIV B/C/x/output projections, Titans outer params, RMA outer params,
+    /// JEPA EMA target-predictor copy. `None` only for explicit legacy
+    /// constructions (`new_legacy`, the KEIMKRN2-8 fixture path) or hidden
+    /// widths above the Titans/RMA dimension bound. New models and every
+    /// checkpoint load (KEIMKRN2-9) carry the block; legacy loads
+    /// default-initialize it.
+    liv_proj_off: Option<usize>,
+    titans_off: Option<usize>,
+    rma_off: Option<usize>,
+    jepa_ema_off: Option<usize>,
+    titans_mode: TitansMode,
+    titans_enabled: bool,
+    titans_write_enabled: bool,
+    rma_enabled: bool,
+    rma_write_enabled: bool,
     pub logical_weights: usize,
 }
 
@@ -500,13 +607,22 @@ impl KeimModel {
 
     /// Construct the pre-JEPA/pre-TTT-E2E layout for compatibility tools and tests.
     pub fn new_legacy(cfg: KeimConfig) -> Self {
-        Self::new_with_components(cfg, false, false)
+        Self::new_with_components_full(cfg, false, false, false)
     }
 
     pub(crate) fn new_with_components(
         cfg: KeimConfig,
         with_jepa: bool,
         with_ttt_e2e: bool,
+    ) -> Self {
+        Self::new_with_components_full(cfg, with_jepa, with_ttt_e2e, true)
+    }
+
+    fn new_with_components_full(
+        cfg: KeimConfig,
+        with_jepa: bool,
+        with_ttt_e2e: bool,
+        with_full_chimera: bool,
     ) -> Self {
         let h = cfg.hidden;
         let mut lay = Layout { next: 0 };
@@ -561,6 +677,25 @@ impl KeimModel {
         } else {
             None
         };
+        // Appended full-Chimera block (KEIMKRN9): LIV projections, Titans,
+        // RMA, JEPA EMA copy, in that order after the JEPA predictor.
+        let with_full_chimera = with_full_chimera && full_chimera_fits(&cfg);
+        let (liv_proj_off, titans_off, rma_off, jepa_ema_off) = if with_full_chimera {
+            logical += liv_proj_parameter_count(h)
+                + titans_parameter_count(&cfg)
+                + rma_parameter_count(&cfg);
+            (
+                Some(lay.take(liv_proj_parameter_count(h))),
+                Some(lay.take(titans_parameter_count(&cfg))),
+                Some(lay.take(rma_parameter_count(&cfg))),
+                // EMA copy exists only alongside the online JEPA predictor;
+                // it is a stored copy, counted in learned params (params
+                // length) but not double-counted as logical weights.
+                with_jepa.then(|| lay.take(jepa_parameter_count(h))),
+            )
+        } else {
+            (None, None, None, None)
+        };
         let ttt_hidden_state = with_ttt_e2e.then(|| {
             TttHiddenStateMixer::new(
                 cfg.seed ^ 0x4b45_494d_5454_5445,
@@ -597,14 +732,241 @@ impl KeimModel {
             ttt_hidden_state,
             ttt_e2e_training_steps: 0,
             common_input_encoder: None,
-            titans_mal_enabled: true,
+            liv_proj_off,
+            titans_off,
+            rma_off,
+            jepa_ema_off,
+            titans_mode: TitansMode::Mal,
+            titans_enabled: true,
+            titans_write_enabled: true,
+            rma_enabled: true,
+            rma_write_enabled: true,
             logical_weights: logical,
         };
         model.init_params();
         if model.jepa_off.is_some() {
             model.init_jepa_params();
         }
+        model.init_full_chimera_params();
         model
+    }
+
+    /// Default-initialize the appended LIV/Titans/RMA/JEPA-EMA block.
+    /// LIV projections start near-identity (see `liv_step`), Titans
+    /// and RMA start from their seeded module initializations, and the JEPA
+    /// EMA target starts as an exact copy of the online predictor.
+    fn init_full_chimera_params(&mut self) {
+        let h = self.cfg.hidden;
+        if let Some(off) = self.liv_proj_off {
+            // Layout: B (h*h), b_b (h), C (h*h), b_c (h), X (h*h), Wo (h*h).
+            // B/C weights start at zero with bias +4, so both sigmoid gates
+            // start at ~0.982 (near-open); X and Wo start at identity. The
+            // LIV stage therefore starts within ~2% of the legacy
+            // norm+conv equation and learns deviations from there.
+            let mut rng = Rng::new(self.cfg.seed ^ 0x4c49_565f_4243_5801);
+            for value in &mut self.params[off..off + liv_proj_parameter_count(h)] {
+                *value = rng.gauss() * 0.01;
+            }
+            let b_b = off + h * h;
+            let c_off = b_b + h;
+            let b_c = c_off + h * h;
+            let x_off = b_c + h;
+            let wo_off = x_off + h * h;
+            for i in 0..h {
+                self.params[b_b + i] = 4.0;
+                self.params[b_c + i] = 4.0;
+                self.params[x_off + i * h + i] += 1.0;
+                self.params[wo_off + i * h + i] += 1.0;
+            }
+        }
+        if let Some(off) = self.titans_off {
+            let memory = TitansMemory::new(
+                self.cfg.seed ^ 0x5449_5441_4e53_4b31,
+                titans_config(&self.cfg, self.titans_mode, self.titans_write_enabled),
+            )
+            .expect("full-Chimera Titans config fits the dimension bound");
+            let flat = memory.params_flat();
+            self.params[off..off + flat.len()].copy_from_slice(&flat);
+        }
+        if let Some(off) = self.rma_off {
+            let mixer = RmaMixer::new(
+                self.cfg.seed ^ 0x524d_415f_4b45_494d,
+                rma_config(&self.cfg, self.rma_write_enabled),
+            )
+            .expect("full-Chimera RMA config fits the dimension bound");
+            let flat = mixer.params_flat();
+            self.params[off..off + flat.len()].copy_from_slice(&flat);
+        }
+        if let (Some(ema_off), Some(jepa_off)) = (self.jepa_ema_off, self.jepa_off) {
+            let count = jepa_parameter_count(h);
+            let online: Vec<f32> = self.params[jepa_off..jepa_off + count].to_vec();
+            self.params[ema_off..ema_off + count].copy_from_slice(&online);
+        }
+    }
+
+    /// True when the appended full-Chimera block is present.
+    pub fn full_chimera_enabled(&self) -> bool {
+        self.titans_off.is_some() && self.rma_off.is_some() && self.liv_proj_off.is_some()
+    }
+
+    /// Owned Titans template synced from the parameter slice. Session
+    /// state clones this; training forward/backward run on it statelessly.
+    fn titans_template(&self) -> Option<TitansMemory> {
+        let off = self.titans_off?;
+        let mut memory = TitansMemory::new(
+            self.cfg.seed ^ 0x5449_5441_4e53_4b31,
+            titans_config(&self.cfg, self.titans_mode, self.titans_write_enabled),
+        )
+        .ok()?;
+        memory
+            .set_params_flat(&self.params[off..off + memory.parameter_count()])
+            .ok()?;
+        Some(memory)
+    }
+
+    fn rma_template(&self) -> Option<RmaMixer> {
+        let off = self.rma_off?;
+        let mut mixer = RmaMixer::new(
+            self.cfg.seed ^ 0x524d_415f_4b45_494d,
+            rma_config(&self.cfg, self.rma_write_enabled),
+        )
+        .ok()?;
+        mixer
+            .set_params_flat(&self.params[off..off + mixer.parameter_count()])
+            .ok()?;
+        Some(mixer)
+    }
+
+    /// Tier 2 Titans weights snapshot: (config, seed, low-rank residual
+    /// memory block, outer params). The seeded base regenerates from
+    /// `seed`; residual+outer are the stored TierWeights payload.
+    pub fn titans_weights(&self) -> Option<(TitansConfig, u64, Vec<f32>, Vec<f32>)> {
+        let memory = self.titans_template()?;
+        Some((memory.config(), memory.seed(), memory.online_memory_params(), memory.outer_params()))
+    }
+    /// Apply Tier 2 Titans weights to the model template parameters
+    /// (session states created afterwards inherit them; existing
+    /// session online state is bus state and is not touched here).
+    pub fn apply_titans_weights(&mut self, residual: &[f32], outer: &[f32]) -> Result<(), String> {
+        let off = self.titans_off.ok_or("model has no Titans block")?;
+        let mut memory = self.titans_template().ok_or("titans template unavailable")?;
+        let momentum = memory.momentum();
+        let (ema, writes, seen) = (memory.surprise_ema(), memory.writes(), memory.seen());
+        memory.set_online_state(residual, &momentum, ema, writes, seen)?;
+        memory.set_outer_params(outer)?;
+        let flat = memory.params_flat();
+        self.params[off..off + flat.len()].copy_from_slice(&flat);
+        Ok(())
+    }
+    pub fn rma_weights(&self) -> Option<(RmaConfig, u64, Vec<f32>)> {
+        let mixer = self.rma_template()?;
+        Some((mixer.config(), mixer.seed(), mixer.params_flat()))
+    }
+    pub fn apply_rma_weights(&mut self, params: &[f32]) -> Result<(), String> {
+        let off = self.rma_off.ok_or("model has no RMA block")?;
+        let mut mixer = self.rma_template().ok_or("rma template unavailable")?;
+        mixer.set_params_flat(params)?;
+        let flat = mixer.params_flat();
+        self.params[off..off + flat.len()].copy_from_slice(&flat);
+        Ok(())
+    }
+    /// JEPA (online predictor params, EMA target params). Online is
+    /// TierWeights; EMA target travels on the ChimeraState bus.
+    pub fn jepa_params(&self) -> Option<(Vec<f32>, Option<Vec<f32>>)> {
+        let off = self.jepa_off?;
+        let count = jepa_parameter_count(self.cfg.hidden);
+        let online = self.params[off..off + count].to_vec();
+        let ema = self.jepa_ema_off.map(|ema_off| self.params[ema_off..ema_off + count].to_vec());
+        Some((online, ema))
+    }
+    pub fn apply_jepa_ema(&mut self, ema: &[f32]) -> Result<(), String> {
+        let ema_off = self.jepa_ema_off.ok_or("model has no JEPA EMA block")?;
+        let count = jepa_parameter_count(self.cfg.hidden);
+        if ema.len() != count || ema.iter().any(|x| !x.is_finite()) {
+            return Err("jepa ema params invalid".into());
+        }
+        self.params[ema_off..ema_off + count].copy_from_slice(ema);
+        Ok(())
+    }
+    pub fn apply_jepa_online(&mut self, online: &[f32]) -> Result<(), String> {
+        let off = self.jepa_off.ok_or("model has no JEPA block")?;
+        let count = jepa_parameter_count(self.cfg.hidden);
+        if online.len() != count || online.iter().any(|x| !x.is_finite()) {
+            return Err("jepa online params invalid".into());
+        }
+        self.params[off..off + count].copy_from_slice(online);
+        Ok(())
+    }
+
+    pub fn titans_mode(&self) -> TitansMode {
+        self.titans_mode
+    }
+
+    /// Select Titans integration mode (MAL default; MAG/MAC are the
+    /// attention-free adaptations documented in crate::titans). Parameter
+    /// layout is mode-portable; existing session state rebuilds on its
+    /// next step with outer params preserved.
+    pub fn set_titans_mode(&mut self, mode: TitansMode) {
+        self.titans_mode = mode;
+    }
+
+    pub fn titans_enabled(&self) -> bool {
+        self.titans_enabled && self.titans_off.is_some()
+    }
+
+    pub fn set_titans_enabled(&mut self, enabled: bool) {
+        self.titans_enabled = enabled;
+    }
+
+    pub fn titans_write_enabled(&self) -> bool {
+        self.titans_write_enabled
+    }
+
+    pub fn set_titans_write_enabled(&mut self, enabled: bool) {
+        self.titans_write_enabled = enabled;
+    }
+
+    pub fn rma_enabled(&self) -> bool {
+        self.rma_enabled && self.rma_off.is_some()
+    }
+
+    pub fn set_rma_enabled(&mut self, enabled: bool) {
+        self.rma_enabled = enabled;
+    }
+
+    pub fn rma_write_enabled(&self) -> bool {
+        self.rma_write_enabled
+    }
+
+    pub fn set_rma_write_enabled(&mut self, enabled: bool) {
+        self.rma_write_enabled = enabled;
+    }
+
+    /// Explicit Chimera schedule completeness check. The scheduled
+    /// components (StateMatrix, TTT, GatedDeltaNet, ROSA+SuLoRA) are
+    /// distributed one per effective layer, so `layers * loops < 4`
+    /// cannot cover all four; this returns an error naming the missing
+    /// components instead of silently dropping them. Training entry
+    /// points are infallible by API, so they warn with this message and
+    /// `chimera_schedule` / `runtime_layer_order` mark the missing
+    /// components explicitly; legacy loads are not rejected.
+    pub fn validate_chimera_schedule(&self) -> Result<(), String> {
+        let eff = self.effective_layers();
+        let present: Vec<usize> = (0..eff).map(component_of).collect();
+        let missing: Vec<&'static str> = (0..4)
+            .filter(|comp| !present.contains(comp))
+            .map(component_name)
+            .collect();
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Chimera schedule incomplete: layers {} x loops {} = {eff} effective layers cannot cover all scheduled components; missing {}",
+                self.cfg.layers,
+                self.cfg.loops.max(1),
+                missing.join(", ")
+            ))
+        }
     }
 
     pub fn jepa_enabled(&self) -> bool {
@@ -623,14 +985,18 @@ impl KeimModel {
         self.ttt_e2e_training_steps
     }
 
+    /// Compatibility accessor: Titans (MAL by default) is a first-class
+    /// Chimera stage wherever KeimModel runs; there is no tier boundary
+    /// disabling it. Equivalent to `titans_enabled` in MAL mode.
     pub fn titans_mal_enabled(&self) -> bool {
-        self.titans_mal_enabled
+        self.titans_enabled()
     }
 
-    /// Set the runtime tier boundary. Tier 3 may synchronize recurrent state,
-    /// but it must not execute the Tier 2 seed-generated Titans projections.
+    /// Compatibility shim for the removed tier boundary. It now simply
+    /// toggles the Titans stage (ablation switch); serving paths no
+    /// longer call it to disable Titans.
     pub fn set_titans_mal_enabled(&mut self, enabled: bool) {
-        self.titans_mal_enabled = enabled;
+        self.titans_enabled = enabled;
     }
 
     pub fn common_input_version(&self) -> Option<u64> {
@@ -955,14 +1321,13 @@ impl KeimModel {
         state: &mut KeimState,
         input: &UniversalInputToken,
     ) -> Result<(Vec<f32>, Vec<f32>), String> {
-        self.step_common_input_with_hidden_mode(state, input, true)
+        self.step_common_input_with_hidden_mode(state, input)
     }
 
     fn step_common_input_with_hidden_mode(
         &self,
         state: &mut KeimState,
         input: &UniversalInputToken,
-        apply_titans: bool,
     ) -> Result<(Vec<f32>, Vec<f32>), String> {
         let encoder = self
             .common_input_encoder
@@ -1022,11 +1387,8 @@ impl KeimModel {
                 .checked_add(hidden)
                 .filter(|&end| end <= encoder.embeddings.len())
                 .ok_or_else(|| "common input row is outside the v1 encoder".to_string())?;
-            (logits, hidden_state) = self.step_embedding_with_hidden_mode(
-                state,
-                &encoder.embeddings[start..end],
-                apply_titans,
-            );
+            (logits, hidden_state) =
+                self.step_embedding_with_hidden_mode(state, &encoder.embeddings[start..end]);
         }
         Ok((logits, hidden_state))
     }
@@ -1062,10 +1424,14 @@ impl KeimModel {
         logits
     }
 
+    /// Absorb text into the shared session recurrence. Titans and RMA
+    /// step (and write) during absorb exactly as during generation:
+    /// shared session state is the point of absorb, so there is no
+    /// Titans/RMA bypass.
     pub fn absorb_common_text(&self, state: &mut KeimState, text: &str) -> Result<usize, String> {
         let input = UniversalInputToken::TextBytes(text.as_bytes().to_vec());
         if self.common_input_encoder.is_some() {
-            self.step_common_input_with_hidden_mode(state, &input, false)?;
+            self.step_common_input_with_hidden_mode(state, &input)?;
             return Ok(text.len());
         }
         let tokenizer = self
@@ -1076,30 +1442,76 @@ impl KeimModel {
         for id in &ids {
             let mut embedding = vec![0.0; self.cfg.hidden];
             self.embed(*id, &mut embedding);
-            self.step_embedding_with_hidden_mode(state, &embedding, false);
+            self.step_embedding_with_hidden_mode(state, &embedding);
         }
         Ok(ids.len())
     }
 
-    /// Add any missing JEPA predictor and TTT-E2E Hidden State components to
-    /// a KEIMKRN2/3/4 model while preserving its existing parameter prefix
-    /// and tokenizer. The returned model must be jointly trained before the
-    /// combined API will serve it.
+    /// Add any missing JEPA predictor, TTT-E2E Hidden State, and
+    /// full-Chimera block (LIV projections / Titans / RMA / JEPA EMA) to a
+    /// legacy model while preserving its existing parameter prefix,
+    /// appended-block parameters (when present), and tokenizer. The
+    /// returned model must be jointly trained before the combined API
+    /// will serve it.
     pub fn upgrade_for_chimera_training(self) -> Result<Self, String> {
-        if self.ttt_e2e_enabled() {
-            return Err("model already contains the TTT-E2E Hidden State slice".into());
+        if self.ttt_e2e_enabled() && self.jepa_enabled() && self.full_chimera_enabled() {
+            return Err(
+                "model already contains the full Chimera stack (JEPA + TTT-E2E + Titans/RMA)"
+                    .into(),
+            );
         }
-        let source_param_len = self.params.len();
+        // Source layout: [base][jepa?][appended?]; upgraded layout:
+        // [base][jepa][appended]. Copy base and appended segments around
+        // the (possibly newly inserted) JEPA predictor.
+        let appended_len = if self.full_chimera_enabled() {
+            liv_proj_parameter_count(self.cfg.hidden)
+                + titans_parameter_count(&self.cfg)
+                + rma_parameter_count(&self.cfg)
+                + if self.jepa_enabled() {
+                    jepa_parameter_count(self.cfg.hidden)
+                } else {
+                    0
+                }
+        } else {
+            0
+        };
+        let source_base_len = self.params.len() - appended_len;
         let mut upgraded = Self::new_with_components(self.cfg.clone(), true, true);
-        if source_param_len > upgraded.params.len()
-            || (!self.jepa_enabled() && upgraded.jepa_off != Some(source_param_len))
-            || (self.jepa_enabled() && upgraded.params.len() != source_param_len)
-        {
-            return Err("source and JEPA/TTT-E2E parameter layouts are incompatible".into());
+        let upgraded_appended_len = upgraded.params.len()
+            - (source_base_len
+                + if self.jepa_enabled() {
+                    0
+                } else {
+                    jepa_parameter_count(self.cfg.hidden)
+                });
+        if upgraded_appended_len < appended_len {
+            return Err("source and full-Chimera parameter layouts are incompatible".into());
         }
-        upgraded.params[..source_param_len].copy_from_slice(&self.params);
+        upgraded.params[..source_base_len].copy_from_slice(&self.params[..source_base_len]);
+        if appended_len > 0 {
+            let dst = upgraded.params.len() - upgraded_appended_len;
+            upgraded.params[dst..dst + appended_len]
+                .copy_from_slice(&self.params[source_base_len..]);
+            if !self.jepa_enabled() {
+                // EMA copy was absent without JEPA; initialize it from the
+                // newly created online predictor.
+                if let (Some(ema_off), Some(jepa_off)) =
+                    (upgraded.jepa_ema_off, upgraded.jepa_off)
+                {
+                    let count = jepa_parameter_count(self.cfg.hidden);
+                    let online: Vec<f32> =
+                        upgraded.params[jepa_off..jepa_off + count].to_vec();
+                    upgraded.params[ema_off..ema_off + count].copy_from_slice(&online);
+                }
+            }
+        }
         upgraded.tokenizer = self.tokenizer;
         upgraded.jepa_training_steps = self.jepa_training_steps;
+        upgraded.titans_mode = self.titans_mode;
+        upgraded.titans_enabled = self.titans_enabled;
+        upgraded.titans_write_enabled = self.titans_write_enabled;
+        upgraded.rma_enabled = self.rma_enabled;
+        upgraded.rma_write_enabled = self.rma_write_enabled;
         upgraded.enable_common_input_v1(32, 0.03)?;
         Ok(upgraded)
     }
@@ -1110,23 +1522,43 @@ impl KeimModel {
         self.upgrade_for_chimera_training()
     }
 
-    /// Actual runtime order for this checkpoint. Each effective legacy
-    /// recurrence block is preceded by the causal LIV convolution; the
-    /// TTT-E2E Hidden State and JEPA layers follow before the seeded readout.
+    /// Actual runtime order for this checkpoint, in reconciled Chimera
+    /// order: scheduled LIV+component stages, then TTT-E2E mixer, Titans,
+    /// RMA, JEPA (a first-class Chimera component), then the readout.
+    /// Scheduled components missing because `layers * loops < 4` are
+    /// listed explicitly as MISSING rather than silently dropped.
     pub fn runtime_layer_order(&self) -> Vec<&'static str> {
-        let mut order = Vec::with_capacity(self.effective_layers() * 2 + 4);
+        let mut order = Vec::with_capacity(self.effective_layers() * 2 + 6);
         for effective_layer in 0..self.effective_layers() {
-            order.push("LIV causal convolution");
+            order.push("LIV B/C/x causal convolution");
             order.push(component_name(component_of(effective_layer)));
+        }
+        let present: Vec<usize> = (0..self.effective_layers()).map(component_of).collect();
+        for comp in 0..4 {
+            if !present.contains(&comp) {
+                order.push(match comp {
+                    COMP_STATE_MATRIX => "MISSING StateMatrix (layers*loops<4)",
+                    COMP_TTT => "MISSING TTT-E2E-HiddenState (layers*loops<4)",
+                    COMP_GATED_DELTA => "MISSING GatedDeltaNet (layers*loops<4)",
+                    _ => "MISSING ROSA+SuLoRA (layers*loops<4)",
+                });
+            }
         }
         if self.ttt_e2e_enabled() {
             order.push("TTT-E2E Hidden State (trainable fast-state recurrence)");
         }
-        if self.titans_mal_enabled {
-            order.push("Titans MAL (seeded SwiGLU; bounded test-time residual)");
+        if self.titans_enabled() {
+            order.push(match self.titans_mode {
+                TitansMode::Mal => "Titans MAL (neural long-term memory)",
+                TitansMode::Mag => "Titans MAG (neural long-term memory, gated)",
+                TitansMode::Mac => "Titans MAC (neural long-term memory, context)",
+            });
+        }
+        if self.rma_enabled() {
+            order.push("RMA (recurrent memory array)");
         }
         if self.jepa_enabled() {
-            order.push("JEPA StatePredictor (causal latent residual)");
+            order.push("JEPA StatePredictor (Chimera latent prediction, EMA target + SIGReg)");
         }
         order.push("procedural ternary output readout");
         order
@@ -1181,6 +1613,67 @@ impl KeimModel {
             &mut output,
         );
         Some((output, hidden))
+    }
+
+    /// EMA target-predictor forward (stop-gradient by construction: the
+    /// EMA parameters receive no gradient; they follow the online
+    /// predictor via `update_jepa_ema` after training steps).
+    fn jepa_ema_forward(&self, state: &[f32], input: &[f32]) -> Option<Vec<f32>> {
+        let ema_off = self.jepa_ema_off?;
+        let h = self.cfg.hidden;
+        let hid = h.saturating_mul(2);
+        let in_dim = h.saturating_mul(2);
+        let b1 = ema_off + hid * in_dim;
+        let w2 = b1 + hid;
+        let b2 = w2 + h * hid;
+        let mut hidden = vec![0.0; hid];
+        let mut output = vec![0.0; h];
+        crate::jepa::state_predictor_forward_into(
+            h,
+            h,
+            hid,
+            false,
+            &self.params[ema_off..b1],
+            &self.params[b1..w2],
+            &self.params[w2..b2],
+            &self.params[b2..b2 + h],
+            state,
+            input,
+            &mut hidden,
+            &mut output,
+        );
+        Some(output)
+    }
+
+    /// One EMA target update toward the online JEPA predictor
+    /// (decay `JEPA_EMA_DECAY`). No-op without JEPA/EMA parameters.
+    pub fn update_jepa_ema(&mut self) {
+        if let (Some(ema_off), Some(jepa_off)) = (self.jepa_ema_off, self.jepa_off) {
+            let count = jepa_parameter_count(self.cfg.hidden);
+            let online: Vec<f32> = self.params[jepa_off..jepa_off + count].to_vec();
+            crate::jepa::ema_update(
+                &mut self.params[ema_off..ema_off + count],
+                &online,
+                JEPA_EMA_DECAY,
+            );
+        }
+    }
+
+    /// Mean squared distance between EMA target and online JEPA predictor
+    /// parameters (0 at init, grows as online training moves first).
+    pub fn jepa_ema_distance(&self) -> Option<f64> {
+        let (ema_off, jepa_off) = (self.jepa_ema_off?, self.jepa_off?);
+        let count = jepa_parameter_count(self.cfg.hidden);
+        let mse = self.params[ema_off..ema_off + count]
+            .iter()
+            .zip(&self.params[jepa_off..jepa_off + count])
+            .map(|(ema, online)| {
+                let d = (*ema - *online) as f64;
+                d * d
+            })
+            .sum::<f64>()
+            / count as f64;
+        Some(mse)
     }
 
     fn init_params(&mut self) {
@@ -1302,14 +1795,51 @@ impl KeimModel {
         if self.ttt_e2e_enabled() {
             total += self.cfg.hidden * self.cfg.hidden * 4 + 8;
         }
-        // Tier 2 Titans associative residual and test-time momentum.
-        total += self.cfg.hidden * 2 * 4 + 2 * 4 + 8;
+        // Titans online state (momentum/EMA/counters; memory params are
+        // checkpoint parameters, the session copy is counted via its
+        // parameter bytes below) and RMA online state (slots/usage/
+        // controller). Session clones carry their own parameter copies,
+        // counted honestly here.
+        if self.titans_off.is_some() {
+            let config = titans_config(&self.cfg, self.titans_mode, self.titans_write_enabled);
+            // TitansMemory::state_bytes: momentum + EMA + counters.
+            total += titans_memory_block_len(&config) * 4 + 4 + 8 + 8;
+            total += titans_parameter_count(&self.cfg) * 4;
+        }
+        if self.rma_off.is_some() {
+            let config = rma_config(&self.cfg, self.rma_write_enabled);
+            // RmaMixer::state_bytes: slots + usage + controller + counter.
+            total += (config.slots * config.dim + config.slots + config.dim) * 4 + 8;
+            total += rma_parameter_count(&self.cfg) * 4;
+        }
         total
     }
+    /// Scheduled Chimera stages in order, including the post-schedule
+    /// TTT-E2E mixer, Titans, RMA, and JEPA stages. Missing scheduled
+    /// components (`layers * loops < 4`) are marked MISSING explicitly.
     pub fn chimera_schedule(&self) -> Vec<String> {
-        (0..self.effective_layers())
+        let mut schedule: Vec<String> = (0..self.effective_layers())
             .map(|e| format!("LIV+{}", component_name(component_of(e))))
-            .collect()
+            .collect();
+        let present: Vec<usize> = (0..self.effective_layers()).map(component_of).collect();
+        for comp in 0..4 {
+            if !present.contains(&comp) {
+                schedule.push(format!("MISSING {} (layers*loops<4)", component_name(comp)));
+            }
+        }
+        if self.ttt_e2e_enabled() {
+            schedule.push("TTT-E2E-HiddenStateMixer".into());
+        }
+        if self.titans_enabled() {
+            schedule.push(format!("Titans {}", self.titans_mode.label()));
+        }
+        if self.rma_enabled() {
+            schedule.push("RMA".into());
+        }
+        if self.jepa_enabled() {
+            schedule.push("JEPA".into());
+        }
+        schedule
     }
 
     /// Hypernetwork conditioner: role latent -> per-layer (gate bias offset,
@@ -1812,27 +2342,6 @@ impl KeimModel {
 /// a recurrent state cannot un-consume rejected draft tokens, so the
 /// round-start state is snapshotted and replayed over accepted tokens.
 #[derive(Clone)]
-struct TitansRuntimeState {
-    memory: Vec<f32>,
-    momentum: Vec<f32>,
-    surprise_ema: f32,
-    surprise_threshold: f32,
-    steps: u64,
-}
-
-impl TitansRuntimeState {
-    fn new(hidden: usize) -> Self {
-        Self {
-            memory: vec![0.0; hidden],
-            momentum: vec![0.0; hidden],
-            surprise_ema: 0.0,
-            surprise_threshold: TITANS_SURPRISE_THRESHOLD_DEFAULT,
-            steps: 0,
-        }
-    }
-}
-
-#[derive(Clone)]
 pub struct KeimState {
     /// Head-split matrix fast-state per effective layer (empty for ROSA layer).
     mat: Vec<Vec<f32>>,
@@ -1848,9 +2357,12 @@ pub struct KeimState {
     ttt_state: Vec<f32>,
     /// Counts actual TTT-E2E recurrence evaluations in this session.
     ttt_steps: u64,
-    /// Bounded Tier 2 Titans MAL runtime state; Tier 1 retains its separate
-    /// dense-memory implementation and does not consume PRNG-seeded weights.
-    titans: TitansRuntimeState,
+    /// Session Titans neural memory, cloned from the model template at
+    /// state creation; online writes evolve this copy only. `None` only
+    /// for legacy constructions without the full-Chimera block.
+    titans: Option<TitansMemory>,
+    /// Session RMA slot array, cloned from the model template.
+    rma: Option<RmaMixer>,
 }
 
 impl KeimState {
@@ -1863,29 +2375,195 @@ impl KeimState {
         self.ttt_steps
     }
 
+    /// Titans presentations seen by this session (write candidates,
+    /// including surprise-gated skips).
     pub fn titans_mal_steps(&self) -> u64 {
-        self.titans.steps
+        self.titans.as_ref().map_or(0, TitansMemory::seen)
     }
 
-    /// Set the surprise floor for Titans test-time writes. Values are clamped
-    /// to a finite, useful interval so callers cannot destabilize session state.
+    pub fn titans_writes(&self) -> u64 {
+        self.titans.as_ref().map_or(0, TitansMemory::writes)
+    }
+
+    pub fn titans_surprise_ema(&self) -> f32 {
+        self.titans.as_ref().map_or(0.0, TitansMemory::surprise_ema)
+    }
+
+    pub fn rma_steps(&self) -> u64 {
+        self.rma.as_ref().map_or(0, RmaMixer::steps)
+    }
+
+    pub fn rma_slot_usage(&self) -> Vec<f32> {
+        self.rma.as_ref().map_or_else(Vec::new, RmaMixer::slot_usage)
+    }
+
+    /// Set the surprise floor for Titans test-time writes. Values are
+    /// clamped to a finite, useful interval. The threshold lives in the
+    /// Titans config, so the session memory rebuilds with outer/memory
+    /// parameters preserved; momentum/EMA/counters reset (documented).
     pub fn set_titans_surprise_threshold(&mut self, threshold: f32) {
-        if threshold.is_finite() {
-            self.titans.surprise_threshold = threshold.clamp(1.0e-5, 4.0);
+        if !threshold.is_finite() {
+            return;
+        }
+        if let Some(memory) = self.titans.take() {
+            let mut config = memory.config();
+            config.surprise_threshold = threshold.clamp(1.0e-5, 4.0);
+            // Seed is not exposed; rebuild from serialized bytes so the
+            // seeded base and online state carry over exactly, then only
+            // the threshold differs. from_bytes validates fail-closed.
+            let mut bytes = memory.to_bytes();
+            // Threshold f32 offset in STTN0001: magic8+ver4+seed8+4*u32
+            // +mode1+write1 = 38.
+            bytes[38..42].copy_from_slice(&config.surprise_threshold.to_le_bytes());
+            self.titans = TitansMemory::from_bytes(&bytes).ok().or(Some(memory));
         }
     }
 
+    /// Export recurrence/session state onto the shared ChimeraState
+    /// bus (crate::chimera_state). Weights stay in the model /
+    /// TierWeights; this carries only online recurrence state.
+    pub fn export_core_state(&self, model: &KeimModel) -> crate::chimera_state::CoreRecurrenceState {
+        crate::chimera_state::CoreRecurrenceState {
+            mat: self.mat.clone(),
+            conv_hist: self.conv_hist.clone(),
+            rosa_hist: self.rosa_hist.clone(),
+            cond: self.cond.clone(),
+            alpha_gates: self.alpha_gates.clone(),
+            jepa_state: self.jepa_state.clone(),
+            jepa_steps: self.jepa_steps,
+            jepa_ema: model.jepa_params().and_then(|(_, ema)| ema),
+            ttt_state: self.ttt_state.clone(),
+            ttt_steps: self.ttt_steps,
+            titans: self.titans.as_ref().map(|m| crate::chimera_state::TitansOnlineState {
+                config: m.config(),
+                seed: m.seed(),
+                memory_block: m.online_memory_params(),
+                momentum: m.momentum(),
+                ema: m.surprise_ema(),
+                writes: m.writes(),
+                seen: m.seen(),
+            }),
+            rma: self.rma.as_ref().map(|m| crate::chimera_state::RmaOnlineState {
+                config: m.config(),
+                seed: m.seed(),
+                slots: m.slots(),
+                usage: m.slot_usage(),
+                controller: m.controller(),
+                steps: m.steps(),
+            }),
+        }
+    }
+
+    /// Import bus recurrence state into this session. Shapes are
+    /// validated against the model; nothing is committed on error.
+    /// Outer Titans/RMA params come from the model template
+    /// (TierWeights), online state from the bus.
+    pub fn import_core_state(
+        &mut self,
+        model: &KeimModel,
+        core: &crate::chimera_state::CoreRecurrenceState,
+    ) -> Result<(), String> {
+        let eff = model.effective_layers();
+        if core.mat.len() != eff || core.conv_hist.len() != eff || core.rosa_hist.len() != eff
+            || core.cond.len() != eff {
+            return Err("chimera bus core layer count mismatch".into());
+        }
+        let dh = model.d_head();
+        for (e, m) in core.mat.iter().enumerate() {
+            let want = if component_of(e) == COMP_ROSA_SULORA { 0 } else { model.cfg.heads * dh * dh };
+            if m.len() != want || m.iter().any(|x| !x.is_finite()) {
+                return Err("chimera bus matrix state invalid".into());
+            }
+        }
+        for hist in &core.conv_hist {
+            if hist.len() > model.cfg.conv_width.max(64)
+                || hist.iter().any(|row| row.len() != model.cfg.hidden || row.iter().any(|x| !x.is_finite())) {
+                return Err("chimera bus LIV history invalid".into());
+            }
+        }
+        if core.rosa_hist.iter().any(|h| h.len() > 4096) {
+            return Err("chimera bus ROSA history over cap".into());
+        }
+        let jepa_want = if model.jepa_enabled() { model.cfg.hidden } else { 0 };
+        if core.jepa_state.len() != jepa_want || core.jepa_state.iter().any(|x| !x.is_finite()) {
+            return Err("chimera bus JEPA state invalid".into());
+        }
+        let ttt_want = if model.ttt_e2e_enabled() { model.cfg.hidden * model.cfg.hidden } else { 0 };
+        if core.ttt_state.len() != ttt_want || core.ttt_state.iter().any(|x| !x.is_finite()) {
+            return Err("chimera bus TTT state invalid".into());
+        }
+        // Build Titans/RMA session objects from model templates + bus online state.
+        let titans = match &core.titans {
+            Some(online) => {
+                if online.config.dim != model.cfg.hidden {
+                    return Err("chimera bus Titans dim mismatch".into());
+                }
+                let mut memory = TitansMemory::new(online.seed, online.config)?;
+                if let Some(template) = model.titans_template() {
+                    memory.set_outer_params(&template.outer_params())?;
+                }
+                memory.set_online_state(&online.memory_block, &online.momentum, online.ema, online.writes, online.seen)?;
+                Some(memory)
+            }
+            None => model.titans_template(),
+        };
+        let rma = match &core.rma {
+            Some(online) => {
+                if online.config.dim != model.cfg.hidden {
+                    return Err("chimera bus RMA dim mismatch".into());
+                }
+                let mut mixer = RmaMixer::new(online.seed, online.config)?;
+                if let Some(template) = model.rma_template() {
+                    mixer.set_params_flat(&template.params_flat())?;
+                }
+                mixer.set_online_state(&online.slots, &online.usage, &online.controller, online.steps)?;
+                Some(mixer)
+            }
+            None => model.rma_template(),
+        };
+        self.mat = core.mat.clone();
+        self.conv_hist = core.conv_hist.clone();
+        self.rosa_hist = core.rosa_hist.clone();
+        self.cond = core.cond.clone();
+        self.alpha_gates = core.alpha_gates.clone();
+        self.jepa_state = core.jepa_state.clone();
+        self.jepa_steps = core.jepa_steps;
+        self.ttt_state = core.ttt_state.clone();
+        self.ttt_steps = core.ttt_steps;
+        self.titans = titans;
+        self.rma = rma;
+        Ok(())
+    }
+
+    /// Present an associative pair directly to session Titans memory
+    /// (cross-tier bus trace sync). None when no Titans stage.
+    pub fn titans_present(&mut self, key: &[f32], value: &[f32]) -> Option<crate::titans::TitansWriteReport> {
+        self.titans.as_mut().map(|m| m.present(key, value))
+    }
+    pub fn titans_read(&self, key: &[f32]) -> Option<Vec<f32>> {
+        self.titans.as_ref().map(|m| m.read(key))
+    }
+    pub fn titans_loss(&self, key: &[f32], value: &[f32]) -> Option<f32> {
+        self.titans.as_ref().map(|m| m.loss(key, value))
+    }
+
     /// Serialize the full Chimera recurrence (matrix fast-state, LIV conv
-    /// history, ROSA masks, conditioning, alpha gates, JEPA/TTT state, and
-    /// Titans runtime residual) so sessions can persist/transfer under one
-    /// API model id (docs/session-state.md).
-    /// Format KEIMST4: KEIMST3 fields plus bounded Titans MAL state and
-    /// step counter. KEIMST1-3 remain readable; newly enabled state initializes
-    /// its Titans residual and momentum to zero.
+    /// history, ROSA masks, conditioning, alpha gates, JEPA/TTT state,
+    /// Titans neural memory, and RMA slot array) so sessions can
+    /// persist/transfer under one API model id (docs/session-state.md).
+    /// Format KEIMST5: KEIMST4 fields with the prototype one-vector
+    /// Titans state replaced by length-prefixed `TitansMemory::to_bytes`
+    /// and `RmaMixer::to_bytes` session state (JEPA latent state and
+    /// counters are in the KEIMST2+ fields; the JEPA EMA target is model
+    /// parameters, persisted in the checkpoint, not session state).
+    /// KEIMST1-4 remain readable: the old one-vector memory/momentum are
+    /// discarded (they have no meaning in the associative MLP memory),
+    /// while the surprise threshold migrates (legacy step count has different
+    /// semantics and is not carried into Titans `seen`).
     pub fn to_bytes(&self, model: &KeimModel) -> Vec<u8> {
         let cfg = &model.cfg;
         let mut out = Vec::new();
-        out.extend_from_slice(b"KEIMST4\0");
+        out.extend_from_slice(b"KEIMST5\0");
         for v in [
             cfg.seed,
             cfg.hidden as u64,
@@ -1928,11 +2606,17 @@ impl KeimState {
         out.extend_from_slice(&self.jepa_steps.to_le_bytes());
         put_f32s(&mut out, &self.ttt_state);
         out.extend_from_slice(&self.ttt_steps.to_le_bytes());
-        put_f32s(&mut out, &self.titans.memory);
-        put_f32s(&mut out, &self.titans.momentum);
-        out.extend_from_slice(&self.titans.surprise_ema.to_le_bytes());
-        out.extend_from_slice(&self.titans.surprise_threshold.to_le_bytes());
-        out.extend_from_slice(&self.titans.steps.to_le_bytes());
+        fn put_blob(out: &mut Vec<u8>, blob: Option<Vec<u8>>) {
+            match blob {
+                Some(bytes) => {
+                    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&bytes);
+                }
+                None => out.extend_from_slice(&0u32.to_le_bytes()),
+            }
+        }
+        put_blob(&mut out, self.titans.as_ref().map(TitansMemory::to_bytes));
+        put_blob(&mut out, self.rma.as_ref().map(RmaMixer::to_bytes));
         out
     }
 
@@ -1985,6 +2669,7 @@ impl KeimState {
             b"KEIMST2\0" => 2,
             b"KEIMST3\0" => 3,
             b"KEIMST4\0" => 4,
+            b"KEIMST5\0" => 5,
             _ => return Err("keimstate bad magic".into()),
         };
         let fp = [
@@ -2093,7 +2778,45 @@ impl KeimState {
         } else {
             (Vec::new(), 0)
         };
-        let titans = if format_version >= 4 {
+        let (titans, rma) = if format_version >= 5 {
+            let read_blob = |rd: &mut Rd<'_>| -> Result<Option<Vec<u8>>, String> {
+                let len = rd.u32()? as usize;
+                if len == 0 {
+                    return Ok(None);
+                }
+                if len > 64 * 1024 * 1024 {
+                    return Err("keimstate memory blob over cap".into());
+                }
+                Ok(Some(rd.take(len)?.to_vec()))
+            };
+            let titans = match read_blob(&mut rd)? {
+                Some(bytes) => {
+                    let memory = TitansMemory::from_bytes(&bytes)
+                        .map_err(|e| format!("keimstate Titans state invalid: {e}"))?;
+                    if memory.config().dim != cfg.hidden {
+                        return Err("keimstate Titans dim mismatch".into());
+                    }
+                    Some(memory)
+                }
+                None => model.titans_template(),
+            };
+            let rma = match read_blob(&mut rd)? {
+                Some(bytes) => {
+                    let mixer = RmaMixer::from_bytes(&bytes)
+                        .map_err(|e| format!("keimstate RMA state invalid: {e}"))?;
+                    if mixer.config().dim != cfg.hidden {
+                        return Err("keimstate RMA dim mismatch".into());
+                    }
+                    Some(mixer)
+                }
+                None => model.rma_template(),
+            };
+            (titans, rma)
+        } else if format_version == 4 {
+            // KEIMST4 prototype state: memory/momentum vectors are
+            // discarded (no meaning in the associative MLP memory);
+            // surprise threshold migrates, step count is not carried
+            // into Titans `seen` (different semantics), EMA discarded.
             let memory = rd.f32s(cfg.hidden)?;
             let momentum = rd.f32s(cfg.hidden)?;
             if memory.len() != cfg.hidden || momentum.len() != cfg.hidden {
@@ -2108,15 +2831,18 @@ impl KeimState {
             {
                 return Err("keimstate invalid Titans MAL gate".into());
             }
-            TitansRuntimeState {
-                memory,
-                momentum,
-                surprise_ema,
-                surprise_threshold,
-                steps: rd.u64()?,
+            let _legacy_steps = rd.u64()?;
+            let mut titans = model.titans_template();
+            if let Some(memory) = titans.as_mut() {
+                let mut bytes = memory.to_bytes();
+                bytes[38..42].copy_from_slice(&surprise_threshold.to_le_bytes());
+                if let Ok(rebuilt) = TitansMemory::from_bytes(&bytes) {
+                    *memory = rebuilt;
+                }
             }
+            (titans, model.rma_template())
         } else {
-            TitansRuntimeState::new(cfg.hidden)
+            (model.titans_template(), model.rma_template())
         };
         if rd.pos != buf.len() {
             return Err("keimstate trailing bytes".into());
@@ -2132,6 +2858,7 @@ impl KeimState {
             ttt_state,
             ttt_steps,
             titans,
+            rma,
         })
     }
 }
@@ -2146,8 +2873,26 @@ struct CompCache {
     s_prev: Vec<f32>,
     patterns: [usize; ROSA_CHANNELS],
     sulora_z: Vec<f32>,
+    /// Top-r selected router weights (zero for unselected experts,
+    /// not renormalized).
     router_w: Vec<f32>,
+    /// Full router softmax probabilities before top-r selection.
+    sulora_probs: Vec<f32>,
+    sulora_selected: Vec<usize>,
+    /// LIV B/C/x cache for this component step.
+    liv: Option<LivStepCache>,
     out: Vec<f32>,
+}
+
+/// Per-step LIV B/C/x activations needed for exact backward.
+#[derive(Clone)]
+struct LivStepCache {
+    x: Vec<f32>,
+    gate_b: Vec<f32>,
+    gate_c: Vec<f32>,
+    content: Vec<f32>,
+    gated_input: Vec<f32>,
+    conv: Vec<f32>,
 }
 
 impl KeimModel {
@@ -2193,7 +2938,8 @@ impl KeimModel {
                 .map(|mixer| mixer.initial_state.clone())
                 .unwrap_or_default(),
             ttt_steps: 0,
-            titans: TitansRuntimeState::new(self.cfg.hidden),
+            titans: self.titans_template(),
+            rma: self.rma_template(),
         }
     }
 
@@ -2215,7 +2961,8 @@ impl KeimModel {
         for &token in &ids {
             let mut embedding = vec![0.0; self.cfg.hidden];
             self.embed(token, &mut embedding);
-            self.step_embedding_with_hidden_mode(st, &embedding, false);
+            // Absorb steps Titans/RMA too: shared session state is the point.
+            self.step_embedding_with_hidden_mode(st, &embedding);
         }
         ids.len()
     }
@@ -2249,6 +2996,9 @@ impl KeimModel {
             patterns: [0; ROSA_CHANNELS],
             sulora_z: vec![0.0; SULORA_DIM],
             router_w: vec![0.0; SULORA_EXPERTS],
+            sulora_probs: vec![0.0; SULORA_EXPERTS],
+            sulora_selected: Vec::new(),
+            liv: None,
             out: vec![0.0; h],
         };
         let mut out = vec![0.0; h];
@@ -2291,7 +3041,15 @@ impl KeimModel {
                     out[c] += acc * 0.1;
                 }
             }
-            // SuLoRA: shared seeded basis, soft-routed expert subspace scales.
+            // SuLoRA: shared seeded basis, top-r routed expert subspace
+            // scales (r = SULORA_TOP_R). Selected softmax probabilities
+            // are NOT renormalized, mirroring crate::sulora; unselected
+            // experts contribute exactly zero and receive no scale
+            // gradient. The GPU ROSA/SuLoRA kernels implement soft-all
+            // routing (and their backward requires router weights summing
+            // to one), so this branch always runs the CPU reference;
+            // correctness over GPU dispatch, documented here.
+            let _ = use_gpu_recurrence;
             for m in 0..SULORA_DIM {
                 let mut acc = 0.0;
                 for c in 0..h {
@@ -2301,41 +3059,37 @@ impl KeimModel {
             }
             let mut logits = vec![0.0; SULORA_EXPERTS];
             matvec(12, inp, &mut logits);
-            // Inference uses the cached procedural GPU kernel when available.
-            // Training passes `use_gpu_recurrence = false` so its caches and
-            // backward path continue to use the CPU reference equation.
-            if use_gpu_recurrence {
-                let codes_end = self.rosa_off + ROSA_CHANNELS * ROSA_PATTERNS * ROSA_CODE_DIM;
-                let scales_end = self.sulora_off + SULORA_EXPERTS * SULORA_DIM;
-                if let Ok(gpu_out) = crate::gpu::try_rosa_sulora_cached(
-                    h,
-                    cfg.seed,
-                    x_in,
-                    inp,
-                    rosa_hist,
-                    &self.params[self.rosa_off..codes_end],
-                    &self.params[self.sulora_off..scales_end],
-                    &logits,
-                ) {
-                    if gpu_out.len() == h {
-                        cache.out = gpu_out.clone();
-                        return (gpu_out, Vec::new(), cache);
-                    }
-                }
-            }
             let max = logits.iter().cloned().fold(f32::MIN, f32::max);
+            let mut probs = vec![0.0; SULORA_EXPERTS];
             let mut sum = 0.0;
             for i in 0..SULORA_EXPERTS {
-                cache.router_w[i] = (logits[i] - max).exp();
-                sum += cache.router_w[i];
+                probs[i] = (logits[i] - max).exp();
+                sum += probs[i];
             }
-            for w in cache.router_w.iter_mut() {
+            for w in probs.iter_mut() {
                 *w /= sum;
             }
+            // Top-r identities are discrete and locally constant in
+            // backward; ties break toward the lower expert index.
+            let mut ranked: Vec<usize> = (0..SULORA_EXPERTS).collect();
+            ranked.sort_by(|&a, &b| {
+                probs[b]
+                    .partial_cmp(&probs[a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.cmp(&b))
+            });
+            cache.router_w = vec![0.0; SULORA_EXPERTS];
+            cache.sulora_selected = ranked[..SULORA_TOP_R.min(SULORA_EXPERTS)].to_vec();
+            for &ex in &cache.sulora_selected {
+                cache.router_w[ex] = probs[ex];
+            }
+            cache.sulora_probs = probs;
             let mut y = vec![0.0; SULORA_DIM];
             for m in 0..SULORA_DIM {
-                let s_m: f32 = (0..SULORA_EXPERTS)
-                    .map(|ex| {
+                let s_m: f32 = cache
+                    .sulora_selected
+                    .iter()
+                    .map(|&ex| {
                         cache.router_w[ex] * self.params[self.sulora_off + ex * SULORA_DIM + m]
                     })
                     .sum();
@@ -2506,86 +3260,160 @@ impl KeimModel {
         Some(row)
     }
 
-    /// Attention-free Titans-style associative memory layer. Its two-layer
-    /// SwiGLU projections are regenerated from the Tier 2 model seed; only the
-    /// bounded residual and momentum live in shared recurrent session state.
-    /// This is a deterministic compact prototype, not a trained low-rank
-    /// checkpoint residual or a canonical Titans implementation.
-    fn titans_mal_step(&self, x: &mut [f32], state: &mut TitansRuntimeState) {
-        if !self.titans_mal_enabled {
-            return;
-        }
-        let h = self.cfg.hidden;
-        if state.memory.len() != h || state.momentum.len() != h {
-            state.memory = vec![0.0; h];
-            state.momentum = vec![0.0; h];
-            state.surprise_ema = 0.0;
-        }
-        let width = h.min(32).max(1);
-        let input_scale = 1.0 / ((2 * h) as f32).sqrt();
-        let mut gates = vec![0.0f32; width];
-        let mut values = vec![0.0f32; width];
-        for row in 0..width {
-            for col in 0..h {
-                let z = x[col] + state.memory[col];
-                gates[row] += basis_trit(self.cfg.seed ^ 0x5449_5441_4e53_0101, 0, row, col)
-                    * z * input_scale;
-                values[row] += basis_trit(self.cfg.seed ^ 0x5449_5441_4e53_0202, 0, row, col)
-                    * z * input_scale;
+    /// LIV B/C/x step. Full-Chimera form (matching the training LIV
+    /// equation in crate::training::liv_forward, with B/C as sigmoid
+    /// gates so near-identity initialization is feasible):
+    /// `b = sigmoid(B x + b_b)`, `c = sigmoid(C x + b_c)`,
+    /// `content = X x`, `gated = b ⊙ content`,
+    /// `conv = depthwise causal conv(gated history)`,
+    /// `inp = norm ⊙ x + Wo (c ⊙ conv)`.
+    /// At init B/C weights are ~0 with bias +4 (gates ~0.982) and X/Wo
+    /// are identity, so this starts within ~2% of the legacy
+    /// norm+conv equation. `hist` holds past gated rows (legacy models
+    /// without projections store raw x rows and run the legacy equation).
+    /// Returns (inp, gated row to append to history, cache).
+    fn liv_step(
+        &self,
+        x: &[f32],
+        hist: &[Vec<f32>],
+    ) -> (Vec<f32>, Vec<f32>, Option<LivStepCache>) {
+        let cfg = &self.cfg;
+        let h = cfg.hidden;
+        let Some(off) = self.liv_proj_off else {
+            let mut inp = vec![0.0; h];
+            for c in 0..h {
+                let mut acc = x[c] * self.params[self.norm_off + c];
+                for s_ in 0..cfg.conv_width {
+                    let src = if s_ == 0 {
+                        x[c]
+                    } else if hist.len() >= s_ {
+                        hist[hist.len() - s_][c]
+                    } else {
+                        0.0
+                    };
+                    acc += self.params[self.conv_off + c * cfg.conv_width + s_] * src;
+                }
+                inp[c] = acc;
             }
-            for col in 0..h {
-                let z = x[col] - state.memory[col];
-                gates[row] += basis_trit(self.cfg.seed ^ 0x5449_5441_4e53_0101, 0, row, h + col)
-                    * z * input_scale;
-                values[row] += basis_trit(self.cfg.seed ^ 0x5449_5441_4e53_0202, 0, row, h + col)
-                    * z * input_scale;
-            }
-        }
-        let mut hidden = vec![0.0f32; width];
-        for i in 0..width {
-            let silu = gates[i] / (1.0 + (-gates[i]).exp());
-            hidden[i] = silu * values[i];
-        }
-        let output_scale = 0.05 / (width as f32).sqrt();
-        for col in 0..h {
-            let mut output = 0.0f32;
-            for row in 0..width {
-                output += basis_trit(self.cfg.seed ^ 0x5449_5441_4e53_0303, 0, col, row)
-                    * hidden[row];
-            }
-            x[col] += output * output_scale;
-        }
-
-        // One-vector associative reconstruction objective: L = 1/2 ||M-x||².
-        // Surprise gates the local update; eta and decay adapt monotonically
-        // with normalized surprise and both state vectors remain bounded.
-        let surprise = x
-            .iter()
-            .zip(&state.memory)
-            .map(|(value, memory)| (value - memory).powi(2))
-            .sum::<f32>()
-            / h as f32;
-        let old_ema = state.surprise_ema;
-        state.surprise_ema = if old_ema == 0.0 {
-            surprise
-        } else {
-            0.99 * old_ema + 0.01 * surprise
+            return (inp, x.to_vec(), None);
         };
-        if surprise >= state.surprise_threshold {
-            let relative = (surprise / (old_ema + 1.0e-4)).clamp(0.0, 8.0);
-            let adapt = relative / (1.0 + relative);
-            let eta = (TITANS_MOMENTUM_DECAY_BASE + 0.12 * adapt).clamp(0.5, 0.98);
-            let alpha = (0.001 + 0.009 * adapt).clamp(0.001, 0.01);
-            for i in 0..h {
-                let grad = state.memory[i] - x[i];
-                let momentum = (eta * state.momentum[i] - TITANS_WRITE_RATE * grad)
-                    .clamp(-0.5, 0.5);
-                state.momentum[i] = momentum;
-                state.memory[i] = ((1.0 - alpha) * state.memory[i] + momentum)
-                    .clamp(-4.0, 4.0);
+        let b_off = off;
+        let b_b = off + h * h;
+        let c_off = b_b + h;
+        let b_c = c_off + h * h;
+        let x_off = b_c + h;
+        let wo_off = x_off + h * h;
+        let mut gate_b = vec![0.0; h];
+        let mut gate_c = vec![0.0; h];
+        let mut content = vec![0.0; h];
+        for i in 0..h {
+            let mut zb = self.params[b_b + i];
+            let mut zc = self.params[b_c + i];
+            let mut zx = 0.0;
+            for j in 0..h {
+                zb += self.params[b_off + i * h + j] * x[j];
+                zc += self.params[c_off + i * h + j] * x[j];
+                zx += self.params[x_off + i * h + j] * x[j];
+            }
+            gate_b[i] = sigmoid(zb);
+            gate_c[i] = sigmoid(zc);
+            content[i] = zx;
+        }
+        let gated_input: Vec<f32> = gate_b
+            .iter()
+            .zip(&content)
+            .map(|(gate, value)| gate * value)
+            .collect();
+        let mut conv = vec![0.0; h];
+        for c in 0..h {
+            let mut acc = 0.0;
+            for s_ in 0..cfg.conv_width {
+                let src = if s_ == 0 {
+                    gated_input[c]
+                } else if hist.len() >= s_ {
+                    hist[hist.len() - s_][c]
+                } else {
+                    0.0
+                };
+                acc += self.params[self.conv_off + c * cfg.conv_width + s_] * src;
+            }
+            conv[c] = acc;
+        }
+        let mut inp = vec![0.0; h];
+        for i in 0..h {
+            let mut acc = x[i] * self.params[self.norm_off + i];
+            for j in 0..h {
+                acc += self.params[wo_off + i * h + j] * gate_c[j] * conv[j];
+            }
+            inp[i] = acc;
+        }
+        let cache = LivStepCache {
+            x: x.to_vec(),
+            gate_b,
+            gate_c,
+            content,
+            gated_input: gated_input.clone(),
+            conv,
+        };
+        (inp, gated_input, Some(cache))
+    }
+
+    /// Refresh a session Titans memory from the model: mode/write config
+    /// and outer parameters follow the model, the online-written memory
+    /// block, momentum, EMA, counters, and surprise threshold are the
+    /// session's own and are preserved.
+    fn sync_titans_session(&self, st: &mut KeimState) {
+        let Some(off) = self.titans_off else {
+            return;
+        };
+        if st.titans.is_none() {
+            st.titans = self.titans_template();
+        }
+        let Some(memory) = st.titans.as_mut() else {
+            return;
+        };
+        let config = memory.config();
+        if config.mode != self.titans_mode || config.write_enabled != self.titans_write_enabled {
+            // STTN0001 layout: mode byte at 36, write_enabled at 37.
+            let mut bytes = memory.to_bytes();
+            bytes[36] = match self.titans_mode {
+                TitansMode::Mal => 0,
+                TitansMode::Mag => 1,
+                TitansMode::Mac => 2,
+            };
+            bytes[37] = u8::from(self.titans_write_enabled);
+            if let Ok(rebuilt) = TitansMemory::from_bytes(&bytes) {
+                *memory = rebuilt;
             }
         }
-        state.steps = state.steps.saturating_add(1);
+        let m_len = titans_memory_block_len(&memory.config());
+        let mut flat = memory.params_flat();
+        let flat_len = flat.len();
+        flat[m_len..].copy_from_slice(&self.params[off + m_len..off + flat_len]);
+        let _ = memory.set_params_flat(&flat);
+    }
+
+    fn sync_rma_session(&self, st: &mut KeimState) {
+        let Some(off) = self.rma_off else {
+            return;
+        };
+        if st.rma.is_none() {
+            st.rma = self.rma_template();
+        }
+        let Some(mixer) = st.rma.as_mut() else {
+            return;
+        };
+        if mixer.config().write_enabled != self.rma_write_enabled {
+            // SRMA0001 layout: write_enabled byte at 28.
+            let mut bytes = mixer.to_bytes();
+            bytes[28] = u8::from(self.rma_write_enabled);
+            if let Ok(rebuilt) = RmaMixer::from_bytes(&bytes) {
+                *mixer = rebuilt;
+            }
+        }
+        // set_params_flat preserves the online-written slot delta.
+        let count = mixer.parameter_count();
+        let _ = mixer.set_params_flat(&self.params[off..off + count]);
     }
 
     /// One embedding vector in (text or encoder-free media projection,
@@ -2601,14 +3429,13 @@ impl KeimModel {
         st: &mut KeimState,
         emb_in: &[f32],
     ) -> (Vec<f32>, Vec<f32>) {
-        self.step_embedding_with_hidden_mode(st, emb_in, true)
+        self.step_embedding_with_hidden_mode(st, emb_in)
     }
 
     fn step_embedding_with_hidden_mode(
         &self,
         st: &mut KeimState,
         emb_in: &[f32],
-        apply_titans: bool,
     ) -> (Vec<f32>, Vec<f32>) {
         let cfg = &self.cfg;
         let h = cfg.hidden;
@@ -2625,34 +3452,20 @@ impl KeimModel {
                 }
             }
             let x_in = x.clone();
-            // LIV depthwise causal conv + learned input scales.
-            let cpu_liv_step = || {
-                let mut result = vec![0.0; h];
-                for c in 0..h {
-                    let mut acc = x[c] * self.params[self.norm_off + c];
-                    for s_ in 0..cfg.conv_width {
-                        let src = if s_ == 0 {
-                            x[c]
-                        } else if st.conv_hist[e].len() >= s_ {
-                            st.conv_hist[e][st.conv_hist[e].len() - s_][c]
-                        } else {
-                            0.0
-                        };
-                        acc += self.params[self.conv_off + c * cfg.conv_width + s_] * src;
-                    }
-                    result[c] = acc;
-                }
-                result
-            };
+            // LIV B/C/x causal convolution. The GPU LIV kernel implements
+            // only the legacy norm+conv equation, so full-Chimera models
+            // (with B/C/x projections) always run the CPU reference;
+            // legacy models may still dispatch to GPU. Correctness over
+            // GPU dispatch, documented here.
             #[cfg(all(feature = "gpu", not(target_os = "android")))]
-            let inp = {
+            let (inp, liv_row) = if self.liv_proj_off.is_none() {
                 let history: Vec<f32> = st.conv_hist[e]
                     .iter()
                     .flat_map(|row| row.iter().copied())
                     .collect();
                 let weights = &self.params[self.conv_off..self.conv_off + h * cfg.conv_width];
                 let input_scale = &self.params[self.norm_off..self.norm_off + h];
-                crate::gpu::liv_token_step_gpu(
+                match crate::gpu::liv_token_step_gpu(
                     h,
                     cfg.conv_width,
                     &x,
@@ -2660,12 +3473,23 @@ impl KeimModel {
                     st.conv_hist[e].len(),
                     weights,
                     input_scale,
-                )
-                .unwrap_or_else(|_| cpu_liv_step())
+                ) {
+                    Ok(inp) => (inp, x.clone()),
+                    Err(_) => {
+                        let (inp, row, _) = self.liv_step(&x, &st.conv_hist[e]);
+                        (inp, row)
+                    }
+                }
+            } else {
+                let (inp, row, _) = self.liv_step(&x, &st.conv_hist[e]);
+                (inp, row)
             };
             #[cfg(not(all(feature = "gpu", not(target_os = "android"))))]
-            let inp = cpu_liv_step();
-            st.conv_hist[e].push(x.clone());
+            let (inp, liv_row) = {
+                let (inp, row, _) = self.liv_step(&x, &st.conv_hist[e]);
+                (inp, row)
+            };
+            st.conv_hist[e].push(liv_row);
             if st.conv_hist[e].len() > cfg.conv_width {
                 st.conv_hist[e].remove(0);
             }
@@ -2724,8 +3548,22 @@ impl KeimModel {
             }
             st.ttt_steps = st.ttt_steps.saturating_add(1);
         }
-        if apply_titans {
-            self.titans_mal_step(&mut x, &mut st.titans);
+        // Titans neural memory, then RMA slot array: scheduled Chimera
+        // stages after the TTT-E2E mixer and before JEPA. Session state
+        // clones step (and write) here; absorb takes the same path.
+        // Non-finite activations skip the memory stages rather than
+        // poisoning session memory (state preserved).
+        if self.titans_enabled() && x.iter().all(|value| value.is_finite()) {
+            self.sync_titans_session(st);
+            if let Some(memory) = st.titans.as_mut() {
+                x = memory.step_stateful(&x);
+            }
+        }
+        if self.rma_enabled() && x.iter().all(|value| value.is_finite()) {
+            self.sync_rma_session(st);
+            if let Some(mixer) = st.rma.as_mut() {
+                x = mixer.step_stateful(&x);
+            }
         }
         if self.jepa_enabled() {
             if st.jepa_state.len() != h {
@@ -3147,6 +3985,10 @@ fn conditioning_raw(model: &KeimModel, role: usize) -> Vec<f32> {
 
 struct BatchGrad {
     loss: f64,
+    /// JEPA auxiliary loss included in `loss` (EMA-target MSE term).
+    jepa_aux_loss: f64,
+    /// SIGReg penalty value included in `loss` (weighted).
+    jepa_sigreg: f64,
     tokens: usize,
     examples: usize,
     grad: Vec<f32>,
@@ -3234,6 +4076,8 @@ fn batch_grad(
         .collect();
     let mut ttt_grad_total: Option<TttHiddenStateGradients> = None;
     let mut loss = 0.0f64;
+    let mut jepa_aux_loss_total = 0.0f64;
+    let mut jepa_sigreg_total = 0.0f64;
     let mut tokens = 0usize;
     let head_idx = specs.len() - 1;
     let eff = model.effective_layers();
@@ -3294,10 +4138,8 @@ fn batch_grad(
         } else {
             Vec::new()
         };
-        // Keep the stateful Titans forward aligned with token-by-token
-        // inference. Its fixed seeded projection uses a straight-through
-        // identity derivative; MAL weights are not trained by this routine.
-        let mut titans_state = TitansRuntimeState::new(h);
+        // LIV gated-row history per effective layer (legacy: raw x rows).
+        let mut liv_hist: Vec<Vec<Vec<f32>>> = vec![Vec::new(); eff];
         let mut logits_all: Vec<Vec<f32>> = Vec::with_capacity(t_len);
         let mut x_final: Vec<Vec<f32>> = Vec::with_capacity(t_len);
         let mut pre_ttt_x: Vec<Vec<f32>> = Vec::with_capacity(t_len);
@@ -3327,23 +4169,13 @@ fn batch_grad(
                     }
                 }
                 let x_in = x.clone();
-                let mut inp = vec![0.0; h];
-                for c in 0..h {
-                    let mut acc = x[c] * model.params[model.norm_off + c];
-                    for s_ in 0..cfg.conv_width {
-                        let src = if s_ == 0 {
-                            x[c]
-                        } else if t >= s_ {
-                            caches[t - s_].comps[e].x_in[c]
-                        } else {
-                            0.0
-                        };
-                        acc += model.params[model.conv_off + c * cfg.conv_width + s_] * src;
-                    }
-                    inp[c] = acc;
+                let (inp, liv_row, liv_cache) = model.liv_step(&x, &liv_hist[e]);
+                liv_hist[e].push(liv_row);
+                if liv_hist[e].len() > cfg.conv_width {
+                    liv_hist[e].remove(0);
                 }
                 let (gate_off, cand_scale) = cond[e];
-                let (out, s_new, comp_cache) = model.comp_forward(
+                let (out, s_new, mut comp_cache) = model.comp_forward(
                     e,
                     &x_in,
                     &inp,
@@ -3382,6 +4214,7 @@ fn batch_grad(
                 for c in 0..h {
                     new_x[c] = x_in[c] + scale * out[c];
                 }
+                comp_cache.liv = liv_cache;
                 cache.comps.push(comp_cache);
                 x = new_x;
             }
@@ -3394,14 +4227,48 @@ fn batch_grad(
         } else {
             (vec![vec![0.0; h]; t_len], None)
         };
-        for t in 0..t_len {
-            let mut x = pre_ttt_x[t].clone();
-            if model.ttt_hidden_state.is_some() {
-                for c in 0..h {
-                    x[c] += ttt_outputs[t][c];
+        // Titans -> RMA scheduled stages over the whole sequence: online
+        // writes evolve inside forward_sequence, and backward below uses
+        // the modules' exact tape gradients (including the meta-gradient
+        // through Titans writes). No straight-through identity.
+        let post_ttt_x: Vec<Vec<f32>> = (0..t_len)
+            .map(|t| {
+                let mut x = pre_ttt_x[t].clone();
+                if model.ttt_hidden_state.is_some() {
+                    for c in 0..h {
+                        x[c] += ttt_outputs[t][c];
+                    }
                 }
+                x
+            })
+            .collect();
+        let titans_template = if model.titans_enabled() {
+            model.titans_template()
+        } else {
+            None
+        };
+        let (post_titans_x, titans_cache) = match titans_template.as_ref() {
+            Some(memory) => {
+                let (outputs, cache) = memory.forward_sequence(&post_ttt_x);
+                (outputs, Some(cache))
             }
-            model.titans_mal_step(&mut x, &mut titans_state);
+            None => (post_ttt_x.clone(), None),
+        };
+        let rma_template = if model.rma_enabled() {
+            model.rma_template()
+        } else {
+            None
+        };
+        let (post_rma_x, rma_cache) = match rma_template.as_ref() {
+            Some(mixer) => {
+                let (outputs, cache) = mixer.forward_sequence(&post_titans_x);
+                (outputs, Some(cache))
+            }
+            None => (post_titans_x.clone(), None),
+        };
+        let mut jepa_predicted: Vec<Vec<f32>> = Vec::with_capacity(t_len);
+        for t in 0..t_len {
+            let mut x = post_rma_x[t].clone();
             if model.jepa_enabled() {
                 let previous_state = jepa_state.clone();
                 let input = x.clone();
@@ -3411,6 +4278,7 @@ fn batch_grad(
                 for c in 0..h {
                     x[c] += predicted_state[c];
                 }
+                jepa_predicted.push(predicted_state.clone());
                 jepa_state = predicted_state;
                 caches[t].jepa = Some(JepaStepCache {
                     state: previous_state,
@@ -3602,8 +4470,80 @@ fn batch_grad(
                 }
             }
         }
-        // ---- backward (stop-gradient state carry)
+        // ---- JEPA auxiliary loss: EMA-target latent prediction + SIGReg.
+        // Online predicted state p_t is pulled toward the stop-gradient
+        // EMA target next state q_{t+1} (EMA predictor chain over the
+        // same inputs); SIGReg over the per-token predicted states
+        // penalizes collapse toward a constant latent. Gradient flows
+        // to the online predictor only (EMA params are stop-gradient).
+        let mut d_jepa_aux: Vec<Vec<f32>> = vec![vec![0.0; h]; t_len];
+        if model.jepa_enabled() && t_len >= 2 && jepa_predicted.len() == t_len {
+            if model.jepa_ema_off.is_some() {
+                let mut ema_chain: Vec<Vec<f32>> = Vec::with_capacity(t_len);
+                let mut ema_state = vec![0.0; h];
+                for t in 0..t_len {
+                    let next = model
+                        .jepa_ema_forward(&ema_state, &post_rma_x[t])
+                        .expect("EMA target exists alongside JEPA");
+                    ema_chain.push(next.clone());
+                    ema_state = next;
+                }
+                let pairs = (t_len - 1) as f32;
+                let mut aux = 0.0f64;
+                for t in 0..t_len - 1 {
+                    for c in 0..h {
+                        let diff = jepa_predicted[t][c] - ema_chain[t + 1][c];
+                        aux += (diff as f64) * (diff as f64);
+                        d_jepa_aux[t][c] +=
+                            JEPA_AUX_MSE_WEIGHT * 2.0 * diff / (h as f32 * pairs);
+                    }
+                }
+                let aux_loss = JEPA_AUX_MSE_WEIGHT as f64 * aux / (h as f64 * pairs as f64);
+                loss += aux_loss;
+                jepa_aux_loss_total += aux_loss;
+            }
+            // SIGReg value via crate::jepa::sigreg_penalty; gradient is
+            // the analytic derivative of the same moment penalty over
+            // the same seeded random projections.
+            let codes: Vec<f32> = jepa_predicted.iter().flatten().copied().collect();
+            let sigreg_seed = cfg.seed ^ 0x4a45_5041_5349_4752;
+            let (penalty, _code_std) =
+                crate::jepa::sigreg_penalty(&codes, t_len, h, 16, sigreg_seed);
+            let weighted = JEPA_SIGREG_WEIGHT as f64 * penalty;
+            loss += weighted;
+            jepa_sigreg_total += weighted;
+            let mut rng = crate::jepa::Rng::new(sigreg_seed);
+            for _ in 0..16 {
+                let u: Vec<f32> = (0..h).map(|_| rng.gauss()).collect();
+                let norm = u.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-9);
+                let vals: Vec<f64> = (0..t_len)
+                    .map(|t| {
+                        (0..h)
+                            .map(|j| jepa_predicted[t][j] as f64 * (u[j] / norm) as f64)
+                            .sum()
+                    })
+                    .collect();
+                let mean = vals.iter().sum::<f64>() / t_len as f64;
+                let var = vals.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>()
+                    / t_len as f64;
+                let std = var.sqrt().max(1e-9);
+                for t in 0..t_len {
+                    let dval = (2.0 * mean / t_len as f64
+                        + 2.0 * (std - 1.0) * (vals[t] - mean) / (t_len as f64 * std))
+                        / 16.0;
+                    for j in 0..h {
+                        d_jepa_aux[t][j] +=
+                            (JEPA_SIGREG_WEIGHT as f64 * dval * (u[j] / norm) as f64) as f32;
+                    }
+                }
+            }
+        }
+        // ---- backward (stop-gradient matrix state carry; Titans/RMA/JEPA
+        // sequence gradients are exact within the sequence)
         let mut dx_in: Vec<Vec<Vec<f32>>> = (0..eff).map(|_| vec![vec![0.0; h]; t_len]).collect();
+        // LIV gated-row gradients arriving from future conv taps.
+        let mut dgated_acc: Vec<Vec<Vec<f32>>> =
+            (0..eff).map(|_| vec![vec![0.0; h]; t_len]).collect();
         let mut dcond_raw = vec![0.0f32; 2 * cfg.layers];
         let mut dx_after_ttt = vec![vec![0.0f32; h]; t_len];
         let mut d_jepa_state_next = if model.jepa_enabled() {
@@ -3617,7 +4557,8 @@ fn batch_grad(
                 let d_output: Vec<f32> = dx_top[t]
                     .iter()
                     .zip(&d_jepa_state_next)
-                    .map(|(local, future)| local + future)
+                    .zip(&d_jepa_aux[t])
+                    .map(|((local, future), aux)| local + future + aux)
                     .collect();
                 let (d_input, d_state, used_webgpu) = jepa_backward(
                     model,
@@ -3637,6 +4578,30 @@ fn batch_grad(
                 d_jepa_state_next = d_state;
             }
             dx_after_ttt[t] = dx_for_ttt;
+        }
+        // Scatter gradients back through RMA, then Titans, accumulating
+        // exact parameter gradients at their appended offsets.
+        if let (Some(mixer), Some(cache)) = (rma_template.as_ref(), rma_cache.as_ref()) {
+            let (d_inputs, d_params) = mixer.backward(cache, &dx_after_ttt);
+            dx_after_ttt = d_inputs;
+            if let Some(off) = model.rma_off {
+                for (destination, contribution) in
+                    grad[off..off + d_params.len()].iter_mut().zip(d_params)
+                {
+                    *destination += contribution;
+                }
+            }
+        }
+        if let (Some(memory), Some(cache)) = (titans_template.as_ref(), titans_cache.as_ref()) {
+            let (d_inputs, d_params) = memory.backward(cache, &dx_after_ttt);
+            dx_after_ttt = d_inputs;
+            if let Some(off) = model.titans_off {
+                for (destination, contribution) in
+                    grad[off..off + d_params.len()].iter_mut().zip(d_params)
+                {
+                    *destination += contribution;
+                }
+            }
         }
         if let (Some(mixer), Some(cache)) = (model.ttt_hidden_state.as_ref(), ttt_cache.as_ref()) {
             let mut gradients = mixer.backward(cache, &dx_after_ttt);
@@ -3686,56 +4651,77 @@ fn batch_grad(
                 // component backward -> dinp
                 let mut dinp = vec![0.0; h];
                 if comp == COMP_ROSA_SULORA {
-                    let rosa_end = model.rosa_off
-                        + crate::gpu_rosa_sulora_backward::ROSA_CHANNELS
-                            * crate::gpu_rosa_sulora_backward::ROSA_PATTERNS
-                            * crate::gpu_rosa_sulora_backward::ROSA_CODE_DIM;
-                    let sulora_end = model.sulora_off
-                        + crate::gpu_rosa_sulora_backward::SULORA_EXPERTS
-                            * crate::gpu_rosa_sulora_backward::SULORA_DIM;
-                    let backward = crate::gpu_rosa_sulora_backward::backward_with_fallback(
-                        &crate::gpu_rosa_sulora_backward::Inputs {
-                            hidden: h,
-                            seed: cfg.seed,
-                            patterns: &cache.patterns,
-                            dout: &dout,
-                            router_weights: &cache.router_w,
-                            sulora_z: &cache.sulora_z,
-                            projection_input: &cache.inp,
-                            rosa_codes: &model.params[model.rosa_off..rosa_end],
-                            sulora_weights: &model.params[model.sulora_off..sulora_end],
-                            router_matrix: mat_of(role_i, 12),
-                        },
-                        prefer_gpu_head_gradient,
-                    )
-                    .expect("validated ROSA/SuLoRA backward tensors");
-                    #[cfg(test)]
-                    {
-                        webgpu_rosa_sulora_backward_used |= backward.used_webgpu_dispatch;
+                    // CPU top-r ROSA+SuLoRA backward. The GPU backward
+                    // implements soft-all routing and requires router
+                    // weights summing to one; top-r selected weights are
+                    // not renormalized, so it cannot represent this
+                    // branch. Selected identities are locally constant;
+                    // router gradient flows through selected softmax
+                    // probabilities (softmax Jacobian reaches all logits,
+                    // mirroring crate::sulora), scale gradients only to
+                    // selected experts.
+                    for ch in 0..ROSA_CHANNELS {
+                        let pat = cache.patterns[ch];
+                        for m in 0..ROSA_CODE_DIM {
+                            let idx = (ch * ROSA_PATTERNS + pat) * ROSA_CODE_DIM + m;
+                            let mut acc = 0.0f32;
+                            for c in 0..h {
+                                acc += dout[c] * 0.1 * basis_trit(cfg.seed ^ 0x205a, idx, 0, c);
+                            }
+                            grad[model.rosa_off + idx] += acc;
+                        }
                     }
-                    for (destination, contribution) in grad[model.rosa_off..rosa_end]
-                        .iter_mut()
-                        .zip(backward.gradients.rosa_codes)
-                    {
-                        *destination += contribution;
+                    let mut dy = vec![0.0; SULORA_DIM];
+                    for m in 0..SULORA_DIM {
+                        let mut acc = 0.0f32;
+                        for c in 0..h {
+                            acc += dout[c] * basis_trit(cfg.seed ^ 0x501a, m, 0, c);
+                        }
+                        dy[m] = acc / (SULORA_DIM as f32).sqrt();
                     }
-                    for (destination, contribution) in grad[model.sulora_off..sulora_end]
-                        .iter_mut()
-                        .zip(backward.gradients.sulora_weights)
-                    {
-                        *destination += contribution;
+                    let mut ds = vec![0.0; SULORA_DIM];
+                    let mut dz = vec![0.0; SULORA_DIM];
+                    for m in 0..SULORA_DIM {
+                        let sm: f32 = cache
+                            .sulora_selected
+                            .iter()
+                            .map(|&ex| {
+                                cache.router_w[ex]
+                                    * model.params[model.sulora_off + ex * SULORA_DIM + m]
+                            })
+                            .sum();
+                        ds[m] = dy[m] * cache.sulora_z[m];
+                        dz[m] = dy[m] * sm;
                     }
-                    for r in 0..crate::gpu_rosa_sulora_backward::SULORA_EXPERTS {
-                        grad[specs[12].b_off + r] += backward.gradients.router_logits[r];
+                    let mut dw_selected = vec![0.0f32; SULORA_EXPERTS];
+                    for &ex in &cache.sulora_selected {
+                        for m in 0..SULORA_DIM {
+                            let idx = ex * SULORA_DIM + m;
+                            grad[model.sulora_off + idx] += cache.router_w[ex] * ds[m];
+                            dw_selected[ex] += ds[m] * model.params[model.sulora_off + idx];
+                        }
                     }
-                    for (destination, contribution) in dw_roles[role_i][12]
-                        .iter_mut()
-                        .zip(backward.gradients.router_matrix)
-                    {
-                        *destination += contribution;
+                    let dot: f32 = cache
+                        .sulora_selected
+                        .iter()
+                        .map(|&ex| cache.sulora_probs[ex] * dw_selected[ex])
+                        .sum();
+                    let router_matrix = mat_of(role_i, 12);
+                    for ex in 0..SULORA_EXPERTS {
+                        let dlogit = cache.sulora_probs[ex] * (dw_selected[ex] - dot);
+                        grad[specs[12].b_off + ex] += dlogit;
+                        for c in 0..h {
+                            dw_roles[role_i][12][ex * h + c] += dlogit * cache.inp[c];
+                            dinp[c] += router_matrix[ex * h + c] * dlogit;
+                        }
                     }
-                    dinp.copy_from_slice(&backward.gradients.d_input);
-                    let _ = backward.used_webgpu_dispatch;
+                    for c in 0..h {
+                        let mut acc = 0.0f32;
+                        for m in 0..SULORA_DIM {
+                            acc += basis_trit(cfg.seed ^ 0x501a, m, 0, c) * dz[m];
+                        }
+                        dinp[c] += acc / (h as f32).sqrt();
+                    }
                 } else {
                     // Matrix-state component backward (local step only).
                     let base = comp * 4;
@@ -3823,21 +4809,96 @@ fn batch_grad(
                         dinp[c] += tmp[c];
                     }
                 }
-                // conv + norm backward; residual path into dx_in[e]
-                for c in 0..h {
-                    grad[model.norm_off + c] += dinp[c] * cache.x_in[c];
-                    dx_in[e][t][c] += dx_next[c] + dinp[c] * model.params[model.norm_off + c];
-                    for s_ in 0..cfg.conv_width {
-                        let (src_t, src) = if s_ == 0 {
-                            (t, cache.x_in[c])
-                        } else if t >= s_ {
-                            (t - s_, caches[t - s_].comps[e].x_in[c])
-                        } else {
-                            continue;
-                        };
-                        grad[model.conv_off + c * cfg.conv_width + s_] += dinp[c] * src;
-                        dx_in[e][src_t][c] +=
-                            dinp[c] * model.params[model.conv_off + c * cfg.conv_width + s_];
+                // LIV backward; residual path into dx_in[e].
+                if let (Some(off), Some(liv)) = (model.liv_proj_off, cache.liv.as_ref()) {
+                    let b_off = off;
+                    let b_b = off + h * h;
+                    let c_off = b_b + h;
+                    let b_c = c_off + h * h;
+                    let x_off = b_c + h;
+                    let wo_off = x_off + h * h;
+                    // inp = norm*x + Wo (gate_c * conv)
+                    let mut dgated_conv = vec![0.0; h];
+                    for i in 0..h {
+                        grad[model.norm_off + i] += dinp[i] * liv.x[i];
+                        dx_in[e][t][i] += dx_next[i] + dinp[i] * model.params[model.norm_off + i];
+                        for j in 0..h {
+                            grad[wo_off + i * h + j] += dinp[i] * liv.gate_c[j] * liv.conv[j];
+                            dgated_conv[j] += model.params[wo_off + i * h + j] * dinp[i];
+                        }
+                    }
+                    let mut dconv = vec![0.0; h];
+                    let mut dzc = vec![0.0; h];
+                    for j in 0..h {
+                        dconv[j] = dgated_conv[j] * liv.gate_c[j];
+                        let dgate_c = dgated_conv[j] * liv.conv[j];
+                        dzc[j] = dgate_c * liv.gate_c[j] * (1.0 - liv.gate_c[j]);
+                    }
+                    // Depthwise conv: weight grads + gated-row grads to
+                    // current and past steps (accumulated for their LIV).
+                    let mut dgated = dgated_acc[e][t].clone();
+                    for c in 0..h {
+                        for s_ in 0..cfg.conv_width {
+                            let (src_t, src) = if s_ == 0 {
+                                (t, liv.gated_input[c])
+                            } else if t >= s_ {
+                                (
+                                    t - s_,
+                                    caches[t - s_].comps[e]
+                                        .liv
+                                        .as_ref()
+                                        .map_or(0.0, |past| past.gated_input[c]),
+                                )
+                            } else {
+                                continue;
+                            };
+                            grad[model.conv_off + c * cfg.conv_width + s_] += dconv[c] * src;
+                            let contribution =
+                                dconv[c] * model.params[model.conv_off + c * cfg.conv_width + s_];
+                            if src_t == t {
+                                dgated[c] += contribution;
+                            } else {
+                                dgated_acc[e][src_t][c] += contribution;
+                            }
+                        }
+                    }
+                    // gated = gate_b * content; content = X x; gates B/C.
+                    let mut dzb = vec![0.0; h];
+                    let mut dcontent = vec![0.0; h];
+                    for i in 0..h {
+                        let dgate_b = dgated[i] * liv.content[i];
+                        dzb[i] = dgate_b * liv.gate_b[i] * (1.0 - liv.gate_b[i]);
+                        dcontent[i] = dgated[i] * liv.gate_b[i];
+                    }
+                    for i in 0..h {
+                        grad[b_b + i] += dzb[i];
+                        grad[b_c + i] += dzc[i];
+                        for j in 0..h {
+                            grad[b_off + i * h + j] += dzb[i] * liv.x[j];
+                            grad[c_off + i * h + j] += dzc[i] * liv.x[j];
+                            grad[x_off + i * h + j] += dcontent[i] * liv.x[j];
+                            dx_in[e][t][j] += model.params[b_off + i * h + j] * dzb[i]
+                                + model.params[c_off + i * h + j] * dzc[i]
+                                + model.params[x_off + i * h + j] * dcontent[i];
+                        }
+                    }
+                } else {
+                    // Legacy norm+conv backward.
+                    for c in 0..h {
+                        grad[model.norm_off + c] += dinp[c] * cache.x_in[c];
+                        dx_in[e][t][c] += dx_next[c] + dinp[c] * model.params[model.norm_off + c];
+                        for s_ in 0..cfg.conv_width {
+                            let (src_t, src) = if s_ == 0 {
+                                (t, cache.x_in[c])
+                            } else if t >= s_ {
+                                (t - s_, caches[t - s_].comps[e].x_in[c])
+                            } else {
+                                continue;
+                            };
+                            grad[model.conv_off + c * cfg.conv_width + s_] += dinp[c] * src;
+                            dx_in[e][src_t][c] +=
+                                dinp[c] * model.params[model.conv_off + c * cfg.conv_width + s_];
+                        }
                     }
                 }
                 let _ = &mut dx_next;
@@ -3992,6 +5053,8 @@ fn batch_grad(
     }
     BatchGrad {
         loss,
+        jepa_aux_loss: jepa_aux_loss_total,
+        jepa_sigreg: jepa_sigreg_total,
         tokens,
         examples: examples.len(),
         grad,
@@ -4238,6 +5301,9 @@ fn train_impl(
     restore_best: bool,
     ckpt_path: Option<&str>,
 ) -> TrainReport {
+    if let Err(message) = model.validate_chimera_schedule() {
+        eprintln!("warning: {message}");
+    }
     let start = Instant::now();
     let mut rng = Rng::new(seed);
     let n = model.params.len();
@@ -4408,6 +5474,8 @@ fn train_impl(
         }
         if model.jepa_enabled() {
             model.jepa_training_steps = model.jepa_training_steps.saturating_add(1);
+            // EMA target follows the online JEPA predictor after the step.
+            model.update_jepa_ema();
         }
         if let Some(ep) = eval_pool {
             if eval_every > 0 && (step % eval_every == 0 || step == steps) {
@@ -4480,6 +5548,9 @@ pub fn train_distill(
     seed: u64,
     log_every: usize,
 ) -> TrainReport {
+    if let Err(message) = model.validate_chimera_schedule() {
+        eprintln!("warning: {message}");
+    }
     let start = Instant::now();
     let mut rng = Rng::new(seed);
     let n = model.params.len();
@@ -4645,6 +5716,9 @@ pub fn train_distill(
                 );
             }
             model.ttt_e2e_training_steps = model.ttt_e2e_training_steps.saturating_add(1);
+        }
+        if model.jepa_enabled() {
+            model.update_jepa_ema();
         }
         if log_every > 0 && (step % log_every == 0 || step == 1) {
             eprintln!(
@@ -5797,6 +6871,14 @@ const MAGIC6: &[u8; 8] = b"KEIMKRN6";
 const MAGIC7: &[u8; 8] = b"KEIMKRN7";
 /// Common byte output generation v4 with all 256 byte IDs available.
 const MAGIC8: &[u8; 8] = b"KEIMKRN8";
+/// Full-Chimera checkpoints: KEIMKRN8-era header fields plus a flags word
+/// (JEPA / TTT-E2E / common-encoder presence), optional common-input
+/// versions, Titans mode/enabled/write and RMA enabled/write words, and
+/// the appended parameter block (LIV B/C/x projections, Titans, RMA,
+/// JEPA EMA target copy) inside the learned payload after the JEPA
+/// predictor. KEIMKRN2-8 load with that block default-initialized;
+/// saving any full-Chimera model writes KEIMKRN9.
+const MAGIC9: &[u8; 8] = b"KEIMKRN9";
 const MAX_CHECKPOINT_BYTES: usize = 512 * 1024 * 1024;
 const MAX_CHECKPOINT_PARAMETERS: usize = 64 * 1024 * 1024;
 const MAX_CHECKPOINT_VOCAB: usize = 1_000_000;
@@ -5807,6 +6889,7 @@ fn checked_checkpoint_model_parameters(
     cfg: &KeimConfig,
     with_jepa: bool,
     with_ttt_e2e: bool,
+    with_full_chimera: bool,
 ) -> Option<usize> {
     fn matrix_cost(cfg: &KeimConfig, rows: usize, cols: usize) -> Option<usize> {
         let weights = if cfg.dense {
@@ -5861,6 +6944,17 @@ fn checked_checkpoint_model_parameters(
         let hidden_sq = cfg.hidden.checked_mul(cfg.hidden)?;
         add(hidden_sq.checked_mul(5)?.checked_add(cfg.hidden.checked_mul(7)?)?.checked_add(2)?)?;
     }
+    if with_full_chimera {
+        // LIV projections + Titans + RMA + JEPA EMA copy (checked
+        // arithmetic via the module parameter counts, which are bounded
+        // by the dim <= 512 full-Chimera gate).
+        add(liv_proj_parameter_count(cfg.hidden))?;
+        add(titans_parameter_count(cfg))?;
+        add(rma_parameter_count(cfg))?;
+        if with_jepa {
+            add(jepa_parameter_count(cfg.hidden))?;
+        }
+    }
     Some(total)
 }
 
@@ -5868,6 +6962,7 @@ fn validate_checkpoint_config(
     cfg: &KeimConfig,
     with_jepa: bool,
     with_ttt_e2e: bool,
+    with_full_chimera: bool,
 ) -> Result<(), &'static str> {
     if cfg.vocab == 0 || cfg.vocab > MAX_CHECKPOINT_VOCAB
         || cfg.hidden == 0 || cfg.hidden > MAX_CHECKPOINT_DIMENSION
@@ -5884,7 +6979,7 @@ fn validate_checkpoint_config(
     {
         return Err("checkpoint model dimensions are outside supported bounds");
     }
-    let parameters = checked_checkpoint_model_parameters(cfg, with_jepa, with_ttt_e2e)
+    let parameters = checked_checkpoint_model_parameters(cfg, with_jepa, with_ttt_e2e, with_full_chimera)
         .ok_or("checkpoint model parameter count overflows")?;
     if parameters > MAX_CHECKPOINT_PARAMETERS {
         return Err("checkpoint model exceeds the 64-million-parameter loading limit");
@@ -6058,7 +7153,9 @@ fn cleanup_stale_checkpoint_temps(parent: &std::path::Path, prefix: &str) {
 fn serialize_checkpoint(model: &KeimModel) -> Vec<u8> {
     let cfg = &model.cfg;
     let mut buf = Vec::new();
-    buf.extend_from_slice(if let Some(encoder) = &model.common_input_encoder {
+    buf.extend_from_slice(if model.full_chimera_enabled() {
+        MAGIC9
+    } else if let Some(encoder) = &model.common_input_encoder {
         match encoder.output_representation_version {
             COMMON_OUTPUT_BYTE_GENERATION_VERSION => MAGIC7,
             COMMON_OUTPUT_UNRESTRICTED_BYTE_GENERATION_VERSION => MAGIC8,
@@ -6091,10 +7188,38 @@ fn serialize_checkpoint(model: &KeimModel) -> Vec<u8> {
     ] {
         buf.extend_from_slice(&v.to_le_bytes());
     }
-    if model.common_input_encoder.is_some() || model.jepa_enabled() || cfg.alpha_hyper_rank > 0 {
+    if model.full_chimera_enabled()
+        || model.common_input_encoder.is_some()
+        || model.jepa_enabled()
+        || cfg.alpha_hyper_rank > 0
+    {
         buf.extend_from_slice(&(cfg.alpha_hyper_rank as u64).to_le_bytes());
     }
-    if let Some(encoder) = &model.common_input_encoder {
+    if model.full_chimera_enabled() {
+        // KEIMKRN9 header: flags, optional common versions, Titans/RMA
+        // mode + enabled/write words.
+        let flags = u64::from(model.jepa_enabled())
+            | (u64::from(model.ttt_e2e_enabled()) << 1)
+            | (u64::from(model.common_input_encoder.is_some()) << 2);
+        buf.extend_from_slice(&flags.to_le_bytes());
+        if let Some(encoder) = &model.common_input_encoder {
+            buf.extend_from_slice(&encoder.version.to_le_bytes());
+            buf.extend_from_slice(&encoder.output_representation_version.to_le_bytes());
+        }
+        for v in [
+            match model.titans_mode {
+                TitansMode::Mal => 0u64,
+                TitansMode::Mag => 1,
+                TitansMode::Mac => 2,
+            },
+            u64::from(model.titans_enabled),
+            u64::from(model.titans_write_enabled),
+            u64::from(model.rma_enabled),
+            u64::from(model.rma_write_enabled),
+        ] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    } else if let Some(encoder) = &model.common_input_encoder {
         let flags = u64::from(model.jepa_enabled()) | (u64::from(model.ttt_e2e_enabled()) << 1);
         buf.extend_from_slice(&flags.to_le_bytes());
         buf.extend_from_slice(&encoder.version.to_le_bytes());
@@ -6161,7 +7286,7 @@ fn serialize_checkpoint(model: &KeimModel) -> Vec<u8> {
 
 pub fn save_checkpoint(model: &KeimModel, path: &str) -> std::io::Result<usize> {
     let invalid = |message: &'static str| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);
-    validate_checkpoint_config(&model.cfg, model.jepa_enabled(), model.ttt_e2e_enabled())
+    validate_checkpoint_config(&model.cfg, model.jepa_enabled(), model.ttt_e2e_enabled(), model.full_chimera_enabled())
         .map_err(invalid)?;
     if model.params.len() > MAX_CHECKPOINT_PARAMETERS
         || model.params.iter().any(|parameter| !parameter.is_finite())
@@ -6201,16 +7326,59 @@ pub fn load_checkpoint(path: &str) -> std::io::Result<KeimModel> {
     let is_v6 = buf.len() >= 8 && &buf[..8] == MAGIC6;
     let is_v7 = buf.len() >= 8 && &buf[..8] == MAGIC7;
     let is_v8 = buf.len() >= 8 && &buf[..8] == MAGIC8;
+    let is_v9 = buf.len() >= 8 && &buf[..8] == MAGIC9;
     let is_common = is_v6 || is_v7 || is_v8;
-    let has_alpha_rank = is_v3 || is_v4 || is_v5 || is_common;
+    let has_alpha_rank = is_v3 || is_v4 || is_v5 || is_common || is_v9;
     if buf.len() < 8 + 112
-        || (&buf[..8] != MAGIC && !is_v3 && !is_v4 && !is_v5 && !is_common)
+        || (&buf[..8] != MAGIC && !is_v3 && !is_v4 && !is_v5 && !is_common && !is_v9)
         || (has_alpha_rank && buf.len() < 8 + 112 + 8)
     {
         return Err(bad("bad keimkern checkpoint"));
     }
     let get = |i: usize| u64::from_le_bytes(buf[8 + i * 8..16 + i * 8].try_into().unwrap());
-    let common_header = if is_common {
+    // (with_jepa, with_ttt, common versions, titans/rma words, header bytes after alpha rank)
+    let (common_header, v9_words, header_extra) = if is_v9 {
+        if buf.len() < 8 + 112 + 8 + 8 + 40 {
+            return Err(bad("truncated KEIMKRN9 header"));
+        }
+        let flags = u64::from_le_bytes(buf[128..136].try_into().unwrap());
+        if flags & !7 != 0 {
+            return Err(bad("unsupported KEIMKRN9 flags"));
+        }
+        let mut offset = 136usize;
+        let common = if flags & 4 != 0 {
+            if buf.len() < offset + 16 + 40 {
+                return Err(bad("truncated KEIMKRN9 common-input header"));
+            }
+            let input_version = u64::from_le_bytes(buf[offset..offset + 8].try_into().unwrap());
+            let output_version =
+                u64::from_le_bytes(buf[offset + 8..offset + 16].try_into().unwrap());
+            offset += 16;
+            if input_version != COMMON_INPUT_V1_VERSION
+                || !(COMMON_OUTPUT_NATIVE_BPE_VERSION
+                    ..=COMMON_OUTPUT_UNRESTRICTED_BYTE_GENERATION_VERSION)
+                    .contains(&output_version)
+            {
+                return Err(bad("unsupported common-input/output representation"));
+            }
+            Some((input_version, output_version))
+        } else {
+            None
+        };
+        let mut words = [0u64; 5];
+        for word in &mut words {
+            *word = u64::from_le_bytes(buf[offset..offset + 8].try_into().unwrap());
+            offset += 8;
+        }
+        if words[0] > 2 || words[1..].iter().any(|&word| word > 1) {
+            return Err(bad("invalid KEIMKRN9 Titans/RMA header words"));
+        }
+        (
+            Some((flags & 1 != 0, flags & 2 != 0, common)),
+            Some(words),
+            offset - 128,
+        )
+    } else if is_common {
         if buf.len() < 8 + 112 + 8 + 24 {
             return Err(bad("truncated common-input representation header"));
         }
@@ -6234,14 +7402,17 @@ pub fn load_checkpoint(path: &str) -> std::io::Result<KeimModel> {
         {
             return Err(bad("unsupported common-input/output representation"));
         }
-        Some((
-            flags & 1 != 0,
-            flags & 2 != 0,
-            input_version,
-            output_version,
-        ))
+        (
+            Some((
+                flags & 1 != 0,
+                flags & 2 != 0,
+                Some((input_version, output_version)),
+            )),
+            None,
+            24,
+        )
     } else {
-        None
+        (None, None, 0)
     };
     let to_usize = |index: usize| -> std::io::Result<usize> {
         usize::try_from(get(index)).map_err(|_| bad("checkpoint dimension is out of range"))
@@ -6269,22 +7440,27 @@ pub fn load_checkpoint(path: &str) -> std::io::Result<KeimModel> {
         alpha_hyper_rank: if has_alpha_rank { to_usize(14)? } else { 0 },
     };
     let (with_jepa, with_ttt) = common_header
-        .map(|(has_jepa, has_ttt, _, _)| (has_jepa, has_ttt))
+        .map(|(has_jepa, has_ttt, _)| (has_jepa, has_ttt))
         .unwrap_or((is_v4 || is_v5, is_v5));
-    validate_checkpoint_config(&cfg, with_jepa, with_ttt).map_err(bad)?;
-    let mut model = if let Some((has_jepa, has_ttt, _, _)) = common_header {
-        KeimModel::new_with_components(cfg, has_jepa, has_ttt)
-    } else if is_v5 {
-        KeimModel::new_with_components(cfg, true, true)
-    } else if is_v4 {
-        KeimModel::new_with_components(cfg, true, false)
-    } else {
-        KeimModel::new_legacy(cfg)
-    };
-    let mut pos = 8 + 112 + if has_alpha_rank { 8 } else { 0 };
-    if is_common {
-        pos += 24;
+    if is_v9 && !full_chimera_fits(&cfg) {
+        return Err(bad("KEIMKRN9 hidden width exceeds Titans/RMA dimension bound"));
     }
+    // Legacy loads default-initialize the appended full-Chimera block;
+    // KEIMKRN9 loads read it from the payload.
+    validate_checkpoint_config(&cfg, with_jepa, with_ttt, full_chimera_fits(&cfg)).map_err(bad)?;
+    let mut model = KeimModel::new_with_components(cfg, with_jepa, with_ttt);
+    if let Some(words) = v9_words {
+        model.titans_mode = match words[0] {
+            0 => TitansMode::Mal,
+            1 => TitansMode::Mag,
+            _ => TitansMode::Mac,
+        };
+        model.titans_enabled = words[1] == 1;
+        model.titans_write_enabled = words[2] == 1;
+        model.rma_enabled = words[3] == 1;
+        model.rma_write_enabled = words[4] == 1;
+    }
+    let mut pos = 8 + 112 + if has_alpha_rank { 8 } else { 0 } + header_extra;
     let read_u64 = |buf: &[u8], pos: &mut usize| -> std::io::Result<u64> {
         if *pos + 8 > buf.len() {
             return Err(bad("truncated checkpoint"));
@@ -6339,12 +7515,32 @@ pub fn load_checkpoint(path: &str) -> std::io::Result<KeimModel> {
         model.tokenizer =
             Some(BpeTokenizer::from_parts(vocabulary, base, merges).map_err(|e| bad(&e))?);
     }
-    let params_bytes = model.params.len().checked_mul(4)
+    // KEIMKRN9 stores the full parameter vector including the appended
+    // block; KEIMKRN2-8 store only the legacy prefix and the appended
+    // block keeps its default initialization.
+    let appended_len = if model.full_chimera_enabled() {
+        liv_proj_parameter_count(model.cfg.hidden)
+            + titans_parameter_count(&model.cfg)
+            + rma_parameter_count(&model.cfg)
+            + if with_jepa {
+                jepa_parameter_count(model.cfg.hidden)
+            } else {
+                0
+            }
+    } else {
+        0
+    };
+    let stored_params_len = if is_v9 {
+        model.params.len()
+    } else {
+        model.params.len() - appended_len
+    };
+    let params_bytes = stored_params_len.checked_mul(4)
         .ok_or_else(|| bad("checkpoint parameter byte length overflows"))?;
     let params_end = pos.checked_add(params_bytes)
         .filter(|&end| end <= buf.len())
         .ok_or_else(|| bad("truncated checkpoint params"))?;
-    for (index, parameter) in model.params.iter_mut().enumerate() {
+    for (index, parameter) in model.params[..stored_params_len].iter_mut().enumerate() {
         let offset = pos + index * 4;
         *parameter = f32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap());
         if !parameter.is_finite() {
@@ -6352,9 +7548,17 @@ pub fn load_checkpoint(path: &str) -> std::io::Result<KeimModel> {
         }
     }
     pos = params_end;
-    let has_jepa_payload =
-        is_v4 || is_v5 || common_header.is_some_and(|(has_jepa, _, _, _)| has_jepa);
-    let has_ttt_payload = is_v5 || common_header.is_some_and(|(_, has_ttt, _, _)| has_ttt);
+    if !is_v9 {
+        // Legacy load: JEPA EMA target starts as a copy of the loaded
+        // online predictor (not the fresh initialization).
+        if let (Some(ema_off), Some(jepa_off)) = (model.jepa_ema_off, model.jepa_off) {
+            let count = jepa_parameter_count(model.cfg.hidden);
+            let online: Vec<f32> = model.params[jepa_off..jepa_off + count].to_vec();
+            model.params[ema_off..ema_off + count].copy_from_slice(&online);
+        }
+    }
+    let has_jepa_payload = with_jepa;
+    let has_ttt_payload = with_ttt;
     if has_jepa_payload {
         if pos + 8 > buf.len() {
             return Err(bad("truncated JEPA training metadata"));
@@ -6404,7 +7608,7 @@ pub fn load_checkpoint(path: &str) -> std::io::Result<KeimModel> {
         read_values(std::slice::from_mut(&mut mixer.inner_learning_rate))?;
         mixer.validate().map_err(|e| bad(&e))?;
     }
-    if let Some((_, _, input_version, output_version)) = common_header {
+    if let Some((_, _, Some((input_version, output_version)))) = common_header {
         let alignment_samples = read_u64(&buf, &mut pos)? as usize;
         let trained_bytes = read_u64(&buf, &mut pos)? as usize;
         let embedding_len = read_u64(&buf, &mut pos)? as usize;
@@ -6431,7 +7635,7 @@ pub fn load_checkpoint(path: &str) -> std::io::Result<KeimModel> {
         }
         pos = end;
         let mut output_trained_bytes = [false; 256];
-        if is_v7 {
+        if output_version == COMMON_OUTPUT_BYTE_GENERATION_VERSION {
             if pos + 32 > buf.len() {
                 return Err(bad("truncated KEIMKRN7 byte-output eligibility mask"));
             }
@@ -6460,9 +7664,11 @@ pub fn load_checkpoint(path: &str) -> std::io::Result<KeimModel> {
             output_trained_bytes,
         });
     }
-    if is_v4 || is_v5 || is_common {
+    if is_v4 || is_v5 || is_common || is_v9 {
         if pos != buf.len() {
-            return Err(bad(if is_common {
+            return Err(bad(if is_v9 {
+                "trailing KEIMKRN9 checkpoint payload"
+            } else if is_common {
                 "trailing common-input checkpoint payload"
             } else {
                 "trailing JEPA/TTT-E2E checkpoint payload"
@@ -6559,10 +7765,10 @@ mod tests {
         assert!(load_checkpoint(base.to_str().unwrap()).is_err());
 
         let mut bytes = serialize_checkpoint(&model);
-        // Header: magic 8 + 14 config u64s + alpha rank + encoder
-        // flags/versions (3 u64s) + empty tokenizer length = 160 bytes;
-        // first learned parameter follows.
-        bytes[160..164].copy_from_slice(&f32::NAN.to_le_bytes());
+        // Header: magic 8 + 14 config u64s + alpha rank + KEIMKRN9
+        // flags + 5 Titans/RMA words + empty tokenizer length = 184
+        // bytes; first learned parameter follows.
+        bytes[184..188].copy_from_slice(&f32::NAN.to_le_bytes());
         std::fs::write(&base, &bytes).unwrap();
         let error = match load_checkpoint(base.to_str().unwrap()) { Ok(_) => panic!("expected error"), Err(e) => e };
         assert!(error.to_string().contains("non-finite"));
@@ -6573,14 +7779,14 @@ mod tests {
     fn checkpoint_model_budget_uses_checked_arithmetic_and_bounds() {
         let mut cfg = small();
         cfg.vocab = usize::MAX;
-        assert!(validate_checkpoint_config(&cfg, false, false).is_err());
+        assert!(validate_checkpoint_config(&cfg, false, false, false).is_err());
         cfg = small();
         cfg.hidden = usize::MAX;
-        assert!(checked_checkpoint_model_parameters(&cfg, true, true).is_none());
+        assert!(checked_checkpoint_model_parameters(&cfg, true, true, true).is_none());
     }
 
     #[test]
-    fn rosa_sulora_inference_gpu_dispatch_matches_cpu_reference() {
+    fn rosa_sulora_top_r_cpu_reference_ignores_gpu_dispatch() {
         let model = KeimModel::new(small());
         let specs = model.all_specs();
         let gates = model.alpha_gates(ROLE_CHAT);
@@ -6611,6 +7817,15 @@ mod tests {
         for (actual, expected) in dispatched.0.iter().zip(&cpu.0) {
             assert!((actual - expected).abs() < 5.0e-4, "{actual} != {expected}");
         }
+        // Top-r: exactly SULORA_TOP_R experts selected, weights are the
+        // unrenormalized softmax probabilities.
+        assert_eq!(cpu.2.sulora_selected.len(), SULORA_TOP_R);
+        let selected_sum: f32 = cpu.2.router_w.iter().sum();
+        assert!(selected_sum < 1.0, "selected weights not renormalized: {selected_sum}");
+        assert_eq!(
+            cpu.2.router_w.iter().filter(|&&w| w > 0.0).count(),
+            SULORA_TOP_R
+        );
     }
 
     #[test]
@@ -6696,7 +7911,7 @@ mod tests {
     }
 
     #[test]
-    fn common_input_v1_migration_preserves_legacy_load_and_roundtrips_keimkrn6() {
+    fn common_input_v1_migration_preserves_legacy_load_and_roundtrips_keimkrn9() {
         let legacy_path = crate::test_support::unique_temp_path("keimkern-common-input-legacy.ckpt");
         let source = small_model();
         let mut legacy = KeimModel::new_legacy(source.cfg.clone());
@@ -6730,7 +7945,7 @@ mod tests {
         let path = crate::test_support::unique_temp_path("keimkern-common-input-v1.ckpt");
         save_checkpoint(&model, path.to_str().unwrap()).unwrap();
         let bytes = std::fs::read(&path).unwrap();
-        assert_eq!(&bytes[..8], MAGIC6);
+        assert_eq!(&bytes[..8], MAGIC9);
         let loaded = load_checkpoint(path.to_str().unwrap()).unwrap();
         assert_eq!(loaded.common_input_version(), Some(COMMON_INPUT_V1_VERSION));
         assert_eq!(
@@ -6844,7 +8059,7 @@ mod tests {
         )
         .unwrap();
         assert!(report.tokens > 0);
-        assert_eq!(&std::fs::read(&path).unwrap()[..8], MAGIC6);
+        assert_eq!(&std::fs::read(&path).unwrap()[..8], MAGIC9);
         let persisted = load_checkpoint(path.to_str().unwrap()).unwrap();
         assert_eq!(
             persisted.common_input_version(),
@@ -6882,44 +8097,68 @@ mod tests {
     }
 
     #[test]
-    fn titans_mal_is_bounded_persistent_and_disabled_for_tier3_bridge() {
+    fn titans_rma_are_bounded_persistent_and_active_in_absorb() {
         let mut model = small_model();
+        assert!(model.full_chimera_enabled());
+        assert!(model.titans_enabled() && model.rma_enabled());
+        let order = model.runtime_layer_order();
+        let titans_pos = order.iter().position(|l| l.contains("Titans MAL")).unwrap();
+        let rma_pos = order.iter().position(|l| l.contains("RMA")).unwrap();
+        let jepa_pos = order.iter().position(|l| l.contains("JEPA")).unwrap();
+        assert!(titans_pos < rma_pos && rma_pos < jepa_pos, "{order:?}");
+
         let mut state = model.new_state(ROLE_CHAT);
-        let mut x = vec![0.2; model.cfg.hidden];
         state.set_titans_surprise_threshold(0.005);
-        model.titans_mal_step(&mut x, &mut state.titans);
+        let embedding = vec![0.2; model.cfg.hidden];
+        let logits = model.step_embedding(&mut state, &embedding);
+        assert!(logits.iter().all(|value| value.is_finite()));
         assert_eq!(state.titans_mal_steps(), 1);
-        assert!(x.iter().all(|value| value.is_finite()));
-        assert!(state.titans.memory.iter().all(|value| value.abs() <= 4.0));
-        assert!(state.titans.momentum.iter().all(|value| value.abs() <= 0.5));
-        assert!(state.titans.memory.iter().any(|value| *value != 0.0));
+        assert_eq!(state.rma_steps(), 1);
+        assert!(state.titans_writes() <= 1);
 
+        // KEIMST5 persistence: Titans/RMA session state round-trips and
+        // continued stepping matches the unrestored session exactly.
         let snapshot = state.to_bytes(&model);
-        let restored = KeimState::from_bytes(&model, &snapshot).expect("restore Titans state");
-        assert_eq!(restored.titans.memory, state.titans.memory);
-        assert_eq!(restored.titans.momentum, state.titans.momentum);
+        assert_eq!(&snapshot[..8], b"KEIMST5\0");
+        let mut restored = KeimState::from_bytes(&model, &snapshot).expect("restore state");
         assert_eq!(restored.titans_mal_steps(), 1);
+        assert_eq!(restored.rma_steps(), 1);
+        assert_eq!(
+            restored.titans.as_ref().unwrap().to_bytes(),
+            state.titans.as_ref().unwrap().to_bytes()
+        );
+        assert_eq!(
+            restored.rma.as_ref().unwrap().to_bytes(),
+            state.rma.as_ref().unwrap().to_bytes()
+        );
+        let next = vec![0.1; model.cfg.hidden];
+        assert_eq!(
+            model.step_embedding(&mut restored, &next),
+            model.step_embedding(&mut state, &next)
+        );
 
+        // Surprise gate: a high threshold skips writes but still sees.
         let mut gated_state = model.new_state(ROLE_CHAT);
         gated_state.set_titans_surprise_threshold(4.0);
-        let mut low_surprise = vec![0.2; model.cfg.hidden];
-        model.titans_mal_step(&mut low_surprise, &mut gated_state.titans);
-        assert!(gated_state.titans.memory.iter().all(|value| *value == 0.0));
+        model.step_embedding(&mut gated_state, &embedding);
         assert_eq!(gated_state.titans_mal_steps(), 1);
+        assert_eq!(gated_state.titans_writes(), 0);
 
+        // Absorb steps Titans/RMA too (shared session state is the point).
         model.enable_common_input_v1(32, 0.03).unwrap();
-        let mut pseudo_state = model.new_state(ROLE_CHAT);
-        assert!(model.absorb_text(&mut pseudo_state, "User: hello") > 0);
-        assert_eq!(pseudo_state.titans_mal_steps(), 0);
+        let mut absorb_state = model.new_state(ROLE_CHAT);
+        assert!(model.absorb_text(&mut absorb_state, "User: hello") > 0);
+        assert!(absorb_state.titans_mal_steps() > 0);
+        assert!(absorb_state.rma_steps() > 0);
 
-        model.set_titans_mal_enabled(false);
-        assert!(!model.runtime_layer_order().iter().any(|name| name.contains("Titans MAL")));
-        let mut tier3_state = model.new_state(ROLE_CHAT);
-        let before = vec![0.2; model.cfg.hidden];
-        let mut tier3_x = before.clone();
-        model.titans_mal_step(&mut tier3_x, &mut tier3_state.titans);
-        assert_eq!(tier3_x, before);
-        assert_eq!(tier3_state.titans_mal_steps(), 0);
+        // Ablation switch removes the stage from the schedule and stops
+        // session stepping; serving paths never call it.
+        model.set_titans_enabled(false);
+        assert!(!model.runtime_layer_order().iter().any(|name| name.contains("Titans")));
+        let mut ablated_state = model.new_state(ROLE_CHAT);
+        model.step_embedding(&mut ablated_state, &embedding);
+        assert_eq!(ablated_state.titans_mal_steps(), 0);
+        assert_eq!(ablated_state.rma_steps(), 1);
     }
 
     #[test]
@@ -7011,7 +8250,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_upgrade_jointly_trains_jepa_ttt_and_persists_keimkrn6() {
+    fn legacy_upgrade_jointly_trains_jepa_ttt_and_persists_keimkrn9() {
         let source = small_model();
         let base_param_len = source.jepa_off.expect("JEPA offset");
         let mut legacy = KeimModel::new_legacy(source.cfg.clone());
@@ -7026,15 +8265,21 @@ mod tests {
 
         let loaded = load_checkpoint(legacy_path.to_str().unwrap()).unwrap();
         assert!(!loaded.jepa_enabled());
-        let preserved_prefix = loaded.params.clone();
+        // Legacy load default-initializes Titans/RMA/LIV (no JEPA/EMA yet).
+        assert!(loaded.full_chimera_enabled());
+        assert!(loaded.titans_enabled() && loaded.rma_enabled());
+        let preserved_base = loaded.params[..base_param_len].to_vec();
+        let preserved_appended = loaded.params[base_param_len..].to_vec();
         let mut upgraded = loaded.upgrade_for_chimera_training().unwrap();
         assert!(upgraded.jepa_enabled());
         assert!(upgraded.ttt_e2e_enabled());
         assert_eq!(upgraded.jepa_training_steps(), 0);
         assert_eq!(upgraded.ttt_e2e_training_steps(), 0);
+        assert_eq!(&upgraded.params[..base_param_len], &preserved_base);
+        let upgraded_appended = &upgraded.params[upgraded.liv_proj_off.unwrap()..];
         assert_eq!(
-            &upgraded.params[..preserved_prefix.len()],
-            &preserved_prefix
+            &upgraded_appended[..preserved_appended.len()],
+            &preserved_appended
         );
 
         let jepa_off = upgraded.jepa_off.unwrap();
@@ -7065,7 +8310,7 @@ mod tests {
         ));
         save_checkpoint(&upgraded, joint_path.to_str().unwrap()).unwrap();
         let serialized = std::fs::read(&joint_path).unwrap();
-        assert_eq!(&serialized[..8], MAGIC6);
+        assert_eq!(&serialized[..8], MAGIC9);
         let restored = load_checkpoint(joint_path.to_str().unwrap()).unwrap();
         assert!(restored.jepa_enabled());
         assert!(restored.ttt_e2e_enabled());
@@ -7091,24 +8336,49 @@ mod tests {
             .copy_from_slice(&source.params[..jepa_params_len]);
         jepa_only.tokenizer = source.tokenizer.clone();
         jepa_only.jepa_training_steps = 3;
+        // Craft a genuine KEIMKRN4 file: header + alpha rank + tokenizer +
+        // legacy parameter prefix (base + JEPA) + JEPA steps.
+        let legacy = KeimModel::new_legacy(source.cfg.clone());
+        let mut legacy_with_tok = legacy.clone();
+        legacy_with_tok.tokenizer = source.tokenizer.clone();
+        let legacy_bytes = serialize_checkpoint(&legacy_with_tok);
+        let tokenizer_segment =
+            &legacy_bytes[8 + 112..8 + 112 + tokenizer_bytes(&legacy_with_tok)];
+        let jepa_end = jepa_only.liv_proj_off.unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(MAGIC4);
+        bytes.extend_from_slice(&legacy_bytes[8..8 + 112]);
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // alpha_hyper_rank
+        bytes.extend_from_slice(tokenizer_segment);
+        for value in &jepa_only.params[..jepa_end] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&3u64.to_le_bytes());
         let path = crate::test_support::unique_temp_path("keimkern-jepa-v4-compat.ckpt");
-        save_checkpoint(&jepa_only, path.to_str().unwrap()).unwrap();
-        assert_eq!(&std::fs::read(&path).unwrap()[..8], b"KEIMKRN4");
+        std::fs::write(&path, &bytes).unwrap();
         let loaded = load_checkpoint(path.to_str().unwrap()).unwrap();
         assert!(loaded.jepa_enabled());
         assert_eq!(loaded.jepa_training_steps(), 3);
         assert!(!loaded.ttt_e2e_enabled());
-        assert_eq!(loaded.params, jepa_only.params);
+        // Appended block default-initialized on legacy load; legacy
+        // prefix preserved exactly.
+        assert!(loaded.full_chimera_enabled());
+        assert_eq!(&loaded.params[..jepa_end], &jepa_only.params[..jepa_end]);
+        // Saving the loaded model writes KEIMKRN9 and round-trips.
+        save_checkpoint(&loaded, path.to_str().unwrap()).unwrap();
+        assert_eq!(&std::fs::read(&path).unwrap()[..8], MAGIC9);
+        let restored = load_checkpoint(path.to_str().unwrap()).unwrap();
+        assert_eq!(restored.params, loaded.params);
         let _ = std::fs::remove_file(path);
     }
 
     #[test]
-    fn keimkrn5_rejects_invalid_ttt_config_tensors_and_trailing_bytes() {
+    fn keimkrn9_rejects_invalid_ttt_config_tensors_and_trailing_bytes() {
         let model = small_model();
         let base = crate::test_support::unique_temp_path("keimkern-ttt-invalid-base.ckpt");
         save_checkpoint(&model, base.to_str().unwrap()).unwrap();
         let original = std::fs::read(&base).unwrap();
-        let rate_offset = 8 + 112 + 8 + tokenizer_bytes(&model) + model.params.len() * 4 + 16;
+        let rate_offset = 8 + 112 + 8 + 8 + 40 + tokenizer_bytes(&model) + model.params.len() * 4 + 16;
 
         let mut invalid_rate = original.clone();
         let invalid_rate_value =
@@ -7148,7 +8418,7 @@ mod tests {
             .err()
             .expect("trailing bytes rejected")
             .to_string()
-            .contains("trailing JEPA/TTT-E2E checkpoint payload"));
+            .contains("trailing KEIMKRN9 checkpoint payload"));
 
         for path in [base, invalid_rate_path, non_finite_path, trailing_path] {
             let _ = std::fs::remove_file(path);
@@ -7170,7 +8440,8 @@ mod tests {
         let loaded = load_checkpoint(path.to_str().unwrap()).unwrap();
         assert!(!loaded.jepa_enabled());
         assert_eq!(loaded.cfg.alpha_hyper_rank, 1);
-        assert_eq!(loaded.params, legacy.params);
+        assert!(loaded.full_chimera_enabled());
+        assert_eq!(&loaded.params[..legacy.params.len()], &legacy.params);
         let upgraded = loaded.upgrade_for_jepa_training().unwrap();
         assert!(upgraded.jepa_enabled());
         assert_eq!(&upgraded.params[..legacy.params.len()], &legacy.params);
@@ -7178,7 +8449,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_keimstate_v1_v2_v3_load_and_keimst4_persists_joint_recurrence() {
+    fn legacy_keimstate_v1_v2_v3_load_and_keimst5_persists_joint_recurrence() {
         let full_model = small_model();
         let mut legacy_model = KeimModel::new_legacy(full_model.cfg.clone());
         let legacy_params_len = legacy_model.params.len();
@@ -7189,15 +8460,15 @@ mod tests {
 
         let legacy_state = legacy_model.new_state(ROLE_CHAT);
         let mut v2_bytes = legacy_state.to_bytes(&legacy_model);
-        assert_eq!(&v2_bytes[..8], b"KEIMST4\0");
-        let v4_titans_payload = 24 + 8 * full_model.cfg.hidden;
-        v2_bytes.truncate(v2_bytes.len() - v4_titans_payload);
+        assert_eq!(&v2_bytes[..8], b"KEIMST5\0");
+        // Legacy model has no Titans/RMA: KEIMST5 tail is two empty blobs.
+        v2_bytes.truncate(v2_bytes.len() - 8);
         v2_bytes[..8].copy_from_slice(b"KEIMST3\0");
         assert!(legacy_state.jepa_state.is_empty());
         assert!(legacy_state.ttt_state.is_empty());
         let restored_legacy_v3 = KeimState::from_bytes(&legacy_model, &v2_bytes).unwrap();
         assert_eq!(restored_legacy_v3.titans_mal_steps(), 0);
-        assert!(restored_legacy_v3.titans.memory.iter().all(|value| *value == 0.0));
+        assert!(restored_legacy_v3.titans.is_none());
         v2_bytes.truncate(v2_bytes.len() - 12); // KEIMST2 omits TTT state + counter
         v2_bytes[..8].copy_from_slice(b"KEIMST2\0");
         let restored_legacy_v2 = KeimState::from_bytes(&legacy_model, &v2_bytes).unwrap();
@@ -7240,8 +8511,12 @@ mod tests {
         let mut jepa_state = jepa_only.new_state(ROLE_CHAT);
         jepa_only.step_embedding(&mut jepa_state, &embedding);
         let mut jepa_v2 = jepa_state.to_bytes(&jepa_only);
-        assert_eq!(&jepa_v2[..8], b"KEIMST4\0");
-        jepa_v2.truncate(jepa_v2.len() - v4_titans_payload);
+        assert_eq!(&jepa_v2[..8], b"KEIMST5\0");
+        let blob_tail = 4
+            + jepa_state.titans.as_ref().unwrap().to_bytes().len()
+            + 4
+            + jepa_state.rma.as_ref().unwrap().to_bytes().len();
+        jepa_v2.truncate(jepa_v2.len() - blob_tail);
         jepa_v2[..8].copy_from_slice(b"KEIMST3\0");
         jepa_v2.truncate(jepa_v2.len() - 12);
         jepa_v2[..8].copy_from_slice(b"KEIMST2\0");
@@ -7261,7 +8536,7 @@ mod tests {
         assert_eq!(active_state.jepa_steps(), 1);
         assert_eq!(active_state.ttt_e2e_steps(), 1);
         let v3_bytes = active_state.to_bytes(&full_model);
-        assert_eq!(&v3_bytes[..8], b"KEIMST4\0");
+        assert_eq!(&v3_bytes[..8], b"KEIMST5\0");
         assert!(active_state.titans_mal_steps() > 0);
         let restored_active = KeimState::from_bytes(&full_model, &v3_bytes).unwrap();
         assert_eq!(restored_active.jepa_state, active_state.jepa_state);
@@ -7271,13 +8546,44 @@ mod tests {
             restored_active.ttt_e2e_steps(),
             active_state.ttt_e2e_steps()
         );
-        assert_eq!(restored_active.titans.memory, active_state.titans.memory);
-        assert_eq!(restored_active.titans.momentum, active_state.titans.momentum);
-        assert_eq!(restored_active.titans_mal_steps(), active_state.titans_mal_steps());
         assert_eq!(
-            restored_active.titans.surprise_threshold,
-            active_state.titans.surprise_threshold
+            restored_active.titans.as_ref().unwrap().to_bytes(),
+            active_state.titans.as_ref().unwrap().to_bytes()
         );
+        assert_eq!(
+            restored_active.rma.as_ref().unwrap().to_bytes(),
+            active_state.rma.as_ref().unwrap().to_bytes()
+        );
+        assert_eq!(restored_active.titans_mal_steps(), active_state.titans_mal_steps());
+        assert_eq!(restored_active.rma_steps(), active_state.rma_steps());
+
+        // KEIMST4 prototype payload migrates: threshold carries over,
+        // one-vector memory/momentum are discarded.
+        let mut v4_bytes = v3_bytes[..v3_bytes.len()
+            - (4 + active_state.titans.as_ref().unwrap().to_bytes().len()
+                + 4
+                + active_state.rma.as_ref().unwrap().to_bytes().len())]
+            .to_vec();
+        v4_bytes[..8].copy_from_slice(b"KEIMST4\0");
+        // KEIMST4 memory/momentum were length-prefixed f32 vectors.
+        v4_bytes.extend_from_slice(&(full_model.cfg.hidden as u32).to_le_bytes());
+        for _ in 0..full_model.cfg.hidden {
+            v4_bytes.extend_from_slice(&0.5f32.to_le_bytes());
+        }
+        v4_bytes.extend_from_slice(&(full_model.cfg.hidden as u32).to_le_bytes());
+        for _ in 0..full_model.cfg.hidden {
+            v4_bytes.extend_from_slice(&0.25f32.to_le_bytes());
+        }
+        v4_bytes.extend_from_slice(&0.1f32.to_le_bytes()); // surprise EMA
+        v4_bytes.extend_from_slice(&0.123f32.to_le_bytes()); // threshold
+        v4_bytes.extend_from_slice(&7u64.to_le_bytes()); // legacy steps
+        let migrated = KeimState::from_bytes(&full_model, &v4_bytes).unwrap();
+        assert_eq!(migrated.titans_mal_steps(), 0);
+        assert!(
+            (migrated.titans.as_ref().unwrap().config().surprise_threshold - 0.123).abs()
+                < 1e-6
+        );
+        assert!(migrated.rma.is_some());
     }
 
     #[test]
@@ -7390,8 +8696,8 @@ mod tests {
             "active matrix-recurrence backward did not use its GPU kernel"
         );
         assert!(
-            gpu_preferred.webgpu_rosa_sulora_backward_used,
-            "active ROSA/SuLoRA router backward did not use its GPU kernel"
+            !gpu_preferred.webgpu_rosa_sulora_backward_used,
+            "top-r ROSA/SuLoRA backward is CPU reference (GPU kernel is soft-all)"
         );
         if model.jepa_enabled() {
             assert!(
@@ -7514,7 +8820,7 @@ mod tests {
         let bytes = save_checkpoint(&model, path.to_str().unwrap()).unwrap();
         assert_eq!(
             bytes,
-            128 + tokenizer_bytes(&model) + model.learned_bytes() + 24
+            176 + tokenizer_bytes(&model) + model.learned_bytes() + 24
         );
         let loaded = load_checkpoint(path.to_str().unwrap()).unwrap();
         assert_eq!(loaded.params, model.params);
@@ -7635,7 +8941,7 @@ mod tests {
         let path =
             crate::test_support::unique_temp_path("keimkern_online_turn.ckpt");
         save_checkpoint(&model, path.to_str().unwrap()).unwrap();
-        assert_eq!(&std::fs::read(&path).unwrap()[..8], MAGIC6);
+        assert_eq!(&std::fs::read(&path).unwrap()[..8], MAGIC9);
         let restored = load_checkpoint(path.to_str().unwrap()).unwrap();
         assert_eq!(restored.params, model.params);
         assert_eq!(restored.jepa_training_steps(), model.jepa_training_steps());
@@ -7730,7 +9036,7 @@ mod tests {
 
         let path = crate::test_support::unique_temp_path("keimkern_online_byte_generation.ckpt");
         save_checkpoint(&model, path.to_str().unwrap()).unwrap();
-        assert_eq!(&std::fs::read(&path).unwrap()[..8], MAGIC8);
+        assert_eq!(&std::fs::read(&path).unwrap()[..8], MAGIC9);
         let restored = load_checkpoint(path.to_str().unwrap()).unwrap();
         assert!(restored.common_output_generation_enabled());
         assert_eq!(
@@ -7832,7 +9138,7 @@ mod tests {
             .unwrap()
             .output_representation_version = COMMON_OUTPUT_BYTE_GENERATION_VERSION;
         save_checkpoint(&v3_model, v3_model_path.to_str().unwrap()).unwrap();
-        assert_eq!(&std::fs::read(&v3_model_path).unwrap()[..8], MAGIC7);
+        assert_eq!(&std::fs::read(&v3_model_path).unwrap()[..8], MAGIC9);
         let restored_v3 = load_checkpoint(v3_model_path.to_str().unwrap()).unwrap();
         assert_eq!(
             restored_v3
@@ -8160,6 +9466,180 @@ mod tests {
     }
 
     #[test]
+    fn titans_rma_params_train_and_write_ablation_changes_loss() {
+        // Synthetic repeated sequence: Titans online writes should help
+        // (or at least change) loss vs write-disabled ablation, and
+        // sequence training must move Titans/RMA/LIV parameters with
+        // real gradients.
+        let mut model = small_model();
+        let tok = model.tokenizer.clone().unwrap();
+        let tasks = gen_tasks(60, false, 77);
+        let pool: Vec<Example> = tasks.iter().map(|t| t.example(&tok)).collect();
+        let titans_off = model.titans_off.unwrap();
+        let rma_off = model.rma_off.unwrap();
+        let liv_off = model.liv_proj_off.unwrap();
+        let titans_before: Vec<f32> =
+            model.params[titans_off..titans_off + titans_parameter_count(&model.cfg)].to_vec();
+        let rma_before: Vec<f32> =
+            model.params[rma_off..rma_off + rma_parameter_count(&model.cfg)].to_vec();
+        let liv_before: Vec<f32> =
+            model.params[liv_off..liv_off + liv_proj_parameter_count(model.cfg.hidden)].to_vec();
+
+        // Ablation at init: same model, Titans writes on vs off.
+        let (loss_write, _) = eval_loss(&model, &pool[..20]);
+        let mut ablated = model.clone();
+        ablated.set_titans_write_enabled(false);
+        let (loss_no_write, _) = eval_loss(&ablated, &pool[..20]);
+        eprintln!(
+            "titans write ablation at init: write {loss_write:.4} no-write {loss_no_write:.4}"
+        );
+        assert!(loss_write.is_finite() && loss_no_write.is_finite());
+        assert!(
+            (loss_write - loss_no_write).abs() > 1e-6,
+            "Titans online writes must affect the forward loss"
+        );
+
+        train(&mut model, &pool, 8, 8, 3e-3, 9, 0);
+        let changed = |before: &[f32], off: usize| {
+            before
+                .iter()
+                .zip(&model.params[off..off + before.len()])
+                .any(|(a, b)| (a - b).abs() > 1e-9)
+        };
+        assert!(changed(&titans_before, titans_off), "Titans params must train");
+        assert!(changed(&rma_before, rma_off), "RMA params must train");
+        assert!(changed(&liv_before, liv_off), "LIV B/C/x params must train");
+    }
+
+    #[test]
+    fn jepa_ema_sigreg_auxiliary_and_latent_variance() {
+        let mut model = small_model();
+        let tok = model.tokenizer.clone().unwrap();
+        let tasks = gen_tasks(40, false, 31);
+        let pool: Vec<Example> = tasks.iter().map(|t| t.example(&tok)).collect();
+        assert_eq!(model.jepa_ema_distance(), Some(0.0));
+
+        // Batch gradient carries finite, nonnegative JEPA aux + SIGReg.
+        let specs = model.all_specs();
+        let mats: Vec<Vec<f32>> = specs.iter().map(|spec| model.materialize_train(spec)).collect();
+        let bg = batch_grad(&model, &mats, &model.basis_cache(), &pool[..4], None, 0.0, false);
+        eprintln!(
+            "jepa aux loss {:.6} sigreg weighted {:.6}",
+            bg.jepa_aux_loss, bg.jepa_sigreg
+        );
+        assert!(bg.jepa_aux_loss.is_finite() && bg.jepa_aux_loss >= 0.0);
+        assert!(bg.jepa_sigreg.is_finite() && bg.jepa_sigreg >= 0.0);
+        assert!(bg.jepa_sigreg > 0.0, "SIGReg term must be active");
+
+        // Predicted-state variance across a sequence is bounded away
+        // from zero (no latent collapse at init / after brief training).
+        let predicted_variance = |model: &KeimModel| -> f64 {
+            let mut state = model.new_state(ROLE_CHAT);
+            let mut states = Vec::new();
+            for task in &tasks[..8] {
+                for token in task.example(&tok).tokens.iter().take(12) {
+                    model.step(&mut state, *token as usize);
+                    states.push(state.jepa_state.clone());
+                }
+            }
+            let h = model.cfg.hidden;
+            let mut total = 0.0;
+            for c in 0..h {
+                let mean = states.iter().map(|s| s[c] as f64).sum::<f64>() / states.len() as f64;
+                total += states
+                    .iter()
+                    .map(|s| {
+                        let d = s[c] as f64 - mean;
+                        d * d
+                    })
+                    .sum::<f64>()
+                    / states.len() as f64;
+            }
+            total / h as f64
+        };
+        let var_before = predicted_variance(&model);
+        train(&mut model, &pool, 6, 8, 3e-3, 11, 0);
+        let var_after = predicted_variance(&model);
+        eprintln!("jepa predicted-state variance {var_before:.6} -> {var_after:.6}");
+        assert!(var_before > 1e-6, "latent variance collapsed at init: {var_before}");
+        assert!(var_after > 1e-6, "latent variance collapsed after training: {var_after}");
+        // EMA target moved toward online (distance > 0 after online
+        // training, finite; decay 0.999 keeps it close).
+        let distance = model.jepa_ema_distance().unwrap();
+        eprintln!("jepa ema distance after training {distance:.8}");
+        assert!(distance.is_finite() && distance > 0.0);
+        // JEPA is in the Chimera schedule/order as a first-class stage.
+        assert!(model.chimera_schedule().iter().any(|stage| stage == "JEPA"));
+        assert!(model
+            .runtime_layer_order()
+            .iter()
+            .any(|layer| layer.contains("JEPA")));
+    }
+
+    #[test]
+    fn chimera_schedule_guard_marks_missing_components() {
+        let mut cfg = small();
+        cfg.layers = 1;
+        cfg.loops = 1;
+        let model = KeimModel::new(cfg);
+        let error = model.validate_chimera_schedule().unwrap_err();
+        assert!(error.contains("missing"), "{error}");
+        assert!(error.contains("GatedDeltaNet"), "{error}");
+        assert!(model
+            .chimera_schedule()
+            .iter()
+            .any(|stage| stage.contains("MISSING")));
+        assert!(model
+            .runtime_layer_order()
+            .iter()
+            .any(|layer| layer.contains("MISSING")));
+        // Default 2x2 schedule covers all scheduled components.
+        let full = KeimModel::new(small());
+        assert!(full.validate_chimera_schedule().is_ok());
+        assert!(!full
+            .chimera_schedule()
+            .iter()
+            .any(|stage| stage.contains("MISSING")));
+    }
+
+    #[test]
+    fn liv_bcx_near_identity_at_init_and_checkpoint_v9_mode_persists() {
+        let mut model = small_model();
+        // Near-identity: LIV inp ≈ norm*x + conv(x) at init.
+        let h = model.cfg.hidden;
+        let x: Vec<f32> = (0..h).map(|i| (i as f32 * 0.07).sin() * 0.5).collect();
+        let (inp, _row, cache) = model.liv_step(&x, &[]);
+        assert!(cache.is_some());
+        let mut legacy_inp = vec![0.0; h];
+        for c in 0..h {
+            legacy_inp[c] = x[c] * model.params[model.norm_off + c]
+                + model.params[model.conv_off + c * model.cfg.conv_width] * x[c];
+        }
+        let max_diff = inp
+            .iter()
+            .zip(&legacy_inp)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("liv near-identity max diff {max_diff:.6}");
+        assert!(max_diff < 0.05, "LIV init too far from legacy: {max_diff}");
+
+        model.set_titans_mode(TitansMode::Mag);
+        model.set_rma_write_enabled(false);
+        let path = crate::test_support::unique_temp_path("keimkern-v9-mode.ckpt");
+        save_checkpoint(&model, path.to_str().unwrap()).unwrap();
+        assert_eq!(&std::fs::read(&path).unwrap()[..8], MAGIC9);
+        let loaded = load_checkpoint(path.to_str().unwrap()).unwrap();
+        assert_eq!(loaded.titans_mode(), TitansMode::Mag);
+        assert!(!loaded.rma_write_enabled());
+        assert_eq!(loaded.params, model.params);
+        assert!(loaded
+            .runtime_layer_order()
+            .iter()
+            .any(|layer| layer.contains("Titans MAG")));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn training_reduces_loss() {
         let mut model = small_model();
         model.cfg.hidden = 32;
@@ -8220,7 +9700,7 @@ mod tests {
         // Joint v5 checkpoint round-trip preserves rank + params.
         let path = crate::test_support::unique_temp_path("keimkern_alpha_hyper.ckpt");
         save_checkpoint(&hyper, path.to_str().unwrap()).unwrap();
-        assert_eq!(&std::fs::read(&path).unwrap()[..8], b"KEIMKRN5");
+        assert_eq!(&std::fs::read(&path).unwrap()[..8], MAGIC9);
         let loaded = load_checkpoint(path.to_str().unwrap()).unwrap();
         assert_eq!(loaded.cfg.alpha_hyper_rank, 8);
         assert_eq!(loaded.params, hyper.params);
@@ -8385,6 +9865,8 @@ mod tests {
 
 /// Held-out loss via parallel training-forward (same math, verified by
 /// gradient-check parity test); much faster than per-token inference stepping.
+/// Batch-gradient loss (next-token CE plus the JEPA EMA/SIGReg
+/// auxiliary terms) per masked token; used for training curves.
 pub fn eval_loss_fast(model: &KeimModel, examples: &[Example]) -> (f64, usize) {
     let specs = model.all_specs();
     let basis = model.basis_cache();
