@@ -287,3 +287,15 @@ Apache-2.0) is fully wired:
   only on Stanley's order under the standing protocol.
 - This integration is local and unreleased until Stanley approves a
   push/release.
+
+## 3D assets via code-in-3D
+
+`rebuild_start` accepts `"code3d": true` (or
+`"asset3d": {"language": "keim-scene|threejs|babylon|openscad|cadquery|blender-python|spark-lua|spark-basic|gltf"}`),
+which appends the KeimKern code-in-3D brief to the Craft request and
+records `code3d` on the job. The brief directs Craft to make every
+3D asset by model-written scene code executed through KeimKern
+code-in-3D (`code3d` tool / `POST /v1/orion-synthexis/code3d`,
+provider `auto`) with validated GLB/OBJ/STL exports and provenance —
+never a fal.ai or hosted image-to-3D default (fal is optional legacy
+only). See [code-in-3d.md](code-in-3d.md).

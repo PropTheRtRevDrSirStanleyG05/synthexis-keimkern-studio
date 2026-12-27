@@ -1,7 +1,7 @@
 # Synthexis KeimKern Studio
 
 **Repository slug:** `synthexis-keimkern-studio`  
-**Current package version:** `0.3.19` (validation-only; not production-ready)
+**Current package version:** `0.3.20` (validation-only; not production-ready)
 
 Synthexis KeimKern Studio is a GUI-first research project for **one unified executive architecture** — Pseudo-AI, the calculator, and the recurrent reasoning core are stages of a single executive, not separate modules or sidecars (Stanley's framing, 2026-12-26) — plus **Chimera Memory Layers as the shared memory layer across all tiers** (Tier 1 executive, Tier 2 No-Auth/BYOK APIs, Tier 3 local GGUF) via the `ChimeraState` bus, with escalation to No-Auth/BYOK APIs and local GGUF. Chimera is not absorbed solely into Tier 1 and is not a Tier-1-only stage; cross-tier trace capture/apply is preserved. **Seed AI / seedification was removed on 2026-12-25** (Stanley: "the seed stuff has turned out to be more effort than it is worth"); weights are stored (packed ternary/int8 + residuals), never regenerated from seeds. This repository contains an early, bounded prototype (CPU, with optional wgpu GPU kernels)—not a completed general-purpose language model, semantic coding agent, or finished harness.
 
@@ -322,7 +322,7 @@ cargo test --locked --no-fail-fast
 cargo fmt --all -- --check
 ```
 
-These commands are for building and validating the application, not for the intended GUI-first training workflow. See [`docs/release-notes-v0.3.19.md`](docs/release-notes-v0.3.19.md) for the current v0.3.19 release notes ([`RELEASE-NOTES.md`](RELEASE-NOTES.md) is the historical v0.3.11 notes) and [`docs/release-workflow.md`](docs/release-workflow.md) for release details; the v0.3.0 package notes below are historical.
+These commands are for building and validating the application, not for the intended GUI-first training workflow. See [`docs/release-notes-v0.3.20.md`](docs/release-notes-v0.3.20.md) for the current v0.3.20 release notes ([`RELEASE-NOTES.md`](RELEASE-NOTES.md) is the historical v0.3.11 notes) and [`docs/release-workflow.md`](docs/release-workflow.md) for release details; the v0.3.0 package notes below are historical.
 
 ## Community knowledge contributions
 
@@ -416,6 +416,28 @@ record: [docs/craft-anything-plan.md](docs/craft-anything-plan.md).
 
 - Clustering (v0.3.10): general universal device pool (ADB/USB-NCM/mDNS/WireGuard/LAN), capability probe (RAM/VRAM/bandwidth/ISA), tensor-split/MoE allocator, weak-node specialists, hot-swap hysteresis/checkpoint, pool tiers, Q4 KV, swap/RAM-Boost guard, pre-cache planning; exact profiles for Stanley's fleet (N4000 HP Stream + Phaser 360, i9+RTX 3070, OptiPlex 3010 i3-3220 MoE vault, Duet 5, Pixel 7 Pro, moto g stylus 2025, Nord N200, Tab A7 Lite, Honor P20 Lite) plus generic unknown-device profile — see [docs/clustering.md](docs/clustering.md). Simulated-fleet tested; real-node RPC execution needs hardware proof.
 - Bug-hunt hardening (v0.3.10): cluster fuzz/backtracking/NaN/checkpoint guards, unicode/recursion panic fixes, prompt `file:` local-read removal, API bind-token/CORS/Host/worker/session limits, isolated public-profile brain, context-keyed exact cache, training/video/corpus caps, attachment routing.
+
+## Code-in-3D
+
+3D assets without fal.ai: a model writes scene code and KeimKern
+interprets it in a deterministic Rust sandbox, validates the mesh
+(bounds/faces/materials/manifold), and exports GLB/OBJ/STL with
+provenance/credits. Providers: local GGUF, Tier 1 Pseudo-AI
+templates, Tier 2 No-Auth/BYOK, or any OpenAI-compatible endpoint
+(`auto` prefers a real code writer, Pseudo templates as fallback).
+Languages: `keim-scene` DSL (default), Three.js, Babylon, OpenSCAD,
+CadQuery, Blender Python, STANBEYOND Spark Lua/Basic, and glTF
+(embedded buffers only) — all bounded subset interpreters, never
+arbitrary code execution; optional allowlisted OpenSCAD/Blender
+external adapters are confirm-gated and never auto-run. **fal.ai is
+optional legacy only: never required, never the default, never
+auto-selected, and explicit selection makes no call.** Surface:
+`GET`/`POST /v1/orion-synthexis/code3d`, the `code3d` tool, a
+core-lab GUI panel, and a Craft Anything brief (`code3d: true` on
+`rebuild_start`). Honest caveat: primitive composition with clean
+topology and exact dimensions, not diffusion image-to-3D
+(Tripo/fal) quality for organic/textured reconstruction. Guide:
+[docs/code-in-3d.md](docs/code-in-3d.md).
 
 ## Frontier-gap round (2026-12-25, local)
 

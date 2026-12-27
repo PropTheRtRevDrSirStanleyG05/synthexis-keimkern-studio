@@ -25,6 +25,7 @@ pub mod cluster;
 #[cfg(not(target_os = "android"))]
 pub mod cloudflare_tunnel;
 pub mod code_verify;
+pub mod code3d;
 pub mod combined;
 pub mod community_contributions;
 pub mod community_contributions_ui;
@@ -8117,6 +8118,10 @@ impl SeedCoreApp {
         ui.add_space(8.0);
         ui.group(|ui| {
             craft_anything::craft_panel(ui);
+        });
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            code3d::code3d_panel(ui);
         });
         ui.add_space(8.0);
         ui.group(|ui| {

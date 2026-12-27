@@ -1086,6 +1086,7 @@ struct RebuildSpec {
     project_folder: Option<PathBuf>,
     continue_in: Option<PathBuf>,
     engine: Option<&'static crate::craft_engines::EngineInfo>,
+    code3d: bool,
 }
 
 fn build_rebuild_spec(args: &Value) -> Result<RebuildSpec, String> {
@@ -1193,6 +1194,21 @@ fn build_rebuild_spec(args: &Value) -> Result<RebuildSpec, String> {
     // flag) and is recorded on the job. The person's original request
     // text is kept verbatim at the head of the briefed request.
     let engine = crate::craft_engines::parse_engine_arg(args)?;
+    // Code-in-3D assets: `code3d: true` (or an `asset3d` object with
+    // an optional language) appends the KeimKern code-in-3D brief so
+    // 3D assets are made by model-written scene code executed in the
+    // KeimKern sandbox — never by a fal.ai/hosted image-to-3D default.
+    let code3d = args.get("code3d").and_then(Value::as_bool).unwrap_or(false)
+        || args.get("asset3d").is_some();
+    let code3d_language = match args
+        .get("asset3d")
+        .and_then(|v| v.get("language"))
+        .and_then(Value::as_str)
+        .or_else(|| args.get("code3d_language").and_then(Value::as_str))
+    {
+        Some(raw) => crate::code3d::SceneLanguage::parse(raw)?,
+        None => crate::code3d::SceneLanguage::KeimScene,
+    };
     let briefed_request = match engine {
         Some(engine) => {
             let spark = if engine.id == crate::craft_engines::SPARK_ID {
@@ -1206,6 +1222,11 @@ fn build_rebuild_spec(args: &Value) -> Result<RebuildSpec, String> {
             )
         }
         None => request.clone(),
+    };
+    let briefed_request = if code3d {
+        format!("{briefed_request}{}", crate::code3d::craft_brief(code3d_language))
+    } else {
+        briefed_request
     };
     // `--` ends option parsing upstream, so target/request can never be
     // reinterpreted as flags. Argv is passed directly, never via a shell.
@@ -1221,6 +1242,7 @@ fn build_rebuild_spec(args: &Value) -> Result<RebuildSpec, String> {
         project_folder,
         continue_in,
         engine,
+        code3d,
     })
 }
 
@@ -1234,6 +1256,7 @@ struct Job {
     project_folder: Option<PathBuf>,
     continue_in: Option<PathBuf>,
     engine: Option<&'static crate::craft_engines::EngineInfo>,
+    code3d: bool,
     started_ms: u64,
     finished_ms: Option<u64>,
     status: String, // running | exited | cancelled | failed
@@ -1283,6 +1306,7 @@ impl Job {
             "project_folder": self.project_folder.as_ref().map(|p| p.display().to_string()),
             "continue_in": self.continue_in.as_ref().map(|p| p.display().to_string()),
             "engine": self.engine.map(|e| e.id),
+            "code3d": self.code3d,
             "engine_display_name": self.engine.map(|e| e.display_name),
             "argv": self.argv_display,
             "started_ms": self.started_ms,
@@ -1432,6 +1456,7 @@ fn rebuild_start(sidecar: &Sidecar, args: &Value) -> Result<Value, String> {
         project_folder: spec.project_folder,
         continue_in: spec.continue_in,
         engine: spec.engine,
+        code3d: spec.code3d,
         started_ms: now_ms(),
         finished_ms: None,
         status: "running".to_string(),
@@ -2129,6 +2154,10 @@ pub fn status_value() -> Value {
         "env_error": found.env_error,
         "platform_note": found.platform_note,
         "default_mode": "clean_room",
+        "code3d": {
+            "rebuild_arg": "code3d (true) or asset3d {language}",
+            "note": "3D assets via KeimKern code-in-3D (model-written scene code, Rust sandbox, GLB/OBJ/STL); fal.ai optional legacy only, never required/default",
+        },
         "deep_mode_requires": "deep_acknowledged=true",
         "rounds_range": [1, 6],
         "running_jobs": running_job_count(),
@@ -2246,6 +2275,14 @@ pub fn tool_definition() -> Value {
                     "name": {
                         "type": "string",
                         "description": "engine_scaffold: project name",
+                    },
+                    "code3d": {
+                        "type": "boolean",
+                        "description": "rebuild_start: brief Craft to make 3D assets with KeimKern code-in-3D (never fal.ai by default)",
+                    },
+                    "asset3d": {
+                        "type": "object",
+                        "description": "rebuild_start: code-in-3D asset options, e.g. {language: keim-scene|threejs|babylon|openscad|cadquery|blender-python|spark-lua|spark-basic|gltf}",
                     },
                 },
                 "required": ["action"],
@@ -3041,6 +3078,36 @@ esac
         assert!(spec.argv.windows(2).any(|w| w == ["--existing", "edit"]));
         assert!(spec.argv.windows(2).any(|w| w[0] == "--project-folder"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rebuild_code3d_brief_flows_into_request() {
+        let spec = build_rebuild_spec(&json!({
+            "target": "-",
+            "request": "make a game with a chair asset",
+            "code3d": true,
+        }))
+        .unwrap();
+        assert!(spec.code3d);
+        let sent = spec.argv.last().unwrap();
+        assert!(sent.starts_with("make a game with a chair asset"), "{sent}");
+        assert!(sent.contains("code-in-3D"), "{sent}");
+        assert!(sent.contains("fal.ai"), "{sent}");
+        assert!(sent.contains("Do NOT require or default to"), "{sent}");
+        // asset3d language form; unknown language rejected; default off.
+        let spec = build_rebuild_spec(&json!({
+            "target": "-", "request": "x", "asset3d": {"language": "threejs"},
+        }))
+        .unwrap();
+        assert!(spec.code3d);
+        assert!(spec.argv.last().unwrap().contains("threejs"));
+        assert!(build_rebuild_spec(&json!({
+            "target": "-", "request": "x", "asset3d": {"language": "nope"},
+        }))
+        .is_err());
+        let spec = build_rebuild_spec(&json!({ "target": "-", "request": "plain" })).unwrap();
+        assert!(!spec.code3d);
+        assert_eq!(spec.argv.last().unwrap(), "plain");
     }
 
     #[test]
