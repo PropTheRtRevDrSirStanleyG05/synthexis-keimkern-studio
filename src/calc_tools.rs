@@ -611,7 +611,8 @@ pub fn unit_calc(src: &str) -> Result<Quantity, String> {
         // quantity: number + optional unit (unit may contain /unit and ^n)
         let rest = &s[byte_at(i)..];
         let (_, used) = scan_number(rest)
-            .ok_or_else(|| format!("parse error at: {}", &rest[..rest.len().min(10)]))?;
+            .ok_or_else(|| format!("parse error at: {}",
+                rest.chars().take(10).collect::<String>()))?;
         let mut end = used;
         let rb = rest.as_bytes();
         let mut j = used;
@@ -4015,6 +4016,18 @@ mod tests {
         assert!(eval_unit_expression("1km + 1kg").is_err());
         assert!(eval_unit_expression("5 furlongs").is_err());
         assert_eq!(format_unit(&unit_calc("1500m").unwrap()), "1.5 km");
+    }
+
+    #[test]
+    fn unit_calc_multibyte_parse_error_no_panic() {
+        // Regression: error preview sliced &rest[..10] by bytes and
+        // panicked mid-char on multibyte input (runner panic
+        // calc_tools.rs:614 "end byte boundary").
+        for src in ["\u{221a}\u{221a}\u{221a}\u{221a}2", "\u{3c0}\u{3c0}\u{3c0}\u{3c0}\u{3c0}\u{3c0}",
+                    "3 km + \u{221a}\u{221a}\u{221a}\u{221a}", "\u{1f600}\u{1f600}\u{1f600}"] {
+            let err = unit_calc(src).unwrap_err();
+            assert!(err.starts_with("parse error at: "), "{src:?} -> {err}");
+        }
     }
 
     #[test]

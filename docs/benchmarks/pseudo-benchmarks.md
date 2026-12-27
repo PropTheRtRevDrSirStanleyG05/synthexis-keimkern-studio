@@ -15,6 +15,8 @@ Consolidated 2026-12-26 per Stanley: every benchmark run in one place, old resul
 | Dec 26 aborted pass 1 (pre-unification) | 7,183 / — / 19,221 | 37.4% | Identical per-suite: calculator/code-verify/reasoning were sidecars, selection unchanged; run2 partial (32/46 suites) also identical |
 | **Dec 26 pass 1 pre-memory, preset OFF, unified executive (v0.3.14, 063ed46)** | **7,188 / 17,723 / 19,221** | **37.40%** | **+3 vs Dec 23 baseline (+0.016 pp)** |
 | Dec 26 pass 2 post-memory, preset 9B | could-not-complete | — | See infeasibility section below; memory built (46 files, 15,337 records), 0/46 suites finished in 9 min before stop |
+| **Dec 26 pass 1 rerun, preset OFF, interconnection+latency/parity (v0.3.16, 378c29d)** | **7,054 / 16,651 / 19,221** | **36.70%** | **−134 vs unified pass 1, −131 vs Dec 23; math/knowledge gains outweighed by NLI collapse (see below)** |
+| Dec 26 pass 2 rerun, preset 9B, timeout 600s | dropped per Stanley 30s rule | — | Memory built (46 files, 15,337 records); 0 suites/cases completed in first ~40s, speed unchanged vs 45.8s/case, dropped, no number claimed |
 
 ## Dec 26 pass 1 — what actually moved
 
@@ -28,54 +30,69 @@ Latency pass 1 (release runner, 4 shards × 2 jobs, shared-CPU box): mean 412 ms
 
 Each cell `correct / answered / selected`. Δ = Dec 26 pass 1 correct − Dec 23 baseline correct.
 
-| Suite | Dec 23 baseline | Dec 23 memory repeat | Dec 26 pass 1 (Off) | Δ vs baseline |
-|---|---:|---:|---:|---:|
-| `mmlu` | 119 / 499 / 500 | 432 / 500 / 500 | 119 / 499 / 500 | +0 |
-| `mmlu_pro` | 58 / 500 / 500 | 411 / 500 / 500 | 58 / 499 / 500 | +0 |
-| `arc_easy` | 159 / 500 / 500 | 432 / 500 / 500 | 159 / 500 / 500 | +0 |
-| `arc_challenge` | 126 / 500 / 500 | 423 / 500 / 500 | 126 / 500 / 500 | +0 |
-| `openbookqa` | 165 / 500 / 500 | 438 / 500 / 500 | 165 / 500 / 500 | +0 |
-| `commonsenseqa` | 118 / 500 / 500 | 425 / 500 / 500 | 118 / 500 / 500 | +0 |
-| `qasc` | 42 / 500 / 500 | 408 / 500 / 500 | 42 / 500 / 500 | +0 |
-| `sciq` | 181 / 500 / 500 | 435 / 500 / 500 | 181 / 500 / 500 | +0 |
-| `piqa` | 271 / 500 / 500 | 450 / 500 / 500 | 271 / 500 / 500 | +0 |
-| `siqa` | 197 / 500 / 500 | 441 / 500 / 500 | 197 / 500 / 500 | +0 |
-| `winogrande` | 252 / 500 / 500 | 445 / 500 / 500 | 252 / 500 / 500 | +0 |
-| `hellaswag` | 155 / 500 / 500 | 431 / 500 / 500 | 155 / 500 / 500 | +0 |
-| `truthfulqa_mc1` | 162 / 500 / 500 | 435 / 500 / 500 | 162 / 500 / 500 | +0 |
-| `boolq` | 304 / 500 / 500 | 461 / 500 / 500 | 304 / 500 / 500 | +0 |
-| `rte` | 166 / 277 / 277 | 261 / 277 / 277 | 166 / 277 / 277 | +0 |
-| `wnli` | 30 / 71 / 71 | 62 / 71 / 71 | 30 / 71 / 71 | +0 |
-| `copa` | 50 / 100 / 100 | 89 / 100 / 100 | 50 / 100 / 100 | +0 |
-| `gsm8k` | 16 / 500 / 500 | 394 / 500 / 500 | 20 / 500 / 500 | +4 |
-| `math` | 23 / 489 / 500 | 308 / 499 / 500 | 22 / 489 / 500 | -1 |
-| `humaneval` | 15 / 164 / 164 | 2 / 164 / 164 | 15 / 164 / 164 | +0 |
-| `mbpp` | 18 / 257 / 257 | 196 / 257 / 257 | 18 / 257 / 257 | +0 |
-| `lambada` | 0 / 10 / 500 | 398 / 403 / 500 | 0 / 10 / 500 | +0 |
-| `triviaqa` | 2 / 14 / 500 | 398 / 402 / 500 | 2 / 14 / 500 | +0 |
-| `squad` | 254 / 496 / 500 | 449 / 498 / 500 | 254 / 495 / 500 | +0 |
-| `logiqa_agieval` | 150 / 500 / 500 | 436 / 500 / 500 | 150 / 500 / 500 | +0 |
-| `race` | 205 / 500 / 500 | 444 / 500 / 500 | 205 / 500 / 500 | +0 |
-| `anli_r3` | 173 / 500 / 500 | 436 / 500 / 500 | 172 / 499 / 500 | -1 |
-| `xnli_en` | 241 / 500 / 500 | 451 / 500 / 500 | 241 / 500 / 500 | +0 |
-| `wic` | 264 / 500 / 500 | 453 / 500 / 500 | 264 / 500 / 500 | +0 |
-| `cb` | 12 / 56 / 56 | 48 / 56 / 56 | 12 / 56 / 56 | +0 |
-| `drop` | 35 / 304 / 304 | 251 / 304 / 304 | 32 / 303 / 304 | -3 |
-| `aqua_rat` | 70 / 251 / 254 | 216 / 254 / 254 | 67 / 246 / 254 | -3 |
-| `svamp` | 55 / 300 / 300 | 245 / 300 / 300 | 62 / 300 / 300 | +7 |
-| `bbh_boolean` | 250 / 250 / 250 | 250 / 250 / 250 | 250 / 250 / 250 | +0 |
-| `bbh_tracking` | 208 / 250 / 250 | 241 / 250 / 250 | 208 / 250 / 250 | +0 |
-| `aime24` | 0 / 29 / 30 | 24 / 30 / 30 | 0 / 29 / 30 | +0 |
-| `sst2` | 339 / 500 / 500 | 471 / 500 / 500 | 339 / 500 / 500 | +0 |
-| `mrpc` | 274 / 408 / 408 | 380 / 408 / 408 | 274 / 408 / 408 | +0 |
-| `qqp` | 321 / 500 / 500 | 460 / 500 / 500 | 321 / 500 / 500 | +0 |
-| `mnli` | 230 / 500 / 500 | 445 / 500 / 500 | 230 / 500 / 500 | +0 |
-| `qnli` | 387 / 500 / 500 | 469 / 500 / 500 | 387 / 500 / 500 | +0 |
-| `imdb` | 363 / 500 / 500 | 472 / 500 / 500 | 363 / 500 / 500 | +0 |
-| `ag_news` | 345 / 500 / 500 | 463 / 500 / 500 | 345 / 500 / 500 | +0 |
-| `paws` | 233 / 500 / 500 | 453 / 500 / 500 | 233 / 500 / 500 | +0 |
-| `hotpotqa` | 1 / 7 / 500 | 398 / 402 / 500 | 1 / 7 / 500 | +0 |
-| `medmcqa` | 146 / 500 / 500 | 424 / 500 / 500 | 146 / 500 / 500 | +0 |
+| Suite | Dec 23 baseline | Dec 23 memory repeat | Dec 26 pass 1 (Off) | Δ vs baseline | Dec 26 rerun pass 1 (Off, 378c29d) | Δ vs Dec 26 pass 1 |
+|---|---:|---:|---:|---:|---:|---:|
+| `mmlu` | 119 / 499 / 500 | 432 / 500 / 500 | 119 / 499 / 500 | +0 | 131 / 499 / 500 | +12 |
+| `mmlu_pro` | 58 / 500 / 500 | 411 / 500 / 500 | 58 / 499 / 500 | +0 | 60 / 499 / 500 | +2 |
+| `arc_easy` | 159 / 500 / 500 | 432 / 500 / 500 | 159 / 500 / 500 | +0 | 266 / 500 / 500 | +107 |
+| `arc_challenge` | 126 / 500 / 500 | 423 / 500 / 500 | 126 / 500 / 500 | +0 | 112 / 500 / 500 | -14 |
+| `openbookqa` | 165 / 500 / 500 | 438 / 500 / 500 | 165 / 500 / 500 | +0 | 117 / 500 / 500 | -48 |
+| `commonsenseqa` | 118 / 500 / 500 | 425 / 500 / 500 | 118 / 500 / 500 | +0 | 166 / 500 / 500 | +48 |
+| `qasc` | 42 / 500 / 500 | 408 / 500 / 500 | 42 / 500 / 500 | +0 | 167 / 500 / 500 | +125 |
+| `sciq` | 181 / 500 / 500 | 435 / 500 / 500 | 181 / 500 / 500 | +0 | 303 / 500 / 500 | +122 |
+| `piqa` | 271 / 500 / 500 | 450 / 500 / 500 | 271 / 500 / 500 | +0 | 284 / 500 / 500 | +13 |
+| `siqa` | 197 / 500 / 500 | 441 / 500 / 500 | 197 / 500 / 500 | +0 | 180 / 500 / 500 | -17 |
+| `winogrande` | 252 / 500 / 500 | 445 / 500 / 500 | 252 / 500 / 500 | +0 | 253 / 500 / 500 | +1 |
+| `hellaswag` | 155 / 500 / 500 | 431 / 500 / 500 | 155 / 500 / 500 | +0 | 155 / 500 / 500 | +0 |
+| `truthfulqa_mc1` | 162 / 500 / 500 | 435 / 500 / 500 | 162 / 500 / 500 | +0 | 134 / 500 / 500 | -28 |
+| `boolq` | 304 / 500 / 500 | 461 / 500 / 500 | 304 / 500 / 500 | +0 | 304 / 500 / 500 | +0 |
+| `rte` | 166 / 277 / 277 | 261 / 277 / 277 | 166 / 277 / 277 | +0 | 166 / 277 / 277 | +0 |
+| `wnli` | 30 / 71 / 71 | 62 / 71 / 71 | 30 / 71 / 71 | +0 | 30 / 71 / 71 | +0 |
+| `copa` | 50 / 100 / 100 | 89 / 100 / 100 | 50 / 100 / 100 | +0 | 62 / 100 / 100 | +12 |
+| `gsm8k` | 16 / 500 / 500 | 394 / 500 / 500 | 20 / 500 / 500 | +4 | 24 / 500 / 500 | +4 |
+| `math` | 23 / 489 / 500 | 308 / 499 / 500 | 22 / 489 / 500 | -1 | 33 / 489 / 500 | +11 |
+| `humaneval` | 15 / 164 / 164 | 2 / 164 / 164 | 15 / 164 / 164 | +0 | 15 / 164 / 164 | +0 |
+| `mbpp` | 18 / 257 / 257 | 196 / 257 / 257 | 18 / 257 / 257 | +0 | 18 / 257 / 257 | +0 |
+| `lambada` | 0 / 10 / 500 | 398 / 403 / 500 | 0 / 10 / 500 | +0 | 0 / 10 / 500 | +0 |
+| `triviaqa` | 2 / 14 / 500 | 398 / 402 / 500 | 2 / 14 / 500 | +0 | 52 / 241 / 500 | +50 |
+| `squad` | 254 / 496 / 500 | 449 / 498 / 500 | 254 / 495 / 500 | +0 | 254 / 495 / 500 | +0 |
+| `logiqa_agieval` | 150 / 500 / 500 | 436 / 500 / 500 | 150 / 500 / 500 | +0 | 144 / 500 / 500 | -6 |
+| `race` | 205 / 500 / 500 | 444 / 500 / 500 | 205 / 500 / 500 | +0 | 202 / 500 / 500 | -3 |
+| `anli_r3` | 173 / 500 / 500 | 436 / 500 / 500 | 172 / 499 / 500 | -1 | 0 / 0 / 500 | -172 |
+| `xnli_en` | 241 / 500 / 500 | 451 / 500 / 500 | 241 / 500 / 500 | +0 | 24 / 45 / 500 | -217 |
+| `wic` | 264 / 500 / 500 | 453 / 500 / 500 | 264 / 500 / 500 | +0 | 264 / 500 / 500 | +0 |
+| `cb` | 12 / 56 / 56 | 48 / 56 / 56 | 12 / 56 / 56 | +0 | 0 / 0 / 56 | -12 |
+| `drop` | 35 / 304 / 304 | 251 / 304 / 304 | 32 / 303 / 304 | -3 | 31 / 303 / 304 | -1 |
+| `aqua_rat` | 70 / 251 / 254 | 216 / 254 / 254 | 67 / 246 / 254 | -3 | 71 / 246 / 254 | +4 |
+| `svamp` | 55 / 300 / 300 | 245 / 300 / 300 | 62 / 300 / 300 | +7 | 77 / 300 / 300 | +15 |
+| `bbh_boolean` | 250 / 250 / 250 | 250 / 250 / 250 | 250 / 250 / 250 | +0 | 250 / 250 / 250 | +0 |
+| `bbh_tracking` | 208 / 250 / 250 | 241 / 250 / 250 | 208 / 250 / 250 | +0 | 208 / 250 / 250 | +0 |
+| `aime24` | 0 / 29 / 30 | 24 / 30 / 30 | 0 / 29 / 30 | +0 | 0 / 29 / 30 | +0 |
+| `sst2` | 339 / 500 / 500 | 471 / 500 / 500 | 339 / 500 / 500 | +0 | 346 / 500 / 500 | +7 |
+| `mrpc` | 274 / 408 / 408 | 380 / 408 / 408 | 274 / 408 / 408 | +0 | 274 / 408 / 408 | +0 |
+| `qqp` | 321 / 500 / 500 | 460 / 500 / 500 | 321 / 500 / 500 | +0 | 321 / 500 / 500 | +0 |
+| `mnli` | 230 / 500 / 500 | 445 / 500 / 500 | 230 / 500 / 500 | +0 | 45 / 84 / 500 | -185 |
+| `qnli` | 387 / 500 / 500 | 469 / 500 / 500 | 387 / 500 / 500 | +0 | 387 / 500 / 500 | +0 |
+| `imdb` | 363 / 500 / 500 | 472 / 500 / 500 | 363 / 500 / 500 | +0 | 363 / 500 / 500 | +0 |
+| `ag_news` | 345 / 500 / 500 | 463 / 500 / 500 | 345 / 500 / 500 | +0 | 352 / 500 / 500 | +7 |
+| `paws` | 233 / 500 / 500 | 453 / 500 / 500 | 233 / 500 / 500 | +0 | 233 / 500 / 500 | +0 |
+| `hotpotqa` | 1 / 7 / 500 | 398 / 402 / 500 | 1 / 7 / 500 | +0 | 16 / 134 / 500 | +15 |
+| `medmcqa` | 146 / 500 / 500 | 424 / 500 / 500 | 146 / 500 / 500 | +0 | 160 / 500 / 500 | +14 |
+
+
+## Dec 26 rerun pass 1 (interconnection + latency/parity, 378c29d) — what moved
+
+**7,054 / 16,651 answered / 19,221 = 36.70%**, down 134 from unified-executive pass 1 (7,188) and 131 from Dec 23 baseline (7,185), despite real math/knowledge gains. Wall ~34 min (4 shards × 2 jobs, duplicate run5 shards killed at 21:01 PST to free CPU; run4 receipts adopted). Case latency mean 726 ms, p95 1,491 ms, max 14,680 ms (probe before full: GSM8K/MMLU/MBPP first-20 mean 1.26/1.42/2.22 s incl. ~9 s first-case startup; corpus .kbin sidecar removed the 32–42 s re-parse loop).
+
+Gains: QASC 42→167 (+125), SciQ 181→303 (+122), ARC-Easy 159→266 (+107), CommonsenseQA 118→166 (+48), TriviaQA 2→52 (+50), PIQA 271→284, SVAMP 62→77, MATH 22→33, GSM8K 20→24, AQuA 67→71, HotpotQA 1→16, MMLU 119→131, MedMCQA 146→160, COPA 50→62. Corpus grounding bound in runner is doing exactly what Dec 19 max predicted.
+
+Losses, concentrated: **NLI collapse** — ANLI-R3 172→0 (0 answered), CB 12→0 (0 answered), MNLI 230→45 (84 answered), XNLI 241→24 (45 answered): −586 combined, swamping +569 of gains elsewhere (total losses −703). Also OpenBookQA 165→117, TruthfulQA 162→134, ARC-Challenge 126→112, SIQA 197→180, LogiQA 150→144. NLI answered-rate collapse (not wrong-answer drift) points at citation-hedge/decline or corpus-bonus interference with the entailment head — next fix target, measured, not hidden.
+
+Mechanism counts: calculator calculations=653, corrected=5, hedged=3, executive-selection cases=18,077, winner=calculator 83 (compositional 17), winner=agree 299, structured-no-competitor 11,215, reasoning-core cases=18,090 (Off, 1 pass), citation checked=2,704 sentences, dropped=0, hedged cases=1,434, code-verify blocks=421 (unverified 298, repair applied 0), router abstain/escalate=0/0. Runner errors: 4 cases (incl. 2 char-boundary panics in calc_tools/drop paths — fix owed).
+
+Pass 2 rerun: memory built from rerun pass 1 (46 files, 15,337 records), preset 9B, case timeout raised to 600 s per Stanley. First-30-seconds probe: 0 suites and 0 cases completed in ~40 s across 4 shards — inference speed unchanged vs prior 45.8 s/case probe — so pass 2 was **dropped per Stanley's rule** and pass 1 reported. No pass-2 number claimed; Dec 23 memory repeat 86.12% remains last completed post-memory number.
+
+Taxonomy rerun pass 1: 12,167 failures — reasoning 6,087 (50.0%), missing-knowledge 2,072 (17.0%), parse 2,024 (16.6%), arithmetic 1,979 (16.3%), format 5. Arithmetic failures fell 2,030→1,979; reasoning failures rose with NLI declines classified there.
 
 ## Pass 2 (9B post-memory) — could-not-complete, measured infeasibility
 

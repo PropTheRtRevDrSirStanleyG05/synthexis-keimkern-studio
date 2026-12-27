@@ -1125,8 +1125,9 @@ fn split_sentences(text: &str) -> Vec<String> {
 /// gates, `additions_f::verify_citation`) against its best-matching
 /// passage sentence. Unsupported/contradicted sentences are dropped
 /// when at least one supported sentence remains; when none is
-/// supported the draft is kept but hedged. Exact payloads (short
+/// supported the draft is kept but hedged (prose only). Exact payloads (short
 /// spans, letter choices, bare numbers, code) are never rewritten —
+/// their hedge is metadata-only (hedged=true in the summary) —
 /// the stage is for prose that claims passage support.
 /// Returns (text, summary) with summary None when not applicable.
 fn citation_stage(query: &str, draft: &str) -> (String, Option<String>) {
@@ -1170,15 +1171,15 @@ fn citation_stage(query: &str, draft: &str) -> (String, Option<String>) {
                 "citation-hybrid[checked=1 supported=1 dropped=0 hedged=false exact=true]"
                     .to_string()));
         }
-        if !letter_choice && t.parse::<f64>().is_err()
-            && !matches!(t.to_ascii_lowercase().as_str(), "yes" | "no" | "true" | "false")
-        {
-            return (format!("Based on the passage, {t}"), Some(
-                "citation-hybrid[checked=1 supported=0 dropped=0 hedged=true exact=true]"
-                    .to_string()));
-        }
+        // Structured/short-form surface is NEVER rewritten: an
+        // entailment label ("neutral"), MC letter, numeral, yes/no
+        // or short span must stay byte-identical or downstream
+        // one-word/structured scorers mark it unanswered (run4:
+        // "Based on the passage, neutral" -> ANLI/CB answered=0).
+        // The hedge lives in attribution/metadata only; the prose
+        // branch below is the only place a textual hedge may appear.
         return (draft.to_string(), Some(
-            "citation-hybrid[checked=1 supported=0 dropped=0 hedged=false exact=true]"
+            "citation-hybrid[checked=1 supported=0 dropped=0 hedged=true exact=true]"
                 .to_string()));
     }
     let sentences = split_sentences(t);
@@ -1194,6 +1195,23 @@ fn citation_stage(query: &str, draft: &str) -> (String, Option<String>) {
     };
     let passage_sets: Vec<std::collections::HashSet<String>> =
         passage_sents.iter().map(|s| content(s)).collect();
+    // A structured label/answer sentence ("Neutral.",
+    // "Answer: (B) ...", "B. asleep") is the answer surface, not
+    // a passage claim: dropping it as unsupported turns an
+    // answered structured response into unanswered prose (same
+    // collapse class as the exact-branch hedge; StanPress parity).
+    let is_structured = |sent: &str| -> bool {
+        let low = sent.trim().to_ascii_lowercase();
+        let bare = low.trim_end_matches(['.', '!']);
+        matches!(bare, "entailment" | "neutral" | "contradiction"
+            | "yes" | "no" | "true" | "false")
+            || (low.starts_with("answer:")
+                && low[7..].trim_start().trim_start_matches('(')
+                    .chars().next().is_some_and(|c| ('a'..='f').contains(&c)))
+            || (sent.len() > 2 && sent.as_bytes()[0].is_ascii_uppercase()
+                && sent.as_bytes()[1] == b'.'
+                && sent.split_whitespace().count() <= 6)
+    };
     let mut kept: Vec<String> = Vec::new();
     let mut supported = 0usize;
     let mut dropped = 0usize;
@@ -1210,6 +1228,8 @@ fn citation_stage(query: &str, draft: &str) -> (String, Option<String>) {
         if matches!(result.verdict, crate::additions_f::CitationVerdict::Supported) {
             supported += 1;
             kept.push(sent.clone());
+        } else if is_structured(sent) {
+            kept.push(sent.clone());
         } else {
             dropped += 1;
         }
@@ -1219,7 +1239,7 @@ fn citation_stage(query: &str, draft: &str) -> (String, Option<String>) {
             "citation-hybrid[checked={} supported={} dropped=0 hedged=false]",
             sentences.len(), supported)));
     }
-    if supported > 0 {
+    if !kept.is_empty() {
         return (kept.join(" "), Some(format!(
             "citation-hybrid[checked={} supported={} dropped={} hedged=false]",
             sentences.len(), supported, dropped)));
@@ -2388,6 +2408,29 @@ mod tests {
             "It opened in 1962 in the city center. Tickets cost ten dollars.",
             "bm25", 0.8);
         assert!(out.citation.is_none());
+        // Regression (run4 pass1): unsupported structured/short-form
+        // answers must keep their exact surface — prefixing
+        // "Based on the passage, " made entailment scorers mark
+        // ANLI/CB/MNLI/XNLI answers unanswered. Hedge is metadata.
+        let nli = "Premise: A man in a blue shirt is standing on a ladder \\
+            cleaning a window on a tall building downtown.\nHypothesis: \\
+            The man is asleep in bed at home right now.\nBased on the premise, \\
+            is the hypothesis entailment, neutral, or contradiction? Answer \\
+            with one word.";
+        for label in ["neutral", "entailment", "contradiction", "yes", "no",
+                      "B. asleep", "42", "lifetime repairs"] {
+            let out = brain.finalize_answer(nli, label, "nli", 0.75);
+            assert_eq!(out.text, label, "surface altered for {label:?}");
+            assert!(out.citation.as_deref().is_some_and(|c|
+                c.contains("hedged=true exact=true")), "{label:?} {:?}", out.citation);
+        }
+        // Structured label sentence protected from prose-branch drop.
+        let out = brain.finalize_answer(query,
+            "Neutral. The museum opened in 1962 in the city center. \
+             The museum was designed by a famous architect from Paris.",
+            "nli", 0.75);
+        assert!(out.text.starts_with("Neutral."), "{}", out.text);
+        assert!(!out.text.contains("architect"), "{}", out.text);
     }
     #[test] fn architecture_additions_production_wiring() {
         // Router / consolidator / skill library must move on real
