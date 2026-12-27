@@ -1,6 +1,6 @@
 use crate::community_contributions::{BackendCategory, ContributionStore};
 use crate::pseudo_ai_generation_learning::GenerationMemory;
-use eframe::egui;
+use egui_37 as egui;
 
 pub fn render_panel(ui: &mut egui::Ui, store: &mut ContributionStore, status: &mut String) {
     ui.heading("Community contributions");

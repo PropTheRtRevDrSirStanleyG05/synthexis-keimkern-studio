@@ -4,8 +4,8 @@
 //! core/expert (escalation = miss, except generation-wins where
 //! escalation is correct). Substring scoring, any-of.
 //! Run: cargo run --release --example pseudo_vs_medium_llm
-use seedcore_lab::cascade::*;
-use seedcore_lab::conversational;
+use keimkern_studio::cascade::*;
+use keimkern_studio::conversational;
 use std::collections::HashMap;
 use std::time::Instant;
 

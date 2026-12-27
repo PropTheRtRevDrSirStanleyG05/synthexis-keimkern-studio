@@ -5,7 +5,7 @@
 //! Tool routes count separately: they plan, they do not execute or
 //! answer. Anti-hijack queries must escalate in both arms.
 //! Run: cargo run --release --example natural_intent_bench
-use seedcore_lab::cascade::*;
+use keimkern_studio::cascade::*;
 use std::collections::HashMap;
 use std::time::Instant;
 

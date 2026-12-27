@@ -1553,7 +1553,7 @@ impl Drop for HarnessProcess {
 
 /// Standalone GUI panel (wired by integrator; see module docs).
 #[cfg(not(keim_standalone))]
-pub fn tool_sandbox_panel(ui: &mut eframe::egui::Ui, sandbox: &ToolSandbox) {
+pub fn tool_sandbox_panel(ui: &mut egui_37::Ui, sandbox: &ToolSandbox) {
     ui.heading("Tool sandbox + ledger");
     ui.small(
         "Allowlisted argv-only tools in a no-network jail; every action pending until verified.",

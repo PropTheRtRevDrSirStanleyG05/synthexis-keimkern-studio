@@ -1,11 +1,9 @@
-# Craft Anything — implemented integration
+# Historical: Craft Anything CLI-sidecar plan
 
-Status: **implemented locally, unreleased** (2026-12-27). This file
-keeps its original filename; it formerly held the integration plan
-(Stanley, 2026-12-12, plan only, nothing shipped in v0.2.0). The
-plan has now been built. User-facing guide:
-[docs/craft-anything.md](craft-anything.md). Nothing here is pushed
-or released until Stanley approves it.
+This document preserves an earlier integration design and is superseded
+by the embedded Craft Anything host described in
+[the current guide](craft-anything.md). The old standalone imitation
+panel and `craft_anything` HTTP/tool routes are no longer exposed.
 
 ## Upstream verification (plan step 1, done)
 

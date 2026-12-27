@@ -853,12 +853,12 @@ pub struct UpdatePanelState {
 
 /// Standalone egui panel: paste a manifest, toggle per-model opt-in,
 /// see the plan. Performs no network IO.
-pub fn update_panel(ui: &mut eframe::egui::Ui, state: &mut UpdatePanelState) {
+pub fn update_panel(ui: &mut egui_37::Ui, state: &mut UpdatePanelState) {
     ui.heading("Library updates (per-model opt-in)");
     ui.small("Nothing downloads unless the model is opted in. Manifests are checksum-verified; deltas only apply to the exact delta-from hash.");
     ui.label("Update manifest JSON:");
     ui.add(
-        eframe::egui::TextEdit::multiline(&mut state.manifest_json)
+        egui_37::TextEdit::multiline(&mut state.manifest_json)
             .desired_rows(6)
             .code_editor(),
     );
@@ -959,7 +959,7 @@ mod tests {
     #[test]
     fn manifest_validation_fails_closed() {
         let data = b"seed-bytes";
-        let mut m = manifest_for(data, "https://example.invalid/m.keimseed");
+        let mut m = manifest_for(data, "https://example.invalid/m.keimkern");
         assert!(m.validate().is_ok());
         m.url = "http://example.invalid/m".into();
         assert!(m.validate().is_err(), "plain http rejected");
@@ -1087,7 +1087,7 @@ mod tests {
         let mut target = base.clone();
         target[12345] = 9;
         let delta = make_delta(&base, &target);
-        let inst_path = dir.join("m.keimseed");
+        let inst_path = dir.join("m.keimkern");
         let delta_path = dir.join("m.delta");
         std::fs::write(&inst_path, &base).unwrap();
         std::fs::write(&delta_path, &delta).unwrap();
@@ -1116,7 +1116,7 @@ mod tests {
         let data: Vec<u8> = (0..100_000u32).map(|i| (i * 31 % 256) as u8).collect();
         let src_path = dir.join("src.bin");
         std::fs::write(&src_path, &data).unwrap();
-        let dest = dir.join("m.keimseed");
+        let dest = dir.join("m.keimkern");
         let url = format!("file://{}", src_path.display());
         let mut src = open_source(&url).unwrap();
         let p1 = download_resumable(
@@ -1149,7 +1149,7 @@ mod tests {
         let data = vec![1u8; 10_000];
         let src_path = dir.join("src.bin");
         std::fs::write(&src_path, &data).unwrap();
-        let dest = dir.join("m.keimseed");
+        let dest = dir.join("m.keimkern");
         let mut src = open_source(&format!("file://{}", src_path.display())).unwrap();
         let err = download_resumable(
             &mut *src,

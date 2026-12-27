@@ -30,7 +30,7 @@ impl TemporaryLayerFile {
             .unwrap_or_default()
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "seedcore-layer-stream-{}-{nonce}.bin",
+            "keimkern-layer-stream-{}-{nonce}.bin",
             std::process::id()
         ));
         let file = OpenOptions::new()
@@ -72,7 +72,7 @@ pub fn run_layer_streaming_demo() -> Result<StreamingReport, String> {
     let total_file_bytes = LAYER_COUNT * bytes_per_layer;
     let (sender, receiver) = mpsc::sync_channel::<Result<(usize, Vec<u8>), String>>(0);
     let reader = thread::Builder::new()
-        .name("seedcore-layer-prefetch".to_string())
+        .name("keimkern-layer-prefetch".to_string())
         .spawn(move || -> Result<(), String> {
             let mut file = file;
             for layer_index in 0..LAYER_COUNT {

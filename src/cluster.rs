@@ -1402,7 +1402,7 @@ pub fn simulated_fleet() -> Vec<ClusterNode> {
         .collect()
 }
 
-pub fn cluster_panel(ui: &mut eframe::egui::Ui) {
+pub fn cluster_panel(ui: &mut egui_37::Ui) {
     ui.heading("Cluster · general device pool");
     ui.label(
         "Any probed device can join (ADB forwarding / USB NCM / mDNS / WireGuard / LAN). \

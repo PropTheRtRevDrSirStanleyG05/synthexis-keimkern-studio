@@ -26,7 +26,7 @@ reported as measured on held-out verified tasks/fixtures.
 
 ## 1. Reasoning-core training at scale
 `src/reasoning_training.rs` + `train_latent_map` in
-`src/reasoning_core.rs`; CLI `seedcore-lab train-reasoning`, scripts
+`src/reasoning_core.rs`; CLI `keimkern-studio train-reasoning`, scripts
 `scripts/train-reasoning-core.bat` (Windows CMD) / `.sh`, full guide
 [reasoning-training.md](reasoning-training.md). Six verified
 curriculum families, Adam + cosine decay, terms-guarded teacher

@@ -24,7 +24,7 @@ The desktop app also has a merged-pack sync in **Library updates**. Automatic sy
 The schema is [`schemas/pseudo-ai-knowledge-pack-v1.schema.json`](../schemas/pseudo-ai-knowledge-pack-v1.schema.json). Each record contains:
 
 - `question` and `answer`: the exact proposed Pseudo-AI entry.
-- `source`: `seeded`, `gguf`, `frontier_agent`, `human_authored`, or `other`. Do not put a local model filename or path here.
+- `source`: `pseudo_ai`, `chimera`, `gguf`, `external_api`, `frontier_agent`, `human_authored`, or `other`. Do not put a local model filename or path here.
 - `provenance`: how the content was produced and reviewed, without private account details.
 - `evidence`: one or more citations, source paths, or executable-test references. Do not say a test passed unless it actually ran; include the command/result or mark it as proposed/not run.
 - `caveats`: known uncertainty, scope, and cases where the answer may not apply.

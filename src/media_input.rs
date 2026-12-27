@@ -548,7 +548,7 @@ mod tests {
             .map(|extension| format!(".{extension}"))
             .unwrap_or_default();
         std::env::temp_dir().join(format!(
-            "seedcore-media-{stem}-{}-{nonce}{suffix}",
+            "keimkern-media-{stem}-{}-{nonce}{suffix}",
             std::process::id()
         ))
     }

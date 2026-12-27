@@ -759,7 +759,7 @@ pub fn select_verifier_majority(cands: &[Candidate]) -> usize {
 
 // --------------------------------- 4. Self-distillation / consistency
 //
-// Softmax linear classifier (stand-in for a seeded expert head) trained
+// Softmax linear classifier (stand-in for an external-model head) trained
 // on a small labelled set, then self-trained on an unlabelled pool:
 //   Plain       — hard pseudo-labels for every pool example.
 //   Consistency — keep only examples where two augmented views agree
@@ -914,7 +914,7 @@ pub fn consistency_keep(pa: &[f32], pb: &[f32], conf: f32, tau: f32) -> bool {
 
 // ------------------------------------- 5. Bayesian uncertainty routing
 //
-// Conductor routing over seeded experts where each expert's success
+// Model routing where each configured route's success
 // probability (per context cluster) is a Beta posterior instead of a
 // point estimate. Strategies:
 //   Point          — argmax observed success rate (winner's curse when

@@ -1,4 +1,4 @@
-# Universal tokenizer — cross-tokenizer adapters + byte fallback
+# Universal-token input for Chimera and the GGUF bridge
 
 The checkpoint-native BPE remains the dense output vocabulary and legacy
 training format. KEIMKRN6/7/8 persist a trainable byte/event encoder at Chimera's
@@ -31,17 +31,7 @@ tokenizer.
 - **Universal vocabulary** (`src/universal_tokenizer.rs`): 256 raw bytes +
   4 specials + learned byte-pair merges. No `<unk>` ever — any text, code,
   or media bytes encode/decode **losslessly**, including invalid UTF-8.
-  This is the byte fallback: any expert token or arbitrary bytes transfer
-  exactly.
-- **Cross-tokenizer adapter per expert** (the efficient part):
-  - Embed adapter: core hidden (192) → expert hidden via residual identity
-    (truncate/pad) + low-rank correction (rank 32). Zero-init = identity,
-    training learns the correction. Token rows mean-pool-initialized from
-    universal embeddings (anchor tokens shared verbatim).
-  - Head adapter: expert logits → universal logits by token mapping
-    (max-aggregation onto first universal id), no learned params.
-  - Mapping cache expert→universal ids is regenerable from vocabs;
-    stored adapter is only the low-rank matrices.
+  This is the byte fallback: arbitrary token bytes transfer exactly.
 - **Token healing**: prompt suffix backtracked to a universal boundary,
   continuation constrained to tokens extending the healed prefix.
 - **Super-tokenizer union** evaluated and rejected as primary: union of
@@ -60,10 +50,7 @@ approximately). Numbers from bench run — see commit/report.
   earlier corpus snapshot). Training-corpus size matters; universal is
   lossless with zero unk in both. Serialized universal vocab ~28–31 KB.
   4096/8192 runs timed out under parallel host load — not claimed.
-- Adapter matrices rank-32 (core 192): Spark-class 172 KiB, Mellum
-  268 KiB, Gemma-31B-class 348 KiB, Qwen-27B-class 332 KiB — vs expert
-  embed/head 742–2,688 MiB f16, i.e. **0.013–0.026%** per expert.
-- Tests 8/8 standalone: lossless arbitrary bytes/invalid UTF-8, expert
+- Tests 8/8 standalone: lossless arbitrary bytes/invalid UTF-8, backend-token
   mapping + byte fallback, unk counting, healing, union/stitching math,
   mean-pool init, adapter identity/bytes/head mapping.
 
@@ -85,8 +72,8 @@ approximately). Numbers from bench run — see commit/report.
   KEIMKRN6 stores output v1 (native BPE) or v2 (online byte targets), KEIMKRN7
   stores v3 and a 256-bit mask of byte IDs observed as output targets, and
   KEIMKRN8 stores v4 with unrestricted eligibility for all 256 byte IDs.
-- Seeded generation, API generation, desktop KeimKern generation, and the
-  GGUF bridge now feed byte/event embeddings through the same Chimera
+- Pseudo-AI/API generation, desktop KeimKern generation, and the GGUF
+  bridge feed byte/event embeddings through the same Chimera
   recurrence. Text token fragmentation does not change the resulting byte
   event stream. GGUF controls/EOG and opaque tokens preserve type, source
   fingerprint, token ID, and raw bytes; they are not mapped through text or
@@ -158,8 +145,8 @@ The byte-level universal tokenizer, typed GGUF-token identity, and model-specifi
 low-rank readout interface are related but distinct: the common input encoder
 feeds the shared Chimera core and preserves native control-ID semantics. A successful bridge
 for one artifact proves only that artifact/checkpoint pair; it does not certify
-another Qwen size, a Gemma family artifact, or Seed AI's and Pseudo-AI's other
-family-specific adapters. Common ingress is shared across Seeded/API and GGUF
+another Qwen size, a Gemma family artifact, or Pseudo-AI's other
+family-specific adapters. Common ingress is shared across Pseudo-AI/API and GGUF
 paths, and online BPTT uses that persisted input encoder plus a virtual-byte
 fallback for missing BPE scalars. KEIMKRN7/v3 remains limited to its persisted
 trained-byte mask, while KEIMKRN8/v4 enables all byte IDs without adding an

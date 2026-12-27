@@ -2155,7 +2155,7 @@ mod tests {
     #[test]
     fn chaining() {
         let r = ToolRouter::with_builtins();
-        let p = r.plan("search for keimkern seedify and summarize");
+        let p = r.plan("search for Chimera layers and summarize");
         assert_eq!(p.steps.len(), 2, "{p:?}");
         assert_eq!(p.steps[0].tool, "web_search");
         assert_eq!(p.steps[1].tool, "summarize_results");
@@ -2277,46 +2277,42 @@ mod tests {
     fn web_summary_dedupe_citations_contradictions() {
         let results = vec![
             sr(
-                "KeimKern seeds",
+                "Sample workflow",
                 "https://example.com/a?utm_source=x",
-                "KeimKern seedify reconstructs model weights from seeded \
-                 basis tiles on demand. Inactive experts use no resident \
-                 memory in the seeded library design.",
+                "The sample workflow keeps inactive workers out of resident \
+                 memory. Selected workers are started only when needed.",
             ),
             // Same page, tracking params differ -> duplicate.
             sr(
-                "KeimKern seeds",
+                "Sample workflow",
                 "https://www.example.com/a/",
-                "KeimKern seedify reconstructs model weights from seeded \
-                 basis tiles on demand.",
+                "The sample workflow keeps inactive workers out of resident \
+                 memory.",
             ),
             sr(
                 "Active cap",
                 "https://example.org/b",
-                "The active parameter cap keeps one to two billion \
-                 parameters active per token during generation. Seeded \
-                 experts stream from disk when the router selects them.",
+                "The sample request activates one to two workers at a time. \
+                 Other workers start only when selected.",
             ),
             sr(
                 "Skeptical take",
                 "https://example.net/c",
-                "Inactive experts use resident memory in the seeded \
-                 library design according to critics of the approach.",
+                "Inactive workers use resident memory in the sample \
+                 workflow according to a separate report.",
             ),
             sr(
                 "Numbers",
                 "https://example.net/d",
-                "The seeded library holds 122 billion total parameters \
-                 across all flagship experts combined today.",
+                "The sample cache holds 122 entries across the workflow.",
             ),
             sr(
                 "Other numbers",
                 "https://example.net/e",
-                "The seeded library holds 13 billion total parameters \
-                 across all flagship experts combined today.",
+                "The sample cache holds 13 entries across the workflow.",
             ),
         ];
-        let s = summarize_results("seeded library inactive experts memory", results, 4)
+        let s = summarize_results("sample workflow cache memory", results, 4)
             .expect("summary");
         assert_eq!(s.duplicates_dropped, 1, "{s:?}");
         assert!(s.text.contains("[1]"), "{}", s.text);
@@ -2324,8 +2320,8 @@ mod tests {
         assert!(s.text.contains("example.com/a"), "{}", s.text);
         // Every summary sentence is verbatim from a source.
         assert!(
-            s.text.contains("Inactive experts use no resident")
-                || s.text.contains("active parameter cap"),
+            s.text.contains("inactive workers out of resident")
+                || s.text.contains("sample request activates"),
             "{}",
             s.text
         );
@@ -2461,15 +2457,15 @@ mod tests {
     #[test]
     fn fetch_and_html() {
         let html = "<html><head><style>.x{}</style><script>evil()</script>\
-            </head><body><h1>Title &amp; More</h1><p>Seeded weights are \
-            generated on demand and discarded after use.</p></body></html>";
+            </head><body><h1>Title &amp; More</h1><p>The catalog is \
+            generated on demand and refreshed after each update.</p></body></html>";
         let text = html_to_text(html);
         assert!(text.contains("Title & More"), "{text}");
         assert!(!text.contains("evil"), "{text}");
         assert!(!text.contains("<p>"), "{text}");
         let results = vec![sr("Page", "https://example.com/p", "short")];
         let (summary, ok, failed) = fetch_and_summarize(
-            "seeded weights generated demand",
+            "catalog generated demand",
             results,
             &mut |_: &str| Ok(html.to_string()),
             2,
@@ -2480,11 +2476,11 @@ mod tests {
         let results = vec![sr(
             "Page",
             "https://example.com/p",
-            "Seeded weights are generated on demand and discarded \
-             after every single use in this design.",
+            "The catalog is generated on demand and refreshed after \
+             each update in this design.",
         )];
         let (summary, ok, failed) = fetch_and_summarize(
-            "seeded weights",
+            "local catalog",
             results,
             &mut |_: &str| Err("timeout".into()),
             2,
@@ -2505,12 +2501,12 @@ mod tests {
         assert!(api_tool_definitions_json().contains("plan_tool"));
         assert!(api_tool_definitions_json().contains("abstain"));
         let (json, _, mech) = api_summarize_web(
-            "seeded weights",
+            "local catalog",
             vec![(
                 "T".into(),
                 "https://example.com".into(),
-                "Seeded weights are generated on demand and discarded \
-                 after use in the library."
+                "The local catalog refreshes when new records are \
+                 available and keeps verified entries searchable."
                     .into(),
                 String::new(),
             )],
@@ -3786,41 +3782,41 @@ mod mcp_web_tests {
             "{plans:?}"
         );
         let exact = plan_queries(
-            "search for \"seeded weight reconstruction\" papers pdf",
+            "search for \"quantized weight reconstruction\" papers pdf",
             None,
         );
         assert!(exact
             .iter()
-            .any(|p| p.purpose == "exact" && p.query.contains("\"seeded weight reconstruction\"")));
+            .any(|p| p.purpose == "exact" && p.query.contains("\"quantized weight reconstruction\"")));
         assert!(exact.iter().any(|p| p.purpose == "filetype"));
         let neg = plan_queries("rust async runtime not tokio", None);
         assert!(neg.iter().any(|p| p.query.contains("-tokio")), "{neg:?}");
         // Refinement: too few results broadens.
         let few = vec![sr("T", "https://a.com", "One result only here.")];
-        let refined = refine_queries("obscure seeded reconstruction benchmark results", &few);
+        let refined = refine_queries("obscure quantized reconstruction benchmark results", &few);
         assert!(!refined.is_empty());
         // Contradictions trigger official-source refinement.
         let contra = vec![
             sr(
                 "A",
                 "https://a.com",
-                "The seeded model uses 4 gigabytes \
+                "The local GGUF model uses 4 gigabytes \
                 of memory during inference on consumer hardware today.",
             ),
             sr(
                 "B",
                 "https://b.com",
-                "The seeded model uses 9 gigabytes \
+                "The local GGUF model uses 9 gigabytes \
                 of memory during inference on consumer hardware today.",
             ),
             sr(
                 "C",
                 "https://c.com",
-                "Seeded models generate weights \
-                on demand from compact coefficient streams stored locally.",
+                "Quantization level and model architecture affect memory use \
+                ",
             ),
         ];
-        let refined = refine_queries("seeded model memory", &contra);
+        let refined = refine_queries("local GGUF model memory", &contra);
         assert!(
             refined.iter().any(|p| p.purpose == "official"),
             "{refined:?}"

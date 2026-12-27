@@ -3,7 +3,7 @@
 //! VRAM budget at scaled config. GUI self-test button runs the same code;
 //! this is for verification on Stanley's RTX 3070 without clicking.
 //! Run: cargo run --release --example gpu_check
-use seedcore_lab::gpu;
+use keimkern_studio::gpu;
 
 fn main() {
     let report = gpu::self_test();

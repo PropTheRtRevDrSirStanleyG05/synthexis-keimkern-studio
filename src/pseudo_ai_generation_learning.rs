@@ -15,12 +15,13 @@ const MAX_ANSWER_BYTES: usize = 24 * 1024;
 const MAX_PERSISTED_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MEMORY_FILE_VERSION: u32 = 1;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GenerationSource {
-    Seeded,
     Gguf,
+    Chimera,
     ExternalApi,
+    PseudoAi,
     FrontierAgent,
     HumanAuthored,
     Other,
@@ -29,9 +30,10 @@ pub enum GenerationSource {
 impl GenerationSource {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Seeded => "seeded",
             Self::Gguf => "gguf",
+            Self::Chimera => "chimera",
             Self::ExternalApi => "external_api",
+            Self::PseudoAi => "pseudo_ai",
             Self::FrontierAgent => "frontier_agent",
             Self::HumanAuthored => "human_authored",
             Self::Other => "other",
@@ -40,14 +42,34 @@ impl GenerationSource {
 
     pub fn from_community_label(label: &str) -> Option<Self> {
         match label {
-            "seeded" => Some(Self::Seeded),
             "gguf" => Some(Self::Gguf),
+            "chimera" => Some(Self::Chimera),
             "external_api" => Some(Self::ExternalApi),
+            "pseudo_ai" => Some(Self::PseudoAi),
             "frontier_agent" => Some(Self::FrontierAgent),
             "human_authored" => Some(Self::HumanAuthored),
             "other" => Some(Self::Other),
             _ => None,
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for GenerationSource {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            "gguf" => Self::Gguf,
+            "chimera" => Self::Chimera,
+            "external_api" => Self::ExternalApi,
+            "pseudo_ai" => Self::PseudoAi,
+            "frontier_agent" => Self::FrontierAgent,
+            "human_authored" => Self::HumanAuthored,
+            "other" => Self::Other,
+            _ => Self::Other,
+        })
     }
 }
 
@@ -297,7 +319,7 @@ mod tests {
     #[test]
     fn verified_answers_are_recalled_across_sessions_with_provenance() {
         let mut memory = GenerationMemory::default();
-        assert!(!memory.learn("What is 6 times 7?", "42", GenerationSource::Seeded, 0.79));
+        assert!(!memory.learn("What is 6 times 7?", "42", GenerationSource::PseudoAi, 0.79));
         assert!(memory.is_empty());
         assert!(memory.learn("What is 6 times 7?", "42", GenerationSource::Gguf, 1.0));
         let recalled = memory.answer(" what is 6 times 7? ").unwrap();
@@ -308,9 +330,20 @@ mod tests {
     }
 
     #[test]
+    fn retired_source_deserializes_as_other_but_is_not_a_current_pack_label() {
+        assert_eq!(
+            serde_json::from_str::<GenerationSource>("\"seeded\"").unwrap(),
+            GenerationSource::Other
+        );
+        assert_eq!(GenerationSource::from_community_label("chimera"), Some(GenerationSource::Chimera));
+        assert_eq!(GenerationSource::from_community_label("pseudo_ai"), Some(GenerationSource::PseudoAi));
+        assert_eq!(GenerationSource::from_community_label("seeded"), None);
+    }
+
+    #[test]
     fn conflicting_answer_does_not_overwrite_verified_memory() {
         let mut memory = GenerationMemory::default();
-        assert!(memory.learn("capital of France?", "Paris", GenerationSource::Seeded, 1.0));
+        assert!(memory.learn("capital of France?", "Paris", GenerationSource::PseudoAi, 1.0));
         assert!(!memory.learn("capital of France?", "Lyon", GenerationSource::Gguf, 1.0));
         assert_eq!(memory.answer("capital of France?").unwrap().text, "Paris");
     }
@@ -322,7 +355,7 @@ mod tests {
             assert!(memory.learn(
                 &format!("question {i}"),
                 &format!("answer {i}"),
-                GenerationSource::Seeded,
+                GenerationSource::PseudoAi,
                 1.0,
             ));
         }

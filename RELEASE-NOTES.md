@@ -1,5 +1,9 @@
 # Synthexis KeimKern Studio — release notes
 
+## v0.3.21 validation candidate — Craft Anything host migration
+
+Integrates the Craft Anything Harness as the native studio host, removes Seed AI/Seedify functionality and obsolete artifacts, and retains Pseudo-AI, Chimera, Orion-Synthexis API, universal code-based 3D, Spark, and optional GGUF. This validation candidate is not a production-readiness or model-parity claim; see [the v0.3.21 notes](docs/release-notes-v0.3.21.md).
+
 ## v0.3.11 validation candidate — bounded reasoning work
 
 Adds premise-support explanations and single-fact counterfactual checks; bounded symbolic traces for rule applications, derived facts, and answer support; HDC variable binding/unbinding and orthogonal updates; and supported-question decomposition with bounded re-query/scoring and abstention when evidence is unresolved. These are bounded procedural mechanisms, not neural activation interpretability. The recurrent-core feasibility study is not included. Validation-only; no production-readiness or model-parity claim.
@@ -31,8 +35,7 @@ context-keyed exact cache, training single-job/thread caps, video/corpus
 memory caps, attachments honored by Pseudo-AI, GUI per-frame clone removal.
 Targeted suites 219/219; cargo check --all-targets exit 0.
 Validation-only, not production-ready. Windows unsigned; Android
-debug-signed arm64 APK (release/stripped), not store-ready. Seeds,
-seeded-model licenses, and corpus data are not included.
+debug-signed arm64 APK (release/stripped), not store-ready. Corpus data are not included.
 
 ## v0.3.9 validation release — Pseudo-AI brain, sweep, multimodal, benchmarks
 
@@ -49,8 +52,7 @@ no physical-GPU claim). Public benchmarks, Pseudo-AI tier only, 46 suites /
 built locally, not shipped in repo/release) + ensemble/calibration.
 Math/code/LAMBADA remain weak Pseudo-only; no frontier-parity claim.
 Validation-only, not production-ready. Windows unsigned; Android
-debug-signed arm64 APK, not store-ready. Seeds, seeded-model licenses,
-and corpus data are not included; seedify your own models.
+debug-signed arm64 APK, not store-ready. Corpus data are not included.
 
 ## v0.3.8 validation release — integrated Pseudo-AI conditioning
 
@@ -180,8 +182,7 @@ This release also adds bounded, training-free Pseudo-AI generation with
 weighted probabilistic context-free grammars and finite-state transducers.
 Both use explicit user-supplied rules, bounded search, and repeatable
 pseudorandom sampling controlled by a fixed RNG seed (`rng_seed` / `--rng-seed`).
-They do not use Seed AI or Seed AI weights, require neural weights, or execute
-generated code. See
+They require no neural weights and do not execute generated code. See
 [`docs/pseudo-generative-methods.md`](docs/pseudo-generative-methods.md).
 
 ## v0.3.0 package and validation record
@@ -190,21 +191,16 @@ generated code. See
 Pseudo-AI/Real-AI engine: deterministic pseudo-AI tiers (symbolic,
 conversational, coding, adaptive tool-calling/MCP, extractive web summaries,
 classical ML/media, planners, expert systems, FM-index/Random Indexing/
-e-graph/CEGIS/ATN/AIML/case-based/experience-cache IR round, Gate1/2/3 confidence cascade, symbolic round 2 HDC-JEPA/non-neural-TTT/MegaHAL/ontology/reservoir) answer first in kilobytes with tier attribution; seeded
-AI escalates only on low confidence. **Seeded AI files, sources, and
-seeded-model licenses are held back** (project MIT only) — seedify on your
-own machine/GPU per docs/seedify-your-own.md (flagship entropy-4bit+G128,
-Q4_K_M minimum source). Craft Anything is plan-only:
-docs/craft-anything-plan.md. Bench caveats: authored suites with held-out
+e-graph/CEGIS/ATN/AIML/case-based/experience-cache IR round, Gate1/2/3 confidence cascade, symbolic round 2 HDC-JEPA/non-neural-TTT/MegaHAL/ontology/reservoir) answer first in kilobytes with tier attribution; Craft Anything is plan-only at that historical checkpoint: docs/craft-anything-plan.md. Bench caveats: authored suites with held-out
 guards; parity is the exact-answer/template slice, not overall LLM parity.
 
 ## Current architecture
 
-**Chimera is the cooperating recurrence-layer stack inside the Procedurally Generated Seed AI, not a separate model.** The editable starter combines a project-defined, matrix-valued State Matrix; LFM2-style LIV convolution; TTT-E2E-inspired Hidden State; Subspace-LoRA (SuLoRA); 1-bit ROSA recurrence; and Gated DeltaNet, followed by a seeded ternary readout.
+**Chimera is the cooperating recurrence-layer stack inside the KeimKern procedural core, not a separate model.** The editable starter combines a project-defined, matrix-valued State Matrix; LFM2-style LIV convolution; TTT-E2E-inspired Hidden State; Subspace-LoRA (SuLoRA); 1-bit ROSA recurrence; and Gated DeltaNet, followed by a seeded ternary readout.
 
-The State Matrix is a project-defined recurrence inspired at a high level by matrix/selective-state ideas from Mamba 1/2/3. It is not a Mamba model, has its own project-defined equations and implementation, and makes no parity claim. No third-party model weights, sources, or seeded-model licenses are included; optional seedification of user-supplied GGUF/Safetensors is supported (seedify-your-own). RWKV-7/8 and Gemma 4 12B are architectural inspirations only; no standalone RWKV layer or Gemma weights are included.
+The State Matrix is a project-defined recurrence inspired at a high level by matrix/selective-state ideas from Mamba 1/2/3. It is not a Mamba model, has its own project-defined equations and implementation, and makes no parity claim. No third-party model weights or sources are included. RWKV-7/8 and Gemma 4 12B are architectural inspirations only; no standalone RWKV layer or Gemma weights are included.
 
-The prototype does not claim canonical reproduction of its component inspiration papers. Its corpus index is exact phrase lookup, not semantic retrieval; Auto-Learn is a guarded, seed-only experiment. Optional wgpu GPU kernels are included behind the default-on `gpu` feature with CPU fallback. Adapter parity was exercised on llvmpipe (`PHYSICAL_DEVICE_TYPE_CPU`); no physical GPU or RTX 3070 validation is claimed. Active backpropagation and gradient production remain CPU-side; selected prepared-gradient operations can dispatch to wgpu. See `docs/gpu-vram.md`.
+The prototype does not claim canonical reproduction of its component inspiration papers. Its corpus index is exact phrase lookup, not semantic retrieval; Optional wgpu GPU kernels are included behind the default-on `gpu` feature with CPU fallback. Adapter parity was exercised on llvmpipe (`PHYSICAL_DEVICE_TYPE_CPU`); no physical GPU or RTX 3070 validation is claimed. Active backpropagation and gradient production remain CPU-side; selected prepared-gradient operations can dispatch to wgpu. See `docs/gpu-vram.md`.
 
 ## v0.3.0 package artifacts (historical; 2026-12-14)
 

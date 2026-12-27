@@ -12,7 +12,7 @@
 //! COMBINED_GGUF=/path/model.gguf and the cascade runs first exactly as
 //! above; a declined (keimkern-core/orion-synthexis), empty, or
 //! low-confidence Pseudo answer escalates to that GGUF model via
-//! seedcore_lab::gguf_runtime (its chat template is applied inside
+//! keimkern_studio::gguf_runtime (its chat template is applied inside
 //! generate()). The GGUF answer is reported as tier "combined-gguf" with
 //! extra fields escalated/pseudo_tier/pseudo_confidence; "confidence"
 //! keeps the cascade confidence that triggered escalation (the GGUF
@@ -23,8 +23,8 @@
 //! A GGUF load failure is fatal (exit 2) so combined numbers can never
 //! silently degrade to Pseudo-only; a per-prompt generate failure keeps
 //! the original Pseudo answer/tier and warns on stderr.
-use seedcore_lab::cascade::*;
-use seedcore_lab::gguf_runtime::{ChatMessage, GgufRuntime};
+use keimkern_studio::cascade::*;
+use keimkern_studio::gguf_runtime::{ChatMessage, GgufRuntime};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::time::Instant;
@@ -142,7 +142,7 @@ fn main() {
     // A case-timeout kill/restart then reloads from the binary
     // corpus cache in well under a second instead of re-parsing.
     if std::env::var_os("KEIM_RUNNER_READY").is_some() {
-        let corpus = seedcore_lab::pseudo_corpus::warm();
+        let corpus = keimkern_studio::pseudo_corpus::warm();
         println!("{{\"ready\":true,\"corpus\":{corpus}}}");
         std::io::stdout().flush().unwrap();
     }

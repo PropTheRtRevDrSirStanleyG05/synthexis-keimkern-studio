@@ -25,7 +25,7 @@ impl TemporaryExperts {
             .unwrap_or_default()
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "seedcore-experts-{}-{nonce}.bin",
+            "keimkern-experts-{}-{nonce}.bin",
             std::process::id()
         ));
         let file = OpenOptions::new()

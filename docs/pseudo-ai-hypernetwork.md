@@ -2,7 +2,7 @@
 
 ## Scope
 
-Stanley's clarification on 2026-12-13: **the missing Hypernetwork work is on the Pseudo-AI half of the Hybrid engine.** The Procedural Seed AI / Chimera side already has hypernetwork capabilities and is not the target of this addition. Keep this Pseudo-AI work separate from the existing model-core alpha hypernetwork documented in [`alpha-hypernetwork.md`](alpha-hypernetwork.md).
+Stanley's clarification on 2026-12-13: **the missing Hypernetwork work is on the Pseudo-AI half of the Hybrid engine.** The procedural core / Chimera side already has hypernetwork capabilities and is not the target of this addition. Keep this Pseudo-AI work separate from the existing model-core alpha hypernetwork documented in [`alpha-hypernetwork.md`](alpha-hypernetwork.md).
 
 The shared AI Mode conversation proposes task-conditioned generation from an HDC task signature, generating small coefficients or rules on demand, then discarding them after the turn. For this Pseudo-AI integration, the target is a bounded mixture over Pseudo-AI specialist families—not another copy of the Seed/Chimera alpha layer. The router may condition on the prompt and typed intent, emit temporary expert-mix coefficients, and select/rank already available verified specialist candidates. It must not bypass exact-answer checks, argument validation, tool sandboxing, source/evidence requirements, or abstention rules.
 
@@ -22,7 +22,7 @@ The shared link suggests an HDC task hypervector plus a deterministic hash/basis
 
 ## Existing related work and current boundary
 
-- `src/keimkern.rs` already contains a **learned core-side alpha hypernetwork** for per-role/per-projection FiLM coefficients, disabled when `alpha_hyper_rank == 0`. It belongs to the Procedural Seed AI path, not this new Pseudo-AI-side work.
+- `src/keimkern.rs` already contains a **learned core-side alpha hypernetwork** for per-role/per-projection FiLM coefficients, disabled when `alpha_hyper_rank == 0`. It belongs to the procedural core, not this new Pseudo-AI-side work.
 - [`alpha-hypernetwork.md`](alpha-hypernetwork.md) reports that its rank-4 run improved code loss but worsened overall held-out loss and chat loss relative to a byte-matched gate-only arm at 150 steps. This is a reason to gate new routing changes behind paired evaluation, not a reason to claim that all hypernetworks fail.
 - `src/procedural.rs` contains deterministic coordinate-conditioned weight-generation demos. They are useful mechanisms for compute-for-memory experiments, not evidence that generated values improve Pseudo-AI answer quality.
 - **Implemented prototype:** `src/pseudo_hypernet.rs` builds a bounded 128-lane bipolar HDC signature from at most 96 prompt/intent tokens and generates normalized coefficients over symbolic, ML/data, and media specialists. It is deterministic, code-defined, untrained, and its temporary coefficients are discarded after candidate ranking. `ApiConfig::pseudo_hypernetwork` wires it into round-2 specialist selection; the default is `false`, preserving the existing cascade exactly.

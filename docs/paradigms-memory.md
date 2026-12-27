@@ -12,7 +12,7 @@ HDC/VSA, echo-state reservoir, Hebbian/STDP.
 - Tests: `rustc --edition 2021 --test -O src/paradigms_memory.rs` — 7/7 pass
 - Untouched: procedural seed core (BPE), full Chimera recurrence (State
   Matrix / LIV / TTT-E2E Hidden State / SuLoRA / ROSA / Gated DeltaNet),
-  conductor, seeded MLP library, min-3-bpw / native-bpw seedification
+  conductor and external model-library experiments
   rules. These paradigms are runtime-state mechanisms; the bpw rules do
   not apply to them, but byte accounting follows the same discipline:
   stored payload counted explicitly, both arms, every time.

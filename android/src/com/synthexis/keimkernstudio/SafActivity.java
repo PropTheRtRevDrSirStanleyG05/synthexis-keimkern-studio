@@ -6,11 +6,13 @@ import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
+import android.util.Base64;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.content.ContentResolver;
 
 import org.json.JSONArray;
+import org.json.JSONObject;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -33,11 +35,16 @@ public final class SafActivity extends NativeActivity {
     private static final int MODE_FILES = 1;
     private static final int MODE_TREE = 2;
     private static final int MODE_SAVE = 3;
+    private static final int MODE_CREATE_TREE = 4;
     private static final long MAX_FILE_BYTES = 512L * 1024L * 1024L;
     private static final long MAX_TREE_BYTES = 1024L * 1024L * 1024L;
     private static final int MAX_TREE_FILES = 2500;
     private static final int MAX_TREE_DEPTH = 24;
     private static final int BUFFER_BYTES = 64 * 1024;
+    private static final long MAX_GLB_BYTES = 12L * 1024L * 1024L;
+    private static final int MAX_GLB_BASE64_CHARS = (int) (((MAX_GLB_BYTES + 2L) / 3L) * 4L);
+    private static final int MAX_SPARK_PAYLOAD_BYTES = 128 * 1024;
+    private static final String GLB_BASE64_PREFIX = "KEIMKERN_GLTF_BASE64\n";
 
     private final Map<Integer, PendingRequest> pendingRequests = new HashMap<>();
 
@@ -65,7 +72,7 @@ public final class SafActivity extends NativeActivity {
                 backupPath == null ? "" : backupPath);
         runOnUiThread(() -> {
             Intent intent;
-            if (mode == MODE_TREE) {
+            if (mode == MODE_TREE || mode == MODE_CREATE_TREE) {
                 intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
             } else if (mode == MODE_SAVE) {
                 intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
@@ -85,7 +92,7 @@ public final class SafActivity extends NativeActivity {
                 }
             }
             int grantFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION;
-            if (mode == MODE_SAVE) {
+            if (mode == MODE_SAVE || mode == MODE_CREATE_TREE) {
                 grantFlags |= Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
             }
             intent.addFlags(grantFlags | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
@@ -119,6 +126,13 @@ public final class SafActivity extends NativeActivity {
                 }
                 paths = new ArrayList<>();
                 paths.add(saveDocument(uri, request, requestCode));
+            } else if (request.mode == MODE_CREATE_TREE) {
+                Uri treeUri = data.getData();
+                if (treeUri == null) {
+                    throw new IOException("The document provider returned no destination folder.");
+                }
+                paths = new ArrayList<>();
+                paths.add(createSparkProject(treeUri, request.savePayload));
             } else if (request.mode == MODE_TREE) {
                 Uri treeUri = data.getData();
                 if (treeUri == null) {
@@ -161,6 +175,109 @@ public final class SafActivity extends NativeActivity {
             copied.add(result.file.getCanonicalPath());
         }
         return copied;
+    }
+
+    private String createSparkProject(Uri treeUri, String payloadText) throws IOException {
+        if (payloadText == null || payloadText.getBytes(StandardCharsets.UTF_8).length > MAX_SPARK_PAYLOAD_BYTES) {
+            throw new IOException("The Spark starter project exceeds the 128 KiB export limit.");
+        }
+        final JSONObject payload;
+        try {
+            payload = new JSONObject(payloadText);
+        } catch (Exception error) {
+            throw new IOException("The Spark starter project payload is not valid JSON.", error);
+        }
+        String folderName = payload.optString("folder_name", "").trim();
+        if (!safeProjectFolderName(folderName)) {
+            throw new IOException("The Spark project folder name is invalid.");
+        }
+        ArrayList<Uri> created = new ArrayList<>();
+        try {
+            String rootId = DocumentsContract.getTreeDocumentId(treeUri);
+            Uri root = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootId);
+            Uri project = createSafDirectory(root, folderName, created);
+            Map<String, Uri> directories = new HashMap<>();
+            directories.put("", project);
+            JSONArray directoryNames = payload.getJSONArray("directories");
+            if (directoryNames.length() > 3) throw new IOException("The Spark starter lists too many folders.");
+            for (int index = 0; index < directoryNames.length(); index++) {
+                String name = directoryNames.getString(index);
+                if (!("scripts".equals(name) || "mods".equals(name) || "addons".equals(name)) || directories.containsKey(name)) {
+                    throw new IOException("The Spark starter contains an unsupported folder name.");
+                }
+                directories.put(name, createSafDirectory(project, name, created));
+            }
+            JSONArray files = payload.getJSONArray("files");
+            if (files.length() == 0 || files.length() > 8) throw new IOException("The Spark starter file list is invalid.");
+            Set<String> written = new HashSet<>();
+            for (int index = 0; index < files.length(); index++) {
+                JSONObject file = files.getJSONObject(index);
+                String relative = file.getString("path");
+                String content = file.getString("content");
+                if (!isSparkStarterFile(relative) || !written.add(relative)
+                        || content.getBytes(StandardCharsets.UTF_8).length > 64 * 1024) {
+                    throw new IOException("The Spark starter contains an unsupported or oversized file.");
+                }
+                String parentName = "";
+                String fileName = relative;
+                int slash = relative.indexOf('/');
+                if (slash >= 0) {
+                    if (relative.indexOf('/', slash + 1) >= 0) throw new IOException("The Spark starter file path is invalid.");
+                    parentName = relative.substring(0, slash);
+                    fileName = relative.substring(slash + 1);
+                }
+                Uri parent = directories.get(parentName);
+                if (parent == null) throw new IOException("The Spark starter is missing a required folder.");
+                if ("project.json".equals(relative)) {
+                    try {
+                        if (!"stanbeyond-1".equals(new JSONObject(content).optString("format"))) {
+                            throw new IOException("The Spark starter manifest has an unsupported format.");
+                        }
+                    } catch (Exception error) {
+                        if (error instanceof IOException) throw (IOException) error;
+                        throw new IOException("The Spark starter manifest is invalid.", error);
+                    }
+                }
+                Uri document = DocumentsContract.createDocument(
+                        getContentResolver(), parent,
+                        relative.endsWith(".json") ? "application/json" : "text/plain",
+                        fileName);
+                if (document == null) throw new IOException("The document provider could not create a Spark project file.");
+                created.add(document);
+                try (OutputStream output = getContentResolver().openOutputStream(document, "w")) {
+                    if (output == null) throw new IOException("Could not open a Spark project file for writing.");
+                    output.write(content.getBytes(StandardCharsets.UTF_8));
+                    output.flush();
+                }
+            }
+            if (!written.contains("project.json")) throw new IOException("The Spark starter is missing project.json.");
+            return project.toString();
+        } catch (Exception error) {
+            for (int index = created.size() - 1; index >= 0; index--) {
+                try { DocumentsContract.deleteDocument(getContentResolver(), created.get(index)); } catch (Exception ignored) { }
+            }
+            if (error instanceof IOException) throw (IOException) error;
+            throw new IOException("Could not create the Spark starter in the selected folder: " + error.getMessage(), error);
+        }
+    }
+
+    private Uri createSafDirectory(Uri parent, String name, List<Uri> created) throws IOException {
+        Uri directory = DocumentsContract.createDocument(
+                getContentResolver(), parent, DocumentsContract.Document.MIME_TYPE_DIR, name);
+        if (directory == null) throw new IOException("The document provider could not create the Spark project folder.");
+        created.add(directory);
+        return directory;
+    }
+
+    private static boolean safeProjectFolderName(String name) {
+        return !name.isEmpty() && name.length() <= 80 && !name.startsWith(".")
+                && !name.equals("..") && !name.contains("/") && !name.contains("\\")
+                && !name.matches(".*[\\p{Cntrl}].*");
+    }
+
+    private static boolean isSparkStarterFile(String path) {
+        return "project.json".equals(path) || "README-keimkern-spark.md".equals(path)
+                || "scripts/main.lua".equals(path) || "scripts/main.basic".equals(path);
     }
 
     private String copyTree(Uri treeUri, int requestId, String requestedDestination) throws IOException {
@@ -262,9 +379,34 @@ public final class SafActivity extends NativeActivity {
     }
 
     private String saveDocument(Uri uri, PendingRequest request, int requestId) throws IOException {
-        byte[] bytes = request.savePayload.getBytes(StandardCharsets.UTF_8);
-        if (bytes.length > 1024 * 1024) {
-            throw new IOException("The paired-media manifest exceeds the 1 MiB safety limit.");
+        byte[] bytes;
+        if (request.savePayload.startsWith(GLB_BASE64_PREFIX)) {
+            String encoded = request.savePayload.substring(GLB_BASE64_PREFIX.length());
+            if (encoded.isEmpty() || encoded.length() > MAX_GLB_BASE64_CHARS
+                    || (encoded.length() & 3) != 0
+                    || !encoded.matches("[A-Za-z0-9+/]*={0,2}")) {
+                throw new IOException("The GLB export has invalid or oversized Base64 data.");
+            }
+            try {
+                bytes = Base64.decode(encoded, Base64.NO_WRAP);
+            } catch (IllegalArgumentException error) {
+                throw new IOException("The GLB export could not be decoded.", error);
+            }
+            if (bytes.length < 12 || bytes.length > MAX_GLB_BYTES
+                    || bytes[0] != 'g' || bytes[1] != 'l' || bytes[2] != 'T' || bytes[3] != 'F'
+                    || (bytes[4] & 0xff) != 2 || bytes[5] != 0 || bytes[6] != 0 || bytes[7] != 0) {
+                throw new IOException("The export is not a valid, bounded glTF binary (GLB 2.0) file.");
+            }
+            long declaredLength = (bytes[8] & 0xffL) | ((bytes[9] & 0xffL) << 8)
+                    | ((bytes[10] & 0xffL) << 16) | ((bytes[11] & 0xffL) << 24);
+            if (declaredLength != bytes.length) {
+                throw new IOException("The GLB header length does not match the exported data.");
+            }
+        } else {
+            bytes = request.savePayload.getBytes(StandardCharsets.UTF_8);
+            if (bytes.length > 1024 * 1024) {
+                throw new IOException("Text exports exceed the 1 MiB safety limit.");
+            }
         }
         try (OutputStream output = getContentResolver().openOutputStream(uri, "w")) {
             if (output == null) throw new IOException("Could not open the selected export document.");

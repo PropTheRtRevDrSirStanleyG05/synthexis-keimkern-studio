@@ -1,7 +1,7 @@
-//! Low-RAM coding mechanisms before Orion-Synthexis experts (standalone).
+//! Low-RAM coding mechanisms before optional external model routes.
 //!
-//! Stanley (2026-12-12): predictive / non-AI mechanisms specifically for
-//! coding at low RAM, escalating to seeded experts only when needed.
+//! Predictive and lightweight coding mechanisms with optional escalation
+//! to a configured external model when needed.
 //! Tiers: on-disk repo index (trigram + symbol graph + AST-summary cache),
 //! diff-only context assembly, local n-gram/ROSA completion over the repo,
 //! incremental affected-test selection, patch verification sandbox, LSP
@@ -1740,7 +1740,7 @@ impl LowRamCoder {
 
 // ---------- GUI coding panel (egui; one-line lib.rs wiring) ----------
 pub fn coding_panel(
-    ui: &mut eframe::egui::Ui,
+    ui: &mut egui_37::Ui,
     coder: &mut LowRamCoder,
     task: &mut String,
     last: &mut Option<CodeAnswer>,

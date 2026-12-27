@@ -10,9 +10,8 @@
 //! recorded back to the bus).
 //!
 //! Weights are stored packed ternary (i8 codes + per-matrix scale)
-//! plus trainable low-rank residuals. Deterministic initialization at
-//! creation, then stored/persisted like normal weights — no seed
-//! regeneration (Seed AI removed 2026-12-25).
+//! plus trainable low-rank residuals. Deterministic initialization occurs
+//! at creation; weights are then persisted and reused like normal model weights.
 //!
 //! Presets are effective reasoning COMPUTE (parameter-passes), not
 //! stored knowledge: Off = single pass, 1B = 10 passes (default),

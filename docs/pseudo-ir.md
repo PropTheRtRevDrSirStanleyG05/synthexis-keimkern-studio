@@ -1,54 +1,28 @@
-# Pseudo-AI IR round (Google-chat items, pre-release)
+# Pseudo-AI IR mechanisms
 
-Stanley, 2026-12-12: add the promising items from the Google
-chat quickly before releasing. Only missing mechanisms were
-implemented — PPM/HDC/BM25/SAT/genetic/MCTS/HTN already in
-tree were not duplicated. Code: `src/pseudo_ir.rs`, wired
-into cascade `Tier::Pseudo` (explicit shapes, anti-hijack)
-and registered in `lib.rs`. Bench:
-`examples/pseudo_ir_bench.rs`. Tests: 11 in-module
-(22 runs incl. cascade path-include).
+This 2026-12-12 update records mechanisms added to `src/pseudo_ir.rs` and wired into the Pseudo-AI cascade with explicit request shapes and fail-upward behavior. It complements the existing PPM/HDC/BM25/SAT/genetic/MCTS/HTN mechanisms rather than duplicating them. See `examples/pseudo_ir_bench.rs` for the local synthetic checks.
 
 | Mechanism | What it does | Shape / API |
 |---|---|---|
-| mmap FM-index | BWT backward-search count + sampled-SA locate; serialized flat blob, zero-copy `FmView` over mmap'd bytes (`MappedFile`, real unix mmap, read fallback) | `fm count: PAT in TEXT`, `FmIndex::build/view`, `FmView::count/locate` |
-| Random Indexing | Sparse ternary index vectors, context accumulation, cosine semantics without trained embeddings | `similar: WORD`, `RandomIndexing::train/nearest` |
-| E-graph | Equality saturation (const fold, identities, commutativity, distributivity-lite, a+a=2a), cheapest extraction | `simplify: EXPR` |
-| CEGIS | Sketch holes enumerated, counterexample-guided vs oracle/examples | `cegis: x * ? + ? ; x=1->5, x=2->8` |
-| ATN | Augmented transition network, registers, command -> structured IR | `atn: remind me to call mom tomorrow` |
-| AIML/ChatScript | Wildcard patterns (`*`/`_`), that/topic, `<srai>`, `<star/>` | `aiml: my name is Stanley` |
-| Case-based reasoning | Weighted frame retrieval, `{slot}` adaptation, retain/dedupe | `case: lang=rust,error=borrow` |
-| Experience cache | HDC prompt hypervector (1024-bit) -> verified IR only | `experience: sort a list` |
-| Compact IR protocol | Prefix-opcode IR encoding + `KEIMIR1` checksummed seeded-fallback packet | `ir: add(x * 3, 42)`, `fallback_packet/parse_fallback_packet` |
-| Gate1/2/3 | Exact (>=0.98) -> pseudo (conf/coverage/verifier/novelty score) -> seeded fallback; wake-rate stats | `gate: pseudo=0.95 coverage=1 novelty=0 verifier=1` |
+| mmap FM-index | BWT backward-search count and sampled-SA locate; flat serialized blob with zero-copy `FmView` over mapped bytes | `fm count: PAT in TEXT`, `FmIndex::build/view`, `FmView::count/locate` |
+| Random Indexing | Sparse ternary index vectors and context accumulation for cosine similarity without trained embeddings | `similar: WORD`, `RandomIndexing::train/nearest` |
+| E-graph | Equality saturation with bounded arithmetic rewrites and cheapest extraction | `simplify: EXPR` |
+| CEGIS | Enumerates sketch holes and refines against examples or an oracle | `cegis: x * ? + ? ; x=1->5, x=2->8` |
+| ATN | Augmented transition network with registers, mapping commands to structured IR | `atn: remind me to review the draft tomorrow` |
+| AIML/ChatScript | Wildcard patterns (`*`/`_`), that/topic, `<srai>`, and `<star/>` substitution | `aiml: my name is Test User` |
+| Case-based reasoning | Weighted frame retrieval, `{slot}` adaptation, and deduplicated retention | `case: lang=rust,error=borrow` |
+| Experience cache | HDC prompt hypervector mapped to verified IR only | `experience: sort a list` |
+| Confidence gate | Exact (>=0.98) -> covered Pseudo-AI (confidence and score thresholds) -> escalation | `GateSignals` / `gate_decide` |
 
-## Measured (bench, this host)
+## Measured checks
 
-- FM-index: 26,000 B corpus, index 58,737 B, count exact
-  (200), locate exact. Honest limit: checkpoint/sample
-  overhead makes the index larger than a small corpus;
-  the win is mmap residency (page cache, not heap) and
-  O(pattern) count at large corpus scale, not compression
-  at toy scale. A wavelet-tree Occ would shrink it.
-- Random Indexing: sim(cat,dog)=0.867 vs sim(cat,quantum)
-  =-0.052 after 8 training passes, resident 41,440 B.
-- E-graph: `x*1+0 -> x`, `(x+2)+3 -> (x+5)`,
-  `2*3+x*0 -> 6`; soundness spot-checked vs evaluation.
-- CEGIS: `x*?+?` with one example + oracle converged to
-  `((x*3)+2)` in 2 iterations, 1 counterexample.
-- ATN: `remind(task("call mom"), when("tomorrow"))`.
-- Compact IR: 15 B vs 16 B text on the bench expr (wins
-  grow with expression size); packet roundtrip + corrupt
-  packet rejected by checksum.
-- Gates: Exact/Pseudo serve, Seeded escalates (score 0.13).
+- FM-index: 26,000-byte corpus, 58,737-byte index, exact count (200) and locate results. The small-corpus index is larger than its input; the intended benefit is mmap residency and scalable count lookup, not toy-scale compression.
+- Random Indexing: `sim(cat,dog)=0.867` and `sim(cat,quantum)=-0.052` after eight training passes; resident estimate 41,440 bytes.
+- E-graph: `x*1+0 -> x`, `(x+2)+3 -> (x+5)`, and `2*3+x*0 -> 6`; soundness was spot-checked against evaluation.
+- CEGIS: `x*?+?` converged to `((x*3)+2)` in two iterations with one counterexample.
+- ATN: `remind(task("review the draft"), when("tomorrow"))`.
+- Gate: exact and covered Pseudo-AI responses serve; a low-confidence example escalates (score 0.13).
 
 ## Limits
 
-Explicit payload shapes for most mechanisms (natural intent
-routing into them is router work); AIML builtin set is
-small; CBR/experience start empty and learn only from
-verified/retained cases; e-graph rewrites are integer
-identities only; CEGIS holes are integer constants (<=3).
-Everything declines (fail-upward) outside coverage; Gate3
-is the seeded expert via the compact-IR packet, verified
-on return before serving.
+Most mechanisms require explicit payload shapes; natural-language routing into them is separate. The AIML builtin set is small. Case-based and experience stores start empty and retain only verified cases. E-graph rewrites cover bounded integer identities, and CEGIS holes are limited to integer constants in `[-4, 12]` with at most three holes. Outside coverage, mechanisms decline so the containing Pseudo-AI cascade can decide whether to escalate. This module does not generate model responses or execute external actions.

@@ -1,12 +1,7 @@
-//! Native binary/ternary tensor storage for the seedified library.
+//! Native binary/ternary tensor storage for compact model formats.
 //!
-//! Native low-bit models (PrismML Bonsai binary Q1_0 at 1.125 bpw,
-//! Ternary Bonsai PTQ1_0 at 1.75 bpw, DeepGrove Maple per-row ternary,
-//! Microsoft BitNet b1.58) already store less information per weight
-//! than the 3 bpw seedify tier. Seedifying them would EXPAND them and
-//! add reconstruction error. This module stores them natively instead:
-//! codes + group scales, bit-exact round-trip, same byte accounting the
-//! combined-intelligence selector uses for seed tensors (byte_len).
+//! This module stores low-bit tensors as native codes plus group scales and
+//! reports exact payload sizes, preserving each format's binary/ternary layout.
 //!
 //! Container: `KEIMNAT1`, version 1. Tensor kinds:
 //! - Binary: 1 sign bit/weight + f16 scale per group (Q1_0-style,
@@ -300,8 +295,8 @@ pub fn decode_lowbit(
 /// exactly (within `tol` relative) on {-s,0,+s} (ternary) or {-s,+s}
 /// (binary). Returns codes + f16 scale bits, or None if not native.
 /// This is the import path for unpacked safetensors releases
-/// (e.g. *-unpacked FP16 repos) — no seedify, no error added beyond
-/// f16 scale rounding, which is reported by `verify_against`.
+/// (e.g. *-unpacked FP16 repos) — no intermediate model expansion; any
+/// f16 scale-rounding error is reported by `verify_against`.
 pub fn detect_native(
     values: &[f32],
     group: usize,
@@ -388,77 +383,12 @@ pub fn ternary_entropy_bpw(zero_fraction: f64) -> f64 {
     h(z) + 2.0 * h(p)
 }
 
-/// Seedifying a native model at `seed_bpw` expands it by this factor
-/// (plus reconstruction error). >1 means: do not seedify, store native.
-pub fn seedify_expansion_factor(native_bpw: f64, seed_bpw: f64) -> f64 {
-    seed_bpw / native_bpw
-}
-
 /// Hybrid sizing: native base + seed residual at `residual_bpw` on a
 /// `fraction` of tensors. Only worth it if residual buys generation
 /// quality the native model lacks (e.g. heretic LoRA baked as residual
 /// instead of re-ternarizing: exact merge, no code flipping).
 pub fn hybrid_bpw(native_bpw: f64, residual_bpw: f64, fraction: f64) -> f64 {
     native_bpw + residual_bpw * fraction.clamp(0.0, 1.0)
-}
-
-// ------------------------------------------------------------ bpw policy
-/// Stanley rule (2026-12-12): native binary/ternary models are stored
-/// at native bpw (binary ~1.125 with scales, ternary ~1.58-1.75);
-/// every non-native-quantized model stays at minimum 3 bpw. Seedify
-/// below 3 bpw is refused unless a native tensor type is detected or
-/// declared — and then the native lossless path is used instead of
-/// seedifying (seedifying native weights only expands + adds error).
-pub const NON_NATIVE_MIN_BPW: f64 = 3.0;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum BpwDecision {
-    /// Store natively at this bpw (lossless codes+scales).
-    NativeLossless { bpw: f64 },
-    /// Seedify at requested bpw (>= 3 for non-native).
-    Seedify { bpw: f64 },
-}
-
-/// Decide storage for one tensor/model.
-/// `native_bpw`: Some(bpw) if native binary/ternary detected/declared.
-/// `requested_bpw`: seedify preset bpw the caller asked for.
-pub fn bpw_policy(native_bpw: Option<f64>, requested_bpw: f64) -> Result<BpwDecision, String> {
-    if let Some(nb) = native_bpw {
-        if !(nb > 0.0) || nb >= NON_NATIVE_MIN_BPW {
-            return Err(format!(
-                "native_lowbit: declared native bpw {nb} is not below {NON_NATIVE_MIN_BPW}; \
-                 not a native low-bit tensor"
-            ));
-        }
-        // Native always wins: lossless and smaller than any seed tier.
-        return Ok(BpwDecision::NativeLossless { bpw: nb });
-    }
-    if requested_bpw < NON_NATIVE_MIN_BPW {
-        return Err(format!(
-            "seedify refused: {requested_bpw:.2} bpw is below the {NON_NATIVE_MIN_BPW:.0} bpw \
-             minimum for non-native models (Stanley rule 2026-12-12); below-3bpw is only \
-             for detected/declared native binary/ternary tensors, stored losslessly"
-        ));
-    }
-    Ok(BpwDecision::Seedify { bpw: requested_bpw })
-}
-
-/// Guard for seedify entry points: call before seedifying a source.
-/// `native_detected` = detect_native() found binary/ternary structure,
-/// or the source format declares a native type (Q1_0/PTQ1_0/PQ2_0/
-/// TQ2_0/I2_S GGUF types, Maple/Bonsai/BitNet manifests).
-pub fn guard_packed_bpw(requested_bpw: f64, native_detected: bool) -> Result<(), String> {
-    if native_detected {
-        return Err(
-            "seedify refused: native binary/ternary source detected — store via \
-             native_lowbit lossless path at native bpw, do not seedify"
-                .into(),
-        );
-    }
-    match bpw_policy(None, requested_bpw)? {
-        BpwDecision::Seedify { .. } => Ok(()),
-        BpwDecision::NativeLossless { .. } => unreachable!(),
-    }
 }
 
 // ------------------------------------------------------------ container
@@ -667,8 +597,8 @@ pub fn import_unpacked(
         }
         let row = shape.last().copied().unwrap_or(0);
         let mut chosen: Option<(NativeKind, usize, Vec<u8>)> = None;
-        // Norms/biases/small tensors stay raw (seedify v2 same rule);
-        // a constant 1-D tensor would otherwise "detect" as binary.
+        // Norms/biases/small tensors stay raw; a constant 1-D tensor
+        // would otherwise "detect" as binary.
         let eligible = shape.len() >= 2 && numel >= 4096;
         // Prefer densest exact representation: binary, ternary dense.
         for (group, allow_zero, kind) in [
@@ -1178,9 +1108,6 @@ mod tests {
 
     #[test]
     fn analysis_math() {
-        // Seedifying native models at 3bpw expands them.
-        assert!(seedify_expansion_factor(1.125, 3.0) > 2.6);
-        assert!(seedify_expansion_factor(1.75, 3.0) > 1.7);
         // Maple zero fraction entropy headroom.
         let e = ternary_entropy_bpw(0.39);
         assert!(e > 1.45 && e < 1.6, "entropy {e}");
@@ -1189,34 +1116,5 @@ mod tests {
         assert!((hybrid_bpw(1.75, 3.0, 0.1) - 2.05).abs() < 1e-9);
     }
 
-    #[test]
-    fn bpw_policy_stanley_rule() {
-        // Non-native: below 3bpw refused, 3+ allowed.
-        assert!(bpw_policy(None, 1.0).is_err());
-        assert!(bpw_policy(None, 2.99).is_err());
-        assert_eq!(
-            bpw_policy(None, 3.0).unwrap(),
-            BpwDecision::Seedify { bpw: 3.0 }
-        );
-        assert_eq!(
-            bpw_policy(None, 6.0).unwrap(),
-            BpwDecision::Seedify { bpw: 6.0 }
-        );
-        // Native binary/ternary: stored losslessly at native bpw,
-        // whatever seedify preset was requested.
-        assert_eq!(
-            bpw_policy(Some(1.125), 3.0).unwrap(),
-            BpwDecision::NativeLossless { bpw: 1.125 }
-        );
-        assert_eq!(
-            bpw_policy(Some(1.75), 1.0).unwrap(),
-            BpwDecision::NativeLossless { bpw: 1.75 }
-        );
-        // Fake native declaration at/above 3bpw refused.
-        assert!(bpw_policy(Some(3.0), 3.0).is_err());
-        // Seedify guard: native source must not be seedified at all.
-        assert!(guard_packed_bpw(3.0, true).is_err());
-        assert!(guard_packed_bpw(1.0, false).is_err());
-        assert!(guard_packed_bpw(3.0, false).is_ok());
-    }
+
 }

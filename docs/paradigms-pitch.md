@@ -5,8 +5,8 @@ then "add them ALL, anywhere/everywhere possible". All 19 surfaces below
 were implemented as standalone spikes (no crate deps, own RNG) and ablated
 deterministically at matched bytes (compute multipliers stated where they
 differ). Synthetic mechanism evidence — sign and shape, not KeimKern-scale
-effect sizes. Full Chimera kept, BPE token-level, min-3bpw/non-native and
-native-bpw seeded rules unchanged. Modules are not yet wired into
+effect sizes. The shared Chimera recurrence and BPE token path remain the common
+model integration surface. Modules are not yet wired into
 lib.rs/conductor (parallel rounds own those files); integration order at
 the end.
 
@@ -28,12 +28,12 @@ Files: `src/paradigms_memory.rs`, `src/paradigms_dynamics.rs`,
 | Active inference / EFE | conductor + tool routing exploration | cum. reward 68.30 vs greedy 56.81 / UCB 61.17; wrong beta loses badly | **keep**, beta by horizon |
 | Koopman dynamics | JEPA latent predictor on smooth surfaces | Duffing rollout 0.000231 vs MLP 0.00282; switching map loses 10x | keep conditionally (smooth latents only) |
 | Neural ODE / SSM dt-awareness | tool/agent loops, irregular time | irregular-dt RK4 0.00554 vs dt-blind 0.06986; fixed-dt neutral | **keep dt-awareness** (Euler-dt compute-matched) |
-| Energy-based models | candidate reranking, novel experts | in-pool 0.688 vs softmax 0.594; novel-pool 0.416 vs 0.104; abstention AUROC loses | **keep** for reranking; energies uncalibrated for abstention |
+| Energy-based models | candidate reranking, new backends | in-pool 0.688 vs softmax 0.594; novel-pool 0.416 vs 0.104; abstention AUROC loses | **keep** for reranking; energies uncalibrated for abstention |
 | Diffusion LM head | patch infill/editing, constrained generation | diff8 85.5% vs AR greedy 58.6%, beam8 89.0% matched compute; checksum 60.0% vs beam 15.3% | keep narrow (infill/constraints; loses causal chains to beam) |
 | Latent MCTS | tool-sequence planning over JEPA energy | trap world 15/18 vs greedy 2/18; open world 95x overhead for nothing; replanning survives model noise | **keep** with replanning + rollout exploration |
 | Verifier test-time compute | patch harness best-of-k | hybrid best-of-8 91.8% vs single ~35%, majority 82.7% (compute x9.6); weak verifier wastes samples | **keep, strongest**; spend on test quality before k>8 |
 | Self-distillation / consistency | data harvest from own outputs | consistency 66.1% vs plain 65.4% vs base 64.4% | keep small (+0.6pt); soft self-distill neutral |
-| Bayesian uncertainty routing | conductor expert selection | posterior 0.812 vs point 0.765 vs oracle 0.863 (unequal evidence); misspecified prior loses | **keep** |
+| Bayesian uncertainty routing | conductor backend selection | posterior 0.812 vs point 0.765 vs oracle 0.863 (unequal evidence); misspecified prior loses | **keep** |
 | Evolution strategies | non-differentiable routing/halting blocks | ES 0.1043 vs FD-GD 0.2269; CE-surrogate GD 0.0673 beats ES | keep only where no surrogate exists |
 | Curriculum ordering | training schedule | final MSE identical to shuffled; anti-curriculum marginally best | **lose**; no ordering machinery |
 | Synthetic data | procedural task generation | true-rule synth -42% MSE; shifted-rule +74% worse | **keep** gated on generator fidelity |
@@ -61,13 +61,13 @@ verifier/MCTS/Bayesian routing spend test-time compute to make a small
 active model (1-2B of 122B+) behave like a bigger one; predictive
 coding and EBM rerank/refine without resident weights; dt-aware SSM
 matches agent/tool loops where time is irregular. None replaces Chimera
-recurrence, seeded experts, or next-token CE — they are conductor,
+recurrence, configured generation backends, or next-token CE — they are conductor,
 memory, routing, planning, and training surfaces around that core.
 
 ## Integration order
 
 1. Verifier best-of-8 hybrid in patch harness (strongest, harness exists).
-2. Bayesian + EFE conductor routing (unequal-evidence experts, exploration).
+2. Bayesian + EFE conductor routing (unequal-evidence backends, exploration).
 3. HDC agent-state binding (bytes win, trivial compute).
 4. Titans memory for agents (generalizing long-term, surprise floor).
 5. Latent MCTS over tool sequences (JEPA energy value, replanning).

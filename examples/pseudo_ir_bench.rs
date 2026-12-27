@@ -1,6 +1,5 @@
-//! Pseudo-AI IR-round bench: FM-index, Random Indexing,
-//! e-graph, CEGIS, ATN, AIML, CBR, experience cache, compact
-//! IR, Gate1/2/3. Run:
+//! Pseudo-AI symbolic reasoning bench: FM-index, Random Indexing,
+//! e-graph, CEGIS, ATN, AIML, CBR, experience cache, and confidence routing. Run:
 //! rustc -O --edition 2021 examples/pseudo_ir_bench.rs -o /tmp/pirb && /tmp/pirb
 #[path = "../src/pseudo_ir.rs"]
 mod pseudo_ir;
@@ -11,13 +10,12 @@ use std::time::Instant;
 fn main() {
     let t0 = Instant::now();
     // FM-index over a repeated corpus.
-    let corpus = "the seeded expert generates weights on demand and discards them; \
-        pseudo tiers answer first; the conductor mixes only when needed. ".repeat(200);
+    let corpus = "pseudo tiers answer directly; low confidence can request a bounded escalation. ".repeat(200);
     let idx = FmIndex::build(corpus.as_bytes());
     let view = idx.view();
-    let count = view.count(b"seeded expert");
+    let count = view.count(b"bounded escalation");
     let locs = view.locate(b"conductor", 4);
-    println!("FM-index: corpus {} B, index {} B, count(seeded expert)={}, locate(conductor)={:?}",
+    println!("FM-index: corpus {} B, index {} B, count(bounded escalation)={}, locate(conductor)={:?}",
         corpus.len(), idx.resident_bytes(), count, locs);
     assert_eq!(count, 200);
 
@@ -67,14 +65,11 @@ fn main() {
     cache.retain_verified("sort a list", "sort(xs)", true);
     println!("Experience: {:?}", cache.lookup("sort a list").unwrap());
 
-    // Compact IR + fallback packet + gates.
+    // Symbolic IR parsing and exact/pseudo/escalation routing.
     let e = parse_ir("add(x * 3, 42)").unwrap();
-    let mut bytes = Vec::new();
-    encode_ir(&e, &mut bytes);
-    let packet = fallback_packet(&e, 0.42);
-    println!("Compact IR: {} B vs text {} B; fallback packet {} B roundtrip={}",
-        bytes.len(), e.to_string().len(), packet.len(),
-        parse_fallback_packet(&packet).unwrap().0 == e);
+    let canonical = e.to_string();
+    assert_eq!(parse_ir(&canonical).unwrap(), e);
+    println!("Symbolic IR roundtrip: {canonical}");
     for s in [
         GateSignals { exact_conf: 1.0, pseudo_conf: 0.0, coverage: 0.0,
             novelty: 0.0, verifier: 0.0 },

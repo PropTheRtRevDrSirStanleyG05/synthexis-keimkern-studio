@@ -1,8 +1,8 @@
-# Procedural eval — Synthexis KeimKern Studio
+# Evaluation suite — KeimKern and Orion-Synthexis
 
-Evaluation design for the Procedurally Generated Seed AI core (with Chimera recurrence layers inside it) and its harness: retrieval/context injection, constrained patch format, and compiler/test feedback.
+This directory contains bounded deterministic task fixtures, Pseudo-AI benchmark corpora, API runners, and output comparators. The procedural task set evaluates narrow model/dev workflows; it is not a standalone product tier or evidence of general conversation/coding capability. The Craft Anything Harness is the project-aware editing and verification workflow.
 
-**All task data here is procedural** (deterministic template generation, stdlib Python only). Every record carries `"source": "procedural"` and `"procedural": true`. These scores measure performance on generated task families, not general conversation or coding ability.
+**The generated task manifests are procedural** (deterministic template generation, stdlib Python only). Public benchmark corpora in this directory are separate inputs and must be evaluated under their own manifests. Scores remain limited to the exact task sets and do not establish general conversation or coding ability.
 
 ## Files
 

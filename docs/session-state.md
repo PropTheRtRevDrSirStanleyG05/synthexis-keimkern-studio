@@ -41,7 +41,7 @@ same state; neither side starts cold.
   and marked conflicted. Same-source duplicates are idempotent. Querying
   is case-insensitive exact matching, not entity extraction or inference.
 - **JEPA + TTT-E2E execution** — both layers run in the shared
-  `KeimModel` path. Pseudo absorption, Seeded generation, and the
+  `KeimModel` path. Pseudo-AI absorption, Chimera generation, and the
   combined GGUF route persist recurrence state and report actual layer
   steps. The checkpoint stores their learned parameters and optimizer
   step counts; the session stores per-conversation recurrence state.
@@ -99,9 +99,9 @@ token count.
 - Token accounting for generated turns is delta prompt tokens plus
   generated tokens. The combined GGUF response separately reports
   TTT-E2E and JEPA prompt, generated-token and EOG recurrence steps.
-- Seeded flagship experts are not yet hosted in the API process;
-  the generated side is KeimKern core. Expert sessions join the same
-  carrier (their TTT bridge state is the `ttt_blob`).
+- Generated sessions use the configured Chimera or GGUF backend and
+  share the same session-state carrier, including persisted Chimera
+  recurrence state.
 - The API exposes only `orion-synthexis`; Pseudo-AI-first and generated
   calls share session state under that combined model ID and the same
   `session_id`. Legacy pseudo-only model IDs are rejected.

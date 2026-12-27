@@ -5,8 +5,8 @@
 //! error diagnosis, concepts, git/sql/regex). Stub expert: escalation
 //! = miss, except generation-wins where escalation is correct.
 //! Run: cargo run --release --example pseudo_conv_code_bench
-use seedcore_lab::cascade::*;
-use seedcore_lab::conversational;
+use keimkern_studio::cascade::*;
+use keimkern_studio::conversational;
 use std::collections::HashMap;
 use std::time::Instant;
 

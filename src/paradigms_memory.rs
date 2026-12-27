@@ -24,15 +24,13 @@
 //!    1998): unsupervised local updates — Oja's rule for feature learning,
 //!    spike-timing-dependent plasticity for directional sequence learning.
 //!
-//! KeimKern mapping: the procedural seed core (BPE, full Chimera recurrence
+//! KeimKern mapping: the procedural core (BPE, full Chimera recurrence
 //! kept — State Matrix / LIV / TTT-E2E / SuLoRA / ROSA / Gated DeltaNet),
 //! conductor, and seeded MLP library are untouched by these spikes. The
-//! min-3-bpw / native-bpw seedification rules are likewise unchanged; they
-//! do not apply to these runtime-state paradigms, but byte accounting here
-//! follows the same spirit: stored payload bytes are counted explicitly,
-//! and where a structure is regenerable from a seed (echo-state reservoir,
-//! random projections) both accountings — seed+readout vs materialized —
-//! are reported, never silently the flattering one.
+//! Runtime-state paradigms are separate from model-weight storage. Byte
+//! accounting here reports stored payloads explicitly; where a structure is
+//! regenerable from deterministic initialization (echo-state reservoir,
+//! random projections), both compact and materialized sizes are reported.
 //!
 //! Standalone (own RNG, no crate deps) so parallel rounds can wire it into
 //! lib.rs later; the example includes it via #[path]. Ablations live in
@@ -163,7 +161,7 @@ pub struct TitansMemory {
 
 impl TitansMemory {
     /// Deterministic dense initialization for Tier 1 use. Values are fixed
-    /// coordinate functions, not PRNG-derived basis tiles or seeded weights.
+    /// coordinate functions, not pseudorandom basis tiles or initializer-generated weights.
     pub fn new_dense_deterministic(d: usize, h: usize) -> Self {
         assert!(d > 0 && h > 0, "Titans dimensions must be non-zero");
         let s1 = (1.0 / d as f32).sqrt();

@@ -23,7 +23,7 @@
       "properties": {
         "question": { "type": "string", "minLength": 1, "maxLength": 4096 },
         "answer": { "type": "string", "minLength": 1, "maxLength": 24576 },
-        "source": { "enum": ["seeded", "gguf", "frontier_agent", "human_authored", "other"] },
+        "source": { "enum": ["pseudo_ai", "chimera", "gguf", "external_api", "frontier_agent", "human_authored", "other"] },
         "provenance": { "type": "string", "minLength": 1, "maxLength": 8192 },
         "evidence": {
           "type": "array",

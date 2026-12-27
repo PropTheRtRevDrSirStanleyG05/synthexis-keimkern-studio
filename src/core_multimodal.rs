@@ -1,11 +1,7 @@
-//! Encoder-free multimodal input for the KeimKern core (Stanley,
-//! 2026-12-12): seeded library models have native multimodality REMOVED;
-//! the core provides multimodality inspired by Gemma 4 12B's unified
-//! encoder-free design (docs/gemma4-multimodal-research.md): raw image
-//! patches (48x48 RGB) and raw 16 kHz audio chunks (40 ms / 640 samples)
-//! are projected directly into the core's hidden embedding space and
-//! consumed by the shared Chimera recurrence — no vision/audio encoder
-//! tower anywhere.
+//! Encoder-free multimodal input for the KeimKern Chimera core:
+//! raw image patches (48x48 RGB) and raw 16 kHz audio chunks (40 ms / 640 samples)
+//! are projected directly into the core's hidden embedding space and consumed
+//! by the shared Chimera recurrence — no vision/audio encoder tower is used.
 //!
 //! Honest limits: the projection is a seeded ternary basis projection
 //! (procedural, like every KeimKern weight) over bounded patch/chunk
@@ -408,17 +404,16 @@ pub struct CoreMultimodalPanel {
 }
 
 pub fn core_multimodal_panel(
-    ui: &mut eframe::egui::Ui,
+    ui: &mut egui_37::Ui,
     panel: &mut CoreMultimodalPanel,
     session: &std::sync::Arc<std::sync::Mutex<Option<(KeimModel, KeimState)>>>,
     role: usize,
 ) {
     ui.heading("Core multimodality · encoder-free (Gemma 4 12B-inspired)");
     ui.label(
-        "Seeded library models carry no native multimodality; the core projects raw \
-         48x48 image patches and 40 ms audio chunks directly into Chimera hidden space. \
-         Projection is seeded/procedural, not trained — media conditions state; recognition \
-         is not claimed. Load a checkpoint in the chat panel first.",
+        "Chimera projects raw 48x48 image patches and 40 ms audio chunks directly into hidden space. \
+         This deterministic procedural projection conditions state; image recognition and \
+         speech understanding are not claimed. Load a Chimera checkpoint in the chat panel first.",
     );
     ui.horizontal(|ui| {
         ui.label("Media file (PNG/JPEG/BMP/WAV):");

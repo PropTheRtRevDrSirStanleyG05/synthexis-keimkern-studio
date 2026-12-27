@@ -8,8 +8,8 @@
 //! separate modules. Chimera Memory Layers stay shared across
 //! tiers via the ChimeraState bus in production and are not
 //! absorbed into this Tier-1 runner.
-use seedcore_lab::cascade::*;
-use seedcore_lab::pseudo_ai_generation_learning::GenerationMemory;
+use keimkern_studio::cascade::*;
+use keimkern_studio::pseudo_ai_generation_learning::GenerationMemory;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -25,7 +25,7 @@ fn make() -> Cascade<Decline, Decline> {
     {
         let mut brain = thresholds.brain.lock().unwrap();
         match std::env::var("KEIMKERN_REASONING_PRESET") {
-            Ok(v) => match seedcore_lab::reasoning_core::ReasoningPreset::from_label(&v) {
+            Ok(v) => match keimkern_studio::reasoning_core::ReasoningPreset::from_label(&v) {
                 Some(preset) => brain.reasoning_preset = preset,
                 // Bench validity: an invalid preset must error, never
                 // silently run under a different label.
@@ -51,12 +51,12 @@ fn make() -> Cascade<Decline, Decline> {
         match std::env::var("KEIMKERN_REASONING_CORE").as_deref() {
             Ok("full") => {
                 static CORE: std::sync::OnceLock<
-                    std::sync::Arc<seedcore_lab::reasoning_core::ReasoningCore>,
+                    std::sync::Arc<keimkern_studio::reasoning_core::ReasoningCore>,
                 > = std::sync::OnceLock::new();
                 brain.reasoning_core = Some(
                     CORE.get_or_init(|| {
-                        std::sync::Arc::new(seedcore_lab::reasoning_core::ReasoningCore::new(
-                            seedcore_lab::reasoning_core::ReasoningConfig::full(),
+                        std::sync::Arc::new(keimkern_studio::reasoning_core::ReasoningCore::new(
+                            keimkern_studio::reasoning_core::ReasoningConfig::full(),
                         ))
                     })
                     .clone(),
@@ -64,12 +64,12 @@ fn make() -> Cascade<Decline, Decline> {
             }
             Ok("tiny") => {
                 static CORE: std::sync::OnceLock<
-                    std::sync::Arc<seedcore_lab::reasoning_core::ReasoningCore>,
+                    std::sync::Arc<keimkern_studio::reasoning_core::ReasoningCore>,
                 > = std::sync::OnceLock::new();
                 brain.reasoning_core = Some(
                     CORE.get_or_init(|| {
-                        std::sync::Arc::new(seedcore_lab::reasoning_core::ReasoningCore::new(
-                            seedcore_lab::reasoning_core::ReasoningConfig::tiny(),
+                        std::sync::Arc::new(keimkern_studio::reasoning_core::ReasoningCore::new(
+                            keimkern_studio::reasoning_core::ReasoningConfig::tiny(),
                         ))
                     })
                     .clone(),
@@ -121,7 +121,7 @@ fn main() {
     // A case-timeout kill/restart then reloads from the binary
     // corpus cache in well under a second instead of re-parsing.
     if std::env::var_os("KEIM_RUNNER_READY").is_some() {
-        let corpus = seedcore_lab::pseudo_corpus::warm();
+        let corpus = keimkern_studio::pseudo_corpus::warm();
         println!("{{\"ready\":true,\"corpus\":{corpus}}}");
         std::io::stdout().flush().unwrap();
     }

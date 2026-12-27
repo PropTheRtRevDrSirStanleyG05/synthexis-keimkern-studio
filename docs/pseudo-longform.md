@@ -23,7 +23,7 @@ brain finalize bottleneck with attribution.
 
 Honest limits: composition is structural/grounded, not frontier
 invention. Novel factual specifics without sources, deep domain
-code, and truly original long-form still escalate to seeded experts.
+code, and truly original long-form still escalate to the configured generation backend.
 No LLM-parity claim. Tests: 8 module + cascade integration;
 bench in module tests (400 compositions).
 

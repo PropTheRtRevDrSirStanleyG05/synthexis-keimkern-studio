@@ -169,7 +169,7 @@ impl MegaHal {
             "the quick brown fox jumps over the lazy dog",
             "orion synthexis answers exactly and declines honestly",
             "pseudo ai handles common tasks in kilobytes of memory",
-            "seeded experts escalate only when confidence is low",
+            "optional model routes are used only when confidence is low",
             "coding with tools and tests beats guessing every time",
             "the user asks a question and the engine answers",
         ] {
@@ -449,7 +449,7 @@ impl SymbolicJepa {
         let mut ttt = SymbolicTtt::new();
         let corpus = "the cat sat on the mat the dog sat on the rug \
             orion answers questions pseudo ai answers exactly \
-            seeded experts handle open ended generation";
+            optional external models provide evidence for open-ended requests";
         ttt.train_text(corpus);
         let mut vocab: Vec<String> = corpus.split_whitespace().map(|s| s.into()).collect();
         vocab.sort();
@@ -1568,7 +1568,7 @@ impl Symbolic2Engine {
         let mut ttt = SymbolicTtt::new();
         ttt.train_text(
             "the cat sat on the mat the dog sat on the rug \
-            pseudo ai answers exactly seeded experts escalate rarely",
+            pseudo ai composes final answers and escalates only when needed",
         );
         Self {
             ontology: Ontology::new(),
@@ -2517,7 +2517,7 @@ mod tests {
     #[test]
     fn engine_shapes() {
         let mut e = Symbolic2Engine::new();
-        assert!(e.answer("megahal: seeded").is_some());
+        assert!(e.answer("megahal: pseudo").is_some());
         assert!(e.answer("jepa predict: the cat").is_some());
         assert!(e.answer("ttt predict: the cat").is_some());
         let threshold = e.ttt.loss_threshold;

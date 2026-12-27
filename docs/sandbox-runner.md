@@ -1,6 +1,6 @@
-# Isolated Studio checks and verified idle Auto-Learn
+# Isolated Studio checks
 
-The Assistant tab runs compiler checks and local browser QA on a bounded disposable copy of the selected project. It displays the process status and captured output in the Studio, then removes the temporary workspace. Successful eligible results can queue a verified idle Auto-Learn evaluation; the runner never edits the selected project.
+The Assistant tab runs compiler checks and local browser QA on a bounded disposable copy of the selected project. It displays the process status and captured output in the Studio, then removes the temporary workspace. The runner never edits the selected project.
 
 ## Run an isolated check
 
@@ -13,18 +13,6 @@ The Assistant tab runs compiler checks and local browser QA on a bounded disposa
 The compiler runner invokes `cargo check --offline --jobs 1`, `cargo test --offline --jobs 1`, or `cargo clippy --offline --jobs 1 -- -D warnings` against `Cargo.toml`, or `tsc --noEmit --pretty false --project tsconfig.json`. It does not execute npm scripts, install packages, or run a development server. Cargo uses a temporary target directory and can read cached Cargo registry/Git data read-only; if a dependency is not already cached, the offline check fails rather than accessing the network. TypeScript uses `tsc` from the host toolchain and, when a regular top-level `node_modules` directory exists, mounts that directory read-only for type resolution. Symlinked dependency layouts and package-specific TypeScript setup may need extra work.
 
 Browser QA uses Playwright to control a real Chromium/Chrome process inside the same Bubblewrap namespace. It opens only the selected local page in the disposable copy, checks for visible text or visible page content, and records bounded console errors, JavaScript runtime/unhandled-rejection errors, and failed page requests. It does not inject probe code into or rewrite the copied HTML. The browser does not have external network access, so pages that depend on remote APIs or CDN resources may fail as expected. If Chromium cannot launch, Playwright is missing, the run times out, or output is truncated, the check fails and cannot create evidence.
-
-## Verified idle Auto-Learn
-
-Auto-Learn is enabled by default and has its own checkbox, status, evidence discard action, separate regression-corpus file/folder chooser, quality metrics, and one-step rollback button in the Assistant tab. It is a seed-only experiment for the small procedural character model, not a general model-training or code-repair loop.
-
-A compiler result is eligible only if the in-process sandbox reports a completed compiler-check phase, exit code `0`, no timeout, no truncated output, and a fingerprint for the exact disposable project snapshot checked. This includes successful Cargo check, Cargo tests, Cargo Clippy, and TypeScript checks. Browser evidence is a separate source: it is accepted only when the real Playwright-controlled browser returned the private run token and a passing result from the no-network namespace, with no timeout or truncated output. The private browser attestation is tied to that copied-project fingerprint and expires after 120 seconds. Failed, timed-out, incomplete, unsupported, unauthenticated, stale, or otherwise non-isolated results are rejected. A successful report queues evidence; it does not immediately change the active model.
-
-After **more than 10 seconds with no UI input**, and when the Assistant is otherwise idle, the app constructs one isolated candidate by flipping a deterministic seed bit derived from the verified evidence. No other model parameters change. It compares baseline and candidate using a user-selected, separate regression corpus: a complete input of at most 1 MiB, with at least 80 characters and at least 32 examples in the final chronological 15% tail. At most 512 evenly spaced tail examples are evaluated. Adoption requires both held-out loss and next-character accuracy to be no worse than the baseline (within small numeric tolerances); equal metrics are sufficient. Otherwise the candidate is rejected. If UI input resumes, Auto-Learn is disabled, or the active model changes during evaluation, the candidate is discarded instead of adopted.
-
-The Training Studio corpus is never used automatically as the regression set. The app rejects a regression path that overlaps the currently configured Training Studio source by file/folder ancestry, but it cannot prove that copied or renamed content was never used for training; the user must supply a genuinely held-out corpus. The app reads that corpus for evaluation but does not modify it.
-
-Adoption updates only the active in-memory model. The previous model is retained for one session-only rollback, available while that adopted model remains active. Auto-Learn writes no project, checkpoint, or Skill Library file. To keep a durable, versioned snapshot, use the existing **Lock Skill** action in Training Studio; Auto-Learn does not duplicate that feature. Queued evidence can be discarded in the Assistant tab.
 
 ## Isolation and limits
 
@@ -40,4 +28,4 @@ This is practical containment for local project checks, not a formally audited h
 
 Browser QA is limited to an existing local static `.html`/`.htm` entrypoint and already-built output; it does not install dependencies, execute a build, launch a dev server, test remote services, compare screenshots, or perform a full accessibility/interaction suite. Pages requiring network resources may fail because the namespace has no network access. The passing check confirms a real browser load with meaningful visible content and no captured console/runtime/request errors; it is not proof of overall application correctness.
 
-The model remains standalone and procedural-only. This work adds no GGUF or external model backend and no GPU inference or training. The Auto-Learn candidate is a deterministic one-bit seed variation of the bounded CPU prototype; it does not learn semantic fixes from the code or QA transcript.
+The model remains standalone and procedural-only. This work adds no GGUF or external model backend and no GPU inference or training.

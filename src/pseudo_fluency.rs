@@ -23,9 +23,8 @@
 //!   - naturalness metrics: distinct-1/2, repetition, sentence
 //!     length variance, connector density.
 //! Honest ceiling: this varies and stitches; it does not invent
-//! content. Long-form without sources declines (fail upward to
-//! the seeded experts), as does paraphrase with nothing safe to
-//! change. Standalone module, no dependencies.
+//! content. Long-form without sources declines, as does paraphrase
+//! with nothing safe to change. Standalone module, no dependencies.
 
 use std::collections::{HashMap, HashSet};
 
@@ -862,7 +861,7 @@ const CONCLUSIONS: &[&str] = &[
 /// sections of cited verbatim sentences with discourse
 /// connectors, composed conclusion. None when sources hold
 /// fewer than 4 usable sentences — no sources, no article
-/// (fabrication is the seeded experts' job, with verification).
+/// (fabrication requires a configured model route and verification).
 pub fn long_form(
     topic: &str,
     sources: &[Source],
@@ -1593,7 +1592,7 @@ mod tests {
     #[test]
     fn render_variants_slots() {
         let mut slots = HashMap::new();
-        slots.insert("name", "Stanley");
+        slots.insert("name", "Test User");
         slots.insert("n", "23");
         let out = render_variants(
             &[
@@ -1604,24 +1603,24 @@ mod tests {
             &Voice::orion(3),
         )
         .unwrap();
-        assert!(out.contains("Stanley") && out.contains("23"));
+        assert!(out.contains("Test User") && out.contains("23"));
         let mut bad = HashMap::new();
-        bad.insert("name", "Stanley");
+        bad.insert("name", "Test User");
         assert!(render_variants(&["Hi {name}, {missing}"], &bad, &Voice::orion(3)).is_none());
     }
     #[test]
     fn compose_facts_fluent() {
         let facts = vec![
-            Fact::new("the seeded library", "is", "non-resident"),
-            Fact::new("the seeded library", "holds", "23 seed files"),
-            Fact::new("the seeded library", "runs on", "disk"),
-            Fact::new("the pseudo tier", "answers", "exact tasks"),
+            Fact::new("the local index", "is", "disk-backed"),
+            Fact::new("the local index", "contains", "23 verified records"),
+            Fact::new("the local index", "runs on", "disk"),
+            Fact::new("the Pseudo-AI tier", "answers", "exact tasks"),
         ];
         let out = compose_facts(&facts, &Voice::orion(5)).unwrap();
-        assert!(out.contains("23 seed files"));
-        assert!(out.contains("which is non-resident") || out.contains("which is"));
+        assert!(out.contains("23 verified records"));
+        assert!(out.contains("which is disk-backed") || out.contains("which is"));
         assert!(
-            out.matches("seeded library").count() <= 2,
+            out.matches("local index").count() <= 2,
             "subject repeated canned-style: {}",
             out
         );
@@ -1631,10 +1630,10 @@ mod tests {
         let sources = vec![
             Source {
                 title: "A".into(),
-                text: "Seeded weights are generated from compact coefficients. \
-                 The coefficients stay small while weights stream tile by tile. \
-                 Inactive experts cost no resident memory at all. \
-                 Generation discards each tile after use."
+                text: "Compact recurrence weights support bounded inference. \
+                 The active parameter set stays small while processing each step. \
+                 Optional backends are loaded only when selected. \
+                 Generation reuses the configured local backend."
                     .into(),
             },
             Source {
@@ -1646,7 +1645,7 @@ mod tests {
                     .into(),
             },
         ];
-        let out = long_form("seeded inference", &sources, &Voice::orion(9), 3).unwrap();
+        let out = long_form("local inference", &sources, &Voice::orion(9), 3).unwrap();
         assert!(out.contains("## "));
         assert!(out.contains("[1]") && out.contains("[2]"));
         assert!(out.contains("Conclusion"));
@@ -1662,15 +1661,15 @@ mod tests {
     #[test]
     fn markov_constrained_keyword() {
         let corpus = [
-            "the seeded library holds experts on disk and streams tiles",
-            "the seeded library keeps inactive experts out of memory",
-            "experts on disk cost nothing until the router wakes them",
-            "the router wakes experts when confidence runs low",
-            "memory stays flat while the library grows on disk",
+            "the local index is stored on disk and streams records",
+            "the local index keeps inactive records on disk",
+            "records on disk cost nothing until the route needs them",
+            "the router selects a backend when confidence runs low",
+            "memory stays bounded while the index grows on disk",
         ];
         let m = ConstrainedMarkov::train(&corpus);
         let (out, conf) = m
-            .generate("the seeded", &["disk"], 10, &Voice::orion(11))
+            .generate("the local", &["disk"], 10, &Voice::orion(11))
             .unwrap();
         assert!(out.contains("disk"), "keyword missing: {}", out);
         assert!(conf > 0.0 && conf <= 1.0);
@@ -1721,13 +1720,14 @@ mod tests {
         let voice = Voice::orion(4);
         assert!(answer("paraphrase: It is a big and fast system", &voice).is_some());
         assert!(
-            answer("write an essay about seeded inference", &voice).is_none(),
+            answer("write an essay about local inference", &voice).is_none(),
             "no sources must decline"
         );
-        let body = "Seeded weights stream from disk tile by tile. \
-            Inactive experts cost no memory. Coefficients stay \
-            compact on disk. Tiles are discarded after use.";
-        let q = format!("write a report about seeded inference based on: {}", body);
+        let body = "Compact local weights stream from disk in bounded tiles. \
+            Optional backends load only when selected. Coefficients stay \
+            compact on disk. Each cited claim can be checked against its source. \
+            Temporary tiles are discarded after use.";
+        let q = format!("write a report about local inference based on: {}", body);
         let (out, conf) = answer(&q, &voice).unwrap();
         assert!(out.contains("[1]") && conf >= 0.8);
         assert!(answer(

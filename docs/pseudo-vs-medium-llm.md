@@ -1,8 +1,9 @@
-# Pseudo-AI vs medium LLM (parity round, 2026-12-12)
+# Pseudo-AI vs medium LLM (synthetic task-set comparison, 2026-12-12)
 
-Stanley: maybe pseudo-AI as smart as a medium LLM (3–8B class, e.g.
-Spark-X2.6-4B / Mellum2.1-12B seeded), flagships deferred to next
-week, release focus, usage-conscious.
+This comparison measures bounded, exact-answer tasks against a medium-LLM
+reference class (3–8B), using a deterministic stub for the configured
+generation route. It is not a benchmark of live Spark, Mellum, or other
+model weights.
 
 ## Bench
 
@@ -19,7 +20,7 @@ Run: `rustc -O --edition 2021 examples/pseudo_vs_medium_llm.rs -o /tmp/pvml && /
   qa 0/10, instr 0/10, conv 1/8, tool 3/4), gen-decline 4/4.
 - After: **62/62**, held-out **10/10**, gen-decline 4/4.
   Resident ~88 KB cascade, ~1.9–2.8 ms/req contended.
-  A 4B model at entropy-4bit+G128 is ~1.6 GB seeded / GBs resident
+  A 4B model at entropy-4bit+G128 is ~about 1.6 GB for quantized weights / GBs resident
   if hosted; pseudo answers this task class at ~1/18,000 the bytes.
 
 ## Gaps closed (`PseudoEngine::medium_answer`)
@@ -51,15 +52,14 @@ It is not medium-LLM parity overall:
 - Novel code beyond templates, debugging unseen code, multi-hop
   reasoning with unstated premises, long-form explanation/essay/story,
   opinion/nuance, and facts outside builtin tables still escalate to
-  generated AI by design (gen-decline 4/4 is correct behavior).
+  configured generation backends by design (gen-decline 4/4 is correct behavior).
 - Bench authored in-repo; held-out paraphrases guard overfit only
-  partially. No fresh Spark/Mellum score claimed — seeded flagships
-  are MLP-only without a runnable host today, and Stanley deferred
-  flagship work; documented class capability is the reference.
-- Retrieval data is the scaling lever: BM25/KG/dictionary seeded with
+  partially. This synthetic benchmark does not load Spark or Mellum, so it
+  measures only the authored Pseudo-AI task set.
+- Retrieval data is the scaling lever: BM25/KG/dictionary populated with
   real docs widens QA coverage without generation; template library
-  widening has diminishing returns vs. routing to experts.
+  widening has diminishing returns vs. routing to configured generation backends.
 
-Verdict: for release, pseudo now covers small-to-medium LLM exact
-tasks at kilobyte scale; generated Orion-Synthexis remains the
-escalation for open-ended intelligence.
+Conclusion: Pseudo-AI covers selected exact-answer tasks at kilobyte scale;
+configured Orion-Synthexis generation remains the escalation for open-ended
+requests.

@@ -3,7 +3,7 @@
 //! on vs off through the real cascade. Synthetic queries, stub
 //! core/expert — mechanics, not model quality.
 //! Run: cargo run --release --example pseudo_more_bench
-use seedcore_lab::cascade::*;
+use keimkern_studio::cascade::*;
 use std::collections::HashMap;
 use std::time::Instant;
 

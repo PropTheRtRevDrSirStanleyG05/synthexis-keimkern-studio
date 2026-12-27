@@ -4,7 +4,7 @@
 mod lit_tech;
 
 use lit_tech::*;
-use seedcore_lab::keimkern::*;
+use keimkern_studio::keimkern::*;
 
 fn main() {
     // ---- LFSR basis vs core trit-hash basis: fit quality at matched k ----

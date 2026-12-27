@@ -1,6 +1,6 @@
 # Training-free generative methods
 
-Pseudo-AI now includes two bounded generators that need no neural weights or model training: weighted probabilistic context-free grammars (PCFGs) and finite-state transducers (FSTs). They create text only from rules supplied in the prompt; they do not add facts, run generated code, or make open-ended knowledge claims. These generators do not use Seed AI or Seed AI weights.
+Pseudo-AI now includes two bounded generators that need no neural weights or model training: weighted probabilistic context-free grammars (PCFGs) and finite-state transducers (FSTs). They create text only from rules supplied in the prompt; they do not add facts, run generated code, or make open-ended knowledge claims.
 
 ## Probabilistic grammar generation
 
@@ -27,4 +27,4 @@ greeting -> done 1: "Stanley!"
 
 The generator samples a bounded path to an accepting state. `steps` defaults to `8` and can be set from `1` to `32`; dead ends are backtracked, and a request declines if no acceptable nonempty path is found within the search budget.
 
-Both forms accept an optional leading `generate` word, such as `generate pcfg rng_seed=7: ...`. Inputs are limited to 8 KiB, generated output to 2 KiB, and each generation request has fixed rule, transition, and search-work caps. “Fixed RNG seed” means repeatable pseudorandom sampling; it is unrelated to Seed AI. PCFG/FST generation does not use Seed AI, Seed AI weights, or Seed AI APIs. The reported confidence is about satisfying the supplied grammar or state path—not whether the text is true. Nothing in these commands executes code or changes persistent learning state.
+Both forms accept an optional leading `generate` word, such as `generate pcfg rng_seed=7: ...`. Inputs are limited to 8 KiB, generated output to 2 KiB, and each generation request has fixed rule, transition, and search-work caps. “Fixed RNG seed” means repeatable pseudorandom sampling; it is The reported confidence is about satisfying the supplied grammar or state path—not whether the text is true. Nothing in these commands executes code or changes persistent learning state.

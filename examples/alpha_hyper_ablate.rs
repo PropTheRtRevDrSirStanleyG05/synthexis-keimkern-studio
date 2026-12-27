@@ -2,8 +2,8 @@
 //! generated alpha FiLM vs per-role separate models (upper bound).
 //! Matched steps/data/seed; gate arm gets +2 emb_dim to byte-match the
 //! alpha generator. Headless verification; GUI is the product surface.
-use seedcore_lab::keimkern::*;
-use seedcore_lab::tokenizer::BpeTokenizer;
+use keimkern_studio::keimkern::*;
+use keimkern_studio::tokenizer::BpeTokenizer;
 use std::time::Instant;
 
 fn role_name(r: usize) -> &'static str {

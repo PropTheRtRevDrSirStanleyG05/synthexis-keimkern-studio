@@ -1,7 +1,7 @@
 //! Pseudo-AI everywhere: unified tier attribution/stats across every
 //! surface, plus the deterministic mechanisms the audit found missing
-//! (code transforms, memory QA, cost-aware routing, seedify/training
-//! advisors, agent checklists). Existing tiers live in pseudo_ai.rs
+//! (code transforms, memory QA, cost-aware routing, training advisors,
+//! agent checklists). Existing tiers live in pseudo_ai.rs
 //! (symbolic/BM25/oracles), conversational.rs, pseudo_tools.rs,
 //! cascade.rs, lowram_coding.rs, agent_memory.rs, mixing_policy.rs;
 //! this module is the common accounting + gap fill, not a duplicate.
@@ -17,12 +17,11 @@ pub enum Surface {
     Chat,
     Code,
     Tools,
-    Search,
-    Memory,
-    Routing,
-    Seedify,
-    Training,
-    Gui,
+        Search,
+        Memory,
+        Routing,
+        Training,
+        Gui,
     Api,
     Agents,
 }
@@ -35,21 +34,19 @@ impl Surface {
             Surface::Search => "search",
             Surface::Memory => "memory",
             Surface::Routing => "routing",
-            Surface::Seedify => "seedify",
             Surface::Training => "training",
             Surface::Gui => "gui",
             Surface::Api => "api",
             Surface::Agents => "agents",
         }
     }
-    pub const ALL: [Surface; 11] = [
+    pub const ALL: [Surface; 10] = [
         Surface::Chat,
         Surface::Code,
         Surface::Tools,
         Surface::Search,
         Surface::Memory,
         Surface::Routing,
-        Surface::Seedify,
         Surface::Training,
         Surface::Gui,
         Surface::Api,
@@ -339,43 +336,6 @@ pub fn route_cheapest(candidates: &[(&'static str, f32, usize)], bar: f32) -> Op
         .map(|(tier, _, _)| *tier)
 }
 
-// ---------- seedify surface (gap fill) ----------
-
-/// Deterministic tier recommendation per Stanley's policy:
-/// native binary/ternary seeded at native bpw; flagship/teacher
-/// entropy-4bit+G128; bulk archive seed quality_3bpw_v2. Source quant
-/// Q4 acceptable only for archive (double-quant), flagship needs Q6+.
-pub fn seedify_recommend(
-    native_lowbit: bool,
-    flagship: bool,
-    source_quant: &str,
-) -> (&'static str, Option<&'static str>) {
-    if native_lowbit {
-        return ("native-bpw", None);
-    }
-    if flagship {
-        let warn = if matches!(source_quant, "Q4_K_M" | "Q4_0" | "Q5_K_M") {
-            Some("source quant below Q6: double-quant risk for flagship tier, prefer Q6/Q8 source")
-        } else {
-            None
-        };
-        ("flagship entropy4-g128", warn)
-    } else {
-        ("archive quality_3bpw_v2", None)
-    }
-}
-
-/// Sensitivity allocation heuristic: MLP > embedding > attention
-/// (measured ordering); returns bpw per class at a target average.
-pub fn sensitivity_bpw(target_avg: f32) -> (f32, f32, f32) {
-    // (mlp, embedding, attention), mean-preserving spread
-    (
-        (target_avg + 0.4).min(6.0),
-        target_avg,
-        (target_avg - 0.4).max(1.0),
-    )
-}
-
 // ---------- training surface (gap fill) ----------
 
 fn shingles(text: &str) -> std::collections::HashSet<String> {
@@ -547,20 +507,13 @@ mod tests {
         assert_eq!(s.prune_expired(11), 1);
     }
     #[test]
-    fn routing_seedify() {
+    fn routing_helpers() {
         assert_eq!(
             route_cheapest(&[("expert", 0.99, 1_000_000), ("pseudo-ai", 0.9, 100)], 0.8),
             Some("pseudo-ai")
         );
         assert_eq!(route_cheapest(&[("pseudo-ai", 0.5, 100)], 0.8), None);
-        assert_eq!(seedify_recommend(true, true, "Q1_0").0, "native-bpw");
-        assert!(seedify_recommend(false, true, "Q4_K_M").1.is_some());
-        assert_eq!(
-            seedify_recommend(false, false, "Q4_K_M").0,
-            "archive quality_3bpw_v2"
-        );
-        let (m, e, a) = sensitivity_bpw(3.24);
-        assert!(m > e && e > a);
+        assert_eq!(Surface::ALL.len(), 10);
     }
     #[test]
     fn training_agents() {

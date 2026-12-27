@@ -77,7 +77,6 @@
 //! true cause was reasoning. [`classify_with_reason`] returns the
 //! exact rule that fired so reports stay auditable.
 
-use crate::eval_harness::{EvalTask, FamilyScore, Prediction};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -114,33 +113,6 @@ impl BenchRecord {
             self.correct = Some(normalize(&self.predicted) == normalize(&self.expected));
         }
     }
-}
-
-/// Adapter from the eval harness types (verified in eval_harness.rs):
-/// suite = task family, expected = task answer, mechanism falls back
-/// to the prediction tier.
-pub fn record_from_eval(
-    task: &EvalTask,
-    prediction: &Prediction,
-    correct: Option<bool>,
-    latency_ms: Option<f64>,
-) -> BenchRecord {
-    let mut r = BenchRecord {
-        suite: task.family.clone(),
-        question: task.prompt.clone(),
-        expected: task.answer.clone(),
-        predicted: prediction.text.clone(),
-        correct,
-        latency_ms,
-        mechanism: prediction
-            .mechanism
-            .clone()
-            .or_else(|| prediction.tier.clone()),
-        timed_out: false,
-        error: None,
-    };
-    r.derive_correct();
-    r
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -849,6 +821,13 @@ pub fn classify(r: &BenchRecord, cfg: &ClassifyConfig) -> Option<FailureCategory
 
 // ----------------------------------------------------------------- reports
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FamilyScore {
+    pub scored: usize,
+    pub correct: usize,
+    pub unscored: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SuiteStats {
     pub total: usize,
@@ -868,7 +847,6 @@ impl SuiteStats {
     pub fn mean_latency_ms(&self) -> Option<f64> {
         (self.latency_count > 0).then(|| self.latency_sum_ms / self.latency_count as f64)
     }
-    /// Bridge to the eval harness aggregate type.
     pub fn family_score(&self) -> FamilyScore {
         FamilyScore {
             scored: self.correct + self.incorrect,
@@ -1563,24 +1541,6 @@ mod tests {
         assert!(cmp.to_markdown().contains("| arithmetic | 2 | 0 | -2 |"));
         assert!(cmp.to_plain().contains("category arithmetic: 2 -> 0 (-2"));
         eprintln!("comparison accuracy delta: {:?} pp", cmp.accuracy_delta_pp);
-    }
-
-    #[test]
-    fn eval_adapter_and_jsonl_round_trip() {
-        let task = EvalTask {
-            id: "t1".into(),
-            family: "math".into(),
-            prompt: "2+2?".into(),
-            answer: "4".into(),
-            answer_json: None,
-        };
-        let pred = Prediction::tiered("5".into(), "pseudo", "chimera");
-        let r = record_from_eval(&task, &pred, None, Some(12.0));
-        assert_eq!(r.suite, "math");
-        assert_eq!(r.correct, Some(false));
-        assert_eq!(r.mechanism.as_deref(), Some("chimera"));
-        let back = parse_jsonl(&to_jsonl(&[r.clone()]));
-        assert_eq!(back.records, vec![r]);
     }
 
     #[test]

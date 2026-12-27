@@ -1351,55 +1351,6 @@ impl SeededContextModel {
         )
     }
 
-    /// Seed-search a procedural scheme against this model's actual readout basis tensor.
-    pub fn approximate_readout_basis_with_seed_search(
-        &self,
-        scheme: crate::procedural::WeightScheme,
-        base_seed: u64,
-        candidates: usize,
-    ) -> Result<crate::procedural::SeedApproximationReport, String> {
-        approximate_model_readout_basis_with_seed_search(self, scheme, base_seed, candidates)
-    }
-
-    /// Compare procedural generation families against this model's actual readout basis tensor.
-    pub fn compare_readout_basis_approximation_schemes(
-        &self,
-        candidates: usize,
-        base_seed: u64,
-    ) -> Result<crate::procedural::SchemeApproximationComparison, String> {
-        compare_model_readout_basis_approximation_schemes(self, candidates, base_seed)
-    }
-
-    /// Compare procedural generation families against this model's hidden-to-basis projection tensor.
-    pub fn compare_projection_basis_approximation_schemes(
-        &self,
-        candidates: usize,
-        base_seed: u64,
-    ) -> Result<crate::procedural::SchemeApproximationComparison, String> {
-        compare_model_projection_basis_approximation_schemes(self, candidates, base_seed)
-    }
-
-    /// Compare procedural generation families against any named manifest entry target tensor.
-    pub fn compare_manifest_entry_approximation_schemes(
-        &self,
-        entry_name: &str,
-        candidates: usize,
-        base_seed: u64,
-    ) -> Result<crate::procedural::SchemeApproximationComparison, String> {
-        compare_model_manifest_entry_approximation_schemes(self, entry_name, candidates, base_seed)
-    }
-
-    /// JSON form of the model-shaped readout-basis scheme comparison (diagnostic/export).
-    pub fn compare_readout_basis_approximation_schemes_json(
-        &self,
-        candidates: usize,
-        base_seed: u64,
-    ) -> Result<String, String> {
-        let report = self.compare_readout_basis_approximation_schemes(candidates, base_seed)?;
-        serde_json::to_string(&report)
-            .map_err(|error| format!("Could not serialize scheme comparison: {error}"))
-    }
-
     pub fn parameter_count(&self) -> usize {
         self.coefficients.len()
             + self.bias.len()
@@ -2759,86 +2710,12 @@ pub struct CorpusSource {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct SeedCandidateEvaluation {
-    pub seed: u64,
-    pub validation_loss: f32,
-    pub validation_accuracy_percent: f32,
-    pub epochs_completed: usize,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct AutoLearnQualityReport {
-    pub baseline_seed: u64,
-    pub candidate_seed: u64,
-    pub examples: usize,
-    pub baseline_loss: f32,
-    pub candidate_loss: f32,
-    pub baseline_accuracy_percent: f32,
-    pub candidate_accuracy_percent: f32,
-    pub accepted: bool,
-    pub reason: String,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct SeedOptimizerTestCandidate {
-    pub seed: u64,
-    pub loss: f32,
-    pub accuracy_percent: f32,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct SeedOptimizerIndependentTestReport {
-    pub examples: usize,
-    pub baseline: SeedOptimizerTestCandidate,
-    pub spsa_best: SeedOptimizerTestCandidate,
-    pub evolutionary_best: SeedOptimizerTestCandidate,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct SeedOptimizerMethodReport {
-    pub best: SeedCandidateEvaluation,
-    pub best_model: SeededContextModel,
-    pub candidates: Vec<SeedCandidateEvaluation>,
-    pub steps_completed: usize,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct SeedOptimizerComparisonReport {
-    pub baseline: SeedCandidateEvaluation,
-    pub baseline_model: SeededContextModel,
-    pub spsa: SeedOptimizerMethodReport,
-    pub evolutionary: SeedOptimizerMethodReport,
-    pub candidates_per_optimizer: usize,
-    pub epochs_per_candidate: usize,
-    pub total_candidate_fits: usize,
-    pub cancelled: bool,
-    pub independent_test: SeedOptimizerIndependentTestReport,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct SeedEvolutionReport {
-    pub warmup_baseline: SeedCandidateEvaluation,
-    pub warmup_model: SeededContextModel,
-    pub evolutionary: SeedOptimizerMethodReport,
-    pub candidates_requested: usize,
-    pub epochs_per_candidate: usize,
-    pub total_candidate_fits: usize,
-    pub cancelled: bool,
-    pub independent_test_examples: usize,
-    pub warmup_test: SeedOptimizerTestCandidate,
-    pub evolved_test: SeedOptimizerTestCandidate,
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct TwoPhaseTrainingConfig {
     pub seed: u64,
     pub warmup_epochs: usize,
     pub context_length: usize,
     pub learning_rate: f32,
-    pub evolve_seed: bool,
-    pub evolution_candidates: usize,
-    pub epochs_per_evolution_candidate: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3192,7 +3069,13 @@ fn validate_tanh_rnn_projection_mode(
 pub enum TwoPhaseProgress {
     Warmup(TrainingProgress),
     DenseProjectionControl(TrainingProgress),
-    Evolution(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelTestMetrics {
+    pub seed: u64,
+    pub loss: f32,
+    pub accuracy_percent: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -3205,27 +3088,16 @@ pub struct TanhRnnProjectionDenseControlReport {
     pub final_validation_accuracy_percent: f32,
     pub storage: SeedWeightStorageProfile,
     pub independent_test_examples: usize,
-    pub test: SeedOptimizerTestCandidate,
+    pub test: ModelTestMetrics,
 }
 
 #[derive(Debug, Clone)]
 pub struct TwoPhasePretrainingReport {
     pub warmup: TrainingReport,
     pub independent_test_examples: usize,
-    pub warmup_test: SeedOptimizerTestCandidate,
+    pub warmup_test: ModelTestMetrics,
     pub tanh_rnn_projection_benchmark: Option<TanhRnnProjectionInferenceBenchmark>,
     pub dense_tanh_rnn_projection_control: Option<TanhRnnProjectionDenseControlReport>,
-    pub evolution: Option<SeedEvolutionReport>,
-    pub evolution_error: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SeedOptimizerComparisonConfig {
-    pub initial_seed: u64,
-    pub candidates_per_optimizer: usize,
-    pub epochs_per_candidate: usize,
-    pub learning_rate: f32,
-    pub context_length: usize,
 }
 
 /// Train a tiny character-level next-symbol model with a bounded hashed context.
@@ -3421,7 +3293,7 @@ pub fn evaluate_supervised_token_generation_on_test_tail(
     }
     validate_generation_arguments(max_new_characters, temperature)?;
     let (conversations, source_bytes_read) = read_supervised_jsonl(path)?;
-    let (_, validation_end) = split_boundaries(conversations.len(), SplitPlan::SeedSearchThreeWay);
+    let (_, validation_end) = split_boundaries(conversations.len(), SplitPlan::ThreeWayHoldout);
     let test_conversations = conversations.len().saturating_sub(validation_end);
     let mut test_turns = Vec::new();
     for (conversation_index, conversation) in conversations.iter().enumerate().skip(validation_end)
@@ -3550,7 +3422,7 @@ fn train_supervised_token_jsonl_inner(
     validate_token_training_config(config)?;
     let (conversations, source_bytes_read) = read_supervised_jsonl(path)?;
     let (training_end, validation_end) =
-        split_boundaries(conversations.len(), SplitPlan::SeedSearchThreeWay);
+        split_boundaries(conversations.len(), SplitPlan::ThreeWayHoldout);
     let continued_from_existing_model = initial_model.is_some();
     if !continued_from_existing_model {
         let architecture = RecurrentCompositionConfig::from(RecurrentArchitectureConfig::default());
@@ -4024,7 +3896,7 @@ fn train_tokenized_corpus_file_inner(
         return Err("Token training corpus needs at least 80 Unicode scalars.".into());
     }
     let (training_end, validation_end) =
-        split_boundaries(characters.len(), SplitPlan::SeedSearchThreeWay);
+        split_boundaries(characters.len(), SplitPlan::ThreeWayHoldout);
     let training_text = characters[..training_end].iter().collect::<String>();
     let validation_text = characters[training_end..validation_end]
         .iter()
@@ -4204,9 +4076,8 @@ fn train_tokenized_corpus_file_inner(
     })
 }
 
-/// Train the minimal differentiable recurrent/embedding prototype, then optionally evolve its
-/// procedural readout seed. Both phases use one bounded corpus snapshot and a chronological
-/// 70/15/15 split.
+/// Run staged recurrent/embedding pretraining against one bounded corpus snapshot and a
+/// chronological 70/15/15 split.
 #[cfg(test)]
 pub fn run_two_phase_pretraining_cancellable(
     path: &Path,
@@ -4269,14 +4140,6 @@ pub fn run_two_phase_pretraining_with_composition_and_projection_mode_cancellabl
 ) -> Result<TwoPhasePretrainingReport, String> {
     recurrent_architecture.validate()?;
     validate_tanh_rnn_projection_mode(projection_mode, &recurrent_architecture)?;
-    if config.evolve_seed {
-        if !(1..=8).contains(&config.evolution_candidates) {
-            return Err("Seed evolution must use between 1 and 8 candidates.".into());
-        }
-        if !(1..=4).contains(&config.epochs_per_evolution_candidate) {
-            return Err("Each seed candidate must use between 1 and 4 epochs.".into());
-        }
-    }
     let source = read_corpus_source(path)?;
     let snapshot = source.bytes;
     let mut warmup = train_corpus_file_inner_with_composition_and_projection_mode(
@@ -4287,7 +4150,7 @@ pub fn run_two_phase_pretraining_with_composition_and_projection_mode_cancellabl
             seed: config.seed,
             learning_rate: config.learning_rate,
             context_length: config.context_length,
-            split_plan: SplitPlan::SeedSearchThreeWayRecurrent,
+            split_plan: SplitPlan::ThreeWayRecurrentHoldout,
             initial_model: None,
             cancellation: Some(cancellation),
         },
@@ -4314,7 +4177,7 @@ pub fn run_two_phase_pretraining_with_composition_and_projection_mode_cancellabl
                 seed: config.seed,
                 learning_rate: config.learning_rate,
                 context_length: config.context_length,
-                split_plan: SplitPlan::SeedSearchThreeWayRecurrent,
+                split_plan: SplitPlan::ThreeWayRecurrentHoldout,
                 initial_model: None,
                 cancellation: Some(cancellation),
             },
@@ -4331,9 +4194,9 @@ pub fn run_two_phase_pretraining_with_composition_and_projection_mode_cancellabl
     };
 
     let (warmup_test, independent_test_examples) =
-        evaluate_seed_search_test(&snapshot, &warmup.model)?;
+        evaluate_independent_test(&snapshot, &warmup.model)?;
     let dense_tanh_rnn_projection_control = if let Some(dense) = dense_control_training {
-        let (test, test_examples) = evaluate_seed_search_test(&snapshot, &dense.model)?;
+        let (test, test_examples) = evaluate_independent_test(&snapshot, &dense.model)?;
         if test_examples != independent_test_examples {
             return Err(
                 "Dense projection control produced a different independent-test split.".into(),
@@ -4362,396 +4225,33 @@ pub fn run_two_phase_pretraining_with_composition_and_projection_mode_cancellabl
         None
     };
 
-    let (evolution, evolution_error) =
-        if config.evolve_seed && !warmup.cancelled && !cancellation.load(Ordering::Relaxed) {
-            let warmup_evaluation = WarmupEvaluation {
-                report: &warmup,
-                test: warmup_test.clone(),
-                test_examples: independent_test_examples,
-            };
-            match evolve_seed_from_warmup_snapshot(
-                path,
-                &snapshot,
-                &warmup_evaluation,
-                config,
-                cancellation,
-                |status| progress(TwoPhaseProgress::Evolution(status)),
-            ) {
-                Ok(report) => (Some(report), None),
-                Err(error) => (None, Some(error)),
-            }
-        } else {
-            (None, None)
-        };
-
     Ok(TwoPhasePretrainingReport {
         warmup,
         independent_test_examples,
         warmup_test,
         tanh_rnn_projection_benchmark,
         dense_tanh_rnn_projection_control,
-        evolution,
-        evolution_error,
     })
 }
 
-/// Compare fixed-seed readout training with SPSA-style and evolutionary searches over a u64 seed.
-/// Every seed candidate is trained from scratch for the same bounded number of SGD epochs.
-pub fn compare_seed_optimizers_on_corpus(
-    path: &Path,
-    config: SeedOptimizerComparisonConfig,
-    cancellation: &AtomicBool,
-    mut progress: impl FnMut(String),
-) -> Result<SeedOptimizerComparisonReport, String> {
-    let SeedOptimizerComparisonConfig {
-        initial_seed,
-        candidates_per_optimizer,
-        epochs_per_candidate,
-        learning_rate,
-        context_length,
-    } = config;
-    if !(2..=8).contains(&candidates_per_optimizer) || !candidates_per_optimizer.is_multiple_of(2) {
-        return Err(
-            "Candidate budget must be an even number between 2 and 8 per optimizer.".into(),
-        );
-    }
-    if !(1..=4).contains(&epochs_per_candidate) {
-        return Err("Candidate training must use between 1 and 4 epochs.".into());
-    }
-    let corpus_snapshot = read_corpus_source(path)?.bytes;
-    let fit_config = |seed| CorpusFitConfig {
-        seed,
-        epochs: epochs_per_candidate,
-        learning_rate,
-        context_length,
-    };
-
-    let baseline_run = train_corpus_snapshot_cancellable(
-        path,
-        &corpus_snapshot,
-        fit_config(initial_seed),
-        cancellation,
-        |_| {},
-    )?;
-    if baseline_run.cancelled || baseline_run.epochs_completed != epochs_per_candidate {
-        return Err("Seed comparison cancelled before the fixed-seed baseline completed.".into());
-    }
-    let baseline = candidate_evaluation(&baseline_run);
-    let baseline_model = baseline_run.model;
-    progress(format!(
-        "Fixed-seed baseline · seed {:016x} · selection-validation loss {:.3}",
-        baseline.seed, baseline.validation_loss
-    ));
-
-    let mut spsa = SeedOptimizerMethodReport {
-        best: baseline.clone(),
-        best_model: baseline_model.clone(),
-        candidates: Vec::with_capacity(candidates_per_optimizer),
-        steps_completed: 0,
-    };
-    let mut evolutionary = SeedOptimizerMethodReport {
-        best: baseline.clone(),
-        best_model: baseline_model.clone(),
-        candidates: Vec::with_capacity(candidates_per_optimizer),
-        steps_completed: 0,
-    };
-    let mut total_candidate_fits = 1;
-    let mut cancelled = false;
-
-    // The actual generator seed is discrete. SPSA operates on 64 relaxed bit logits, then
-    // projects each perturbed point back to a u64 before evaluating the procedural model.
-    let mut spsa_rng = SplitMix64(initial_seed ^ 0x5350_5341_5f53_4545);
-    let mut seed_logits = (0..u64::BITS)
-        .map(|bit| {
-            let margin = ((spsa_rng.next() % 1000 + 1) as f32) / 1000.0;
-            if initial_seed & (1_u64 << bit) != 0 {
-                margin
-            } else {
-                -margin
-            }
-        })
-        .collect::<Vec<_>>();
-    let perturbation = 0.25_f32;
-    let step_size = 0.05_f32;
-    let spsa_iterations = candidates_per_optimizer / 2;
-
-    for iteration in 0..spsa_iterations {
-        if cancellation.load(Ordering::Relaxed) {
-            cancelled = true;
-            break;
-        }
-        let direction = (0..u64::BITS)
-            .map(|_| if spsa_rng.next() & 1 == 0 { -1.0 } else { 1.0 })
-            .collect::<Vec<f32>>();
-        let plus_seed = project_seed_logits(&seed_logits, &direction, perturbation);
-        let minus_seed = project_seed_logits(&seed_logits, &direction, -perturbation);
-
-        let plus_run = train_corpus_snapshot_cancellable(
-            path,
-            &corpus_snapshot,
-            fit_config(plus_seed),
-            cancellation,
-            |_| {},
-        )?;
-        if plus_run.cancelled || plus_run.epochs_completed != epochs_per_candidate {
-            cancelled = true;
-            break;
-        }
-        let plus = candidate_evaluation(&plus_run);
-        spsa.candidates.push(plus.clone());
-        total_candidate_fits += 1;
-        if plus.validation_loss < spsa.best.validation_loss {
-            spsa.best = plus.clone();
-            spsa.best_model = plus_run.model;
-        }
-        progress(format!(
-            "SPSA iteration {}/{} · + candidate seed {:016x} · selection-validation loss {:.3} · best {:.3}",
-            iteration + 1,
-            spsa_iterations,
-            plus.seed,
-            plus.validation_loss,
-            spsa.best.validation_loss
-        ));
-        if cancellation.load(Ordering::Relaxed) {
-            cancelled = true;
-            break;
-        }
-
-        let minus_run = train_corpus_snapshot_cancellable(
-            path,
-            &corpus_snapshot,
-            fit_config(minus_seed),
-            cancellation,
-            |_| {},
-        )?;
-        if minus_run.cancelled || minus_run.epochs_completed != epochs_per_candidate {
-            cancelled = true;
-            break;
-        }
-        let minus = candidate_evaluation(&minus_run);
-        spsa.candidates.push(minus.clone());
-        total_candidate_fits += 1;
-        if minus.validation_loss < spsa.best.validation_loss {
-            spsa.best = minus.clone();
-            spsa.best_model = minus_run.model;
-        }
-
-        let loss_difference = plus.validation_loss - minus.validation_loss;
-        for (logit, direction) in seed_logits.iter_mut().zip(&direction) {
-            let estimated_gradient = loss_difference / (2.0 * perturbation) * direction;
-            *logit = (*logit - step_size * estimated_gradient).clamp(-1.0, 1.0);
-        }
-        spsa.steps_completed += 1;
-        progress(format!(
-            "SPSA iteration {}/{} complete · best selection-validation loss {:.3}",
-            iteration + 1,
-            spsa_iterations,
-            spsa.best.validation_loss
-        ));
-        if cancellation.load(Ordering::Relaxed) && iteration + 1 < spsa_iterations {
-            cancelled = true;
-            break;
-        }
-    }
-
-    if !cancelled {
-        let mut evolutionary_rng = SplitMix64(initial_seed ^ 0x4556_4f4c_5554_494f);
-        for candidate_index in 0..candidates_per_optimizer {
-            if cancellation.load(Ordering::Relaxed) {
-                cancelled = true;
-                break;
-            }
-            let candidate_seed = mutate_seed_bits(evolutionary.best.seed, &mut evolutionary_rng);
-            let candidate_run = train_corpus_snapshot_cancellable(
-                path,
-                &corpus_snapshot,
-                fit_config(candidate_seed),
-                cancellation,
-                |_| {},
-            )?;
-            if candidate_run.cancelled || candidate_run.epochs_completed != epochs_per_candidate {
-                cancelled = true;
-                break;
-            }
-            let candidate = candidate_evaluation(&candidate_run);
-            evolutionary.candidates.push(candidate.clone());
-            total_candidate_fits += 1;
-            if candidate.validation_loss < evolutionary.best.validation_loss {
-                evolutionary.best = candidate.clone();
-                evolutionary.best_model = candidate_run.model;
-            }
-            evolutionary.steps_completed += 1;
-            progress(format!(
-                "Evolution candidate {}/{} · seed {:016x} · selection-validation loss {:.3} · best {:.3}",
-                candidate_index + 1,
-                candidates_per_optimizer,
-                candidate.seed,
-                candidate.validation_loss,
-                evolutionary.best.validation_loss
-            ));
-            if cancellation.load(Ordering::Relaxed)
-                && candidate_index + 1 < candidates_per_optimizer
-            {
-                cancelled = true;
-                break;
-            }
-        }
-    }
-
-    let (baseline_test, test_examples) =
-        evaluate_seed_search_test(&corpus_snapshot, &baseline_model)?;
-    let (spsa_test, spsa_test_examples) =
-        evaluate_seed_search_test(&corpus_snapshot, &spsa.best_model)?;
-    let (evolutionary_test, evolutionary_test_examples) =
-        evaluate_seed_search_test(&corpus_snapshot, &evolutionary.best_model)?;
-    if test_examples != spsa_test_examples || test_examples != evolutionary_test_examples {
-        return Err(
-            "Seed-search finalists produced inconsistent final-test example counts.".into(),
-        );
-    }
-
-    Ok(SeedOptimizerComparisonReport {
-        baseline,
-        baseline_model,
-        spsa,
-        evolutionary,
-        candidates_per_optimizer,
-        epochs_per_candidate,
-        total_candidate_fits,
-        cancelled,
-        independent_test: SeedOptimizerIndependentTestReport {
-            examples: test_examples,
-            baseline: baseline_test,
-            spsa_best: spsa_test,
-            evolutionary_best: evolutionary_test,
-        },
-    })
-}
-
-fn evolve_seed_from_warmup_snapshot(
-    path: &Path,
-    corpus_snapshot: &[u8],
-    warmup_evaluation: &WarmupEvaluation<'_>,
-    config: TwoPhaseTrainingConfig,
-    cancellation: &AtomicBool,
-    mut progress: impl FnMut(String),
-) -> Result<SeedEvolutionReport, String> {
-    let warmup = warmup_evaluation.report;
-    let warmup_test = warmup_evaluation.test.clone();
-    let test_examples = warmup_evaluation.test_examples;
-    let candidates_requested = config.evolution_candidates;
-    let epochs_per_candidate = config.epochs_per_evolution_candidate;
-    let warmup_baseline = candidate_evaluation(warmup);
-    let mut evolutionary = SeedOptimizerMethodReport {
-        best: warmup_baseline.clone(),
-        best_model: warmup.model.clone(),
-        candidates: Vec::with_capacity(candidates_requested),
-        steps_completed: 0,
-    };
-    let mut rng = SplitMix64(warmup.model.seed ^ 0x4556_4f4c_5554_494f);
-    let mut total_candidate_fits = 0;
-    let mut cancelled = cancellation.load(Ordering::Relaxed);
-
-    for candidate_index in 0..candidates_requested {
-        if cancellation.load(Ordering::Relaxed) {
-            cancelled = true;
-            break;
-        }
-        let candidate_model = mutate_model_seed(&evolutionary.best_model, &mut rng);
-        let candidate_seed = candidate_model.seed;
-        let candidate_run = train_corpus_file_inner(
-            TrainingRequest {
-                path,
-                corpus_snapshot: Some(corpus_snapshot),
-                epochs: epochs_per_candidate,
-                seed: candidate_seed,
-                learning_rate: config.learning_rate,
-                context_length: candidate_model.context_length,
-                split_plan: SplitPlan::SeedSearchThreeWay,
-                initial_model: Some(candidate_model),
-                cancellation: Some(cancellation),
-            },
-            |update| {
-                progress(format!(
-                    "Evolution candidate {}/{} · epoch {}/{} · selection-validation loss {:.3} · {:.1} examples/s",
-                    candidate_index + 1,
-                    candidates_requested,
-                    update.epoch,
-                    update.epochs,
-                    update.validation_loss,
-                    update.training_examples_per_second
-                ));
-            },
-        )?;
-        if candidate_run.cancelled || candidate_run.epochs_completed != epochs_per_candidate {
-            cancelled = true;
-            break;
-        }
-        let candidate = candidate_evaluation(&candidate_run);
-        evolutionary.candidates.push(candidate.clone());
-        total_candidate_fits += 1;
-        if candidate.validation_loss < evolutionary.best.validation_loss {
-            evolutionary.best = candidate.clone();
-            evolutionary.best_model = candidate_run.model;
-        }
-        evolutionary.steps_completed += 1;
-        progress(format!(
-            "Evolution candidate {}/{} complete · seed {:016x} · selection-validation loss {:.3} · best {:.3}",
-            candidate_index + 1,
-            candidates_requested,
-            candidate.seed,
-            candidate.validation_loss,
-            evolutionary.best.validation_loss
-        ));
-    }
-
-    let (evolved_test, evolved_test_examples) =
-        evaluate_seed_search_test(corpus_snapshot, &evolutionary.best_model)?;
-    if test_examples != evolved_test_examples {
-        return Err("Warmup and evolved models produced inconsistent final-test counts.".into());
-    }
-
-    Ok(SeedEvolutionReport {
-        warmup_baseline,
-        warmup_model: warmup.model.clone(),
-        evolutionary,
-        candidates_requested,
-        epochs_per_candidate,
-        total_candidate_fits,
-        cancelled,
-        independent_test_examples: test_examples,
-        warmup_test,
-        evolved_test,
-    })
-}
-
-fn candidate_evaluation(report: &TrainingReport) -> SeedCandidateEvaluation {
-    SeedCandidateEvaluation {
-        seed: report.model.seed,
-        validation_loss: report.final_validation_loss,
-        validation_accuracy_percent: report.final_validation_accuracy_percent,
-        epochs_completed: report.epochs_completed,
-    }
-}
-
-fn evaluate_seed_search_test(
+fn evaluate_independent_test(
     corpus_snapshot: &[u8],
     model: &SeededContextModel,
-) -> Result<(SeedOptimizerTestCandidate, usize), String> {
+) -> Result<(ModelTestMetrics, usize), String> {
     validate_model(model)?;
     if model.tokenizer.is_some() {
         return Err(
-            "Seed-search test scoring currently supports character-level checkpoints only.".into(),
+            "Independent test scoring currently supports character-level checkpoints only.".into(),
         );
     }
-    let source = normalize_seed_search_corpus(
+    let source = normalize_training_corpus(
         &corpus_snapshot[..corpus_snapshot.len().min(MAX_CORPUS_BYTES)],
     );
     let characters = source.chars().collect::<Vec<_>>();
     if characters.len() < 80 {
         return Err("Corpus needs at least 80 characters for the independent test split.".into());
     }
-    let (_, test_start) = split_boundaries(characters.len(), SplitPlan::SeedSearchThreeWay);
+    let (_, test_start) = split_boundaries(characters.len(), SplitPlan::ThreeWayHoldout);
     let vocabulary = vocabulary_from_model(model);
     let token_ids = characters
         .iter()
@@ -4796,217 +4296,13 @@ fn evaluate_seed_search_test(
         return Err("Could not form final-test examples from the bounded corpus.".into());
     }
     Ok((
-        SeedOptimizerTestCandidate {
+        ModelTestMetrics {
             seed: model.seed,
             loss,
             accuracy_percent,
         },
         example_count,
     ))
-}
-
-const MAX_AUTO_LEARN_REGRESSION_EXAMPLES: usize = 512;
-const MIN_AUTO_LEARN_REGRESSION_EXAMPLES: usize = 32;
-
-/// Compare an in-memory seed-only candidate against a separate regression corpus. The final
-/// chronological 15% is evaluated, and at most 512 evenly spaced examples are used so runtime is
-/// bounded even for the largest accepted corpus. The caller must keep this corpus out of training.
-pub fn evaluate_seed_candidate_on_regression_set(
-    regression_corpus: &Path,
-    baseline: &SeededContextModel,
-    candidate: &SeededContextModel,
-) -> Result<AutoLearnQualityReport, String> {
-    validate_model(baseline)?;
-    validate_model(candidate)?;
-    if baseline.tokenizer.is_some() || candidate.tokenizer.is_some() {
-        return Err(
-            "Auto-Learn regression scoring currently supports character-level checkpoints only."
-                .into(),
-        );
-    }
-    if baseline.seed == candidate.seed {
-        return Err(
-            "Auto-Learn candidate must have a seed different from the active model.".into(),
-        );
-    }
-    let mut expected_candidate = baseline.clone();
-    expected_candidate.seed = candidate.seed;
-    if expected_candidate != *candidate {
-        return Err("Auto-Learn accepts seed-only candidates; other model parameters must remain unchanged.".into());
-    }
-
-    let source = read_corpus_source(regression_corpus)?;
-    if source.truncated {
-        return Err("The regression corpus reached a read limit; Auto-Learn requires a complete, bounded holdout.".into());
-    }
-    let (baseline_loss, baseline_accuracy_percent, baseline_examples) =
-        evaluate_auto_learn_regression_tail(&source.bytes, baseline)?;
-    let (candidate_loss, candidate_accuracy_percent, candidate_examples) =
-        evaluate_auto_learn_regression_tail(&source.bytes, candidate)?;
-    if baseline_examples != candidate_examples {
-        return Err("Baseline and candidate did not evaluate the same regression examples.".into());
-    }
-    let accepted = auto_learn_quality_guard(
-        baseline_loss,
-        baseline_accuracy_percent,
-        candidate_loss,
-        candidate_accuracy_percent,
-    );
-    let reason = if accepted {
-        "Candidate passed the held-out no-regression guard (loss and accuracy are no worse)."
-            .to_string()
-    } else {
-        "Candidate was rejected because held-out loss or next-character accuracy regressed."
-            .to_string()
-    };
-    Ok(AutoLearnQualityReport {
-        baseline_seed: baseline.seed,
-        candidate_seed: candidate.seed,
-        examples: baseline_examples,
-        baseline_loss,
-        candidate_loss,
-        baseline_accuracy_percent,
-        candidate_accuracy_percent,
-        accepted,
-        reason,
-    })
-}
-
-fn evaluate_auto_learn_regression_tail(
-    corpus_snapshot: &[u8],
-    model: &SeededContextModel,
-) -> Result<(f32, f32, usize), String> {
-    let source = normalize_seed_search_corpus(
-        &corpus_snapshot[..corpus_snapshot.len().min(MAX_CORPUS_BYTES)],
-    );
-    let characters = source.chars().collect::<Vec<_>>();
-    if characters.len() < 80 {
-        return Err("Held-out regression corpus needs at least 80 characters.".into());
-    }
-    let (_, test_start) = split_boundaries(characters.len(), SplitPlan::SeedSearchThreeWay);
-    let vocabulary = vocabulary_from_model(model);
-    let token_ids = characters
-        .iter()
-        .map(|character| {
-            vocabulary
-                .id_by_character
-                .get(character)
-                .copied()
-                .unwrap_or(0)
-        })
-        .collect::<Vec<_>>();
-    let (loss, accuracy, count) = if model.recurrent.is_some() {
-        let examples = sample_recurrent_examples(
-            &token_ids,
-            test_start,
-            token_ids.len(),
-            model.context_length,
-            model.context_buckets,
-            model.vocabulary.len(),
-        );
-        let examples = evenly_sample(examples, MAX_AUTO_LEARN_REGRESSION_EXAMPLES);
-        let (loss, accuracy) = evaluate_recurrent(model, &examples);
-        (loss, accuracy, examples.len())
-    } else {
-        let examples = sample_context_examples(
-            &token_ids,
-            test_start,
-            token_ids.len(),
-            model.context_length,
-            model.context_buckets,
-            model.vocabulary.len(),
-        );
-        let examples = evenly_sample(examples, MAX_AUTO_LEARN_REGRESSION_EXAMPLES);
-        let (loss, accuracy) = evaluate(model, &examples);
-        (loss, accuracy, examples.len())
-    };
-    if count < MIN_AUTO_LEARN_REGRESSION_EXAMPLES {
-        return Err(format!(
-            "Held-out regression tail has {count} examples; at least {MIN_AUTO_LEARN_REGRESSION_EXAMPLES} are required."
-        ));
-    }
-    if !loss.is_finite() || !accuracy.is_finite() {
-        return Err(
-            "Regression evaluation returned a non-finite metric; candidate was not adopted.".into(),
-        );
-    }
-    Ok((loss, accuracy, count))
-}
-
-fn evenly_sample<T>(examples: Vec<T>, maximum: usize) -> Vec<T> {
-    if maximum == 0 {
-        return Vec::new();
-    }
-    if examples.len() <= maximum {
-        return examples;
-    }
-    if maximum == 1 {
-        return examples.into_iter().take(1).collect();
-    }
-    let last = examples.len() - 1;
-    let denominator = maximum - 1;
-    let mut source = examples.into_iter();
-    let mut selected = Vec::with_capacity(maximum);
-    let mut next_index = 0_usize;
-    for target in 0..maximum {
-        let wanted = target * last / denominator;
-        while next_index < wanted {
-            let _ = source.next();
-            next_index += 1;
-        }
-        selected.push(source.next().expect("selected index is within the source"));
-        next_index += 1;
-    }
-    selected
-}
-
-fn auto_learn_quality_guard(
-    baseline_loss: f32,
-    baseline_accuracy_percent: f32,
-    candidate_loss: f32,
-    candidate_accuracy_percent: f32,
-) -> bool {
-    const LOSS_EPSILON: f32 = 1e-6;
-    const ACCURACY_EPSILON_PERCENT: f32 = 1e-4;
-    baseline_loss.is_finite()
-        && baseline_accuracy_percent.is_finite()
-        && candidate_loss.is_finite()
-        && candidate_accuracy_percent.is_finite()
-        && candidate_loss <= baseline_loss + LOSS_EPSILON
-        && candidate_accuracy_percent + ACCURACY_EPSILON_PERCENT >= baseline_accuracy_percent
-}
-
-fn project_seed_logits(logits: &[f32], direction: &[f32], perturbation: f32) -> u64 {
-    logits
-        .iter()
-        .zip(direction)
-        .enumerate()
-        .fold(0_u64, |seed, (bit, (logit, direction))| {
-            if logit + perturbation * direction >= 0.0 {
-                seed | (1_u64 << bit)
-            } else {
-                seed
-            }
-        })
-}
-
-fn mutate_seed_bits(seed: u64, rng: &mut SplitMix64) -> u64 {
-    let mut candidate = seed;
-    let bit_flips = 1 + rng.index(4);
-    for _ in 0..bit_flips {
-        candidate ^= 1_u64 << rng.index(u64::BITS as usize);
-    }
-    if candidate == seed {
-        candidate ^= 1;
-    }
-    candidate
-}
-
-fn mutate_model_seed(model: &SeededContextModel, rng: &mut SplitMix64) -> SeededContextModel {
-    SeededContextModel {
-        seed: mutate_seed_bits(model.seed, rng),
-        ..model.clone()
-    }
 }
 
 /// Continue stateless-SGD training from an existing model, preserving its seed, vocabulary,
@@ -5074,17 +4370,11 @@ struct TrainingRequest<'a> {
     cancellation: Option<&'a AtomicBool>,
 }
 
-struct WarmupEvaluation<'a> {
-    report: &'a TrainingReport,
-    test: SeedOptimizerTestCandidate,
-    test_examples: usize,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SplitPlan {
     StandardTrainValidation,
-    SeedSearchThreeWay,
-    SeedSearchThreeWayRecurrent,
+    ThreeWayHoldout,
+    ThreeWayRecurrentHoldout,
 }
 
 #[derive(Clone, Copy)]
@@ -5116,7 +4406,7 @@ fn train_corpus_snapshot_cancellable(
             seed,
             learning_rate,
             context_length,
-            split_plan: SplitPlan::SeedSearchThreeWay,
+            split_plan: SplitPlan::ThreeWayHoldout,
             initial_model: None,
             cancellation: Some(cancellation),
         },
@@ -5976,7 +5266,7 @@ fn split_boundaries(character_count: usize, plan: SplitPlan) -> (usize, usize) {
             (character_count * 4 / 5).clamp(2, character_count - 2),
             character_count,
         ),
-        SplitPlan::SeedSearchThreeWay | SplitPlan::SeedSearchThreeWayRecurrent => {
+        SplitPlan::ThreeWayHoldout | SplitPlan::ThreeWayRecurrentHoldout => {
             let training_end = (character_count * 7 / 10).clamp(2, character_count - 2);
             let validation_end =
                 (character_count * 85 / 100).clamp(training_end + 1, character_count - 1);
@@ -5985,7 +5275,7 @@ fn split_boundaries(character_count: usize, plan: SplitPlan) -> (usize, usize) {
     }
 }
 
-fn normalize_seed_search_corpus(bytes: &[u8]) -> String {
+fn normalize_training_corpus(bytes: &[u8]) -> String {
     // Character-local folding prevents context-sensitive casing from crossing split boundaries.
     String::from_utf8_lossy(bytes)
         .chars()
@@ -6052,7 +5342,7 @@ fn train_corpus_file_inner_with_composition_and_projection_mode(
         );
     }
     let continued_from_existing_model = initial_model.is_some();
-    let recurrent_mode = split_plan == SplitPlan::SeedSearchThreeWayRecurrent
+    let recurrent_mode = split_plan == SplitPlan::ThreeWayRecurrentHoldout
         || initial_model
             .as_ref()
             .is_some_and(|model| model.recurrent.is_some());
@@ -6088,8 +5378,8 @@ fn train_corpus_file_inner_with_composition_and_projection_mode(
     let source_bytes_read = bytes.len();
     let source = match split_plan {
         SplitPlan::StandardTrainValidation => String::from_utf8_lossy(&bytes).to_lowercase(),
-        SplitPlan::SeedSearchThreeWay | SplitPlan::SeedSearchThreeWayRecurrent => {
-            normalize_seed_search_corpus(&bytes)
+        SplitPlan::ThreeWayHoldout | SplitPlan::ThreeWayRecurrentHoldout => {
+            normalize_training_corpus(&bytes)
         }
     };
     let characters = source.chars().collect::<Vec<_>>();
@@ -6212,7 +5502,7 @@ fn train_corpus_file_inner_with_composition_and_projection_mode(
                 mix64(state ^ u64::from(*byte))
             })
         }
-        SplitPlan::SeedSearchThreeWay | SplitPlan::SeedSearchThreeWayRecurrent => characters
+        SplitPlan::ThreeWayHoldout | SplitPlan::ThreeWayRecurrentHoldout => characters
             [..training_end]
             .iter()
             .fold(0x5452_4149_4e00_0001, |state, character| {
@@ -10598,68 +9888,6 @@ pub struct ReadoutRowBlockGenerationBenchmark {
     pub dense_basis_f32_payload_bytes: usize,
 }
 
-/// Diagnostic: seed-search a procedural 2D scheme against the model's actual readout basis tensor.
-/// This is a compute-for-memory / "store seed not weights" approximation probe, not training.
-pub fn approximate_model_readout_basis_with_seed_search(
-    model: &SeededContextModel,
-    scheme: crate::procedural::WeightScheme,
-    base_seed: u64,
-    candidates: usize,
-) -> Result<crate::procedural::SeedApproximationReport, String> {
-    validate_model(model)?;
-    let mut target = Vec::with_capacity(
-        model
-            .context_buckets
-            .saturating_mul(model.vocabulary.len())
-            .saturating_mul(model.rank),
-    );
-    for context in 0..model.context_buckets {
-        for output in 0..model.vocabulary.len() {
-            for basis in 0..model.rank {
-                target.push(generated_trit(model.seed, context, output, basis) as f32);
-            }
-        }
-    }
-    crate::procedural::approximate_target_with_seed_search(
-        model.context_buckets.saturating_mul(model.vocabulary.len()),
-        model.rank,
-        &target,
-        scheme,
-        base_seed,
-        candidates,
-    )
-}
-
-/// Diagnostic: compare procedural seed-generation families against the model's actual readout basis.
-/// Bounded deterministic probe (not training): reports MSE/payload tradeoffs on a real model-shaped target.
-pub fn compare_model_readout_basis_approximation_schemes(
-    model: &SeededContextModel,
-    candidates: usize,
-    base_seed: u64,
-) -> Result<crate::procedural::SchemeApproximationComparison, String> {
-    validate_model(model)?;
-    let mut target = Vec::with_capacity(
-        model
-            .context_buckets
-            .saturating_mul(model.vocabulary.len())
-            .saturating_mul(model.rank),
-    );
-    for context in 0..model.context_buckets {
-        for output in 0..model.vocabulary.len() {
-            for basis in 0..model.rank {
-                target.push(generated_trit(model.seed, context, output, basis) as f32);
-            }
-        }
-    }
-    crate::procedural::compare_approximation_schemes_for_target(
-        model.context_buckets.saturating_mul(model.vocabulary.len()),
-        model.rank,
-        &target,
-        candidates,
-        base_seed,
-    )
-}
-
 /// Diagnostic: compute hidden->basis projection features using row-block reconstruction.
 /// Same math as the recurrent readout projection, but materializes projection rows in blocks.
 /// Opt-in compute-for-memory reference path (not wired into the forward pass).
@@ -10878,62 +10106,6 @@ pub fn benchmark_recurrent_projection_row_block_readout(
         row_block_elapsed,
         max_probability_difference,
     })
-}
-
-/// Diagnostic: compare procedural seed-generation families against the model's hidden-to-basis projection tensor.
-/// Only available when the model has a recurrent hidden state (hidden_dim > 0).
-pub fn compare_model_projection_basis_approximation_schemes(
-    model: &SeededContextModel,
-    candidates: usize,
-    base_seed: u64,
-) -> Result<crate::procedural::SchemeApproximationComparison, String> {
-    validate_model(model)?;
-    let hidden_dim = model.recurrent.as_ref().map(|r| r.hidden_dim).unwrap_or(0);
-    if hidden_dim == 0 {
-        return Err("Model has no hidden-to-basis projection (hidden_dim == 0).".into());
-    }
-    let mut target = Vec::with_capacity(hidden_dim.saturating_mul(model.rank));
-    for unit in 0..hidden_dim {
-        for basis in 0..model.rank {
-            target
-                .push(generated_trit(model.seed ^ RNN_PROJECTION_SEED_SALT, unit, basis, 0) as f32);
-        }
-    }
-    crate::procedural::compare_approximation_schemes_for_target(
-        hidden_dim, model.rank, &target, candidates, base_seed,
-    )
-}
-
-/// Diagnostic: compare procedural seed-generation families against any named manifest entry's
-/// reconstructed target tensor. Generic model-shaped probe (read-only, not training).
-pub fn compare_model_manifest_entry_approximation_schemes(
-    model: &SeededContextModel,
-    entry_name: &str,
-    candidates: usize,
-    base_seed: u64,
-) -> Result<crate::procedural::SchemeApproximationComparison, String> {
-    validate_model(model)?;
-    let manifest = model.procedural_manifest();
-    let entry = manifest
-        .entries
-        .iter()
-        .find(|entry| entry.name == entry_name)
-        .ok_or_else(|| format!("No procedural manifest entry named '{entry_name}'."))?;
-    let (rows, width) = entry.kind.reconstruction_shape();
-    let mut target = Vec::with_capacity(rows.saturating_mul(width));
-    let mut row_start = 0usize;
-    while row_start < rows {
-        let row_count = (rows - row_start).min(64).max(1);
-        let block = entry.kind.materialize_row_block_f32(row_start, row_count);
-        target.extend_from_slice(&block);
-        row_start += row_count;
-        if rows == 0 {
-            break;
-        }
-    }
-    crate::procedural::compare_approximation_schemes_for_target(
-        rows, width, &target, candidates, base_seed,
-    )
 }
 
 /// Diagnostic: compare default vs row-block readout generation for a non-recurrent model.
@@ -13476,7 +12648,7 @@ mod tests {
             .map(|extension| format!(".{extension}"))
             .unwrap_or_default();
         std::env::temp_dir().join(format!(
-            "seedcore-training-{stem}-{}-{nonce}{suffix}",
+            "keimkern-training-{stem}-{}-{nonce}{suffix}",
             std::process::id()
         ))
     }
@@ -13723,8 +12895,8 @@ mod tests {
 
     #[test]
     fn titans_rma_jepa_ema_checkpoint_v34_round_trips_and_v33_remains_loadable() {
-        let checkpoint = temporary_path("chimera-v34.seedcore.json");
-        let legacy_checkpoint = temporary_path("jepa-v33-legacy.seedcore.json");
+        let checkpoint = temporary_path("chimera-v34.keimkern.json");
+        let legacy_checkpoint = temporary_path("jepa-v33-legacy.keimkern.json");
         let mut model = chimera_starter_test_model();
         let example = RecurrentExample {
             context_ids: vec![1, 2, 1],
@@ -14049,10 +13221,10 @@ mod tests {
 
     #[test]
     fn jepa_checkpoint_v34_round_trips_and_v32_without_jepa_remains_loadable() {
-        let checkpoint = temporary_path("jepa-v33.seedcore.json");
-        let stacked_checkpoint = temporary_path("jepa-stacked-v33.seedcore.json");
-        let legacy_checkpoint = temporary_path("jepa-legacy-v32.seedcore.json");
-        let malformed_checkpoint = temporary_path("jepa-malformed.seedcore.json");
+        let checkpoint = temporary_path("jepa-v33.keimkern.json");
+        let stacked_checkpoint = temporary_path("jepa-stacked-v33.keimkern.json");
+        let legacy_checkpoint = temporary_path("jepa-legacy-v32.keimkern.json");
+        let malformed_checkpoint = temporary_path("jepa-malformed.keimkern.json");
         let model = jepa_test_model();
         save_checkpoint(&checkpoint, &model).unwrap();
         let payload: serde_json::Value =
@@ -14100,18 +13272,6 @@ mod tests {
         let _ = std::fs::remove_file(stacked_checkpoint);
         let _ = std::fs::remove_file(legacy_checkpoint);
         let _ = std::fs::remove_file(malformed_checkpoint);
-    }
-
-    #[test]
-    fn model_projection_basis_scheme_comparison_runs_on_recurrent_model_shape() {
-        let model = recurrent_test_model();
-        let report = model
-            .compare_projection_basis_approximation_schemes(8, 0x1234)
-            .unwrap();
-        let hidden_dim = model.recurrent.as_ref().unwrap().hidden_dim;
-        assert_eq!(report.input_width, hidden_dim);
-        assert_eq!(report.output_width, model.rank);
-        assert_eq!(report.reports.len(), 7);
     }
 
     #[test]
@@ -17236,17 +16396,17 @@ mod tests {
     }
 
     #[test]
-    fn standard_and_seed_search_split_boundaries_are_distinct() {
+    fn standard_and_three_way_split_boundaries_are_distinct() {
         assert_eq!(
             split_boundaries(1_000, SplitPlan::StandardTrainValidation),
             (800, 1_000)
         );
         assert_eq!(
-            split_boundaries(1_000, SplitPlan::SeedSearchThreeWay),
+            split_boundaries(1_000, SplitPlan::ThreeWayHoldout),
             (700, 850)
         );
         assert_eq!(
-            split_boundaries(1_000, SplitPlan::SeedSearchThreeWayRecurrent),
+            split_boundaries(1_000, SplitPlan::ThreeWayRecurrentHoldout),
             (700, 850)
         );
     }
@@ -17610,9 +16770,6 @@ mod tests {
                 warmup_epochs: 1,
                 context_length: 4,
                 learning_rate: 0.08,
-                evolve_seed: false,
-                evolution_candidates: 1,
-                epochs_per_evolution_candidate: 1,
             },
             composition.clone(),
             &cancellation,
@@ -17853,7 +17010,7 @@ mod tests {
     #[test]
     fn two_phase_warmup_uses_three_way_split_and_reports_measured_example_rate() {
         let path = temporary_path("two-phase-warmup.txt");
-        let corpus = "seeded models learn from bounded local examples. ".repeat(24);
+        let corpus = "recurrent models learn from bounded local examples. ".repeat(24);
         std::fs::write(&path, &corpus).unwrap();
         let cancellation = AtomicBool::new(false);
         let mut progress_updates = Vec::new();
@@ -17875,9 +17032,6 @@ mod tests {
                 warmup_epochs: 2,
                 context_length: 4,
                 learning_rate: 0.05,
-                evolve_seed: false,
-                evolution_candidates: 2,
-                epochs_per_evolution_candidate: 1,
             },
             selected_architecture,
             &cancellation,
@@ -17890,15 +17044,13 @@ mod tests {
         .unwrap();
         let _ = std::fs::remove_file(path);
 
-        let character_count = normalize_seed_search_corpus(corpus.as_bytes())
+        let character_count = normalize_training_corpus(corpus.as_bytes())
             .chars()
             .count();
         let (training_end, validation_end) =
-            split_boundaries(character_count, SplitPlan::SeedSearchThreeWay);
+            split_boundaries(character_count, SplitPlan::ThreeWayHoldout);
         assert_eq!(progress_updates.len(), 2);
         assert_eq!(report.warmup.epochs_completed, 2);
-        assert!(report.evolution.is_none());
-        assert!(report.evolution_error.is_none());
         assert!(report.dense_tanh_rnn_projection_control.is_none());
         assert!(report.tanh_rnn_projection_benchmark.is_none());
         assert_eq!(report.warmup.training_examples, training_end - 1);
@@ -17945,7 +17097,7 @@ mod tests {
     #[test]
     fn compact_staged_training_reports_same_seed_dense_quality_payload_and_inference_controls() {
         let path = temporary_path("two-phase-compact-dense-control.txt");
-        let corpus = "seeded models learn from bounded local examples. ".repeat(24);
+        let corpus = "recurrent models learn from bounded local examples. ".repeat(24);
         std::fs::write(&path, &corpus).unwrap();
         let cancellation = AtomicBool::new(false);
         let architecture = RecurrentCompositionConfig::from(RecurrentArchitectureConfig {
@@ -17967,9 +17119,6 @@ mod tests {
                 warmup_epochs: 1,
                 context_length: 3,
                 learning_rate: 0.05,
-                evolve_seed: false,
-                evolution_candidates: 2,
-                epochs_per_evolution_candidate: 1,
             },
             architecture,
             TanhRnnProjectionMode::SeededLowRankResidual { residual_rank: 1 },
@@ -18026,9 +17175,6 @@ mod tests {
             warmup_epochs: 1,
             context_length: 4,
             learning_rate: 0.05,
-            evolve_seed: false,
-            evolution_candidates: 1,
-            epochs_per_evolution_candidate: 1,
         };
         let invalid_architectures = [
             RecurrentArchitectureConfig {
@@ -18168,9 +17314,6 @@ mod tests {
                 warmup_epochs: 2,
                 context_length: 4,
                 learning_rate: 0.05,
-                evolve_seed: false,
-                evolution_candidates: 2,
-                epochs_per_evolution_candidate: 1,
             },
             architecture,
             &cancellation,
@@ -18355,9 +17498,6 @@ mod tests {
                 warmup_epochs: 2,
                 context_length: 4,
                 learning_rate: 0.08,
-                evolve_seed: false,
-                evolution_candidates: 2,
-                epochs_per_evolution_candidate: 1,
             },
             architecture,
             &cancellation,
@@ -18435,9 +17575,6 @@ mod tests {
                 warmup_epochs: 2,
                 context_length: 4,
                 learning_rate: 0.08,
-                evolve_seed: false,
-                evolution_candidates: 2,
-                epochs_per_evolution_candidate: 1,
             },
             architecture,
             &cancellation,
@@ -18589,9 +17726,6 @@ mod tests {
             warmup_epochs: 1,
             context_length: 4,
             learning_rate: 0.04,
-            evolve_seed: false,
-            evolution_candidates: 2,
-            epochs_per_evolution_candidate: 1,
         };
         let cancellation = AtomicBool::new(false);
         std::fs::write(&path, first_corpus).unwrap();
@@ -18621,109 +17755,7 @@ mod tests {
     }
 
     #[test]
-    fn mutated_seed_candidate_preserves_warmup_coefficients_and_model_shape() {
-        let model = SeededContextModel {
-            seed: 0x5eed,
-            rank: BASIS_RANK,
-            context_length: 4,
-            context_buckets: CONTEXT_BUCKET_COUNT,
-            vocabulary: vec!["<unk>".to_string(), "a".to_string(), "b".to_string()],
-            coefficients: (0..CONTEXT_BUCKET_COUNT * BASIS_RANK)
-                .map(|index| index as f32 / 100.0)
-                .collect(),
-            bias: vec![0.1, -0.2, 0.3],
-            ttt_e2e: false,
-            recurrent: None,
-            media_projectors: None,
-            tokenizer: None,
-        };
-        let mut rng = SplitMix64(model.seed ^ 0x4556_4f4c_5554_494f);
-        let candidate = mutate_model_seed(&model, &mut rng);
-
-        assert_ne!(candidate.seed, model.seed);
-        assert_eq!(candidate.coefficients, model.coefficients);
-        assert_eq!(candidate.bias, model.bias);
-        assert_eq!(candidate.vocabulary, model.vocabulary);
-        assert_eq!(candidate.context_length, model.context_length);
-        assert_eq!(candidate.context_buckets, model.context_buckets);
-    }
-
-    #[test]
-    fn two_phase_evolution_continues_warmup_and_cancellation_spans_both_phases() {
-        let path = temporary_path("two-phase-evolution.txt");
-        let corpus = "seeded models learn from bounded local examples. ".repeat(24);
-        std::fs::write(&path, corpus).unwrap();
-        let cancellation = AtomicBool::new(false);
-        let selected_architecture = RecurrentArchitectureConfig {
-            embedding_dim: 5,
-            hidden_dim: 9,
-            readout_rank: 2,
-            mixer_kind: RunnableMixerKind::TanhRnn,
-            adapter: None,
-            moslora_adapter: None,
-            sulora_adapter: None,
-            rosa_adapter: false,
-            rosa_input_gradient_tau_micros: crate::rosa::DEFAULT_ROSA_INPUT_GRADIENT_TAU_MICROS,
-        };
-        let report = run_two_phase_pretraining_with_architecture_cancellable(
-            &path,
-            TwoPhaseTrainingConfig {
-                seed: 0x5eed_c0de,
-                warmup_epochs: 1,
-                context_length: 4,
-                learning_rate: 0.05,
-                evolve_seed: true,
-                evolution_candidates: 3,
-                epochs_per_evolution_candidate: 1,
-            },
-            selected_architecture,
-            &cancellation,
-            |update| {
-                if matches!(update, TwoPhaseProgress::Evolution(_)) {
-                    cancellation.store(true, Ordering::Relaxed);
-                }
-            },
-        )
-        .unwrap();
-        let _ = std::fs::remove_file(path);
-
-        let evolution = report.evolution.unwrap();
-        assert!(!report.warmup.cancelled);
-        assert_eq!(evolution.warmup_model, report.warmup.model);
-        assert_eq!(report.warmup.model.rank, selected_architecture.readout_rank);
-        let warmup_mixer = report.warmup.model.recurrent.as_ref().unwrap();
-        assert_eq!(
-            warmup_mixer.embedding_dim,
-            selected_architecture.embedding_dim
-        );
-        assert_eq!(warmup_mixer.hidden_dim, selected_architecture.hidden_dim);
-        assert!(evolution.cancelled);
-        assert_eq!(evolution.total_candidate_fits, 1);
-        assert_eq!(evolution.evolutionary.candidates.len(), 1);
-        let evolved_mixer = evolution
-            .evolutionary
-            .best_model
-            .recurrent
-            .as_ref()
-            .unwrap();
-        assert_eq!(
-            evolved_mixer.embedding_dim,
-            selected_architecture.embedding_dim
-        );
-        assert_eq!(evolved_mixer.hidden_dim, selected_architecture.hidden_dim);
-        assert_eq!(
-            evolution.evolutionary.best_model.rank,
-            selected_architecture.readout_rank
-        );
-        assert_ne!(
-            evolution.evolutionary.candidates[0].seed,
-            report.warmup.model.seed
-        );
-        assert!(evolution.independent_test_examples > 0);
-    }
-
-    #[test]
-    fn evolved_seed_continues_recurrent_parameters_and_checkpointed_model_runs_inference() {
+    fn training_continues_recurrent_parameters_and_checkpointed_model_runs_inference() {
         let path = temporary_path("recurrent-evolution.txt");
         let checkpoint = temporary_path("recurrent-model.json");
         let corpus =
@@ -18748,9 +17780,6 @@ mod tests {
                 warmup_epochs: 1,
                 context_length: 4,
                 learning_rate: 0.04,
-                evolve_seed: false,
-                evolution_candidates: 2,
-                epochs_per_evolution_candidate: 1,
             },
             selected_architecture,
             &cancellation,
@@ -18766,8 +17795,7 @@ mod tests {
             selected_architecture.embedding_dim
         );
         assert_eq!(warmup_mixer.hidden_dim, selected_architecture.hidden_dim);
-        let mut rng = SplitMix64(warmup.seed ^ 0x4556_4f4c_5554_494f);
-        let mutated = mutate_model_seed(&warmup, &mut rng);
+        let mutated = warmup.clone();
         let before = mutated.clone();
         let snapshot = corpus.as_bytes().to_vec();
         let continued = train_corpus_file_inner(
@@ -18778,7 +17806,7 @@ mod tests {
                 seed: mutated.seed,
                 learning_rate: 0.04,
                 context_length: mutated.context_length,
-                split_plan: SplitPlan::SeedSearchThreeWay,
+                split_plan: SplitPlan::ThreeWayHoldout,
                 initial_model: Some(mutated),
                 cancellation: Some(&cancellation),
             },
@@ -18838,141 +17866,6 @@ mod tests {
             first.model.coefficients.len(),
             first.model.context_buckets * BASIS_RANK
         );
-    }
-
-    #[test]
-    fn seed_optimizer_comparison_uses_matched_reproducible_candidate_budgets() {
-        let path = temporary_path("optimizer-compare.txt");
-        let corpus =
-            "seed models learn compact weights and predict the next character. ".repeat(12);
-        std::fs::write(&path, &corpus).unwrap();
-        let cancellation = AtomicBool::new(false);
-        let config = SeedOptimizerComparisonConfig {
-            initial_seed: 0x5eed_c0de,
-            candidates_per_optimizer: 2,
-            epochs_per_candidate: 1,
-            learning_rate: 0.05,
-            context_length: 4,
-        };
-        let first =
-            compare_seed_optimizers_on_corpus(&path, config, &cancellation, |_| {}).unwrap();
-        let second =
-            compare_seed_optimizers_on_corpus(&path, config, &cancellation, |_| {}).unwrap();
-        let snapshot_stable =
-            compare_seed_optimizers_on_corpus(&path, config, &cancellation, |status| {
-                if status.starts_with("Fixed-seed baseline") {
-                    std::fs::write(&path, "a different corpus now".repeat(40)).unwrap();
-                }
-            })
-            .unwrap();
-        let _ = std::fs::remove_file(path);
-
-        assert!(!first.cancelled);
-        assert_eq!(first.candidates_per_optimizer, 2);
-        assert_eq!(first.epochs_per_candidate, 1);
-        assert_eq!(first.total_candidate_fits, 5); // shared baseline + 2 + 2
-        assert_eq!(first.spsa.candidates.len(), 2);
-        assert_eq!(first.evolutionary.candidates.len(), 2);
-        assert_eq!(first.spsa.steps_completed, 1);
-        assert_eq!(first.evolutionary.steps_completed, 2);
-        assert_eq!(first.baseline_model.seed, first.baseline.seed);
-        assert!(first.spsa.candidates[..2].iter().all(|candidate| {
-            let flipped_bits = (candidate.seed ^ first.baseline.seed).count_ones();
-            (1..32).contains(&flipped_bits)
-        }));
-        assert_eq!(first.spsa.best_model.seed, first.spsa.best.seed);
-        assert_eq!(
-            first.evolutionary.best_model.seed,
-            first.evolutionary.best.seed
-        );
-        assert_eq!(first.baseline, second.baseline);
-        assert_eq!(first.spsa.candidates, second.spsa.candidates);
-        assert_eq!(
-            first.evolutionary.candidates,
-            second.evolutionary.candidates
-        );
-        assert_eq!(first.spsa.best_model, second.spsa.best_model);
-        assert_eq!(
-            first.evolutionary.best_model,
-            second.evolutionary.best_model
-        );
-        assert_eq!(first, snapshot_stable);
-    }
-
-    #[test]
-    fn seed_search_final_test_tail_cannot_change_candidate_or_validation_results() {
-        let path = temporary_path("final-test-isolation.txt");
-        let training_and_validation = "a".repeat(850);
-        let first_corpus = format!("{training_and_validation}{}", "a".repeat(150));
-        let changed_test_corpus = format!("{training_and_validation}{}", "b".repeat(150));
-        let cancellation = AtomicBool::new(false);
-        let config = SeedOptimizerComparisonConfig {
-            initial_seed: 0x5eed_c0de,
-            candidates_per_optimizer: 2,
-            epochs_per_candidate: 1,
-            learning_rate: 0.05,
-            context_length: 2,
-        };
-
-        std::fs::write(&path, first_corpus).unwrap();
-        let first =
-            compare_seed_optimizers_on_corpus(&path, config, &cancellation, |_| {}).unwrap();
-        std::fs::write(&path, changed_test_corpus).unwrap();
-        let changed_test =
-            compare_seed_optimizers_on_corpus(&path, config, &cancellation, |_| {}).unwrap();
-        let _ = std::fs::remove_file(path);
-
-        assert_eq!(first.baseline, changed_test.baseline);
-        assert_eq!(first.baseline_model, changed_test.baseline_model);
-        assert_eq!(first.spsa.candidates, changed_test.spsa.candidates);
-        assert_eq!(first.spsa.best, changed_test.spsa.best);
-        assert_eq!(first.spsa.best_model, changed_test.spsa.best_model);
-        assert_eq!(
-            first.evolutionary.candidates,
-            changed_test.evolutionary.candidates
-        );
-        assert_eq!(first.evolutionary.best, changed_test.evolutionary.best);
-        assert_eq!(
-            first.evolutionary.best_model,
-            changed_test.evolutionary.best_model
-        );
-        assert_eq!(first.independent_test.examples, 150);
-        assert_eq!(changed_test.independent_test.examples, 150);
-        assert_ne!(
-            first.independent_test.baseline.loss,
-            changed_test.independent_test.baseline.loss
-        );
-    }
-
-    #[test]
-    fn seed_optimizer_comparison_cancellation_returns_a_labeled_partial_report() {
-        let path = temporary_path("optimizer-cancel.txt");
-        std::fs::write(
-            &path,
-            "seed models learn compact weights and predict the next character. ".repeat(12),
-        )
-        .unwrap();
-        let cancellation = AtomicBool::new(false);
-        let config = SeedOptimizerComparisonConfig {
-            initial_seed: 0x5eed_c0de,
-            candidates_per_optimizer: 2,
-            epochs_per_candidate: 1,
-            learning_rate: 0.05,
-            context_length: 4,
-        };
-        let report = compare_seed_optimizers_on_corpus(&path, config, &cancellation, |status| {
-            if status.starts_with("Fixed-seed baseline") {
-                cancellation.store(true, Ordering::Relaxed);
-            }
-        })
-        .unwrap();
-        let _ = std::fs::remove_file(path);
-
-        assert!(report.cancelled);
-        assert_eq!(report.total_candidate_fits, 1);
-        assert!(report.spsa.candidates.is_empty());
-        assert!(report.evolutionary.candidates.is_empty());
-        assert_eq!(report.baseline_model.seed, 0x5eed_c0de);
     }
 
     #[test]
@@ -20444,9 +19337,6 @@ mod tests {
                 warmup_epochs: 2,
                 context_length: 4,
                 learning_rate: 0.05,
-                evolve_seed: false,
-                evolution_candidates: 2,
-                epochs_per_evolution_candidate: 1,
             },
             architecture,
             &cancellation,
@@ -20716,9 +19606,6 @@ mod tests {
                 warmup_epochs: 2,
                 context_length: 4,
                 learning_rate: 0.06,
-                evolve_seed: false,
-                evolution_candidates: 2,
-                epochs_per_evolution_candidate: 1,
             },
             composition.clone(),
             &cancellation,
@@ -21409,7 +20296,7 @@ mod tests {
             "editor entries must reach the same bounded projection and media-conditioned BPTT path as JSONL"
         );
 
-        let checkpoint = root.join("paired-trained.seedcore.json");
+        let checkpoint = root.join("paired-trained.keimkern.json");
         save_checkpoint(&checkpoint, &red.model).unwrap();
         let loaded = load_checkpoint(&checkpoint).unwrap();
         assert_eq!(loaded, red.model);
@@ -21476,9 +20363,8 @@ mod tests {
 }
 
 #[cfg(test)]
-mod auto_learn_regression_tests {
+mod procedural_basis_and_budget_tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn test_model() -> SeededContextModel {
         SeededContextModel {
@@ -21494,81 +20380,6 @@ mod auto_learn_regression_tests {
             media_projectors: None,
             tokenizer: None,
         }
-    }
-
-    #[test]
-    fn holdout_evaluator_accepts_a_seed_only_candidate_with_no_regression() {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "seedcore-autolearn-regression-{}-{nonce}.txt",
-            std::process::id()
-        ));
-        std::fs::write(&path, "ab".repeat(2_000)).unwrap();
-
-        let baseline = test_model();
-        let candidate = SeededContextModel {
-            seed: baseline.seed ^ (1 << 9),
-            ..baseline.clone()
-        };
-        let report = evaluate_seed_candidate_on_regression_set(&path, &baseline, &candidate)
-            .expect("separate regression corpus should evaluate");
-
-        assert!(report.accepted, "{}", report.reason);
-        assert_eq!(report.examples, MAX_AUTO_LEARN_REGRESSION_EXAMPLES);
-        assert_eq!(report.baseline_loss, report.candidate_loss);
-        assert_eq!(
-            report.baseline_accuracy_percent,
-            report.candidate_accuracy_percent
-        );
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn bounded_even_sampling_handles_zero_and_one_limits() {
-        assert!(evenly_sample(vec![1, 2, 3], 0).is_empty());
-        assert_eq!(evenly_sample(vec![1, 2, 3], 1), vec![1]);
-        assert_eq!(evenly_sample(vec![1, 2, 3], 2), vec![1, 3]);
-    }
-
-    #[test]
-    fn heldout_quality_guard_rejects_either_loss_or_accuracy_regression() {
-        assert!(!auto_learn_quality_guard(1.0, 60.0, 1.01, 61.0));
-        assert!(!auto_learn_quality_guard(1.0, 60.0, 0.99, 59.9));
-        assert!(auto_learn_quality_guard(1.0, 60.0, 1.0, 60.0));
-    }
-
-    #[test]
-    fn holdout_evaluator_rejects_parameter_changes_and_incomplete_corpora() {
-        let baseline = test_model();
-        let mut changed_parameter = baseline.clone();
-        changed_parameter.seed ^= 1;
-        changed_parameter.bias[0] = 0.1;
-        assert!(evaluate_seed_candidate_on_regression_set(
-            Path::new("missing-regression-file"),
-            &baseline,
-            &changed_parameter
-        )
-        .unwrap_err()
-        .contains("seed-only"));
-
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "seedcore-autolearn-too-small-{}-{nonce}.txt",
-            std::process::id()
-        ));
-        std::fs::write(&path, "ab".repeat(20)).unwrap();
-        let candidate = SeededContextModel {
-            seed: baseline.seed ^ 1,
-            ..baseline.clone()
-        };
-        assert!(evaluate_seed_candidate_on_regression_set(&path, &baseline, &candidate).is_err());
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -21662,80 +20473,5 @@ mod auto_learn_regression_tests {
         assert!(report.dense_basis_f32_payload_bytes > 0);
     }
 
-    #[test]
-    fn model_readout_basis_seed_search_runs_on_actual_model_shape() {
-        let model = test_model();
-        let report = model
-            .approximate_readout_basis_with_seed_search(
-                crate::procedural::WeightScheme::Quinary,
-                0x1234,
-                16,
-            )
-            .unwrap();
-        assert_eq!(
-            report.input_width,
-            model.context_buckets * model.vocabulary.len()
-        );
-        assert_eq!(report.output_width, model.rank);
-        assert_eq!(report.candidates_evaluated, 16);
-        assert!(report.best_mean_squared_error <= report.initial_mean_squared_error);
-    }
 
-    #[test]
-    fn model_readout_basis_scheme_comparison_runs_on_actual_model_shape() {
-        let model = test_model();
-        let report = model
-            .compare_readout_basis_approximation_schemes(8, 0x1234)
-            .unwrap();
-        assert_eq!(
-            report.input_width,
-            model.context_buckets * model.vocabulary.len()
-        );
-        assert_eq!(report.output_width, model.rank);
-        assert_eq!(report.reports.len(), 7);
-        for candidate in &report.reports {
-            assert_eq!(candidate.candidates_evaluated, 8);
-            assert_eq!(candidate.seed_payload_bytes, 8);
-            assert_eq!(
-                candidate.dense_f32_payload_bytes,
-                report.input_width * report.output_width * 4
-            );
-            assert!(candidate.best_mean_squared_error <= candidate.initial_mean_squared_error);
-        }
-    }
-
-    #[test]
-    fn model_projection_basis_scheme_comparison_requires_hidden_dim() {
-        let model = test_model(); // non-recurrent
-        let err = model
-            .compare_projection_basis_approximation_schemes(8, 0x1234)
-            .unwrap_err();
-        assert!(err.contains("hidden_dim"));
-    }
-
-    #[test]
-    fn model_manifest_entry_scheme_comparison_runs() {
-        let model = test_model();
-        let manifest = model.procedural_manifest();
-        let name = manifest.entries[0].name.clone();
-        let report = model
-            .compare_manifest_entry_approximation_schemes(&name, 8, 0x1234)
-            .unwrap();
-        assert_eq!(report.reports.len(), 7);
-        assert_eq!(
-            report.input_width * report.output_width,
-            model.context_buckets * model.vocabulary.len() * model.rank
-        );
-    }
-
-    #[test]
-    fn model_readout_basis_scheme_comparison_json_round_trips() {
-        let model = test_model();
-        let json = model
-            .compare_readout_basis_approximation_schemes_json(4, 0x1234)
-            .unwrap();
-        let report: crate::procedural::SchemeApproximationComparison =
-            serde_json::from_str(&json).unwrap();
-        assert_eq!(report.reports.len(), 7);
-    }
 }

@@ -37,7 +37,7 @@ The new signer differs from the certificate used by v0.3.10/v0.3.9. Those instal
 
 The Windows `.exe` and `.zip` receive detached Sigstore bundles, but this candidate does not perform native Authenticode signing. Windows-trusted signing would require the existing code-signing PFX and password to be available to CI, plus an Authenticode signing step.
 
-v0.3.20 is a validation candidate adding code-in-3D asset generation (any local/BYOK model writes scene code; fal.ai optional legacy, never required/default) on top of the v0.3.19 Craft Anything, Pseudo-AI recall, and Spark engine work. It builds on v0.3.19. A passing package build is not production readiness: this remains validation-only and makes no frontier-parity claim. Earlier release details below are historical.
+v0.3.21 is a validation candidate completing the native Craft Anything Harness migration and removing Seed AI/Seedify functionality and obsolete artifacts. It retains Pseudo-AI, Chimera, the Orion-Synthexis API, universal code-based 3D, Spark, and optional GGUF. It builds on v0.3.20. Focused tests and compile-time checks pass, but Android-specific packaging remains unverified; a passing package build is not production readiness and makes no model-parity claim. Earlier release details below are historical.
 
 ## Pre-release gates
 

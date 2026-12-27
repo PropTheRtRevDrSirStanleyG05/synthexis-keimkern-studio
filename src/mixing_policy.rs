@@ -1,16 +1,8 @@
 //! Mixing policy: single-model priority, blend only when needed.
 //!
-//! Stanley's rule (2026-12-12): "mixing is just meant to blend
-//! intelligence between seeded models when it is needed; when a single
-//! model can handle it then it can take priority."
-//!
-//! Evidence behind the rule: trained conductor mixing at small scale /
-//! archive tier lost badly to single-best (fused PPL 63.9 vs single
-//! 21.4, docs/conductor-adapter-training.md) and the learned gate's
-//! clearest signal was slight expert *suppression* (0.119 -> 0.115).
-//! That suppression is treated here as a feature, not a failure: the
-//! policy learns, per domain bucket, how often the single model
-//! suffices, and blends only when need is demonstrated.
+//! A single configured model route is preferred by default. The policy
+//! may try a second route when confidence, novelty, cross-domain scope,
+//! or verification shows that combining evidence could help.
 //!
 //! Decision flow per request:
 //!   1. Pre-generation need score from signals: single-model confidence

@@ -447,7 +447,7 @@ pub fn compose_code(query: &str) -> Option<(String, f32)> {
     let task = topic_after(query, &["function that ", "program that ", "code for ", "implement "])
         .unwrap_or_else(|| "the requested task".into());
     Some((format!(
-        "No exact template for \"{task}\" in the pseudo tier yet. Scaffold ({lang}):\n\n1. Parse/validate inputs; reject empty or out-of-range values explicitly.\n2. Core loop over the data once (O(n)) unless the task forces otherwise; keep state in one obvious place.\n3. Return the result; add a test with the smallest example, an empty input, and one edge case.\n\nGive me the input/output shape and I can fill this in exactly, or escalate to a seeded expert for full generation.\n"), 0.81))
+        "No exact template for \"{task}\" in the pseudo tier yet. Scaffold ({lang}):\n\n1. Parse/validate inputs; reject empty or out-of-range values explicitly.\n2. Core loop over the data once (O(n)) unless the task forces otherwise; keep state in one obvious place.\n3. Return the result; add a test with the smallest example, an empty input, and one edge case.\n\nGive me the input/output shape and I can fill this in exactly, or consult a configured model for evidence before composing the final answer.\n"), 0.81))
 }
 
 

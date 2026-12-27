@@ -18,10 +18,8 @@
 //  7. Case-based reasoning frames (weighted retrieval,
 //     slot adaptation, retain)
 //  8. Experience cache (HDC prompt hypervector -> verified IR)
-//  9. Compact IR seeded-fallback protocol (prefix-opcode IR
-//     encoding + checksummed packet for the seeded expert)
-// 10. Gate1/2/3 confidence cascade scoring (exact -> pseudo
-//     -> seeded, calibrated score, fail upward)
+//  9. Confidence-based routing (exact -> Pseudo-AI -> bounded
+//     escalation, with calibrated score and fail-upward behavior)
 //
 // Everything fail-upward: decline (None) rather than guess.
 // Execution never happens here; sandbox/MCP own execution.
@@ -1215,7 +1213,7 @@ impl AimlEngine {
                 ),
                 cat(
                     "who are you",
-                    "I am Orion-Synthexis, a hybrid pseudo-AI / seeded-AI engine.",
+                    "I am Orion-Synthexis, a combined Pseudo-AI and Chimera engine.",
                 ),
                 cat("i like *", "What do you like about <star/>?"),
                 cat(
@@ -1476,170 +1474,13 @@ impl ExperienceCache {
     }
 }
 
-// ---------- 9. Compact IR + seeded fallback protocol ----------
-/// Prefix-opcode encoding: far smaller than text IR, so the
-/// seeded expert receives/produces minimal tokens/bytes.
-pub fn encode_ir(e: &Ir, out: &mut Vec<u8>) {
-    match e {
-        Ir::Int(v) => {
-            out.push(0x01);
-            let mut z = ((*v << 1) ^ (*v >> 63)) as u64;
-            loop {
-                let b = (z & 0x7f) as u8;
-                z >>= 7;
-                if z == 0 {
-                    out.push(b);
-                    break;
-                }
-                out.push(b | 0x80);
-            }
-        }
-        Ir::Var(n) => {
-            out.push(0x02);
-            out.push(n.len() as u8);
-            out.extend_from_slice(n.as_bytes());
-        }
-        Ir::Hole(i) => {
-            out.push(0x03);
-            out.push(*i as u8);
-        }
-        Ir::Str(s) => {
-            out.push(0x04);
-            out.extend_from_slice(&(s.len() as u16).to_le_bytes());
-            out.extend_from_slice(s.as_bytes());
-        }
-        Ir::Bin(op, a, b) => {
-            out.push(0x10 + (*op as u8 % 16));
-            out.push(*op as u8);
-            encode_ir(a, out);
-            encode_ir(b, out);
-        }
-        Ir::Call(n, args) => {
-            out.push(0x20);
-            out.push(n.len() as u8);
-            out.extend_from_slice(n.as_bytes());
-            out.push(args.len() as u8);
-            for a in args {
-                encode_ir(a, out);
-            }
-        }
-    }
-}
-pub fn decode_ir(bytes: &[u8]) -> Option<Ir> {
-    fn dec(b: &[u8], i: &mut usize) -> Option<Ir> {
-        let tag = *b.get(*i)?;
-        *i += 1;
-        match tag {
-            0x01 => {
-                let mut z: u64 = 0;
-                let mut shift = 0;
-                loop {
-                    let byte = *b.get(*i)?;
-                    *i += 1;
-                    z |= ((byte & 0x7f) as u64) << shift;
-                    if byte & 0x80 == 0 {
-                        break;
-                    }
-                    shift += 7;
-                    if shift > 63 {
-                        return None;
-                    }
-                }
-                Some(Ir::Int(((z >> 1) as i64) ^ -((z & 1) as i64)))
-            }
-            0x02 => {
-                let len = *b.get(*i)? as usize;
-                *i += 1;
-                let s = std::str::from_utf8(b.get(*i..*i + len)?).ok()?;
-                *i += len;
-                Some(Ir::Var(s.to_string()))
-            }
-            0x03 => {
-                let v = *b.get(*i)?;
-                *i += 1;
-                Some(Ir::Hole(v as usize))
-            }
-            0x04 => {
-                let len = u16::from_le_bytes(b.get(*i..*i + 2)?.try_into().ok()?) as usize;
-                *i += 2;
-                let s = std::str::from_utf8(b.get(*i..*i + len)?).ok()?;
-                *i += len;
-                Some(Ir::Str(s.to_string()))
-            }
-            0x20 => {
-                let len = *b.get(*i)? as usize;
-                *i += 1;
-                let n = std::str::from_utf8(b.get(*i..*i + len)?).ok()?.to_string();
-                *i += len;
-                let argc = *b.get(*i)? as usize;
-                *i += 1;
-                let mut args = Vec::new();
-                for _ in 0..argc {
-                    args.push(dec(b, i)?);
-                }
-                Some(Ir::Call(n, args))
-            }
-            t if (0x10..0x20).contains(&t) => {
-                let op = *b.get(*i)? as char;
-                *i += 1;
-                let a = dec(b, i)?;
-                let bb = dec(b, i)?;
-                Some(Ir::Bin(op, Box::new(a), Box::new(bb)))
-            }
-            _ => None,
-        }
-    }
-    let mut i = 0;
-    let e = dec(bytes, &mut i)?;
-    if i == bytes.len() {
-        Some(e)
-    } else {
-        None
-    }
-}
-fn checksum(bytes: &[u8]) -> u32 {
-    let mut h = 0x811c9dc5u32;
-    for &b in bytes {
-        h ^= b as u32;
-        h = h.wrapping_mul(0x01000193);
-    }
-    h
-}
-/// Seeded-fallback packet: KEIMIR1 | gate | len | compact IR
-/// payload | checksum. Pseudo emits this when Gate3 fires;
-/// seeded expert replies with the same packet shape carrying
-/// the completed IR, which pseudo verifies before serving.
-pub fn fallback_packet(ir: &Ir, gate_score: f32) -> Vec<u8> {
-    let mut payload = Vec::new();
-    encode_ir(ir, &mut payload);
-    let mut out = Vec::new();
-    out.extend_from_slice(b"KEIMIR1\0");
-    out.push((gate_score.clamp(0.0, 1.0) * 255.0) as u8);
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    out.extend_from_slice(&payload);
-    out.extend_from_slice(&checksum(&payload).to_le_bytes());
-    out
-}
-pub fn parse_fallback_packet(bytes: &[u8]) -> Option<(Ir, f32)> {
-    if bytes.len() < 17 || &bytes[..8] != b"KEIMIR1\0" {
-        return None;
-    }
-    let gate = bytes[8] as f32 / 255.0;
-    let len = u32::from_le_bytes(bytes[9..13].try_into().ok()?) as usize;
-    let payload = bytes.get(13..13 + len)?;
-    let sum = u32::from_le_bytes(bytes.get(13 + len..17 + len)?.try_into().ok()?);
-    if sum != checksum(payload) {
-        return None;
-    }
-    Some((decode_ir(payload)?, gate))
-}
-
-// ---------- 10. Gate1/2/3 confidence cascade ----------
+// ---------- Confidence-based routing ----------
+// ---------- Confidence-based routing ----------
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Gate {
     Exact,
     Pseudo,
-    Seeded,
+    Escalate,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct GateSignals {
@@ -1671,9 +1512,9 @@ pub fn gate_decide(s: &GateSignals) -> GateDecision {
             serve: true,
         }
     } else {
-        // Gate3: seeded expert via compact-IR fallback packet.
+        // Low confidence is surfaced for escalation; Pseudo-AI does not serve it as final.
         GateDecision {
-            gate: Gate::Seeded,
+            gate: Gate::Escalate,
             score,
             serve: false,
         }
@@ -1683,22 +1524,22 @@ pub fn gate_decide(s: &GateSignals) -> GateDecision {
 pub struct GateStats {
     pub exact: usize,
     pub pseudo: usize,
-    pub seeded: usize,
+    pub escalated: usize,
 }
 impl GateStats {
     pub fn record(&mut self, d: &GateDecision) {
         match d.gate {
             Gate::Exact => self.exact += 1,
             Gate::Pseudo => self.pseudo += 1,
-            Gate::Seeded => self.seeded += 1,
+            Gate::Escalate => self.escalated += 1,
         }
     }
-    pub fn expert_wake_rate(&self) -> f32 {
-        let total = self.exact + self.pseudo + self.seeded;
+    pub fn escalation_rate(&self) -> f32 {
+        let total = self.exact + self.pseudo + self.escalated;
         if total == 0 {
             0.0
         } else {
-            self.seeded as f32 / total as f32
+            self.escalated as f32 / total as f32
         }
     }
 }
@@ -1791,19 +1632,8 @@ impl IrEngine {
             return Some((format!("{} occurrence(s) at {:?}", n, locs), 0.99));
         }
         if let Some(rest) = ql.strip_prefix("ir:") {
-            let e = parse_ir(rest.trim())?;
-            let mut bytes = Vec::new();
-            encode_ir(&e, &mut bytes);
-            let packet = fallback_packet(&e, 0.5);
-            return Some((
-                format!(
-                    "compact IR {} bytes (text {}), fallback packet {} bytes",
-                    bytes.len(),
-                    rest.trim().len(),
-                    packet.len()
-                ),
-                0.97,
-            ));
+            let expression = parse_ir(rest.trim())?;
+            return Some((format!("symbolic IR: {expression}"), 0.97));
         }
         if let Some(rest) = lower.strip_prefix("gate:") {
             // gate: exact=0 pseudo=0.9 coverage=1 novelty=0.1 verifier=1
@@ -1985,22 +1815,6 @@ mod tests {
         assert!(cache.lookup("quantum field theory lecture notes").is_none());
     }
     #[test]
-    fn compact_ir_roundtrip_packet() {
-        let e = parse_ir("add(x * 3, 42)").unwrap();
-        let mut bytes = Vec::new();
-        encode_ir(&e, &mut bytes);
-        assert_eq!(decode_ir(&bytes).unwrap(), e);
-        assert!(bytes.len() < e.to_string().len());
-        let packet = fallback_packet(&e, 0.42);
-        let (back, gate) = parse_fallback_packet(&packet).unwrap();
-        assert_eq!(back, e);
-        assert!((gate - 0.42).abs() < 0.01);
-        let mut corrupt = packet.clone();
-        let last = corrupt.len() - 5;
-        corrupt[last] ^= 0xff;
-        assert!(parse_fallback_packet(&corrupt).is_none());
-    }
-    #[test]
     fn gates_decide_and_stats() {
         let exact = gate_decide(&GateSignals {
             exact_conf: 1.0,
@@ -2019,20 +1833,20 @@ mod tests {
         });
         assert_eq!(pseudo.gate, Gate::Pseudo);
         assert!(pseudo.serve);
-        let seeded = gate_decide(&GateSignals {
+        let escalated = gate_decide(&GateSignals {
             exact_conf: 0.0,
             pseudo_conf: 0.4,
             coverage: 0.3,
             novelty: 0.9,
             verifier: 0.0,
         });
-        assert_eq!(seeded.gate, Gate::Seeded);
-        assert!(!seeded.serve);
+        assert_eq!(escalated.gate, Gate::Escalate);
+        assert!(!escalated.serve);
         let mut stats = GateStats::default();
         stats.record(&exact);
         stats.record(&pseudo);
-        stats.record(&seeded);
-        assert!((stats.expert_wake_rate() - 1.0 / 3.0).abs() < 0.01);
+        stats.record(&escalated);
+        assert!((stats.escalation_rate() - 1.0 / 3.0).abs() < 0.01);
     }
     #[test]
     fn engine_dispatch_shapes() {

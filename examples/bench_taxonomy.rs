@@ -1,7 +1,7 @@
 //! Run the error-taxonomy tooling over benchmark receipt JSON files
 //! produced by eval/run_reconstructed_public_suites.py.
 //! Usage: bench_taxonomy <receipts.json> [previous-receipts.json]
-use seedcore_lab::error_taxonomy::{
+use keimkern_studio::error_taxonomy::{
     analyze, compare, recommendations, BenchRecord, ClassifyConfig,
 };
 

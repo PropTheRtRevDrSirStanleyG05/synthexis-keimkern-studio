@@ -1,4 +1,4 @@
-# Release workflow for Synthexis KeimKern Studio (seedcore-lab).
+# Release workflow for Synthexis KeimKern Studio (keimkern-studio).
 # Artifact naming scheme (all assets, uniform):
 #   Synthexis-KeimKern-Studio_<version>_<platform>-<arch>.<ext>
 #   Synthexis-KeimKern-Studio_<version>_SHA256SUMS.txt (+ .sigstore.json each)
@@ -11,7 +11,7 @@ on:
       tag:
         description: "Release tag to validate or publish (vMAJOR.MINOR.PATCH)"
         required: true
-        default: "v0.3.20"
+        default: "v0.3.21"
       publish:
         description: "Publish after validation; leave false for a build-only preflight"
         required: true
@@ -106,7 +106,7 @@ jobs:
           CARGO_TERM_COLOR: never
         run: |
           set -o pipefail
-          cargo build --release --locked -p seedcore-lab 2>&1 | tee "$RUNNER_TEMP/keimkern-build.log"
+          cargo build --release --locked -p keimkern-studio 2>&1 | tee "$RUNNER_TEMP/keimkern-build.log"
       - name: Summarize Rust build failure
         if: failure()
         shell: bash
@@ -126,7 +126,7 @@ jobs:
           set -euo pipefail
           name="Synthexis-KeimKern-Studio_${VERSION}_linux-x86_64"
           mkdir -p "dist/$name"
-          cp target/release/seedcore-lab "dist/$name/seedcore-lab"
+          cp target/release/keimkern-studio "dist/$name/keimkern-studio"
           cp README.md "dist/$name/README.md"
           cp LICENSE "dist/$name/LICENSE"
       - name: Package Linux .tar.gz
@@ -141,13 +141,13 @@ jobs:
           DEB_ROOT="$(mktemp -d)"
           PKGROOT="$DEB_ROOT/Synthexis-KeimKern-Studio_${VERSION}_linux-amd64"
           mkdir -p "$PKGROOT/DEBIAN" "$PKGROOT/usr/bin" "$PKGROOT/usr/share/applications" "$PKGROOT/usr/share/icons/hicolor/256x256/apps"
-          cp target/release/seedcore-lab "$PKGROOT/usr/bin/seedcore-lab"
+          cp target/release/keimkern-studio "$PKGROOT/usr/bin/keimkern-studio"
           python3 -c "import base64,sys; open(sys.argv[1],'wb').write(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII='))" "$PKGROOT/usr/share/icons/hicolor/256x256/apps/synthexis-keimkern-studio.png"
           cat > "$PKGROOT/usr/share/applications/synthexis-keimkern-studio.desktop" <<'DESKTOP'
           [Desktop Entry]
           Name=Synthexis KeimKern Studio
-          Comment=Local-first AI creation studio (seedcore-lab)
-          Exec=seedcore-lab
+          Comment=Local-first AI creation studio (keimkern-studio)
+          Exec=keimkern-studio
           Icon=synthexis-keimkern-studio
           Terminal=false
           Type=Application
@@ -160,7 +160,7 @@ jobs:
           Priority: optional
           Architecture: amd64
           Maintainer: Prop. the Rt. Rev. Dr. Sir Stanley Garland, O.S.B., F.R.S.A.
-          Description: Synthexis KeimKern Studio (seedcore-lab)
+          Description: Synthexis KeimKern Studio (keimkern-studio)
            Pseudo-AI tiers + symbolic kernel + KeimKern Studio workflow tooling.
           CONTROL
           dpkg-deb --build --root-owner-group "$PKGROOT" "dist/Synthexis-KeimKern-Studio_${VERSION}_linux-amd64.deb"
@@ -170,14 +170,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist/AppDir/usr/bin dist/AppDir/usr/share/applications dist/AppDir/usr/share/icons/hicolor/256x256/apps
-          cp target/release/seedcore-lab dist/AppDir/usr/bin/seedcore-lab
+          cp target/release/keimkern-studio dist/AppDir/usr/bin/keimkern-studio
           cp "dist/deb-share/applications/synthexis-keimkern-studio.desktop" dist/AppDir/synthexis-keimkern-studio.desktop
           cp "dist/deb-share/icons/hicolor/256x256/apps/synthexis-keimkern-studio.png" dist/AppDir/synthexis-keimkern-studio.png
           cat > dist/AppDir/AppRun <<'APPRUN'
           #!/bin/sh
-          exec "$(dirname "$0")/usr/bin/seedcore-lab" "$@"
+          exec "$(dirname "$0")/usr/bin/keimkern-studio" "$@"
           APPRUN
-          chmod +x dist/AppDir/AppRun dist/AppDir/usr/bin/seedcore-lab
+          chmod +x dist/AppDir/AppRun dist/AppDir/usr/bin/keimkern-studio
           curl -fsSL -o /tmp/appimagetool https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x /tmp/appimagetool
           ARCH=x86_64 /tmp/appimagetool --appimage-extract-and-run dist/AppDir "dist/Synthexis-KeimKern-Studio_${VERSION}_linux-x86_64.AppImage"
@@ -185,7 +185,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tar -tzf "dist/Synthexis-KeimKern-Studio_${VERSION}_linux-x86_64.tar.gz" | grep -Fx "Synthexis-KeimKern-Studio_${VERSION}_linux-x86_64/seedcore-lab"
+          tar -tzf "dist/Synthexis-KeimKern-Studio_${VERSION}_linux-x86_64.tar.gz" | grep -Fx "Synthexis-KeimKern-Studio_${VERSION}_linux-x86_64/keimkern-studio"
           dpkg-deb --info "dist/Synthexis-KeimKern-Studio_${VERSION}_linux-amd64.deb"
           test -s "dist/Synthexis-KeimKern-Studio_${VERSION}_linux-x86_64.AppImage"
           file "dist/Synthexis-KeimKern-Studio_${VERSION}_linux-x86_64.AppImage" | grep -q 'ELF 64-bit'
@@ -220,7 +220,7 @@ jobs:
         env:
           CARGO_TERM_COLOR: never
         run: |
-          cargo build --release --locked -p seedcore-lab 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\keimkern-build.log"
+          cargo build --release --locked -p keimkern-studio 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\keimkern-build.log"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Summarize Rust build failure
         if: failure()
@@ -239,19 +239,19 @@ jobs:
           $version = $env:VERSION
           $pkg = "Synthexis-KeimKern-Studio_${version}_windows-x86_64"
           New-Item -ItemType Directory -Force -Path "dist/$pkg" | Out-Null
-          Copy-Item "target/release/seedcore-lab.exe" "dist/$pkg/seedcore-lab.exe"
+          Copy-Item "target/release/keimkern-studio.exe" "dist/$pkg/keimkern-studio.exe"
           Copy-Item README.md "dist/$pkg/README.md"
           Copy-Item LICENSE "dist/$pkg/LICENSE"
           $standalone = "dist/Synthexis-KeimKern-Studio_${version}_windows-x86_64.exe"
-          Copy-Item "target/release/seedcore-lab.exe" $standalone
+          Copy-Item "target/release/keimkern-studio.exe" $standalone
           if ((Get-Item $standalone).Length -le 0) { throw "Windows executable is empty." }
           $archive = "dist/$pkg.zip"
           Compress-Archive -Path "dist/$pkg/*" -DestinationPath $archive -Force
           $verify = Join-Path $env:TEMP "keimkern-release-verify"
           if (Test-Path $verify) { Remove-Item $verify -Recurse -Force }
           Expand-Archive -Path $archive -DestinationPath $verify -Force
-          $exes = @(Get-ChildItem -Path $verify -Recurse -File -Filter "seedcore-lab.exe")
-          if ($exes.Count -ne 1 -or $exes[0].Length -le 0) { throw "Windows package must contain exactly one non-empty seedcore-lab.exe." }
+          $exes = @(Get-ChildItem -Path $verify -Recurse -File -Filter "keimkern-studio.exe")
+          if ($exes.Count -ne 1 -or $exes[0].Length -le 0) { throw "Windows package must contain exactly one non-empty keimkern-studio.exe." }
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
@@ -439,7 +439,7 @@ jobs:
           "$ANDROID_SDK_ROOT/build-tools/34.0.0/aapt" dump badging "$output" | grep -F "package: name='com.synthexis.keimkernstudio'"
           apk_entries="$(unzip -Z1 "$output")"
           grep -Fxq classes.dex <<< "$apk_entries"
-          grep -Fxq lib/arm64-v8a/libseedcore_lab.so <<< "$apk_entries"
+          grep -Fxq lib/arm64-v8a/libkeimkern_studio.so <<< "$apk_entries"
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
         with:
@@ -531,7 +531,7 @@ jobs:
           if len(android_apks) != 1 or android_apks[0].name != expected_apk:
               raise SystemExit("Android APK filename does not match the release tag version")
           with tarfile.open(tarballs[0], "r:gz") as archive:
-              expected = f"Synthexis-KeimKern-Studio_{version}_linux-x86_64/seedcore-lab"
+              expected = f"Synthexis-KeimKern-Studio_{version}_linux-x86_64/keimkern-studio"
               if expected not in archive.getnames():
                   raise SystemExit(f"Linux tarball is missing {expected}")
           subprocess.run(["dpkg-deb", "--info", str(debs[0])], check=True, stdout=subprocess.DEVNULL)
@@ -539,16 +539,16 @@ jobs:
           if deb_version != version:
               raise SystemExit(f"Debian package version {deb_version} does not match {version}")
           with zipfile.ZipFile(win_zips[0]) as archive:
-              exe_names = [name for name in archive.namelist() if not name.endswith("/") and name.rsplit("/", 1)[-1] == "seedcore-lab.exe"]
+              exe_names = [name for name in archive.namelist() if not name.endswith("/") and name.rsplit("/", 1)[-1] == "keimkern-studio.exe"]
               if len(exe_names) != 1 or archive.getinfo(exe_names[0]).file_size <= 0:
-                  raise SystemExit("Windows zip is missing a non-empty seedcore-lab.exe")
+                  raise SystemExit("Windows zip is missing a non-empty keimkern-studio.exe")
           if win_exes[0].stat().st_size == 0:
               raise SystemExit("Standalone Windows executable is empty")
           with zipfile.ZipFile(android_apks[0]) as archive:
               if archive.testzip() is not None:
                   raise SystemExit("Android APK has a corrupt ZIP member")
               entries = set(archive.namelist())
-              required = {"classes.dex", "lib/arm64-v8a/libseedcore_lab.so"}
+              required = {"classes.dex", "lib/arm64-v8a/libkeimkern_studio.so"}
               if not required.issubset(entries):
                   raise SystemExit(f"Android APK is missing required entries: {sorted(required - entries)}")
           if not appimages[0].is_file() or appimages[0].stat().st_size == 0:

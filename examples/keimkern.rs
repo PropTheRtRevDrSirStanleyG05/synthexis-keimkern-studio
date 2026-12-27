@@ -5,8 +5,8 @@
 //!   keimkern eval --checkpoint PATH [--patch-out outputs.jsonl]
 //!   keimkern bench --checkpoint PATH [--tokens N]
 //!   keimkern generate --checkpoint PATH --role N --prompt TEXT
-use seedcore_lab::keimkern::*;
-use seedcore_lab::model_file::{write_safetensors, Tensor};
+use keimkern_studio::keimkern::*;
+use keimkern_studio::model_file::{write_safetensors, Tensor};
 use std::time::Instant;
 
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -226,7 +226,7 @@ fn main() {
                 "best_heldout_loss": rep.best_heldout_loss,
                 "final_heldout_loss": rep.final_heldout_loss,
                 "pool_examples": pool.len(),
-                "peak_rss_kib_train_process": seedcore_lab::keimkern::peak_rss_kib(),
+                "peak_rss_kib_train_process": keimkern_studio::keimkern::peak_rss_kib(),
             });
             if let Some(path) = arg(&args, "--report") {
                 std::fs::write(&path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
@@ -303,7 +303,7 @@ fn main() {
                 "generate_seconds": gen_secs,
                 "tokens_per_sec": produced_tokens as f64 / gen_secs,
                 "bytes_per_sec_equiv": produced_bytes as f64 / gen_secs,
-                "peak_rss_kib": seedcore_lab::keimkern::peak_rss_kib(),
+                "peak_rss_kib": keimkern_studio::keimkern::peak_rss_kib(),
             }));
         }
         "generate" => {

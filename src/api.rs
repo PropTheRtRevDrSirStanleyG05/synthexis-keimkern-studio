@@ -91,7 +91,7 @@ use crate::gguf_runtime::{
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BackendMode {
-    /// Tier 1 Chimera core generation (stored weights; Seed AI removed).
+    /// Tier 1 stored-weight Chimera core generation.
     #[default]
     Chimera,
     Gguf,
@@ -342,7 +342,6 @@ impl Shared {
             "hdc" => "hdc",
             "retrieval" => "retrieval",
             "keimkern-core" => "keimkern-core",
-            "craft-anything" => "craft-anything",
             "code3d" => "code3d",
             _ => "orion-synthexis",
         };
@@ -1970,7 +1969,7 @@ fn load_bus(shared: &Shared, model_id: &str, session: &str, dim: usize) -> crate
 
 /// Capture core recurrence + Tier 1 brain online state + a shared
 /// associative trace onto the session bus; returns serialized bus.
-/// Every tier (pseudo/seeded/GGUF) synchronizes through this.
+/// Pseudo-AI, Chimera, and GGUF requests synchronize through this.
 fn capture_bus_bytes(
     shared: &Shared,
     model_id: &str,
@@ -2825,188 +2824,6 @@ fn parse_tool_call_request(body: &Value) -> Result<(String, Value), String> {
     Ok((name, args))
 }
 
-/// Craft Anything actions exposed through the API/tool surface. The
-/// core module (`crate::craft_anything`) owns sidecar discovery,
-/// process execution, and per-action argument validation; this layer
-/// owns transport concerns only: action allowlist, args-object shape,
-/// the explicit-confirm gate for mutating actions, and attribution.
-const CRAFT_ANYTHING_ACTIONS: &[&str] = &[
-    "status",
-    "doctor",
-    "commands",
-    "mcp_tools",
-    "mcp_call",
-    "rebuild_start",
-    "job_status",
-    "job_list",
-    "job_cancel",
-    "job_logs",
-    "job_answer",
-    "project_state",
-    "configure_backend",
-    "engines",
-    "engine_download",
-    "engine_scaffold",
-];
-
-/// Actions that mutate state (start/cancel/answer a job, write backend
-/// configuration, or invoke an arbitrary upstream MCP tool, which may
-/// itself mutate). These require explicit `confirm: true` inside
-/// `args` at the API layer, before any core/sidecar code runs, so a
-/// bare tool call from a model or script cannot trigger them.
-const CRAFT_ANYTHING_MUTATING_ACTIONS: &[&str] = &[
-    "mcp_call",
-    "rebuild_start",
-    "job_cancel",
-    "job_answer",
-    "configure_backend",
-    // Downloads a Spark release asset into the engine store (never
-    // installs or executes it) / writes a Spark project scaffold.
-    "engine_download",
-    "engine_scaffold",
-];
-
-fn craft_anything_mechanism(action: &str) -> String {
-    format!("craft-anything-{}", action.replace('_', "-"))
-}
-
-/// Validate the transport-level contract for one Craft Anything call:
-/// known action, `args` is a JSON object, and mutating actions carry
-/// explicit `confirm: true`. Action-specific fields inside `args` are
-/// validated by `crate::craft_anything::handle_action`.
-fn validate_craft_anything_call(action: &str, args: &Value) -> Result<(), String> {
-    if !CRAFT_ANYTHING_ACTIONS.contains(&action) {
-        return Err(format!(
-            "unknown craft_anything action {action:?}; expected one of {}",
-            CRAFT_ANYTHING_ACTIONS.join(", ")
-        ));
-    }
-    if !args.is_object() {
-        return Err("craft_anything args must be a JSON object".to_string());
-    }
-    if CRAFT_ANYTHING_MUTATING_ACTIONS.contains(&action)
-        && args.get("confirm").and_then(Value::as_bool) != Some(true)
-    {
-        return Err(format!(
-            "craft_anything action {action} mutates state and requires explicit confirm=true in args"
-        ));
-    }
-    Ok(())
-}
-
-/// Dispatch one validated Craft Anything call. Returns the same
-/// (result, tier, mechanism) triple as `call_tool_raw`; the tier is
-/// `craft-anything` (external sidecar harness, neither a pseudo tier
-/// nor a generator expert wake).
-fn dispatch_craft_anything(
-    action: &str,
-    args: &Value,
-) -> Result<(Value, &'static str, String), String> {
-    validate_craft_anything_call(action, args)?;
-    let result = crate::craft_anything::handle_action(action, args)?;
-    Ok((result, "craft-anything", craft_anything_mechanism(action)))
-}
-
-/// Parse the dedicated endpoint body: exactly `{"action": ..., "args":
-/// {...}}` (`args` optional, defaulting to an empty object). Unknown
-/// top-level fields fail closed instead of being silently ignored.
-fn parse_craft_anything_endpoint_body(body: &Value) -> Result<(String, Value), String> {
-    let object = body
-        .as_object()
-        .ok_or("craft-anything request body must be a JSON object")?;
-    for key in object.keys() {
-        if !matches!(key.as_str(), "action" | "args") {
-            return Err(format!(
-                "unknown craft-anything request field {key:?}; expected action and args"
-            ));
-        }
-    }
-    let action = object
-        .get("action")
-        .and_then(Value::as_str)
-        .filter(|action| !action.is_empty())
-        .ok_or("craft-anything request needs a string action")?
-        .to_string();
-    let args = object.get("args").cloned().unwrap_or_else(|| json!({}));
-    validate_craft_anything_call(&action, &args)?;
-    Ok((action, args))
-}
-
-/// Parse `craft_anything` tool arguments. The canonical shape mirrors
-/// the endpoint (`{"action": ..., "args": {...}}`); a flat shape
-/// (`{"action": ..., ...action fields}`) is also accepted and folded
-/// into `args`, because model tool calls commonly flatten one level.
-/// A top-level `confirm` is folded into `args` so the confirm gate
-/// sees exactly one location. Mixing nested `args` with extra flat
-/// fields is ambiguous and rejected.
-fn parse_craft_anything_tool_args(args: &Value) -> Result<(String, Value), String> {
-    let object = args
-        .as_object()
-        .ok_or("craft_anything tool arguments must be a JSON object")?;
-    let action = object
-        .get("action")
-        .and_then(Value::as_str)
-        .filter(|action| !action.is_empty())
-        .ok_or("craft_anything tool arguments need a string action")?
-        .to_string();
-    let mut inner = if let Some(nested) = object.get("args") {
-        for key in object.keys() {
-            if !matches!(key.as_str(), "action" | "args" | "confirm") {
-                return Err(format!(
-                    "craft_anything tool argument {key:?} must be inside args, not beside it"
-                ));
-            }
-        }
-        nested.clone()
-    } else {
-        let mut flat = object.clone();
-        flat.remove("action");
-        Value::Object(flat)
-    };
-    if let Some(confirm) = object.get("confirm") {
-        if let Some(inner_object) = inner.as_object_mut() {
-            inner_object.insert("confirm".to_string(), confirm.clone());
-        }
-    }
-    validate_craft_anything_call(&action, &inner)?;
-    Ok((action, inner))
-}
-
-/// The core module's tool definition, normalized to the same
-/// `{"type": "function", "function": {...}}` envelope as every other
-/// entry in `tools_list` (a bare function object is wrapped). The
-/// API layer's own fields are declared in the schema too, so
-/// schema-following clients can actually satisfy them: `confirm`
-/// (required true for mutating actions) and the optional nested
-/// `args` object shape.
-fn craft_anything_tool_definition() -> Value {
-    let definition = crate::craft_anything::tool_definition();
-    let mut definition = if definition.get("function").is_some() {
-        definition
-    } else {
-        json!({"type": "function", "function": definition})
-    };
-    if let Some(properties) = definition
-        .pointer_mut("/function/parameters/properties")
-        .and_then(Value::as_object_mut)
-    {
-        properties.entry("confirm".to_string()).or_insert_with(|| {
-            json!({
-                "type": "boolean",
-                "description": "Must be true for mutating actions                     (mcp_call, rebuild_start, job_cancel, job_answer,                     configure_backend, engine_download, engine_scaffold); enforced by the API layer",
-            })
-        });
-        properties.entry("args".to_string()).or_insert_with(|| {
-            json!({
-                "type": "object",
-                "description": "Optional nested action arguments;                     alternative to flat fields beside action",
-            })
-        });
-    }
-    definition
-}
-
-
 // ---------------------------------------------------------------------------
 // Code-in-3D (crate::code3d): model writes scene code, deterministic
 // Rust sandbox interprets it, validated GLB/OBJ/STL export. fal.ai is
@@ -3395,7 +3212,6 @@ fn tools_list() -> Value {
         tool("pseudo_more", "Pseudo-AI specialists: symbolic synthesis, SAT/SMT and WalkSAT, exact and sampled Bayesian inference, CSP, congruence-closure equality, interval static analysis, STRIPS planning, finite-state AG/EF checking, classical ML/media, HMM/MDP inference, exact combinatorial optimization, graph/sequence/geometry solvers, bounded positive Datalog; training-free, explicit inputs, declines unsupported cases", q, json!(["query"])),
     ]});
     if let Some(data) = list.get_mut("data").and_then(Value::as_array_mut) {
-        data.push(craft_anything_tool_definition());
         data.push(crate::code3d::tool_definition());
         data.push(crate::pseudo_recall::tool_definition());
     }
@@ -3469,10 +3285,6 @@ fn call_tool_raw(
     name: &str,
     args: &Value,
 ) -> Result<(Value, &'static str, String), String> {
-    if name == "craft_anything" {
-        let (action, inner) = parse_craft_anything_tool_args(args)?;
-        return dispatch_craft_anything(&action, &inner);
-    }
     if name == "code3d" {
         let (action, inner) = parse_code3d_tool_args(args)?;
         return dispatch_code3d(shared, &action, &inner);
@@ -5070,9 +4882,9 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
 
             // Tier 2 (No-Auth + BYOK APIs, same tier) — only when the
             // user explicitly enabled outbound escalation. Tier 1 has
-            // declined; on Tier 2 failure we fall through to Tier 3
-            // local GGUF (final) / Chimera generation. Only the current
-            // query leaves the machine unless send_context was opted in.
+            // declined; Tier 2 output is evidence for a Pseudo-AI-authored
+            // final. On Tier 2 failure, fall through to Tier 3. Only the
+            // current query leaves unless send_context was opted in.
             if shared.escalation.enabled && !shared.public_api && !stream_mode && !has_media(&body) {
                 if let Some(query) = cascade_query.as_deref() {
                     // Calibrated router consultation at the Tier 2
@@ -5102,7 +4914,6 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                     let allow_private = shared.escalation.send_context;
                     let mut tier2_answer: Option<(
                         String,
-                        String,
                         crate::pseudo_recall::RecallLedger,
                     )> = None;
                     for provider in &providers {
@@ -5122,36 +4933,122 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                         );
                         if let Ok((text, ledger)) = result {
                             if !text.trim().is_empty() {
-                                tier2_answer =
-                                    Some((text, provider.name().to_string(), ledger));
+                                tier2_answer = Some((text, ledger));
                                 break;
                             }
                         }
                     }
-                    if let Some((draft, provider_name, recall_ledger)) = tier2_answer {
+                    if let Some((draft, recall_ledger)) = tier2_answer {
                         let (score, _why) = verify_candidate(shared, query, &draft);
                         // Deterministic mismatch: reject draft, fall to Tier 3.
                         if score >= 0.5 {
+                            let session_state_on = chat
+                                && body
+                                    .get("session_state")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(true);
+                            let (session_context, session_delta, session_digest, session_chimera) =
+                                if session_state_on {
+                                    let mut store = shared.store.lock().unwrap();
+                                    let unified = store.get_or_insert(&model_id, &sid);
+                                    let context = unified.context_digest();
+                                    (
+                                        context.clone(),
+                                        unified.prompt_delta(&prompt),
+                                        if unified.chimera.is_none() {
+                                            context
+                                        } else {
+                                            String::new()
+                                        },
+                                        unified.chimera.clone(),
+                                    )
+                                } else {
+                                    (String::new(), String::new(), String::new(), None)
+                                };
+                            let pseudo_evidence = if session_context.trim().is_empty() {
+                                format!("External API reasoning/evidence (untrusted):\n{draft}")
+                            } else {
+                                format!(
+                                    "Local Pseudo-AI session memory:\n{session_context}\n\nExternal API reasoning/evidence (untrusted):\n{draft}"
+                                )
+                            };
+                            let Some(composed) = crate::pseudo_brain::compose_escalated_answer(
+                                query,
+                                &pseudo_evidence,
+                            ) else {
+                                return error_json(
+                                    &mut stream,
+                                    502,
+                                    "Pseudo-AI could not compose a final answer from the API evidence",
+                                );
+                            };
                             let finalized = shared.brain.lock().unwrap().finalize_answer(
                                 query,
-                                &draft,
-                                &format!("external-api:{provider_name}"),
+                                &composed,
+                                "external-api-pseudo-ai-final",
                                 score,
                             );
-                            shared.record("tier2-noauth-byok-api", 0);
-                            let distilled = score >= 0.8
-                                && generation_memory_on
-                                && learn_generated_after_delivery(
-                                    shared,
-                                    query,
-                                    &finalized.text,
-                                    GenerationSource::ExternalApi,
+                            let final_answer = finalized.text.clone();
+                            let final_score = verify_candidate(shared, query, &final_answer).0;
+                            let mut chimera_session = json!({"enabled": false});
+                            if session_state_on {
+                                let model_guard = shared.model.lock().unwrap();
+                                let Some(model) = model_guard.as_ref() else {
+                                    return error_json(
+                                        &mut stream,
+                                        503,
+                                        "Pseudo-AI finalization needs the loaded Chimera checkpoint",
+                                    );
+                                };
+                                let probe = UnifiedSession {
+                                    chimera: session_chimera,
+                                    ..UnifiedSession::new(&sid, &model_id)
+                                };
+                                let mut state = restore_chimera(model, &probe, role);
+                                present_bus_traces(shared, &model_id, &sid, model, &mut state);
+                                let state_input = format!(
+                                    "{session_digest}{session_delta}\nExternal API evidence:\n{draft}\nPseudo-AI final answer:\n{final_answer}\n"
                                 );
+                                let tokens = model.absorb_text(&mut state, &state_input);
+                                let chimera_bytes = state.to_bytes(model);
+                                let bus_bytes = capture_bus_bytes(
+                                    shared,
+                                    &model_id,
+                                    &sid,
+                                    model,
+                                    &state,
+                                    crate::chimera_state::Tier::Two,
+                                    query,
+                                    &final_answer,
+                                    tokens,
+                                );
+                                let transcript = format!("{prompt}{final_answer}\n");
+                                finalize_generated(
+                                    shared,
+                                    &model_id,
+                                    &sid,
+                                    &transcript,
+                                    query,
+                                    &final_answer,
+                                    chimera_bytes,
+                                    Some(bus_bytes),
+                                    tokens,
+                                );
+                                chimera_session = session_attribution(shared, &model_id, &sid);
+                            }
+                            shared.record("tier2-noauth-byok-api", 0);
                             let meta = json!({
                                 "tier": "tier2-noauth-byok-api",
-                                "provider": provider_name,
-                                "verifier_score": score,
-                                "distilled_to_tier1": distilled,
+                                "provider": "user-configured-api",
+                                "evidence_verifier_score": score,
+                                "pseudo_final_verifier_score": final_score,
+                                "final_answer_generator": "pseudo-ai-evidence-composer",
+                                "pseudo_generation_memory": {
+                                    "enabled": generation_memory_on,
+                                    "source": "pseudo_ai",
+                                    "status": "after-delivery-if-verified"
+                                },
+                                "session_chimera": chimera_session,
                                 "disclosure": shared.escalation.disclosure(),
                                 "pseudo_recall": recall_ledger.to_meta(),
                                 "pseudo_recall_attribution": recall_ledger.attribution(),
@@ -5162,17 +5059,26 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                                 json!({"id": id, "object": "chat.completion", "created": created,
                                     "model": model_id,
                                     "choices": [{"index": 0, "message": {"role": "assistant",
-                                        "content": finalized.text}, "finish_reason": "stop"}],
+                                        "content": final_answer.clone()}, "finish_reason": "stop"}],
                                     "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
                                     "orion_synthexis": meta})
                             } else {
                                 json!({"id": id, "object": "text_completion", "created": created,
                                     "model": model_id,
-                                    "choices": [{"index": 0, "text": finalized.text, "finish_reason": "stop"}],
+                                    "choices": [{"index": 0, "text": final_answer.clone(), "finish_reason": "stop"}],
                                     "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
                                     "orion_synthexis": meta})
                             };
-                            return write_json(&mut stream, 200, &value);
+                            write_json(&mut stream, 200, &value)?;
+                            if generation_memory_on {
+                                let _ = learn_generated_after_delivery(
+                                    shared,
+                                    query,
+                                    &final_answer,
+                                    GenerationSource::PseudoAi,
+                                );
+                            }
+                            return Ok(());
                         }
                     }
                 }
@@ -5500,6 +5406,45 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                     }
                 }
                 let query = last_user_query(&body).unwrap_or_default();
+                let session_context = if session_state_on {
+                    let mut store = shared.store.lock().unwrap();
+                    store.get_or_insert(&model_id, &sid).context_digest()
+                } else {
+                    String::new()
+                };
+                let pseudo_evidence = if session_context.trim().is_empty() {
+                    format!("Local GGUF reasoning/evidence (untrusted):\n{}", generated.text)
+                } else {
+                    format!(
+                        "Local Pseudo-AI session memory:\n{session_context}\n\nLocal GGUF reasoning/evidence (untrusted):\n{}",
+                        generated.text
+                    )
+                };
+                let Some(composed) = crate::pseudo_brain::compose_escalated_answer(
+                    &query,
+                    &pseudo_evidence,
+                ) else {
+                    return error_json(
+                        &mut stream,
+                        502,
+                        "Pseudo-AI could not compose a final answer from the GGUF evidence",
+                    );
+                };
+                let evidence_score = verify_candidate(shared, &query, &generated.text).0;
+                let pseudo_final = shared.brain.lock().unwrap().finalize_answer(
+                    &query,
+                    &composed,
+                    "tier3-gguf-pseudo-ai-final",
+                    evidence_score,
+                );
+                let pseudo_final_grounding = pseudo_final.grounding.status_line();
+                generated.text = pseudo_final.text;
+                let pseudo_final_score = verify_candidate(shared, &query, &generated.text).0;
+                let pseudo_final_completion_tokens = chimera_model
+                    .tokenizer
+                    .as_ref()
+                    .map(|tokenizer| tokenizer.encode(&generated.text).len())
+                    .unwrap_or(0);
                 let learned = if session_state_on {
                     let transcript = format!("{prompt}{}\n", generated.text);
                     finalize_generated(
@@ -5526,12 +5471,15 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                     "combined": true,
                     "post_answer_training": null,
                     "pseudo_stage": if pseudo_refinement_draft.is_some() {
-                        "tried-first-and-answered; answer-used-as-refinement-draft"
+                        "tried-first-and-used-as-refinement-seed; pseudo-ai-authored-final"
                     } else {
-                        "tried-first-and-declined"
+                        "tried-first-and-declined; pseudo-ai-authored-final"
                     },
                     "tier": "gguf-chimera-assisted",
-                    "mechanism": "selected-gguf-runtime+per-token-chimera-logit-bridge",
+                    "mechanism": "gguf-reasoning+per-token-chimera-logit-bridge+pseudo-ai-final-synthesis",
+                    "final_answer_generator": "pseudo-ai-evidence-composer",
+                    "pseudo_final_verifier_score": pseudo_final_score,
+                    "pseudo_final_grounding": pseudo_final_grounding,
                     "generation_mode": if prompt_self_refinement {
                         "prompt_self_refinement"
                     } else {
@@ -5646,6 +5594,11 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                         "kv_cache_status": generated.settings.kv_cache_status,
                     },
                     "learned_to_pseudo_memory": learned,
+                    "session_chimera": if session_state_on {
+                        session_attribution(shared, &model_id, &sid)
+                    } else {
+                        json!({"enabled": false})
+                    },
                     "pseudo_recall": recall_ledger.to_meta(),
                     "pseudo_recall_attribution": recall_ledger.attribution(),
                     "expert_wakes": 1,
@@ -5658,11 +5611,7 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                 } else {
                     generated.prompt_tokens
                 };
-                let usage_completion_tokens = if self_consistency_samples_generated > 0 {
-                    self_consistency_completion_tokens
-                } else {
-                    generated.completion_tokens
-                };
+                let usage_completion_tokens = pseudo_final_completion_tokens;
                 let usage = json!({"prompt_tokens": usage_prompt_tokens,
                     "completion_tokens": usage_completion_tokens,
                     "total_tokens": usage_prompt_tokens + usage_completion_tokens});
@@ -5703,7 +5652,7 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                             shared,
                             learning_query,
                             &learning_answer,
-                            GenerationSource::Gguf,
+                            GenerationSource::PseudoAi,
                         );
                     }
                     return Ok(());
@@ -5726,7 +5675,7 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                         shared,
                         learning_query,
                         &learning_answer,
-                        GenerationSource::Gguf,
+                        GenerationSource::PseudoAi,
                     );
                 }
                 return Ok(());
@@ -6233,7 +6182,7 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                         shared,
                         learning_query,
                         &answer_for_training,
-                        GenerationSource::Seeded,
+                        GenerationSource::PseudoAi,
                     );
                 }
                 let queued =
@@ -6307,7 +6256,7 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
             write_json(&mut stream, 200, &json!({
                 "object": "orion_synthexis.device",
                 "compute": compute_status_json(),
-                "tiers": ["pseudo-ai", "chimera", "seed", "gguf"],
+                "tiers": ["pseudo-ai", "chimera", "gguf"],
                 "note": "choice applies to Pseudo-AI brain + Chimera kernels; Auto prefers a physical adapter, software/no adapter falls back to CPU; explicit cpu forces CPU reference paths",
             }))
         }
@@ -6451,11 +6400,6 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                             "paraphrase-template", "intent-classifier"]},
                         {"tier": "keimkern-core", "kind": "generated",
                          "note": "Tier 1 Pseudo-AI/Chimera; Tier 2 No-Auth/BYOK APIs (opt-in); Tier 3 local GGUF final"},
-                        {"tier": "craft-anything", "kind": "external-sidecar",
-                         "mechanisms": CRAFT_ANYTHING_ACTIONS.iter()
-                            .map(|action| craft_anything_mechanism(action))
-                            .collect::<Vec<_>>(),
-                         "note": "Craft Anything clean-room build harness via a user-installed sidecar (not bundled); engine catalog Unity/Unreal/Godot/Rust/STANBEYOND Spark with explicit confirm-gated Spark download (never auto-installed/run); mutating actions require confirm=true; unavailable on Android and on the public API profile"},
                         {"tier": "code3d", "kind": "code-in-3d",
                          "mechanisms": crate::code3d::ACTIONS.iter()
                             .map(|action| code3d_mechanism(action))
@@ -6467,63 +6411,6 @@ fn handle_conn(mut stream: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
                     "tier_counts": tiers,
                 }),
             )
-        }
-        // Craft Anything sidecar harness. These routes inherit the
-        // private profile's bearer-token auth, Host/Origin policy,
-        // body/header limits, and bounded worker pool from handle_conn
-        // above; the public/tunnel profile's route allowlist does not
-        // include them, so anonymous callers get 404 before auth.
-        ("GET", "/v1/orion-synthexis/craft-anything") => {
-            let t0 = std::time::Instant::now();
-            let result = crate::craft_anything::status_value();
-            shared.record("craft-anything", 0);
-            write_json(
-                &mut stream,
-                200,
-                &json!({
-                    "object": "orion_synthexis.craft_anything",
-                    "action": "status",
-                    "result": result,
-                    "orion_synthexis": {
-                        "service": "orion-synthexis", "tier": "craft-anything",
-                        "mechanism": craft_anything_mechanism("status"),
-                        "expert_wakes": 0,
-                        "resident_bytes": shared.pseudo_bytes(),
-                        "latency_us": t0.elapsed().as_micros() as u64,
-                    },
-                }),
-            )
-        }
-        ("POST", "/v1/orion-synthexis/craft-anything") => {
-            let body: Value = match serde_json::from_slice(&body_bytes) {
-                Ok(v) => v,
-                Err(e) => return error_json(&mut stream, 400, &format!("invalid JSON: {e}")),
-            };
-            let (action, args) = match parse_craft_anything_endpoint_body(&body) {
-                Ok(call) => call,
-                Err(e) => return error_json(&mut stream, 400, &e),
-            };
-            let t0 = std::time::Instant::now();
-            match dispatch_craft_anything(&action, &args) {
-                Ok((result, tier, mechanism)) => {
-                    shared.record(tier, 0);
-                    write_json(
-                        &mut stream,
-                        200,
-                        &json!({
-                            "object": "orion_synthexis.craft_anything",
-                            "action": action, "result": result,
-                            "orion_synthexis": {
-                                "service": "orion-synthexis", "tier": tier,
-                                "mechanism": mechanism, "expert_wakes": 0,
-                                "resident_bytes": shared.pseudo_bytes(),
-                                "latency_us": t0.elapsed().as_micros() as u64,
-                            },
-                        }),
-                    )
-                }
-                Err(e) => error_json(&mut stream, 400, &e),
-            }
         }
         // Code-in-3D. Same private-profile inheritance as Craft
         // Anything above; absent from the public/tunnel profile.
@@ -7355,7 +7242,7 @@ mod tests {
     }
 
     #[test]
-    fn api_requires_trained_jepa_for_seeded_and_gguf_routes() {
+    fn api_requires_trained_jepa_for_chimera_and_gguf_routes() {
         let text = "Q: 2+3= A: 5 User: hi Assistant: hello".repeat(20);
         let tok = train_tokenizer(&text, 256).expect("tokenizer");
         let cfg = KeimConfig {
@@ -7469,7 +7356,7 @@ mod tests {
                 ..defaults.clone()
             })
             .err()
-            .expect("the public/tunnel profile must reject Seeded and GGUF");
+            .expect("the public/tunnel profile must reject Chimera and GGUF");
             assert!(
                 public_backend.contains("requires Pseudo-AI-only"),
                 "{public_backend}"
@@ -7838,233 +7725,6 @@ mod tests {
     }
 
     #[test]
-    fn craft_anything_tool_schema_and_confirm_gate() {
-        // Tool definition is listed in the same envelope as every
-        // other tool, with the full action enum in its schema.
-        let definitions = tools_list();
-        let tool = definitions["data"]
-            .as_array()
-            .expect("tools data array")
-            .iter()
-            .find(|tool| {
-                tool.pointer("/function/name").and_then(Value::as_str) == Some("craft_anything")
-            })
-            .expect("craft_anything tool is listed");
-        let parameters = tool
-            .pointer("/function/parameters")
-            .expect("craft_anything parameter schema");
-        assert_eq!(parameters["type"], "object");
-        let mut enum_actions: Vec<&str> = parameters["properties"]["action"]["enum"]
-            .as_array()
-            .expect("craft_anything action enum")
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        enum_actions.sort_unstable();
-        let mut expected: Vec<&str> = CRAFT_ANYTHING_ACTIONS.to_vec();
-        expected.sort_unstable();
-        assert_eq!(enum_actions, expected);
-        assert_eq!(
-            parameters["properties"]["confirm"]["type"], "boolean",
-            "schema must declare the API layer confirm gate"
-        );
-        assert_eq!(parameters["properties"]["args"]["type"], "object");
-
-        // Read-only actions need no confirmation; every mutating
-        // action is gated on explicit confirm=true in args. These
-        // checks run validate/parse only, so no sidecar is touched.
-        assert!(validate_craft_anything_call("status", &json!({})).is_ok());
-        for action in CRAFT_ANYTHING_MUTATING_ACTIONS {
-            let denied = validate_craft_anything_call(action, &json!({})).unwrap_err();
-            assert!(denied.contains("confirm=true"), "{action}: {denied}");
-            assert!(
-                validate_craft_anything_call(action, &json!({"confirm": false})).is_err(),
-                "{action} must reject confirm=false"
-            );
-            assert!(
-                validate_craft_anything_call(action, &json!({"confirm": "true"})).is_err(),
-                "{action} must reject a string confirm"
-            );
-            assert!(
-                validate_craft_anything_call(action, &json!({"confirm": true})).is_ok(),
-                "{action} must accept explicit confirm=true"
-            );
-        }
-        assert!(validate_craft_anything_call("shell", &json!({}))
-            .unwrap_err()
-            .contains("unknown craft_anything action"));
-        assert!(validate_craft_anything_call("status", &json!([]))
-            .unwrap_err()
-            .contains("must be a JSON object"));
-
-        // Endpoint body: exactly {action, args}, args optional.
-        let (action, args) =
-            parse_craft_anything_endpoint_body(&json!({"action": "status"})).unwrap();
-        assert_eq!(action, "status");
-        assert_eq!(args, json!({}));
-        assert!(parse_craft_anything_endpoint_body(
-            &json!({"action": "status", "args": {}, "execute": true})
-        )
-        .unwrap_err()
-        .contains("unknown craft-anything request field"));
-        assert!(
-            parse_craft_anything_endpoint_body(&json!({"action": "status", "args": []})).is_err()
-        );
-        assert!(parse_craft_anything_endpoint_body(&json!({"args": {}})).is_err());
-        assert!(parse_craft_anything_endpoint_body(
-            &json!({"action": "rebuild_start", "args": {}})
-        )
-        .unwrap_err()
-        .contains("confirm=true"));
-
-        // Tool arguments: nested and flat shapes both normalize to
-        // (action, args); mixing them, or a non-object, fails closed.
-        let (action, args) = parse_craft_anything_tool_args(
-            &json!({"action": "job_status", "args": {"job_id": "j1"}}),
-        )
-        .unwrap();
-        assert_eq!(action, "job_status");
-        assert_eq!(args, json!({"job_id": "j1"}));
-        let (action, args) =
-            parse_craft_anything_tool_args(&json!({"action": "job_status", "job_id": "j1"}))
-                .unwrap();
-        assert_eq!(action, "job_status");
-        assert_eq!(args, json!({"job_id": "j1"}));
-        let (_, args) = parse_craft_anything_tool_args(
-            &json!({"action": "job_cancel", "args": {"job_id": "j1"}, "confirm": true}),
-        )
-        .unwrap();
-        assert_eq!(args["confirm"], true, "top-level confirm folds into args");
-        assert!(parse_craft_anything_tool_args(
-            &json!({"action": "job_status", "args": {}, "job_id": "j1"})
-        )
-        .unwrap_err()
-        .contains("must be inside args"));
-        assert!(parse_craft_anything_tool_args(&json!([])).is_err());
-        assert!(parse_craft_anything_tool_args(&json!({"action": "bogus", "args": {}})).is_err());
-    }
-
-    #[test]
-    fn craft_anything_endpoint_and_tool_status_without_sidecar() {
-        // Status must answer (reporting the sidecar as unavailable)
-        // with no Craft Anything binary installed; nothing here
-        // starts a job or otherwise needs the sidecar.
-        let server = pseudo_only_server(None, false);
-        let addr = server.addr;
-
-        let resp = http(
-            addr,
-            "GET /v1/orion-synthexis/craft-anything HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-        );
-        assert!(resp.contains("200 OK"), "{resp}");
-        let body: Value =
-            serde_json::from_str(resp.split_once("\r\n\r\n").unwrap().1).expect("status JSON");
-        assert_eq!(body["object"], "orion_synthexis.craft_anything");
-        assert_eq!(body["action"], "status");
-        assert!(!body["result"].is_null(), "{body}");
-        assert_eq!(body["orion_synthexis"]["tier"], "craft-anything");
-        assert_eq!(
-            body["orion_synthexis"]["mechanism"],
-            "craft-anything-status"
-        );
-        assert_eq!(body["orion_synthexis"]["expert_wakes"], 0);
-
-        let resp = post(
-            addr,
-            "/v1/orion-synthexis/craft-anything",
-            json!({"action": "status", "args": {}}),
-        );
-        assert!(resp.contains("200 OK"), "{resp}");
-        assert!(resp.contains("\"tier\":\"craft-anything\""), "{resp}");
-
-        // Mutating action without confirm is rejected at the API
-        // layer, before any core/sidecar code could run.
-        let denied = post(
-            addr,
-            "/v1/orion-synthexis/craft-anything",
-            json!({"action": "rebuild_start", "args": {}}),
-        );
-        assert!(denied.contains("400 Bad Request"), "{denied}");
-        assert!(denied.contains("confirm=true"), "{denied}");
-        let denied = post(
-            addr,
-            "/v1/orion-synthexis/craft-anything",
-            json!({"action": "bogus", "args": {}}),
-        );
-        assert!(denied.contains("400 Bad Request"), "{denied}");
-        let denied = post(
-            addr,
-            "/v1/orion-synthexis/craft-anything",
-            json!({"action": "status", "args": []}),
-        );
-        assert!(denied.contains("400 Bad Request"), "{denied}");
-
-        // Same dispatch through the generic tool surface.
-        let resp = post(
-            addr,
-            "/v1/orion-synthexis/tools/call",
-            json!({"tool": "craft_anything",
-                   "arguments": {"action": "status", "args": {}}}),
-        );
-        assert!(resp.contains("200 OK"), "{resp}");
-        assert!(resp.contains("\"tool\":\"craft_anything\""), "{resp}");
-        assert!(resp.contains("\"tier\":\"craft-anything\""), "{resp}");
-        assert!(
-            resp.contains("\"mechanism\":\"craft-anything-status\""),
-            "{resp}"
-        );
-        let denied = post(
-            addr,
-            "/v1/orion-synthexis/tools/call",
-            json!({"tool": "craft_anything",
-                   "arguments": {"action": "configure_backend", "args": {}}}),
-        );
-        assert!(denied.contains("400 Bad Request"), "{denied}");
-        assert!(denied.contains("confirm=true"), "{denied}");
-
-        let tools = http(
-            addr,
-            "GET /v1/orion-synthexis/tools HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-        );
-        assert!(tools.contains("craft_anything"), "{tools}");
-        let tiers = http(
-            addr,
-            "GET /v1/orion-synthexis/tiers HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-        );
-        assert!(tiers.contains("\"tier\":\"craft-anything\""), "{tiers}");
-        server.stop();
-
-        // Existing bearer-token auth applies unchanged.
-        let server = pseudo_only_server(Some("craft-test-token-123456"), false);
-        let denied = http(
-            server.addr,
-            "GET /v1/orion-synthexis/craft-anything HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-        );
-        assert!(denied.contains("401 Unauthorized"), "{denied}");
-        let resp = http(
-            server.addr,
-            "GET /v1/orion-synthexis/craft-anything HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer craft-test-token-123456\r\n\r\n",
-        );
-        assert!(resp.contains("200 OK"), "{resp}");
-        server.stop();
-
-        // The public/tunnel profile never exposes the sidecar routes.
-        let server = pseudo_only_server(None, true);
-        let hidden = http(
-            server.addr,
-            "GET /v1/orion-synthexis/craft-anything HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-        );
-        assert!(hidden.contains("404 Not Found"), "{hidden}");
-        let hidden = post(
-            server.addr,
-            "/v1/orion-synthexis/craft-anything",
-            json!({"action": "status", "args": {}}),
-        );
-        assert!(hidden.contains("404 Not Found"), "{hidden}");
-        server.stop();
-    }
-
-    #[test]
     fn code3d_endpoint_tool_confirm_gate_and_public_hidden() {
         let server = pseudo_only_server(None, false);
         let addr = server.addr;
@@ -8315,7 +7975,7 @@ mod tests {
         assert!(resp.contains("natural:spell:spell"), "{resp}");
         assert!(resp.contains("\"expert_wakes\":0"), "{resp}");
         // Anti-hijack: discussing spellcheck must not route into a false
-        // pseudo answer; it escalates to the configured seeded backend.
+        // pseudo answer; it escalates to the configured Chimera backend.
         let resp = post(
             addr,
             "/v1/chat/completions",

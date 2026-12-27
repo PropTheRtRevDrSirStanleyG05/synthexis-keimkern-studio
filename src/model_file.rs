@@ -1,7 +1,6 @@
 //! Model-file tensor reading (GGUF / Safetensors) for the local GGUF
 //! escalation tier and Chimera bridge. This is plain file parsing and
-//! dequantization of stored weights — no seed generation or
-//! regeneration (Seed AI / seedification removed 2026-12-25, Stanley).
+//! dequantization of stored weights.
 //!
 //! Supported: Safetensors F32/F16/BF16; GGUF F32/F16/BF16 + quant
 //! types via gguf_dequant. Anything else fails closed.
@@ -1246,4 +1245,3 @@ pub fn peak_rss_kib() -> u64 {
         })
         .unwrap_or(0)
 }
-

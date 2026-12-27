@@ -2,7 +2,7 @@
 //! Run: cargo run --release --example cascade_bench
 //! Core/expert are deterministic stubs (correctness by hash vs difficulty) —
 //! this measures cascade mechanics, not model quality. Labeled as such.
-use seedcore_lab::cascade::*;
+use keimkern_studio::cascade::*;
 use std::collections::{HashMap, HashSet};
 
 fn hash(s: &str) -> u64 {

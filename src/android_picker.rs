@@ -12,6 +12,7 @@ pub const MODE_FILE: i32 = 0;
 pub const MODE_FILES: i32 = 1;
 pub const MODE_TREE: i32 = 2;
 pub const MODE_SAVE: i32 = 3;
+pub const MODE_CREATE_TREE: i32 = 4;
 
 static APP: OnceLock<AndroidApp> = OnceLock::new();
 static NEXT_REQUEST_ID: AtomicU32 = AtomicU32::new(1);

@@ -1,5 +1,5 @@
 use std::time::Instant;
-use seedcore_lab::pseudo_brain::*;
+use keimkern_studio::pseudo_brain::*;
 
 fn main() {
     let mut brain = CentralExecutive::new();

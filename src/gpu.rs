@@ -2827,7 +2827,7 @@ impl GpuPanelState {
 /// Device picker + VRAM budget + self-test, rendered inside the Procedural
 /// core tab. No CLI required: Stanley picks CPU/GPU/Auto, sees the budget,
 /// and runs the GPU-vs-CPU self-test on his RTX 3070 from here.
-pub fn gpu_panel(ui: &mut eframe::egui::Ui, st: &mut GpuPanelState) {
+pub fn gpu_panel(ui: &mut egui_37::Ui, st: &mut GpuPanelState) {
     ui.heading("GPU / VRAM · wgpu kernels (8 GB budget, RTX 3070-class)");
     ui.label("Dense and procedural projections plus supported Chimera inference kernels use GPU with CPU fallback.");
     ui.label("Pseudo-AI Tier brain (Titans/CfC/DEQ/ESN-RLS/hypernetwork/HDC) uses fused wgpu kernels with identical CPU fallback; Auto prefers a physical adapter and stays on CPU for software adapters.");
@@ -2850,7 +2850,7 @@ pub fn gpu_panel(ui: &mut eframe::egui::Ui, st: &mut GpuPanelState) {
             st.status = "self-test done".into();
         }
     });
-    ui.label("Device choice applies to Chimera Layers, the Pseudo-AI brain, and seedification (keimseed --gpu auto/cpu/gpu): candidate screening + least-squares + quantization on GPU, ~16 MiB VRAM streaming chunks, clean CPU fallback. Explicit CPU forces every CPU reference path.");
+    ui.label("Device choice applies to Chimera Layers and the Pseudo-AI brain. Explicit CPU forces every CPU reference path.");
     if let Some(summary) = &st.cached_info_summary {
         ui.label(summary);
     }

@@ -1,6 +1,6 @@
 # Chimera component source notes
 
-This note records research and implementation choices for the standalone KeimKern trainer. Chimera refers to cooperating recurrence layers inside the Procedurally Generated Seed AI; it is not a separate model. The screenshot names are not a complete canonical architecture specification. The equations and choices below are bounded research directions, not a claim that the full interleaved design has been reproduced. Implementations are clean-room, retain the project's MIT notices, and do not add GGUF or an external-model path.
+This note records research and implementation choices for the standalone KeimKern trainer. Chimera refers to cooperating recurrence layers inside the KeimKern procedural core; it is not a separate model. The screenshot names are not a complete canonical architecture specification. The equations and choices below are bounded research directions, not a claim that the full interleaved design has been reproduced. Implementations are clean-room, retain the project's MIT notices, and do not add GGUF or an external-model path.
 
 ## Project-defined State Matrix recurrence
 

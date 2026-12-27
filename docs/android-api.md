@@ -5,7 +5,7 @@
 Serve the KeimKern core over HTTP for any OpenAI-compatible client:
 
 - GUI: Procedural core tab → "Local API" section → set bind address/optional token → **Start API**.
-- Headless: `seedcore-lab --serve [addr] [--checkpoint PATH] [--token TOKEN]`
+- Headless: `keimkern-studio --serve [addr] [--checkpoint PATH] [--token TOKEN]`
   (defaults: `127.0.0.1:8765`, no token, checkpoint `keimkern-scaled.ckpt`).
 
 Endpoints:

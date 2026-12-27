@@ -2,7 +2,7 @@
 //! on vs off, per-mechanism resolution, accuracy vs expected answers.
 //! Synthetic workload, deterministic stubs — mechanics, not model quality.
 //! Run: cargo run --release --example pseudo_ai_bench
-use seedcore_lab::cascade::*;
+use keimkern_studio::cascade::*;
 use std::collections::HashMap;
 use std::time::Instant;
 

@@ -5,8 +5,8 @@
 #[path = "../src/jepa.rs"]
 mod jepa;
 
-use seedcore_lab::keimkern::*;
-use seedcore_lab::tokenizer::BpeTokenizer;
+use keimkern_studio::keimkern::*;
+use keimkern_studio::tokenizer::BpeTokenizer;
 use std::time::Instant;
 
 fn run_arm(name: &str, jepa_updates: usize, sigreg_w: f32, tok: &BpeTokenizer, pool: &[Example], held: &[Task]) {

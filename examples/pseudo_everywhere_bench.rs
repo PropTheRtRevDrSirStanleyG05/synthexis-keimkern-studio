@@ -13,7 +13,7 @@ fn main() {
         (Surface::Code, "sort-imports"), (Surface::Code, "explain-error"),
         (Surface::Tools, "intent-tool-plan"), (Surface::Search, "bm25-summary"),
         (Surface::Memory, "fact-recall"), (Surface::Routing, "cheapest-tier"),
-        (Surface::Seedify, "tier-recommend"), (Surface::Training, "dedupe"),
+        (Surface::Training, "dedupe"),
         (Surface::Agents, "checklist"), (Surface::Api, "pseudo-endpoint"),
         (Surface::Gui, "tier-panel"),
     ];
@@ -28,5 +28,4 @@ fn main() {
     let docs: Vec<String> = (0..200).map(|i| format!("doc number {} about topic {}", i % 50, i % 50)).collect();
     let (keep, removed) = dedupe_dataset(&docs, 0.8);
     println!("dedupe: kept {} removed {}", keep.len(), removed);
-    println!("seedify flagship Q4: {:?}", seedify_recommend(false, true, "Q4_K_M"));
 }

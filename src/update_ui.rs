@@ -13,7 +13,7 @@ use crate::update_channel::{self, DownloadProgress};
 use crate::update_security::{
     self, UpdateAsset, UpdateAssetKind, VerifiedCatalog, MAX_CATALOG_BYTES,
 };
-use eframe::egui;
+use egui_37 as egui;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;

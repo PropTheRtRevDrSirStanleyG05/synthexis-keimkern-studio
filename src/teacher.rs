@@ -1,7 +1,6 @@
 //! Teacher records: verified prompt/answer traces from escalation
 //! tiers (Tier 2 No-Auth/BYOK APIs, Tier 3 local GGUF) distilled back
-//! into Tier 1 Pseudo-AI memory/Titans. Seedified-teacher pipeline
-//! removed 2026-12-25 with Seed AI (Stanley).
+//! into Tier 1 Pseudo-AI memory/Titans.
 
 use serde::{Deserialize, Serialize};
 
@@ -34,4 +33,3 @@ pub fn read_teacher_jsonl(path: &str) -> Result<Vec<TeacherRecord>, String> {
     }
     Ok(out)
 }
-

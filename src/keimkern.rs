@@ -1,4 +1,4 @@
-//! KeimKern core: trainable Procedurally Generated Seed AI with common byte/event
+//! KeimKern core: trainable procedural model with common byte/event
 //! input and checkpoint-native BPE output/training compatibility.
 //!
 //! Native BPE remains the output vocabulary and legacy training target
@@ -6,7 +6,7 @@
 //! Migrated KEIMKRN6+ inference uses a trainable shared byte/event encoder at
 //! the model input boundary; this is not the full learned universal byte-BPE.
 //!
-//! Hierarchy (Stanley's design): the procedural seed core is the core; Chimera
+//! Hierarchy (Stanley's design): the procedural core is the core; Chimera
 //! recurrence layers live *inside* it. The full Chimera stack in this core, in
 //! reconciled order (docs/cognitive-stack.md), is: State Matrix
 //! (Mamba-inspired, project-defined), LIV convolution with B/C/x projections
@@ -2175,7 +2175,7 @@ impl KeimModel {
         }
         out
     }
-    /// Names/shapes of procedural projections (for seedify fit / middle path).
+    /// Names/shapes of procedural projections for architecture inspection and accounting.
     pub fn projection_shapes(&self) -> Vec<(String, usize, usize)> {
         let names = [
             "sm.q",
@@ -5821,7 +5821,7 @@ pub fn train_distill(
 // ------------------------------------------------------- multi-teacher distill
 /// One registered teacher for multi-teacher distillation. Source type is
 /// descriptive metadata: "keimkern-checkpoint", "teacher-jsonl", or
-/// "seedified-checkpoint" (usable as a teacher only when its outputs were
+/// "external-model-checkpoint" (usable as a teacher only when its outputs were
 /// captured into records; KeimKern does not natively run foreign
 /// architectures). Records are already-encoded examples + soft targets.
 pub struct TeacherSpec {

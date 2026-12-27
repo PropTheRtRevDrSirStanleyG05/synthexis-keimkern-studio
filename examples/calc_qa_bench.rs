@@ -2,8 +2,8 @@
 //! Same questions through PseudoEngine + CfC/DEQ finalize with the
 //! grounding gate OFF vs ON. Accuracy: expected numeral present.
 //! Hallucinated-numeral: a bare numeric answer that is wrong.
-use seedcore_lab::pseudo_ai::PseudoEngine;
-use seedcore_lab::pseudo_brain::CentralExecutive;
+use keimkern_studio::pseudo_ai::PseudoEngine;
+use keimkern_studio::pseudo_brain::CentralExecutive;
 
 fn main() {
     let qa: &[(&str, f64)] = &[
@@ -49,7 +49,7 @@ fn main() {
                 .map(|a| (a.text, a.mechanism, a.confidence))
                 .unwrap_or_else(|| ("I don't know.".into(), "none", 0.1));
             let fin = brain.finalize_answer(q, &raw.0, raw.1, raw.2);
-            let nums = seedcore_lab::calc_grounding::numerals_in(&fin.text);
+            let nums = keimkern_studio::calc_grounding::numerals_in(&fin.text);
             let vals: Vec<f64> = nums
                 .iter()
                 .filter_map(|n| n.trim_end_matches('%').replace(',', "").parse().ok())

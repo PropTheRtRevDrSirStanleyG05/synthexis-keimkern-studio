@@ -99,7 +99,7 @@ def validate_knowledge_pack(path: Path, size: int) -> None:
         answer = record.get("answer")
         if not isinstance(answer, str) or not answer.strip() or len(answer.encode("utf-8")) > 24 * 1024:
             fail(f"knowledge record {index} has an invalid answer")
-        if record.get("source") not in {"seeded", "gguf", "frontier_agent", "human_authored", "other"}:
+        if record.get("source") not in {"pseudo_ai", "chimera", "gguf", "external_api", "frontier_agent", "human_authored", "other"}:
             fail(f"knowledge record {index} has an unsupported source")
         provenance = record.get("provenance")
         if not isinstance(provenance, str) or not provenance.strip() or len(provenance.encode("utf-8")) > 8192:

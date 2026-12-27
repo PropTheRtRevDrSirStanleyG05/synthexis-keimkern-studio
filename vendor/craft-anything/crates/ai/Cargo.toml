@@ -1,0 +1,50 @@
+[package]
+name = "craft-anything-ai"
+description = "AI backends, the agent loop and crews for Craft Anything"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+schemars = { workspace = true }
+craft-anything-evidence = { workspace = true }
+craft-anything-engine = { workspace = true }
+craft-anything-engines = { workspace = true }
+craft-anything-formats = { workspace = true }
+craft-anything-platform = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+log = { workspace = true }
+regex = { workspace = true }
+# Already present transitively; explicit language tags use ICU's parser.
+icu_locale_core = "2"
+toml = { workspace = true }
+ureq = { version = "3", features = ["platform-verifier"] }
+# Pictures are sent to models as base64 (the same version the engine crate uses).
+base64 = "0.22"
+dirs = "6"
+yaml-rust2 = "0.10"
+# The build activity log's times in this computer's time zone (already present through craft-i18n).
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["async-secret-service", "async-io", "crypto-rust"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["apple-native"] }
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", default-features = false, features = ["windows-native"] }
+
+[dev-dependencies]
+# Makes the test pictures and decodes what was sent (the version the engine's tests use).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tempfile = "3"
+craft-anything-testkit = { workspace = true }

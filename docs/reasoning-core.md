@@ -8,7 +8,7 @@
 
 Verified Tier 2/3 answers (verifier ≥ 0.8) distill back into Tier 1 generation memory / teacher records / Titans traces so repeats answer locally. Neutral answers are delivered but not learned; deterministic mismatches are rejected and fall through to the next tier.
 
-Seed AI / seedification was removed 2026-12-25: seedify family, native-seed, seeded flagship library, conductor host, seedified-teacher pipeline, seeded-experts API, and the keimseed CLI are deleted. GGUF/Safetensors tensor parsing survives as `src/model_file.rs` (plain stored-weight file reading for the GGUF tier/Chimera bridge).
+GGUF/Safetensors tensor parsing in `src/model_file.rs` provides plain stored-weight file reading for the GGUF tier/Chimera bridge.
 
 ## Reasoning core
 

@@ -172,10 +172,10 @@ point for the parent to wire into the binary (suggested arm:
 `train-reasoning`). Once wired:
 
 ```bat
-seedcore-lab train-reasoning --full --train 8192 --held 1024 --epochs 40 --core-epochs 25 --checkpoint reasoning-ckpt.bin
-seedcore-lab train-reasoning --resume reasoning-ckpt.bin --epochs 20 --checkpoint reasoning-ckpt2.bin
-seedcore-lab train-reasoning --tiny --traces traces.jsonl --register-source "tier2-verified;own escalation traces, terms permit training on outputs (recorded DATE);true;escalation-trace"
-seedcore-lab train-reasoning --help
+keimkern-studio train-reasoning --full --train 8192 --held 1024 --epochs 40 --core-epochs 25 --checkpoint reasoning-ckpt.bin
+keimkern-studio train-reasoning --resume reasoning-ckpt.bin --epochs 20 --checkpoint reasoning-ckpt2.bin
+keimkern-studio train-reasoning --tiny --traces traces.jsonl --register-source "tier2-verified;own escalation traces, terms permit training on outputs (recorded DATE);true;escalation-trace"
+keimkern-studio train-reasoning --help
 ```
 
 Flags: `--tiny|--full --train N --held N --epochs N

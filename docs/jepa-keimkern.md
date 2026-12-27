@@ -1,7 +1,6 @@
 # JEPA inspiration for KeimKern
 
-Stanley question (2026-12-12): can JEPA make the Procedural Generative
-Seed AI smarter? Short answer: yes as an **auxiliary latent-predictive
+KeimKern can benefit from an **auxiliary latent-predictive
 objective + energy-based planning signal**, not as a replacement for
 generative BPE training. Spike implemented in `src/jepa.rs` +
 `examples/jepa_ablate.rs`; numbers below.
@@ -45,10 +44,10 @@ representation to keep predictable semantic structure and discard noise.
 | Predictor | Small training-only MLP (discarded; zero learned-byte cost) or alpha-hypernetwork-conditioned predictor per role |
 | Masked target blocks | Masked/future BPE span embedding; masked media patches in encoder-free multimodality |
 | Action conditioning | Role latent + tool-call action embedding: predict post-tool state embedding |
-| Energy E(ctx,target) | Latent MSE: uncertainty for routing (which seeded expert), halting (loop exit), planning (rank candidate tool sequences by predicted goal energy) |
+| Energy E(ctx,target) | Latent MSE: uncertainty for routing (which configured backend), halting (loop exit), planning (rank candidate tool sequences by predicted goal energy) |
 | SIGReg anti-collapse | Moment matching on embedding codes / Chimera state projections |
 | Hierarchical JEPA | Short-horizon token-span predictor + long-horizon task-state predictor (multi-agent delegation goals) |
-| World model | Conductor predicts expert-output embedding before running expert; verify after, energy = surprise |
+| World model | Conductor predicts configured-backend output embedding before running it; verify after, energy = surprise |
 
 Specific opportunities, ranked:
 
@@ -65,13 +64,13 @@ Specific opportunities, ranked:
    (V-JEPA 2-AC shape). Multi-agent: delegate to agent whose predicted
    energy-to-goal is lowest.
 4. **Energy routing/halting**: predictor energy as uncertainty signal
-   for expert selection and adaptive loop halting, replacing/augmenting
+   for backend selection and adaptive loop halting, replacing/augmenting
    latent-delta heuristics.
-5. **Conductor verification**: predict seeded-expert output embedding;
-   high surprise energy flags adapter mismatch (mixing-spike failure
+5. **Conductor verification**: predict configured-backend output embedding;
+   high surprise energy flags backend mismatch (mixing-spike failure
    mode) before committing tokens.
 
-Exception (Stanley): seedification candidate screening stays exact —
+Candidate screening stays exact —
 a learned predictor does not replace exact screening there. JEPA is kept
 per surface only where it wins at matched bytes.
 
@@ -99,13 +98,13 @@ CE steps (sample efficiency) + exact-match families at 120.
 
 ### Surfaces (synthetic, deterministic; `examples/jepa_surfaces.rs`)
 
-Stanley expansion (2026-12-12): JEPA everywhere possible. Each surface
+Update (2026-12-12): JEPA mechanisms were added where practical. Each surface
 implemented in `src/jepa.rs` and ablated vs a naive baseline. Synthetic
 fixtures — directional evidence for mechanism, not product claims.
 
 | Surface | JEPA/energy | Baseline | Verdict |
 |---|---|---|---|
-| Expert/library selection + conductor routing | 294/300 | prototype cosine 271/300 | **win** |
+| Routing and library selection | 294/300 | prototype cosine 271/300 | **win** |
 | Adapter alignment (ridge, latent) | cosine 1.0000 held-out | 0.0265 unaligned | **win** (linear fixture; real bases nonlinear — mixing spike caveat) |
 | Distillation probe | 151/200 | raw student 163/200 | **lose** at this noise/scale |
 | Multimodal masked patch | held-out energy 0.2175 | identity 0.2145 | **lose** (slight; predictor undertrained vs identity shortcut) |

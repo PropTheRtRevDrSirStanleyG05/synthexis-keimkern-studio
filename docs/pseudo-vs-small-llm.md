@@ -20,7 +20,7 @@ engine, stub core/expert (escalation = miss). Standalone:
 - After: **48/48**, held-out paraphrases 10/10, generation-wins
   correctly escalated 4/4. Resident ~84 KB total cascade, ~0.6–1.8 ms/req
   contended (vs SmolLM2-135M teacher: 97 MB seed / ~540 MB f32 weights,
-  2.16 tok/s measured in seedified-teacher doc).
+  2.16 tok/s measured in an archived teacher experiment).
 - Caveat: suite authored in-repo; held-out set guards overfit only
   partially. Scores are substring-exact on tasks with exact answers —
   the class pseudo-AI should win. Open-ended generation, explanation,

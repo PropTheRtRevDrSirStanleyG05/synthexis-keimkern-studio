@@ -1,10 +1,10 @@
 # Chimera compatibility and test matrix
 
-Chimera is the shared, editable recurrence recipe used by Seed AI, Pseudo-AI, and the approved Pseudo-AI + GGUF route. It is not a separate model or checkpoint. A GGUF bridge uses a per-artifact tokenizer/input adapter into that shared recipe; a passing bridge test is specific to the exact GGUF file, quantization, and Chimera checkpoint.
+Chimera is the shared, editable recurrence recipe used by the procedural core, Pseudo-AI, and the approved Pseudo-AI + GGUF route. It is not a separate model or checkpoint. A GGUF bridge uses a per-artifact tokenizer/input adapter into that shared recipe; a passing bridge test is specific to the exact GGUF file, quantization, and Chimera checkpoint.
 
 ## Deferred next phase
 
-After the canonical model-ID, exact-artifact GGUF bridge, and Seed AI/Pseudo-AI/GGUF recurrence verification gate is complete, the next Pseudo-AI improvement phase should examine routing quality. Routing improvements are deliberately deferred from this bridge pass.
+After the canonical model-ID, exact-artifact GGUF bridge, and Pseudo-AI/GGUF recurrence verification gate is complete, the next Pseudo-AI improvement phase should examine routing quality. Routing improvements are deliberately deferred from this bridge pass.
 
 ## AI type × model family
 
@@ -12,7 +12,6 @@ This matrix distinguishes the three AI types from the model family. “Verified�
 
 | AI type | Qwen 3.5 family | Gemma 4 family |
 |---|---|---|
-| Seed AI | **Procedural recurrence/session path tested** in the API, including a Pseudo-AI turn absorbed before a generated turn. This is not a Qwen-weight/tokenizer adapter; no Qwen-family bridge is claimed. | **Procedural recurrence/session path tested** in the API, but it does not implement Gemma weights or tokenizer; no Gemma-family bridge is claimed. |
 | Pseudo-AI | **Pseudo turn absorption is covered by API tests; exact combined API smokes passed for Qwen3.5-0.8B Q4_K_M and Gemma 4 E2B Q4_K_M.** Pseudo-AI declined first in both. The Gemma bridge remains structural-only: semantic status is blocked, with no held-out evaluation. Qwen 2B/4B/9B–12B and family-wide support remain unverified. | **Exact-artifact combined API smoke passed for Gemma 4 E2B Q4_K_M.** Pseudo-AI was tried first and declined; llama.cpp generation ran with Chimera structural fusion. Tuning-fit metrics do not verify semantic generalization. E4B and 31B remain unverified. |
 | GGUF AI | **Exact-artifact combined smoke passed for Qwen3.5-0.8B Q4_K_M and Gemma 4 E2B Q4_K_M only.** This verifies the llama.cpp runtime plus Chimera bridge on those files, not standalone native-only generation or either wider family. Qwen 2B/4B/9B–12B remain unverified. | **Exact-artifact combined API smoke passed for Gemma 4 E2B Q4_K_M.** The exact embedded Jinja template rendered through the binding fallback after llama.cpp returned FFI `-1`; native load and active-graph inference were verified. Chimera coverage was structural only, not semantic. E4B and 31B remain unverified. |
 

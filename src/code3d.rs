@@ -5673,8 +5673,8 @@ fn panel_state() -> &'static std::sync::Mutex<PanelState> {
     STATE.get_or_init(|| std::sync::Mutex::new(PanelState::default()))
 }
 
-pub fn code3d_panel(ui: &mut eframe::egui::Ui) {
-    use eframe::egui;
+pub fn code3d_panel(ui: &mut egui_37::Ui) {
+    use egui_37 as egui;
     ui.heading("Code-in-3D · model writes scene code, KeimKern exports the mesh");
     ui.small(
         "No fal.ai required or default: Pseudo-AI templates here, or local GGUF / \

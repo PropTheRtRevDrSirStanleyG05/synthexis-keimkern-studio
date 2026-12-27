@@ -21,5 +21,5 @@ echo
 echo "Done. For larger runs / checkpoints / trace ingestion, use the CLI"
 echo "surface run_training_cli (see docs/reasoning-training.md) once wired"
 echo "into the binary, e.g.:"
-echo "  seedcore-lab train-reasoning --full --train 8192 --held 1024 --epochs 40 --core-epochs 25 --checkpoint reasoning-ckpt.bin"
+echo "  keimkern-studio train-reasoning --full --train 8192 --held 1024 --epochs 40 --core-epochs 25 --checkpoint reasoning-ckpt.bin"
 echo "Resume with:  --resume reasoning-ckpt.bin"

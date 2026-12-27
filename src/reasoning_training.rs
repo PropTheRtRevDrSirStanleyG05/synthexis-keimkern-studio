@@ -2186,8 +2186,8 @@ fn parse_seed(value: &str) -> Result<u64, String> {
     }
 }
 
-/// CLI entry the parent can wire (e.g. `seedcore-lab train-reasoning
-/// ...`). Returns the full report text; prints nothing itself.
+/// Optional CLI entry point for a host that wires reasoning training.
+/// Returns the full report text; prints nothing itself.
 pub fn run_training_cli(args: &[String]) -> Result<String, String> {
     let mut full = false;
     let (mut n_train, mut n_held) = (1536usize, 384usize);

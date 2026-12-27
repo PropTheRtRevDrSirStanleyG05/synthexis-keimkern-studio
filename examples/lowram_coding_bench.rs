@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::time::Instant;
-use seedcore_lab::lowram_coding::*;
+use keimkern_studio::lowram_coding::*;
 
 fn main() {
     let root = std::env::args().nth(1).unwrap_or_else(|| ".".into());
@@ -39,7 +39,7 @@ fn main() {
     // Task mix: symbol lookups + searches + completions (local) vs open-ended (expert).
     let mut tasks: Vec<String> = coder.index.symbol_def.keys().take(20)
         .map(|s| format!("where is {s}")).collect();
-    for q in ["seedify", "Chimera", "fn main", "struct", "impl"] {
+    for q in ["universal 3D modeling", "Chimera", "fn main", "struct", "impl"] {
         tasks.push(format!("search {q}"));
     }
     for p in ["complete: pub fn", "complete: let mut", "complete: impl"] {

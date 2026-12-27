@@ -79,7 +79,7 @@ removed after bench showed awkwardness) rather than free.
 Long-form quality is bounded by source quality and clustering;
 headings are keyword-derived, transitions are connectors, not
 argument. Novel long-form without sources, opinion, and
-open-ended writing still escalate to the seeded experts by
+open-ended writing still escalate to configured generation backends by
 design — fluency here removes the canned feel and the
 blank-page problem for sourced writing, it does not replace
 generation.

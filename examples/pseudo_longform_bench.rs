@@ -11,12 +11,12 @@ fn main() {
     let mut bytes = 0usize;
     for _ in 0..rounds {
         for q in queries {
-            let (t, _, _) = seedcore_lab::pseudo_longform::answer(q, &[]).unwrap();
+            let (t, _, _) = keimkern_studio::pseudo_longform::answer(q, &[]).unwrap();
             bytes += t.len();
         }
     }
     let total = rounds * queries.len();
     println!("pseudo-longform: {} compositions in {:?} ({:.1} us/composition, avg {} chars)",
         total, start.elapsed(), start.elapsed().as_micros() as f64 / total as f64, bytes / total);
-    println!("resident bytes: {}", seedcore_lab::pseudo_longform::resident_bytes());
+    println!("resident bytes: {}", keimkern_studio::pseudo_longform::resident_bytes());
 }

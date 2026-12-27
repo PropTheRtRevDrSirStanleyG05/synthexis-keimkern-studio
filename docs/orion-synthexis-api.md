@@ -1,10 +1,10 @@
-# Orion-Synthexis API — pseudo-AI as combined intelligence
+# Orion-Synthexis API — Pseudo-AI with configured generation
 
 Stanley (2026-12-12): all pseudo-AI things are part of the combined
 intelligence (Orion-Synthexis) in the API so other applications can take
 advantage of it. The API therefore presents one intelligence with tier
 attribution, not a bare generator: deterministic/conversational tiers
-answer first, generation is an escalation ("expert wake").
+answer first; configured Chimera or GGUF generation is an escalation.
 
 ## Pseudo-AI recall from escalated tiers (2026-12-27)
 
@@ -37,13 +37,12 @@ via the bounded `pseudo_recall` protocol (`src/pseudo_recall.rs`):
 
 `GET /v1/models` exposes exactly one model ID: `orion-synthexis`. Chat and
 text-completion requests accept only that ID (or omit `model` to use it by
-default); legacy Seeded and pseudo-only IDs are rejected. Select a role with
+default); legacy model aliases and pseudo-only IDs are rejected. Select a role with
 the explicit `role` field (`chat`, `code`, `tool`, or `text`), not a model-ID
 alias. Every completion tries cache, rules, and symbolic/conversational
 Pseudo-AI first. By default a Pseudo-AI hit returns directly; a decline runs
 the selected backend. With prompt self-refinement enabled, a Pseudo-AI hit can
-instead become the backend's initial untrusted draft. The backend is either
-the procedural Seeded model or a loaded Gemma 4 / small Qwen 3.5 GGUF runtime.
+instead become the backend's initial untrusted draft. The selected backend can be Chimera or an optional local GGUF runtime.
 There is no pseudo-only model. Legacy `cascade:false` and
 `pseudo_only:true` request fields are ignored and cannot bypass either
 stage. The GGUF integration currently handles text only.
@@ -71,7 +70,7 @@ request reaching generation does attempt loading. It does not exercise a
 natural-intent route or prove successful GGUF inference; the separate
 exact-artifact smoke records below are the evidence for successful generation.
 
-Seeded and combined GGUF serving require a trained JEPA + TTT-E2E checkpoint.
+Chimera and combined GGUF serving require a trained JEPA + TTT-E2E checkpoint.
 The GUI's legacy-checkpoint upgrade action jointly trains both layers and saves
 a KEIMKRN5 checkpoint; KEIMKRN2/3/4 checkpoints remain loadable, but a legacy
 or JEPA-only checkpoint must be upgraded and jointly trained before it can
@@ -93,7 +92,7 @@ context from retained recent tokens using a practical overlap of 25% (clamped
 to 32–128 tokens); Chimera keeps stepping the full prompt and generated stream.
 `inference_settings` reports requested/effective window size, overlap, rolls,
 dropped tokens, and prompt truncation. `context_limit` is GGUF-specific; omit
-it for the Seeded backend.
+it for Pseudo-AI-only requests.
 
 `generation_mode` defaults to `"standard"`. Set it to
 `"prompt_self_refinement"` to request iterative draft-and-review generation.
@@ -124,9 +123,9 @@ only the selected sample's state.
 
 Pseudo-AI still runs first. In `standard` mode, a Pseudo-AI answer returns
 directly. In self-refinement mode, a Pseudo-AI answer becomes the first
-untrusted draft and the selected Seeded or GGUF backend performs the review
+untrusted draft and the selected Chimera or GGUF backend performs the review
 rounds; if Pseudo-AI declines, that backend creates the first draft instead.
-`prompt_self_refinement_draft_source` reports `pseudo-ai`, `seeded`, or `gguf`,
+`prompt_self_refinement_draft_source` reports `pseudo-ai`, `chimera`, or `gguf`,
 and `prompt_self_refinement_pseudo_draft_tier` identifies a Pseudo-AI answer's
 originating tier when applicable. All of this uses the same combined
 `orion-synthexis` API model ID. The response reports executed rounds in
@@ -151,7 +150,7 @@ Every chat response carries attribution:
 Session memory remains unified per (model id, `session_id` or OpenAI
 `user`) for dialogue slots, facts, verified Q&A and serialized Chimera
 recurrence. The shared KeimModel executes and persists JEPA latent history
-and the TTT-E2E fast-state matrix across pseudo absorption, Seeded generation
+and the TTT-E2E fast-state matrix across Pseudo-AI absorption, Chimera generation
 and GGUF-assisted generation; its checkpoint stores the learned weights and
 training counters. The full GGUF chat history is sent to the
 native GGUF model, while Chimera steps the unabsorbed history suffix on
@@ -163,7 +162,7 @@ graph.
 
 Generated answers also feed a separate, persistent Pseudo-AI retrieval memory
 after the response has been successfully written. It is shared across
-`session_id`s, stores Seeded/GGUF provenance and verifier score, and recalls
+`session_id`s, stores configured generation-source provenance and verifier score, and recalls
 only an exact normalized query; deterministic Pseudo-AI answers still take
 priority. Admission uses the existing verifier bar of 0.8, so outputs scoring
 0.5 when no deterministic check applies are not learned. Conflicting answers
@@ -215,12 +214,12 @@ batch and microbatch sizes, CPU/GPU path, thread counts, actual K/V cache
 types, and any Q4_0 fallback reason. Q4_0 is requested for both K and V;
 F16/F16 is used only if Q4_0 context creation fails.
 GGUF metadata includes separate TTT-E2E and JEPA prompt, generated-token,
-and EOG step counts; Seeded and pseudo-first responses expose each layer's
+and EOG step counts; Chimera and pseudo-first responses expose each layer's
 per-turn recurrence count.
 
 This is additive logit guidance, not graph replacement: the native GGUF graph
 remains active, while Chimera is the shared recurrence recipe used by the
-Seed AI and this Pseudo-AI-first GGUF route—not a separate model or checkpoint.
+This Pseudo-AI-first GGUF route is not a separate model or checkpoint.
 The model architecture/chat template and candidate logits must be supported
 by llama.cpp. The route is text-only. Pseudo-AI still runs first; unresolved
 requests use the selected backend. A successful smoke verifies only the exact
@@ -302,8 +301,6 @@ All `POST`, JSON in/out, same attribution block, `expert_wakes: 0`:
 | `/v1/orion-synthexis/session` | `{session_id, model_id?}` | inspect unified session state; if supplied, `model_id` must be `orion-synthexis` |
 | `/v1/orion-synthexis/session/fact` | `{key, value, session_id}` | remember a session fact |
 | `/v1/orion-synthexis/session/reset` | `{session_id, model_id?}` | reset unified session; if supplied, `model_id` must be `orion-synthexis` |
-| `GET /v1/orion-synthexis/experts` | — | seeded-expert library, header-only scan (no weights loaded): id/bytes/layers/hidden/mlp_only/conductor_compatible/runnable_via/run_command per expert |
-| `/v1/orion-synthexis/experts/select` | `{expert_id?}` or `{query?, max_bytes?}` | single-best expert selection (explicit id > keyword > largest conductor MLP expert in budget); loads no weights |
 | `/v1/orion-synthexis/route` | `{query}` | natural intent route: intent/target/canonical/confidence, or decline reason (routing only, never executes) |
 
 `GET /v1/orion-synthexis/tools` returns OpenAI function-tool schemas
@@ -323,7 +320,7 @@ deterministic check applies it returns 0.5 labeled
 
 The normal local API binds to `127.0.0.1:8765` by default and has no auth. To expose it on a network, explicitly choose a non-loopback bind address and configure a bearer token.
 That makes it reachable by devices that can reach the host, including every
-enabled API route and whichever Seeded or GGUF backend the user selected. Set
+enabled API route and whichever Chimera or GGUF backend the user selected. Set
 `--token` or the GUI's optional bearer-token field to protect every route with
 `Authorization: Bearer …`; binding `127.0.0.1:8765` keeps it loopback-only.
 Request bodies are capped at 4 MiB. No remote fetching; template/macro
@@ -334,7 +331,7 @@ expansion never executes commands.
 The desktop GUI's Cloudflare Tunnel controls are separate from the normal LAN
 API and remain stopped unless the user starts them. Both tunnel types create a
 dedicated API listener at `127.0.0.1:8766`; it serves only the Pseudo-AI chat
-route and Chimera recurrence. Seeded generation, GGUF, expert/library routes,
+route and Chimera recurrence. GGUF generation, model/library selection,
 completion routes, and cross-caller or durable public sessions are disabled.
 The public listener has no auth, a 16 KiB request cap, and a shared 60-request
 per-minute limit. Anyone who obtains the public URL can call the API.
@@ -367,16 +364,8 @@ end access.
 
 ## Honest limits
 
-- Seeded flagship experts are listed/selectable in the API process
-  (header-only library scan, `--library DIR` / `KEIMKERN_LIBRARY_DIR`;
-  docs/demo.md) but do not yet generate inside it; escalation tier is
-  KeimKern core generation (`keimkern-core`, `expert_wakes: 1`).
-  Selected experts run via their `run_command` (conductor-host /
-  native-export). Waking a selected expert in-process is the
-  remaining integration step.
-- Pseudo/conversational engines are path-included into `api.rs`
-  (standalone modules) until integration registers them in `lib.rs`
-  and deduplicates with the cascade copies.
+- The CLI `--serve` mode defaults to Pseudo-AI-only. The GUI/API can use
+  configured Chimera and optional GGUF routes.
 - A focused conservative code-task role hint now covers explicit code
   production/editing while leaving general programming questions, generic help,
   and ambiguous tasks on chat; explicit roles remain authoritative. Regression

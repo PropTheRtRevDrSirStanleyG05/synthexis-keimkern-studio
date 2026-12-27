@@ -36,7 +36,7 @@ collision-prone test path routed through it (agent, agent_memory,
 api, community_knowledge, eval_harness, gguf_runtime, keimkern,
 library, lowram_coding, native_export inline equivalent — it also
 compiles standalone via the example — pseudo_brain, public_ota,
-seedify, teacher, update_channel). Paths already carrying a static
+teacher, update_channel). Paths already carrying a static
 counter or nanosecond nonce were left as-is. A dedicated test spawns
 8 threads × 64 calls and asserts 512 distinct paths.
 
@@ -45,7 +45,7 @@ Full-suite re-run post-fix: **`cargo test` exit 0 — 1199 passed /
 0 tests), up from 1152 passed / 39 failed / 1 ignored before the fix.
 The one remaining failure in the first post-fix run
 (`assistant_has_separate_q_and_a_and_coding_modes`) was the same
-isolation class: `SeedCoreApp::default()` loaded the developer's real
+isolation class: `KeimKernApp::default()` loaded the developer's real
 saved chats, so a restored `last_user_message` failed a fresh-session
 assertion. Under `cfg(test)` the app now uses empty in-memory chat /
 contribution stores; production loading is unchanged.

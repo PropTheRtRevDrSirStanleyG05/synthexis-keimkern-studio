@@ -3849,11 +3849,12 @@ impl PseudoEngine {
                         text: learned.text,
                         confidence: learned.verifier_score,
                         mechanism: match learned.source {
-                            GenerationSource::Seeded => "generation-memory-seeded",
                             GenerationSource::Gguf => "generation-memory-gguf",
+                            GenerationSource::Chimera => "generation-memory-chimera",
                             GenerationSource::FrontierAgent => "generation-memory-frontier-agent",
                             GenerationSource::HumanAuthored => "generation-memory-human-authored",
                             GenerationSource::ExternalApi => "generation-memory-external-api",
+                            GenerationSource::PseudoAi => "generation-memory-pseudo-ai",
                             GenerationSource::Other => "generation-memory-other",
                         },
                     })
@@ -4216,7 +4217,7 @@ mod tests {
         assert!(first_session.learn_from_generation(
             "gcd 48 36",
             "incorrect stored candidate",
-            GenerationSource::Seeded,
+            GenerationSource::Other,
             1.0,
         ));
         assert_eq!(
@@ -4320,12 +4321,12 @@ mod tests {
         assert!(engine.learn_from_generation(
             question,
             "private verified answer",
-            GenerationSource::Seeded,
+            GenerationSource::Other,
             0.99,
         ));
         let private = engine.answer_with_generation_memory(question).unwrap();
         assert_eq!(private.text, "private verified answer");
-        assert_eq!(private.mechanism, "generation-memory-seeded");
+        assert_eq!(private.mechanism, "generation-memory-other");
         assert_eq!(
             engine
                 .answer_with_community_knowledge(question)

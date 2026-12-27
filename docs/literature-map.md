@@ -20,7 +20,7 @@ first-order. Ablation: basis_k sweep in examples/lit_ablate.rs.
 
 ### SeedLM (Shafipour et al., ICLR 2025) — https://arxiv.org/abs/2410.10714
 Per-block seed search, LFSR basis U(s), ŵ = U(s)t, 3–4 bits/weight,
-97.9% zero-shot retention at 4-bit on Llama 3 70B. KeimKern: seedify import
+97.9% zero-shot retention at 4-bit on Llama 3 70B. KeimKern: stored-weight GGUF import
 is this regime. Implemented: LFSR basis generator (src/lit_tech.rs) as
 GPU-kernel-friendly alternative to trit-hash basis; fit MSE comparable at
 matched k (see ablation table).
@@ -140,7 +140,7 @@ training + payload accounting. High value for intelligence-per-byte.
 
 ### TIES (Yadav et al. 2023 https://arxiv.org/abs/2306.01708), DARE (Yu et al. 2023 https://arxiv.org/abs/2311.03099), Model Soups (Wortsman et al. 2022 https://arxiv.org/abs/2203.05482)
 Already implemented in library merging (linear/TIES/DARE, fail-closed on
-architecture mismatch). Gap: soup-then-seedify ordering is already the
+architecture mismatch). Gap: weight-soup ordering is already the
 documented path; greedy soup selection by held-out score is a candidate.
 
 ### Distillation: Hinton KD, DKD (Zhao et al. CVPR 2023 https://arxiv.org/abs/2203.08679), logit standardization (Sun et al. CVPR 2024), sequence-level KD (Kim & Rush 2016 https://arxiv.org/abs/1606.07947)

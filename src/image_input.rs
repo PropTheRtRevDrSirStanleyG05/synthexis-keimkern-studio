@@ -226,7 +226,7 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         std::env::temp_dir().join(format!(
-            "seedcore-image-{label}-{}-{nonce}",
+            "keimkern-image-{label}-{}-{nonce}",
             std::process::id()
         ))
     }

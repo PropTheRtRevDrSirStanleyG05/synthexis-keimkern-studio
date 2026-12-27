@@ -14,7 +14,7 @@ MAX_QUESTION_BYTES = 4 * 1024
 MAX_ANSWER_BYTES = 24 * 1024
 MAX_META_BYTES = 8 * 1024
 MAX_EVIDENCE = 32
-ALLOWED_SOURCES = {"seeded", "gguf", "frontier_agent", "human_authored", "other"}
+ALLOWED_SOURCES = {"pseudo_ai", "chimera", "gguf", "external_api", "frontier_agent", "human_authored", "other"}
 
 
 def unique_object(pairs):

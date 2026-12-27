@@ -53,7 +53,7 @@ pub struct Candidate {
     pub prompt: String,
     pub answer: String,
     pub source: SourceTier,
-    /// e.g. seeded expert name / core checkpoint id / tool name.
+    /// e.g. configured model route / core checkpoint id / tool name.
     pub producer_id: String,
 }
 
@@ -691,7 +691,7 @@ impl SelfImproveLoop {
 
 /// Standalone GUI panel (wired by integrator; see module docs).
 #[cfg(not(keim_standalone))]
-pub fn self_improve_panel(ui: &mut eframe::egui::Ui, loop_: &SelfImproveLoop) {
+pub fn self_improve_panel(ui: &mut egui_37::Ui, loop_: &SelfImproveLoop) {
     ui.heading("Self-improvement loop");
     ui.small("Verifier-passed expert successes only; refusal-audited, deduped, provenance-labelled. Learned tiers answer repeats before the expert wakes.");
     for line in loop_.panel_lines() {

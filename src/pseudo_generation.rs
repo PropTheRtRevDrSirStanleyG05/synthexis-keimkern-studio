@@ -10,8 +10,7 @@
 //!
 //! Both methods generate only from rules supplied in the request. They do not
 //! infer facts, execute generated code, or claim that generated content is true.
-//! They do not use Seed AI, Seed AI weights, or Seed AI APIs. Inputs, derivation
-//! depth, search work, and output size are bounded.
+//! Inputs, derivation depth, search work, and output size are bounded.
 //!
 //! PCFG prompt format:
 //! ```text

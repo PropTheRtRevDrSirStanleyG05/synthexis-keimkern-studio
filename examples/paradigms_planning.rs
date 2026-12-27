@@ -306,7 +306,7 @@ fn bayes_ablation() {
         ("lcb1.0", RouteStrategy::Lcb(1.0)),
         ("thompson", RouteStrategy::Thompson),
     ];
-    // (a) One-shot, unequal calibration evidence (new seeded experts
+    // (a) One-shot, unequal calibration evidence (new routes
     // with 2 trials next to proven ones with ~100).
     {
         let trials = 2000;

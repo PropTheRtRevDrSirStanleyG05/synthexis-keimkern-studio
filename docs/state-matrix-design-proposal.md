@@ -4,7 +4,7 @@
 
 The State Matrix is a project-defined recurrence component inside the editable Chimera stack. It is inspired at a high level by matrix-valued and selective-state ideas associated with Mamba 1/2/3, but its equations and implementation are original to this project. It is not a Mamba model, does not claim equation or implementation parity, and uses no pretrained weights, GGUF files, or external inference backend. The Architecture Designer offers the State Matrix as one cooperating Chimera layer.
 
-Chimera remains the cooperating recurrence-layer stack inside the procedural Seed AI, not a separate model. LIV convolution, TTT-E2E Hidden State, ROSA, Gated DeltaNet, and adapters remain distinct editable components. The design remains procedural-only.
+Chimera remains the cooperating recurrence-layer stack inside the KeimKern procedural core, not a separate model. LIV convolution, TTT-E2E Hidden State, ROSA, Gated DeltaNet, and adapters remain distinct editable components. The design remains procedural-only.
 
 ## Implemented recurrence
 

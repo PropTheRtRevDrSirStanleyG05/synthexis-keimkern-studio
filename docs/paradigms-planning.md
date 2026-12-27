@@ -20,8 +20,8 @@ Matched-bytes discipline: every arm in a comparison shares the same
 learned tables; extra state (MCTS tree, Beta posteriors, verifier) is
 counted, not hidden. All numbers below are from the synthetic
 ablations above — mechanism evidence, not KeimKern-quality claims.
-Nothing here is measured on the real seeded library or coding harness
-yet; that wiring is the follow-up each verdict names.
+Nothing here is measured on the production Chimera/GGUF paths or Craft Anything
+Harness yet; that wiring is the follow-up each verdict names.
 
 ## Verdicts
 
@@ -31,7 +31,7 @@ yet; that wiring is the follow-up each verdict names.
 | Latent MCTS | **Keep** | trap/local-minimum planning greedy cannot escape; replanning under model error | open/easy worlds (same result, ~100x planner evals); open-loop under model noise |
 | Verifier best-of-k | **Keep, strongest** | strong verifier (patch tests): 35% -> 88% at k=8 | weak verifier loses to majority vote; blind spots cap gains and waste compute past k~8 |
 | Self-consistency self-training | **Keep, small** | consistent small win over plain pseudo-labelling in all regimes | soft self-distillation ~neutral; gains are ~1pt, not transformative |
-| Bayesian routing | **Keep** | unequal calibration evidence (new vs proven experts); sequential routing (UCB/Thompson) | equal evidence = exact tie with point estimate; misspecified prior hurts; Thompson loses one-shot |
+| Bayesian routing | **Keep** | unequal calibration evidence (new vs proven backends); sequential routing (UCB/Thompson) | equal evidence = exact tie with point estimate; misspecified prior hurts; Thompson loses one-shot |
 
 ## 1. Diffusion LM head
 
@@ -118,7 +118,7 @@ and MCTS is then pure overhead; MCTS earns its compute exactly where
 the conductor/tool-planning problem has local minima (a tool sequence
 that must temporarily raise goal energy). Replanning every step is
 what survives predictor error; open-loop plans decay under model
-noise. Fit: planner over tool-call / expert-sequence actions with the
+noise. Fit: planner over tool-call / backend-selection actions with the
 existing JEPA energy as value and the patch verifier as terminal
 reward; sims budget is the compute knob (100 vs 400 below).
 
@@ -169,10 +169,9 @@ Consistency filtering is a consistent ~+0.6pt over plain and ~+1.5pt
 over base; soft self-distillation is near-neutral (+0.3-0.4pt).
 Even the corrupt pool does not hurt much at this scale — one round,
 labelled data anchoring — so confirmation-bias catastrophe is not
-demonstrated here and should not be claimed either way. Fit: harvest
-own patches that (a) pass tests and (b) are self-consistent across
-prompt perturbations as fine-tuning data for seeded experts; expect
-small steady gains, not a capability jump. Cost: 2 extra pool
+demonstrated here and should not be claimed either way. Fit: retain verified patches that (a) pass tests and (b) are self-consistent
+across prompt perturbations as candidate supervised data; expect small
+steady gains, not a capability jump. Cost: 2 extra pool
 forward passes. **Lose list: soft distillation neutral; effect size
 small everywhere.**
 
@@ -182,10 +181,10 @@ Beta posterior per expert (per context cluster) vs point-estimate
 routing, matched storage 8 B/expert-cluster both arms.
 
 - Unequal evidence (E=8, calibration trials log-uniform 2..100 — new
-  seeded expert next to proven ones): point 0.765, posterior mean
+  backend next to proven options): point 0.765, posterior mean
   **0.812**, LCB(1.0) 0.798, Thompson 0.761, oracle 0.863. Shrinkage
   kills the winner's curse; this is the conductor's actual regime
-  whenever a new expert enters the library.
+  whenever a new backend enters the configured set.
 - Equal evidence (n=3 or n=50 for everyone): point = posterior mean
   = LCB exactly (0.708 / 0.854) — symmetric shrinkage cannot change
   the ranking. Bayesian routing is not magic; it prices *unequal*
@@ -206,7 +205,7 @@ routing, matched storage 8 B/expert-cluster both arms.
   **0.520**. Fallback/LCB routing is insurance, priced in success
   rate, worth it only where failure is catastrophic.
 
-Fit: conductor stores Beta(alpha,beta) per expert-cluster (8 B),
+Fit: conductor stores Beta(alpha,beta) per backend-cluster (8 B),
 routes posterior-mean one-shot, UCB/Thompson across sessions, LCB /
 fallback only where failure cost is asymmetric (e.g. an expert that
 can corrupt state vs a safe generalist). **Lose list: equal-evidence
@@ -218,7 +217,7 @@ sequentially (under-explores).**
 1. Verifier best-of-8 + hybrid in the coding harness (no training
    change, biggest measured win).
 2. Bayesian conductor routing (8 B/expert-cluster, no training change).
-3. Latent MCTS over tool/expert sequences with JEPA energy + verifier
+3. Latent MCTS over tool/backend-route sequences with JEPA energy + verifier
    terminal reward, replanned per step, sims budgeted.
 4. Consistency-filtered self-training data harvest from passing patches.
 5. Diffusion head only with a masked-denoising training objective,

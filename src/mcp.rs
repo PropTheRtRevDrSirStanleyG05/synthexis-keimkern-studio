@@ -6,7 +6,7 @@ use std::io::{self, BufRead, BufWriter, Write};
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const LEGACY_PROTOCOL_VERSION: &str = "2024-11-05";
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
-const SERVER_NAME: &str = "seedcore-lab";
+const SERVER_NAME: &str = "keimkern-studio";
 
 pub fn serve() -> Result<(), Box<dyn Error + Send + Sync>> {
     let stdin = io::stdin();

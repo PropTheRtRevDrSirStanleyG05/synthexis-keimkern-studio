@@ -1252,6 +1252,122 @@ fn citation_stage(query: &str, draft: &str) -> (String, Option<String>) {
         sentences.len())))
 }
 
+/// Bounded, training-free composition of escalation evidence. The provider
+/// or GGUF output is evidence only: Pseudo-AI selects query-relevant sentences
+/// and writes a new framing sentence before the shared executive grounds it.
+/// Code blocks are kept intact so selection cannot corrupt their syntax.
+pub fn compose_escalated_answer(query: &str, evidence: &str) -> Option<String> {
+    const MAX_EVIDENCE_BYTES: usize = 64 * 1024;
+    const MAX_SELECTED_SENTENCES: usize = 4;
+
+    let evidence = evidence.trim();
+    if evidence.is_empty() {
+        return None;
+    }
+    let mut end = evidence.len().min(MAX_EVIDENCE_BYTES);
+    while !evidence.is_char_boundary(end) {
+        end -= 1;
+    }
+    let evidence = evidence[..end].trim();
+    if evidence.is_empty() {
+        return None;
+    }
+
+    let query_terms: Vec<String> = tokenize(query)
+        .into_iter()
+        .filter(|term| {
+            term.len() > 2
+                && !matches!(
+                    term.as_str(),
+                    "and" | "are" | "for" | "from" | "how" | "into" | "the" | "that" | "what" | "when" | "where" | "which" | "who" | "why" | "with"
+                )
+        })
+        .collect();
+
+    if evidence.contains("```") {
+        return Some(format!(
+            "Pseudo-AI composed this response from the escalation evidence:\n\n{evidence}"
+        ));
+    }
+
+    let mut sentences = Vec::new();
+    let mut start = 0;
+    for (index, character) in evidence.char_indices() {
+        if matches!(character, '.' | '?' | '!' | '\n') {
+            let end = index + character.len_utf8();
+            let sentence = evidence[start..end].trim();
+            if !sentence.is_empty() {
+                sentences.push(sentence.to_string());
+            }
+            start = end;
+        }
+    }
+    if start < evidence.len() {
+        let sentence = evidence[start..].trim();
+        if !sentence.is_empty() {
+            sentences.push(sentence.to_string());
+        }
+    }
+    if sentences.is_empty() {
+        return None;
+    }
+
+    let mut ranked: Vec<(usize, usize, String)> = sentences
+        .into_iter()
+        .enumerate()
+        .map(|(index, sentence)| {
+            let terms = tokenize(&sentence);
+            let matches = terms
+                .iter()
+                .filter(|term| query_terms.contains(term))
+                .count();
+            (index, matches, sentence)
+        })
+        .collect();
+    let has_query_match = ranked.iter().any(|(_, matches, _)| *matches > 0);
+    if has_query_match {
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    }
+
+    let mut selected: Vec<(usize, String)> = Vec::new();
+    let mut seen = Vec::new();
+    for (index, matches, sentence) in ranked {
+        if has_query_match && matches == 0 {
+            continue;
+        }
+        let normalized = sentence.to_lowercase();
+        if seen.iter().any(|prior| prior == &normalized) {
+            continue;
+        }
+        seen.push(normalized);
+        selected.push((index, sentence));
+        if selected.len() == MAX_SELECTED_SENTENCES {
+            break;
+        }
+    }
+    selected.sort_by_key(|(index, _)| *index);
+    let body = selected
+        .into_iter()
+        .map(|(_, sentence)| sentence)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if body.trim().is_empty() {
+        return None;
+    }
+
+    let lower = query.trim().to_ascii_lowercase();
+    let lead = if lower.starts_with("why ") {
+        "The key reason is: "
+    } else if lower.starts_with("how ") {
+        "The described approach is: "
+    } else if lower.starts_with("compare ") {
+        "Key points of comparison: "
+    } else {
+        "In short: "
+    };
+    Some(format!("{lead}{body}"))
+}
+
 impl CentralExecutive {
     /// THE executive bottleneck (Tier 1 stage of the unified
     /// architecture; Chimera Memory Layers remain shared across
@@ -2228,6 +2344,26 @@ mod tests {
         assert!(brain.process_checked(&"x".repeat(70_000), false).is_err());
         assert!(brain.process_checked("hello", false).is_ok());
     }
+    #[test]
+    fn escalation_composer_selects_relevant_evidence_and_authors_a_lead() {
+        let evidence = "Rust ownership prevents data races in safe code. The Moon is made of cheese.";
+        let answer = compose_escalated_answer("Why does Rust ownership prevent data races?", evidence)
+            .expect("non-empty evidence should compose");
+        assert!(answer.starts_with("The key reason is:"));
+        assert!(answer.contains("Rust ownership prevents data races"));
+        assert!(!answer.contains("Moon"));
+        assert_ne!(answer, evidence);
+    }
+
+    #[test]
+    fn escalation_composer_preserves_code_blocks_and_declines_empty_evidence() {
+        let code = "```rust\nfn add(a: i32, b: i32) -> i32 { a + b }\n```";
+        let answer = compose_escalated_answer("Write an add function", code).unwrap();
+        assert!(answer.starts_with("Pseudo-AI composed this response"));
+        assert!(answer.contains("fn add(a: i32, b: i32) -> i32"));
+        assert!(compose_escalated_answer("question", " \n ").is_none());
+    }
+
     #[test] fn bottleneck_finalizes_every_answer_and_protects_exact() {
         let mut brain = CentralExecutive::new();
         let exact = brain.finalize_answer("what is 17 * 6", "102", "symbolic-math", 1.0);
@@ -2290,8 +2426,7 @@ mod tests {
         let api = include_str!("api.rs");
         let cascade = include_str!("cascade.rs");
         let lib = include_str!("lib.rs");
-        let eval = include_str!("eval_harness.rs");
-        for (name, src) in [("api", api), ("cascade", cascade), ("lib", lib), ("eval", eval)] {
+        for (name, src) in [("api", api), ("cascade", cascade), ("lib", lib)] {
             assert!(src.contains("finalize_answer"), "{name} bypasses brain bottleneck");
         }
         assert!(api.contains("\"conversational\""), "conversational tier must finalize");

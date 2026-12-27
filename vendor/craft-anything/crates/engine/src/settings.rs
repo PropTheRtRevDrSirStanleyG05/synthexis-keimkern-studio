@@ -1,0 +1,1915 @@
+//! User settings (`config.toml`). No environment variables are required for anything.
+
+use crate::versioned::{Step, upgrade};
+use craft_anything_evidence::{ErrorCode, ToolError};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Local bookkeeping for quiet desktop update checks, independent of user settings.
+#[derive(Default, Deserialize, Serialize)]
+pub struct StartupUpdateCache {
+    pub attempted_at: Option<u64>,
+    pub offer: Option<CachedUpdateOffer>,
+}
+
+/// Display metadata only; installer assets must come from a fresh release check.
+#[derive(Deserialize, Serialize)]
+pub struct CachedUpdateOffer {
+    pub tag: String,
+    pub page: String,
+}
+
+impl StartupUpdateCache {
+    pub fn load(path: &Path) -> Self {
+        std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) {
+        if let Ok(bytes) = serde_json::to_vec(self) {
+            let _ = craft_anything_platform::fs::write_atomic(path, &bytes);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    Beginner,
+    Experienced,
+}
+
+/// How the desktop app draws its window, as the person chose in Settings. Only Windows reads it;
+/// elsewhere it is kept but changes nothing. `Automatic` tries DX12 first and moves on to the next
+/// renderer after a start that failed (the app's `renderer` module); the others always start with
+/// that renderer, unless a start with it failed to open the window. The words in config.toml are
+/// the app's own names for the renderers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RendererChoice {
+    #[default]
+    Automatic,
+    /// DX12 on the graphics card.
+    Dx12,
+    /// DX12 with Windows' software renderer.
+    Warp,
+    Vulkan,
+    Gl,
+}
+
+impl RendererChoice {
+    /// Every choice, in the order Settings lists them.
+    pub const ALL: [RendererChoice; 5] = [RendererChoice::Automatic, RendererChoice::Dx12, RendererChoice::Warp, RendererChoice::Vulkan, RendererChoice::Gl];
+
+    /// Its word in config.toml and `settings_set`.
+    pub fn name(self) -> &'static str {
+        match self {
+            RendererChoice::Automatic => "automatic",
+            RendererChoice::Dx12 => "dx12",
+            RendererChoice::Warp => "warp",
+            RendererChoice::Vulkan => "vulkan",
+            RendererChoice::Gl => "gl",
+        }
+    }
+
+    /// What people read: in Settings, and in the app's start-failure dialog.
+    pub fn title(self) -> &'static str {
+        match self {
+            RendererChoice::Automatic => "Automatic",
+            RendererChoice::Dx12 => "DirectX 12",
+            RendererChoice::Warp => "Windows' software renderer",
+            RendererChoice::Vulkan => "Vulkan",
+            RendererChoice::Gl => "OpenGL",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GhidraSettings {
+    /// A Ghidra install to use instead of the managed one.
+    pub install_dir: Option<PathBuf>,
+    /// A Java runtime to use instead of the managed one.
+    pub java_home: Option<PathBuf>,
+    /// Seconds to wait for Ghidra to import and analyse a target.
+    pub startup_timeout_secs: Option<u64>,
+    /// A Ghidra language id to force, e.g. `RISCV:LE:64:RV64GC`, `PowerPC:BE:32:default`,
+    /// `6502:LE:16:default`, `MIPS:BE:32:default`, `ARM:LE:32:v7`. Lets Deep mode target
+    /// processors our own engine doesn't cover, with no per-architecture code. Only used in Deep
+    /// mode with Ghidra installed.
+    pub language_id: Option<String>,
+    /// A Ghidra compiler-spec id to pair with `language_id` (e.g. `gcc`, `default`, `windows`).
+    pub compiler_spec: Option<String>,
+    /// Memory for Ghidra in GB (1 to 31). More makes its first look at a big program faster; less
+    /// keeps a small computer or container usable. `None`: half this computer's memory (4 to 31).
+    pub memory_gb: Option<u64>,
+}
+
+/// One list for the per-engine path overrides: it declares the `ToolPaths` fields, `override_for`,
+/// and the list the Engines settings page shows. The ids and their order are exactly the engines in
+/// `craft_anything_engines::ENGINES` that have a path setting (a test checks it).
+macro_rules! tool_paths {
+    ($($id:ident),* $(,)?) => {
+        /// Paths to external tools when the user prefers their own install over the managed one.
+        #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(default)]
+        pub struct ToolPaths {
+            $(pub $id: Option<PathBuf>,)*
+        }
+
+        impl ToolPaths {
+            /// Every override as `(engine id, path)`, in settings-page order.
+            pub fn entries_mut(&mut self) -> Vec<(&'static str, &mut Option<PathBuf>)> {
+                vec![$((stringify!($id), &mut self.$id)),*]
+            }
+        }
+
+        impl craft_anything_engines::ToolPathLookup for ToolPaths {
+            fn override_for(&self, id: &str) -> Option<PathBuf> {
+                match id {
+                    $(stringify!($id) => self.$id.clone(),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+// Ghidra is not here: its folder is `GhidraSettings::install_dir`.
+tool_paths!(adb, jadx, apktool, chromium, frida, gdb, lldb, mitmdump, binwalk, unblob, ilspy, java, tshark, objdump, rizin, rtl433, vineflower);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EngineSettings {
+    pub ghidra: GhidraSettings,
+    pub tools: ToolPaths,
+    /// Folder for managed engine installs; defaults to `<data dir>/engines`.
+    pub store_dir: Option<PathBuf>,
+    /// URL of a user-run JEB MCP server, e.g. `http://127.0.0.1:8425/mcp` (loopback, plain HTTP only).
+    pub jeb_url: Option<String>,
+    /// Find engines only where these settings and the managed store say, never on PATH or in the
+    /// usual install folders. Never saved: test sessions set it so they don't find what this
+    /// computer has installed ([`crate::testing::session`]).
+    #[serde(skip)]
+    pub only_configured: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// The config.toml format version ([`SETTINGS_VERSION`]). Missing means 0: written before versions.
+    pub version: u32,
+    pub mode: Mode,
+    /// Deep mode: tools may look inside the original (its code, files and page source), with our
+    /// own engines and with Ghidra when it's installed. Off is Clean room: nothing inside the
+    /// original is read, only what can be seen from outside ([`crate::clean_room`]).
+    pub deep_mode: bool,
+    /// `system` (follow the system's light or dark appearance, the default), `studio` (dark) or
+    /// `studio-light`.
+    pub theme: String,
+    /// App zoom, independent of the OS display scale. Absent until explicitly set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ui_scale: Option<f32>,
+    /// How the desktop app draws its window on Windows; read when it starts.
+    pub renderer: RendererChoice,
+    /// UI language (BCP 47), empty = system.
+    pub language: String,
+    pub first_run_done: bool,
+    pub engines: EngineSettings,
+    /// AI backends and roles. Owned and parsed by the `ai` crate; kept opaque here so the engine
+    /// doesn't depend on it.
+    pub ai: toml::Table,
+    /// Ask before running tools that execute code or change devices (always true unless a project allows them).
+    pub ask_before_running: bool,
+    /// Auto mode: a build keeps going without stopping to ask the person. The builder's actions are
+    /// allowed except a few that are never done unasked (deleting outside the project, system
+    /// changes, publishing), and, unless `questions` says otherwise, its questions get "decide
+    /// yourself". On by default.
+    pub auto_mode: bool,
+    /// What the builder's questions get in projects that don't choose (`Manifest::questions`):
+    /// none follows Auto mode (decide when it's on, ask when it's off).
+    pub questions: Option<crate::workspace::Questions>,
+    /// Study an app or game target by running it once and picturing its window
+    /// (`native_window_capture` into capture/window.png). Off by default: it runs the person's
+    /// program.
+    pub runtime_study: bool,
+    /// Check quietly for a newer Craft Anything when the app opens, and say so on Home.
+    /// The requests carry no personal information, but their servers see network metadata such as the
+    /// public IP address; a failure is silent.
+    pub check_for_updates: bool,
+    /// Recently opened projects and targets.
+    pub recent: Vec<PathBuf>,
+    /// Where new projects are created; `None` = `Documents/Craft Anything`.
+    pub projects_dir: Option<PathBuf>,
+    /// More places projects are listed from: folders of projects, or projects started in a folder
+    /// the person picked (added when they start one there).
+    pub project_folders: Vec<PathBuf>,
+    /// What the files already in a folder picked for a new project are: `None` asks each time;
+    /// the person's "don't ask again" answer otherwise.
+    pub existing_files: Option<crate::workspace::ExistingFiles>,
+    /// Generated game assets: the budget a new project starts with and the picture model.
+    pub assets: AssetSettings,
+    /// External MCP servers whose tools are offered as Craft Anything tools (`[[plugins.mcp]]`).
+    pub plugins: crate::plugins::PluginSettings,
+    /// How builds are checked and when refining stops (`[build]`).
+    pub build: BuildSettings,
+    /// Why config.toml, though there, wasn't loaded (in plain words): it couldn't be read, or
+    /// couldn't be used and couldn't be set aside. These settings are then defaults standing in
+    /// for the person's, and [`Settings::save_to`] refuses to write them over that file. Never
+    /// saved, so code that rebuilds settings from their saved form carries it over.
+    #[serde(skip)]
+    pub not_loaded: Option<String>,
+    /// Not a setting: what these settings were read from config.toml as, or last saved as, so a
+    /// save writes only what changed since then over what is on disk ([`Settings::save_to`]).
+    #[serde(skip)]
+    pub saved: SavedView,
+}
+
+/// The saved form of a [`Settings`] when it was read or last saved: a save applies only the
+/// fields that differ from it to the file as it is then, so changes another process made to
+/// other fields meanwhile are kept. Empty (settings made in code) means the whole file is
+/// replaced. Two settings are equal whatever their views: it is where they came from, not what
+/// they say.
+#[derive(Debug, Clone, Default)]
+pub struct SavedView(Option<std::sync::Arc<toml::Table>>);
+
+impl PartialEq for SavedView {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl SavedView {
+    fn of(settings: &Settings) -> SavedView {
+        SavedView(toml::Table::try_from(settings).ok().map(std::sync::Arc::new))
+    }
+
+    /// Whether these are the same view (the same read or save), not just equal text.
+    fn same(&self, other: &SavedView) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+/// How long a save waits for another process's save of the same file to finish.
+const SAVE_LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// The lock file every writer of `path` holds from reading it to replacing it: `config.toml.lock`.
+fn save_lock_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().map(std::ffi::OsStr::to_os_string).unwrap_or_default();
+    name.push(".lock");
+    path.with_file_name(name)
+}
+
+/// The refusal for a file written by a newer build: an older one never replaces it.
+fn newer_on_disk(path: &Path, version: u32) -> ToolError {
+    ToolError::new(
+        ErrorCode::BadSettings,
+        format!("{} was written by a newer Craft Anything (version {version}), so this one doesn't change it.", path.display()),
+    )
+    .with_remediation("Update Craft Anything to change settings, or move config.toml aside to start fresh. Nothing was written.")
+}
+
+/// Apply to `onto` every key that `next` changed from `base`: tables key by key, anything else
+/// (values, lists) whole; a key `next` no longer has is removed.
+fn apply_changes(onto: &mut toml::Table, base: &toml::Table, next: &toml::Table) {
+    for key in base.keys() {
+        if !next.contains_key(key) {
+            onto.remove(key);
+        }
+    }
+    for (key, now) in next {
+        let was = base.get(key);
+        if was == Some(now) {
+            continue;
+        }
+        match (was, now, onto.get_mut(key)) {
+            (Some(toml::Value::Table(was)), toml::Value::Table(now), Some(toml::Value::Table(there))) => apply_changes(there, was, now),
+            _ => {
+                onto.insert(key.clone(), now.clone());
+            }
+        }
+    }
+}
+
+/// How builds are checked and when refining stops.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BuildSettings {
+    /// Likeness (percent) at which a compared build is good enough and refining stops.
+    pub good_enough: f64,
+    /// Refinement rounds after the first build in the app (the CLI's `--rounds` sets its own).
+    pub max_rounds: u32,
+    /// Widths (CSS px) a website and its rebuild are compared at.
+    pub web_widths: Vec<u32>,
+    /// Other pages of a website studied and checked besides the start page.
+    pub max_pages: usize,
+    /// When set, an app or game must look at least this alike (percent) to the person's pictures
+    /// (or the original running) to be good enough; unset, that likeness is only reported.
+    pub picture_good_enough: Option<f64>,
+    /// Projects that may build at the same time; more wait their turn (at least 1).
+    pub parallel: usize,
+    /// Hold every page of a website build to an accessibility floor of its own: controls without
+    /// a name, pictures with no `alt` attribute and a missing page language fail a claim even
+    /// when the original has them too. Off by default: then only what the build makes worse
+    /// than the original is flagged.
+    pub a11y_floor: bool,
+    /// The spending limit a new project's builds start with (US dollars): what builds billed to an
+    /// API key may spend before the build stops and asks. `"none"` starts new projects with no
+    /// limit. Each project keeps its own once created; read it through
+    /// [`BuildSettings::spending_limit`].
+    #[serde(with = "limit_or_none")]
+    pub spending_limit_usd: Option<f64>,
+    /// The most minutes one of the builder's own shell commands may run when it asks for longer
+    /// (#2429). Read through [`BuildSettings::command_limit`], which holds it to 1 minute to 8 hours.
+    pub command_limit_minutes: u32,
+    /// A new project's first build waits on a card that names the limits it will use, with Start
+    /// and Change (R5.3). Turned off by that card's "use these for every new project"; then the
+    /// build's feed names them instead.
+    pub limits_before_first_build: bool,
+    /// Before a request on a project of the person's own, run its tests once and keep what failed
+    /// (R2.7). Tests that already failed then aren't held against the build, and the builder isn't
+    /// sent to fix them; a test that fails now and didn't before still is. Off, every failing
+    /// test counts as the build's, and nothing runs before the builder starts.
+    pub baseline_own_tests: bool,
+}
+
+/// An amount of dollars, or no limit. TOML has no null, so no limit is kept as the word `"none"`
+/// (a missing key is the default limit); null is read as no limit too, for a JSON caller.
+mod limit_or_none {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Amount(f64),
+        Word(String),
+        Nothing(()),
+    }
+
+    /// A damaged amount (negative, or not a number) is saved as the default limit: JSON has no
+    /// NaN, and the null it would become reads as no limit.
+    pub fn serialize<S: Serializer>(limit: &Option<f64>, s: S) -> Result<S::Ok, S::Error> {
+        match limit {
+            Some(amount) if amount.is_finite() && *amount >= 0.0 => s.serialize_f64(*amount),
+            Some(_) => s.serialize_f64(crate::workspace::BUILD_BUDGET_USD),
+            None => s.serialize_str("none"),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+        match Stored::deserialize(d)? {
+            Stored::Amount(amount) => Ok(Some(amount)),
+            Stored::Word(w) if w.trim().eq_ignore_ascii_case("none") => Ok(None),
+            Stored::Word(w) => Err(serde::de::Error::custom(format!("{w:?} isn't an amount of dollars or \"none\""))),
+            Stored::Nothing(()) => Ok(None),
+        }
+    }
+}
+
+/// How long one of the builder's own shell commands runs when it names no limit, unless the
+/// person's ceiling ([`BuildSettings::command_limit`]) is lower (#2429).
+pub const COMMAND_DEFAULT_LIMIT: Duration = Duration::from_secs(20 * 60);
+
+/// The minutes [`BuildSettings::command_limit_minutes`], or a project's own, may be: 1 minute to 8
+/// hours.
+pub const COMMAND_LIMIT_MINUTES: std::ops::RangeInclusive<u32> = 1..=480;
+
+impl Default for BuildSettings {
+    fn default() -> Self {
+        BuildSettings {
+            good_enough: 90.0,
+            max_rounds: 6,
+            web_widths: vec![1440, 768, 390],
+            max_pages: 4,
+            picture_good_enough: None,
+            parallel: 2,
+            a11y_floor: false,
+            spending_limit_usd: Some(crate::workspace::BUILD_BUDGET_USD),
+            command_limit_minutes: 120,
+            limits_before_first_build: true,
+            baseline_own_tests: true,
+        }
+    }
+}
+
+impl BuildSettings {
+    /// The widths to compare at: the configured ones a capture can take (320-3840 px, at most 4),
+    /// else the defaults (desktop, tablet and phone).
+    pub fn widths(&self) -> Vec<u32> {
+        let w: Vec<u32> = self.web_widths.iter().copied().filter(|w| (320..=3840).contains(w)).take(4).collect();
+        if w.is_empty() { BuildSettings::default().web_widths } else { w }
+    }
+
+    /// The spending limit for a new project; none: no limit. An amount that isn't a sensible
+    /// number (negative, or too large to be one) gives the built-in default, never no limit.
+    pub fn spending_limit(&self) -> Option<f64> {
+        self.spending_limit_usd.map(|l| if l.is_finite() && l >= 0.0 { l } else { crate::workspace::BUILD_BUDGET_USD })
+    }
+
+    /// The ceiling for one of the builder's own shell commands: `command_limit_minutes`, held to
+    /// 1 minute to 8 hours.
+    pub fn command_limit(&self) -> Duration {
+        command_ceiling(self.command_limit_minutes)
+    }
+
+    /// The ceiling for one of the builder's own shell commands in `project`: its own minutes when
+    /// it set them, else [`BuildSettings::command_limit`]; held to 1 minute to 8 hours either way.
+    /// Every place that runs or sets up a builder's shell takes its ceiling from here.
+    pub fn command_limit_for(&self, project: &crate::workspace::Manifest) -> Duration {
+        project.command_limit_minutes.map_or_else(|| self.command_limit(), command_ceiling)
+    }
+}
+
+/// `minutes` held to [`COMMAND_LIMIT_MINUTES`], as a time.
+fn command_ceiling(minutes: u32) -> Duration {
+    Duration::from_secs(u64::from(minutes.clamp(*COMMAND_LIMIT_MINUTES.start(), *COMMAND_LIMIT_MINUTES.end())) * 60)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AssetSettings {
+    /// What a new project may spend on generated pictures and 3D models before the person is
+    /// asked (US dollars). Each project keeps its own budget once created.
+    pub budget_usd: f64,
+    /// The picture model, by its id in the asset table (`nano-banana-pro`, `flux-dev`…); `None` = the
+    /// table's default.
+    pub image_model: Option<String>,
+    /// The ComfyUI server pictures are made on when the picture model is `comfyui`.
+    pub comfyui: ComfyUiSettings,
+}
+
+impl Default for AssetSettings {
+    fn default() -> Self {
+        AssetSettings { budget_usd: crate::workspace::ASSET_BUDGET_USD, image_model: None, comfyui: ComfyUiSettings::default() }
+    }
+}
+
+/// A ComfyUI server of the person's own: where it is, which checkpoint makes the pictures, and
+/// an optional API-format workflow file that replaces the built-in graph.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ComfyUiSettings {
+    /// `http://host:port`. Empty = not set up.
+    pub address: String,
+    /// The checkpoint's file name as the server lists it.
+    pub checkpoint: String,
+    /// A workflow exported in API format; `None` = the built-in text-to-image graph.
+    pub workflow: Option<String>,
+}
+
+impl AssetSettings {
+    /// The budget for a new project; a negative or non-number value gives the built-in default.
+    pub fn budget(&self) -> f64 {
+        if self.budget_usd.is_finite() && self.budget_usd >= 0.0 { self.budget_usd } else { crate::workspace::ASSET_BUDGET_USD }
+    }
+
+    /// Pictures come from the person's own ComfyUI server: it's the picture model, with the same
+    /// two fields the asset tools need before they send anything (an address and a checkpoint).
+    pub fn comfyui_ready(&self) -> bool {
+        self.comfyui_chosen() && !self.comfyui.address.trim().is_empty() && !self.comfyui.checkpoint.trim().is_empty()
+    }
+
+    /// ComfyUI is the picture model, set up or not.
+    pub fn comfyui_chosen(&self) -> bool {
+        self.image_model.as_deref() == Some(craft_anything_engines::assets::comfyui::ID)
+    }
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            version: SETTINGS_VERSION,
+            mode: Mode::Beginner,
+            deep_mode: false,
+            theme: "system".into(),
+            ui_scale: None,
+            renderer: RendererChoice::Automatic,
+            language: String::new(),
+            first_run_done: false,
+            engines: EngineSettings::default(),
+            ai: toml::Table::new(),
+            ask_before_running: true,
+            auto_mode: true,
+            questions: None,
+            runtime_study: false,
+            check_for_updates: true,
+            recent: Vec::new(),
+            projects_dir: None,
+            project_folders: Vec::new(),
+            existing_files: None,
+            assets: AssetSettings::default(),
+            plugins: crate::plugins::PluginSettings::default(),
+            build: BuildSettings::default(),
+            not_loaded: None,
+            saved: SavedView::default(),
+        }
+    }
+}
+
+/// How many config files that couldn't be used are kept beside config.toml: `config.toml.broken`,
+/// then `.broken.1` to `.broken.15`. An earlier copy is never replaced by a later one.
+const BROKEN_KEPT: u32 = 16;
+
+/// What a read of `path` left unsaid when it answered "not found": a link whose target is missing
+/// (a drive that isn't attached, a folder that isn't there yet) answers like a missing file, but
+/// the link is there, and a save would replace it with a file. `None` when nothing is at `path`.
+fn link_without_target(path: &Path) -> Option<String> {
+    link_without_target_from(path, std::fs::symlink_metadata(path).map(|meta| meta.file_type().is_symlink()), std::fs::read_link(path).ok())
+}
+
+/// [`link_without_target`] from what the system said: whether `path` itself is a link, and where
+/// it points if that could be read.
+fn link_without_target_from(path: &Path, is_link: std::io::Result<bool>, target: Option<PathBuf>) -> Option<String> {
+    match is_link {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        // A file put there since the read is another program's save, not something left behind.
+        Ok(false) => None,
+        Ok(true) => Some(match target {
+            Some(target) => format!("{} is a link to {}, which isn't there", path.display(), target.display()),
+            None => format!("{} is a link to a file that isn't there", path.display()),
+        }),
+        Err(e) => Some(format!("{} couldn't be looked at ({e})", path.display())),
+    }
+}
+
+/// Move a settings file that can't be used aside, under the first backup name that is free. On an
+/// error (the system refuses, or every name is taken) the file is still where it was.
+fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
+    for n in 0..BROKEN_KEPT {
+        let to = path.with_extension(if n == 0 { "toml.broken".to_string() } else { format!("toml.broken.{n}") });
+        match std::fs::symlink_metadata(&to) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        std::fs::rename(path, &to)?;
+        return Ok(to);
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{BROKEN_KEPT} earlier copies are already kept beside it")))
+}
+
+/// The current `config.toml` format version. Bumping it means appending a step to [`SETTINGS_STEPS`].
+pub const SETTINGS_VERSION: u32 = 3;
+
+/// The steps that bring an older `config.toml` forward; step `i` goes from version `i` to `i + 1`.
+const SETTINGS_STEPS: &[Step<toml::Table>] = &[settings_v0_to_v1, settings_v1_to_v2, settings_v2_to_v3];
+const _: () = assert!(SETTINGS_STEPS.len() == SETTINGS_VERSION as usize, "one step per config.toml version");
+
+/// Version 0 (no `version` key) has the same shape as version 1; only the number is new.
+fn settings_v0_to_v1(_: &mut toml::Table) -> Result<(), String> {
+    Ok(())
+}
+
+/// Version 2: Deep mode is its own switch. `[engines.ghidra] enabled` (the old switch, which
+/// already meant Deep mode with or without Ghidra installed) becomes the top-level `deep_mode`.
+fn settings_v1_to_v2(table: &mut toml::Table) -> Result<(), String> {
+    let old = table
+        .get_mut("engines")
+        .and_then(toml::Value::as_table_mut)
+        .and_then(|e| e.get_mut("ghidra"))
+        .and_then(toml::Value::as_table_mut)
+        .and_then(|g| g.remove("enabled"));
+    if let Some(v) = old {
+        let on = v.as_bool().ok_or_else(|| format!("engines.ghidra.enabled ({v}) isn't true or false"))?;
+        table.entry("deep_mode").or_insert(toml::Value::Boolean(on));
+    }
+    Ok(())
+}
+
+/// Version 3 adds more project folders and the answer about a picked folder's files; both start
+/// empty. The number is new so an older build doesn't save over the list (and lose it).
+fn settings_v2_to_v3(_: &mut toml::Table) -> Result<(), String> {
+    Ok(())
+}
+
+/// Read a `config.toml` of any version: older ones are brought forward step by step; a newer one is
+/// read as far as its keys are known and keeps its version, so [`Settings::save_to`] won't write it.
+pub fn read_settings(text: &str) -> Result<Settings, String> {
+    let mut table: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+    let found = match table.get("version") {
+        None => 0,
+        Some(v) => v.as_integer().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| format!("its version ({v}) isn't a whole number"))?,
+    };
+    if found <= SETTINGS_VERSION {
+        let reached = upgrade(&mut table, found, 0, SETTINGS_STEPS)?;
+        table.insert("version".into(), toml::Value::Integer(reached.into()));
+    }
+    let mut settings = table.try_into::<Settings>().map_err(|e| e.to_string())?;
+    settings.saved = SavedView::of(&settings);
+    Ok(settings)
+}
+
+static CONFIG_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Locks [`config_dir`] to an app-validated directory (such as a Nightly launch profile) for the
+/// lifetime of the process without mutating environment variables.
+pub fn set_config_dir_override(dir: PathBuf) -> Result<(), PathBuf> {
+    CONFIG_DIR_OVERRIDE.set(dir)
+}
+
+/// Where settings, logs and the engine store live: a process-locked override (Nightly profile),
+/// `CRAFT_ANYTHING_CONFIG_DIR`, then a portable `portable.txt` marker next to the executable,
+/// then the platform config dir.
+pub fn config_dir() -> PathBuf {
+    chosen_config_dir().unwrap_or_else(|| dirs::config_dir().map(|d| d.join("craft-anything")).unwrap_or_else(|| PathBuf::from(".craft-anything")))
+}
+
+/// [`config_dir`] when something other than the platform default chose it (a Nightly profile,
+/// `CRAFT_ANYTHING_CONFIG_DIR` or `portable.txt`), so per-user files such as the window's saved
+/// state can follow it instead of being shared with every other copy (#2893).
+pub fn chosen_config_dir() -> Option<PathBuf> {
+    if let Some(dir) = CONFIG_DIR_OVERRIDE.get() {
+        return Some(dir.clone());
+    }
+    if let Some(dir) = std::env::var_os("CRAFT_ANYTHING_CONFIG_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .filter(|exe_dir| exe_dir.join("portable.txt").exists())
+        .map(|exe_dir| exe_dir.join("CraftAnythingData"))
+}
+
+impl Settings {
+    /// The folder new projects go in.
+    pub fn projects_dir(&self) -> PathBuf {
+        self.projects_dir.clone().unwrap_or_else(crate::workspace::default_projects_dir)
+    }
+
+    /// What the builder's questions get in a project that doesn't choose.
+    pub fn questions(&self) -> crate::workspace::Questions {
+        use crate::workspace::Questions;
+        self.questions.unwrap_or(if self.auto_mode { Questions::Decide } else { Questions::Ask })
+    }
+
+    /// What the builder's questions get in `project` (its own choice, else the app's default).
+    pub fn questions_in(&self, project: Option<&crate::workspace::Manifest>) -> crate::workspace::Questions {
+        project.and_then(|m| m.questions).unwrap_or_else(|| self.questions())
+    }
+
+    /// Everywhere projects are listed from: the folder new projects go in, then the others, each once.
+    pub fn project_locations(&self) -> Vec<PathBuf> {
+        let mut v = vec![self.projects_dir()];
+        for f in &self.project_folders {
+            if !v.contains(f) {
+                v.push(f.clone());
+            }
+        }
+        v
+    }
+
+    /// Whether `root` is already listed by the projects folder or one of `project_folders`
+    /// (either listed directly, or sitting directly inside one of them), using normalized paths.
+    pub fn lists_project(&self, root: &Path) -> bool {
+        let root = crate::workspace::normalized(root);
+        let parent = root.parent();
+        self.project_locations().into_iter().map(|l| crate::workspace::normalized(&l)).any(|l| l == root || parent == Some(l.as_path()))
+    }
+
+    /// Keep a project started in a picked folder in the list. Returns whether the list changed:
+    /// false when one of the locations already shows it (it is one, or sits directly in one).
+    pub fn remember_project(&mut self, root: &Path) -> bool {
+        let shown = self.lists_project(root);
+        if !shown {
+            self.project_folders.push(root.to_path_buf());
+        }
+        !shown
+    }
+
+    pub fn path() -> PathBuf {
+        config_dir().join("config.toml")
+    }
+
+    /// `settings` as what the file holds now (nothing there, or a file just set aside: defaults).
+    fn as_saved(mut settings: Settings) -> Settings {
+        settings.saved = SavedView::of(&settings);
+        settings
+    }
+
+    /// The settings saved in `dir`'s config.toml now, as the next session started there would
+    /// read them, without changing anything (a broken file isn't set aside): the defaults when
+    /// there is none. `None` when it is there but can't be read or understood.
+    pub fn saved_in(dir: &Path) -> Option<Settings> {
+        match std::fs::read(dir.join("config.toml")) {
+            Ok(bytes) => std::str::from_utf8(&bytes).ok().and_then(|text| read_settings(text).ok()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && link_without_target(&dir.join("config.toml")).is_none() => Some(Settings::default()),
+            Err(_) => None,
+        }
+    }
+
+    /// Defaults standing in for a config.toml that is there but wasn't loaded; never saved over it.
+    fn standing_in(why: String) -> Settings {
+        Settings { not_loaded: Some(why), ..Settings::default() }
+    }
+
+    /// Load settings; a missing file gives defaults and an older one is brought up to date. A file
+    /// that is there but can't be used is never a crash and never lost: one that can't be
+    /// understood (not TOML, not UTF-8 text) is set aside under a new name and replaced with
+    /// defaults; one that can't be read at all, or can't be set aside, stays where it is, and the
+    /// defaults returned refuse to be saved over it ([`Settings::not_loaded`]). A link whose
+    /// target isn't there is such a file too, not a missing one: a save would replace the link.
+    pub fn load_from(path: &Path) -> Settings {
+        Settings::from_read(path, std::fs::read(path))
+    }
+
+    /// [`Settings::load_from`] given what reading `path` gave.
+    fn from_read(path: &Path, read: std::io::Result<Vec<u8>>) -> Settings {
+        let bytes = match read {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Only a path with nothing at it is a first start. A link with no target is the
+                // person's own, and saving defaults would put a file where it is.
+                let Some(why) = link_without_target(path) else { return Settings::as_saved(Settings::default()) };
+                log::warn!("{why}; using defaults, and changes won't be saved over it");
+                return Settings::standing_in(why);
+            }
+            Err(e) => {
+                // It may hold the person's settings (a lock, a permission, a failing disk): the
+                // defaults used meanwhile must never be written over it.
+                log::warn!("{} couldn't be read ({e}); using defaults, and changes won't be saved over it", path.display());
+                return Settings::standing_in(format!("{} couldn't be read ({e})", path.display()));
+            }
+        };
+        let read = match std::str::from_utf8(&bytes) {
+            Ok(text) => read_settings(text),
+            Err(e) => Err(format!("it isn't UTF-8 text: {e}")),
+        };
+        let e = match read {
+            Ok(s) => {
+                if s.version > SETTINGS_VERSION {
+                    log::warn!("{} is from a newer Craft Anything (version {}); changes won't be saved over it", path.display(), s.version);
+                }
+                return s;
+            }
+            Err(e) => e,
+        };
+        // A newer file this build can't read is left in place, and never saved over.
+        let newer = toml::from_str::<toml::Table>(&String::from_utf8_lossy(&bytes))
+            .ok()
+            .and_then(|t| t.get("version").and_then(toml::Value::as_integer))
+            .and_then(|n| u32::try_from(n).ok());
+        if let Some(version) = newer.filter(|v| *v > SETTINGS_VERSION) {
+            log::warn!("{} is from a newer Craft Anything (version {version}) and unreadable here ({e}); using defaults without saving", path.display());
+            return Settings { version, ..Settings::default() };
+        }
+        match set_aside(path) {
+            Ok(kept) => {
+                log::warn!("{} is unreadable ({e}); using defaults and keeping it as {}", path.display(), kept.display());
+                Settings::as_saved(Settings::default())
+            }
+            Err(io) => {
+                log::warn!("{} is unreadable ({e}) and couldn't be set aside ({io}); using defaults, and changes won't be saved over it", path.display());
+                Settings::standing_in(format!("{} can't be used ({e}) and couldn't be set aside ({io})", path.display()))
+            }
+        }
+    }
+
+    /// Load startup settings, first recovering app edits deferred by a busy shutdown.
+    pub fn load() -> Settings {
+        Settings::load_waiting(&Settings::path(), &STARTUP_READ_WAITS, &mut |p| std::fs::read(p))
+    }
+
+    /// [`Settings::load`] for `path`. A virus scan or another program may hold config.toml for a
+    /// moment, and the whole session would otherwise run on defaults that refuse every save, so
+    /// it is read again after each of `waits`.
+    fn load_waiting(path: &Path, waits: &[Duration], read_file: &mut dyn FnMut(&Path) -> std::io::Result<Vec<u8>>) -> Settings {
+        let read = read_waiting(path, waits, &mut *read_file);
+        // Still unreadable: deferred edits stay beside it for the next start, as the defaults
+        // standing in for it can't be saved. Merged into a file read now, they'd be lost when the
+        // session's own save at exit discards them.
+        if matches!(&read, Err(e) if e.kind() != std::io::ErrorKind::NotFound) {
+            return Settings::from_read(path, read);
+        }
+        if let Err(e) = Self::recover_pending(path) {
+            log::warn!("Couldn't recover pending settings: {}", e.message);
+        }
+        Settings::from_read(path, read_waiting(path, waits, read_file))
+    }
+
+    /// Keep pending non-AI edits without touching config.toml or waiting for the engine session.
+    /// The sidecar uses the settings schema/version and migrations; startup merges it with the
+    /// latest committed AI table, so a writer still finishing at shutdown cannot be overwritten.
+    pub fn defer_save_to(&self, path: &Path) -> Result<(), ToolError> {
+        let mut pending = self.clone();
+        pending.ai.clear();
+        // The sidecar is these edits whole, not changes to what it held before.
+        pending.saved = SavedView::default();
+        pending.save_to(&path.with_extension("pending.toml"))
+    }
+
+    /// Remove deferred edits superseded by a successful full save. A missing sidecar is fine.
+    pub fn discard_pending(path: &Path) -> Result<(), ToolError> {
+        let pending_path = path.with_extension("pending.toml");
+        match std::fs::remove_file(&pending_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(ToolError::io(pending_path.display(), e)),
+        }
+    }
+
+    /// Recover a deferred snapshot only when both files are readable and supported. Leave the
+    /// sidecar intact on failure, and remove it only after the merged settings are saved.
+    fn recover_pending(path: &Path) -> Result<(), ToolError> {
+        let pending_path = path.with_extension("pending.toml");
+        let text = match std::fs::read_to_string(&pending_path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(ToolError::io(pending_path.display(), e)),
+        };
+        let bad_settings = |e: String| ToolError::new(ErrorCode::BadSettings, e);
+        let mut pending = read_settings(&text).map_err(bad_settings)?;
+        // config.toml is read and replaced under its save lock, so a save by another process
+        // can't land between the two and be lost.
+        let _lock = craft_anything_platform::fs::lock_exclusive(&save_lock_path(path), SAVE_LOCK_WAIT, None)?;
+        let current = match std::fs::read_to_string(path) {
+            Ok(text) => read_settings(&text).map_err(bad_settings)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match link_without_target(path) {
+                None => Settings::default(),
+                Some(why) => return Err(bad_settings(why)),
+            },
+            Err(e) => return Err(ToolError::io(path.display(), e)),
+        };
+        if current.version > SETTINGS_VERSION || pending.version > SETTINGS_VERSION {
+            return Err(ToolError::new(ErrorCode::BadSettings, "Update Craft Anything to recover settings saved by a newer version."));
+        }
+        pending.ai = current.ai;
+        // The deferred edits replace the file whole, keeping only its AI table.
+        pending.saved = SavedView::default();
+        pending.save_locked(path)?;
+        Self::discard_pending(path)
+    }
+
+    /// Save settings privately. A non-empty parent is treated as a dedicated config directory:
+    /// create it if needed and restrict it to 0700 on Unix before replacing the 0600 file.
+    /// This includes an existing directory selected by `CRAFT_ANYTHING_CONFIG_DIR`; callers must
+    /// not select an unrelated shared directory. Ancestors are not chmodded. A bare filename does
+    /// not change the working directory's permissions. Directory preparation failure leaves any
+    /// existing config file unchanged; directory creation/permission changes are not rolled back.
+    ///
+    /// Every writer of config.toml (the app, the CLI and MCP `settings_set`, runs) goes through
+    /// here, and holds `config.toml.lock` from reading the file to replacing it: the file is read
+    /// again inside the lock and only the fields these settings changed since they were read or
+    /// last saved ([`Settings::saved`]) are applied to it, so two processes saving different
+    /// settings at once both keep theirs. A file written by a newer build is never replaced.
+    /// Waiting for another save is bounded ([`SAVE_LOCK_WAIT`]) and ends in an error.
+    pub fn save_to(&mut self, path: &Path) -> Result<(), ToolError> {
+        self.save_to_with_dir_permissions(path, craft_anything_platform::fs::set_private_dir)
+    }
+
+    fn save_to_with_dir_permissions(&mut self, path: &Path, set_private_dir: impl FnOnce(&Path) -> Result<(), ToolError>) -> Result<(), ToolError> {
+        self.save_to_waiting(path, set_private_dir, SAVE_LOCK_WAIT)
+    }
+
+    /// [`Settings::save_to`], waiting at most `wait` for another save of `path` to finish.
+    fn save_to_waiting(&mut self, path: &Path, set_private_dir: impl FnOnce(&Path) -> Result<(), ToolError>, wait: Duration) -> Result<(), ToolError> {
+        self.check_savable(path)?;
+        // `config.toml` can hold plugin headers and environment (API keys), so it is owner-only,
+        // as is the folder that holds it (audit: craft-anything #2).
+        if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).map_err(|e| ToolError::io(dir.display(), e))?;
+            set_private_dir(dir)?;
+        }
+        let _lock = craft_anything_platform::fs::lock_exclusive(&save_lock_path(path), wait, None)?;
+        self.save_locked(path)
+    }
+
+    fn check_savable(&self, path: &Path) -> Result<(), ToolError> {
+        if let Some(why) = &self.not_loaded {
+            return Err(ToolError::new(ErrorCode::BadSettings, format!("Settings weren't saved: {why}, so these are defaults standing in for it."))
+                .with_remediation("Nothing was written. Make that file readable or move it aside, then start Craft Anything again."));
+        }
+        if self.version > SETTINGS_VERSION {
+            return Err(newer_on_disk(path, self.version));
+        }
+        Ok(())
+    }
+
+    /// The read, merge and replace of [`Settings::save_to`], with `path`'s save lock held.
+    fn save_locked(&mut self, path: &Path) -> Result<(), ToolError> {
+        self.check_savable(path)?;
+        let bad = |e: String| ToolError::new(ErrorCode::BadSettings, e);
+        let written = match (Self::on_disk_for_save(path)?, &self.saved.0) {
+            (Some(mut disk), Some(base)) => {
+                let next = toml::Table::try_from(&*self).map_err(|e| bad(e.to_string()))?;
+                apply_changes(&mut disk, base, &next);
+                disk.try_into::<Settings>().map_err(|e| bad(e.to_string()))?
+            }
+            _ => self.clone(),
+        };
+        let text = toml::to_string_pretty(&written).map_err(|e| bad(e.to_string()))?;
+        // A config.toml that is a symbolic link stays one: the file it leads to is written. A
+        // link without its target was already refused by `on_disk_for_save`.
+        craft_anything_platform::write_atomic_private(&craft_anything_platform::follow_links(path)?, text.as_bytes())?;
+        self.saved = SavedView::of(self);
+        Ok(())
+    }
+
+    /// What `path` holds now in saved form, read inside its save lock: `None` when there's
+    /// nothing to keep (no file, or one this build can't make sense of, replaced as before). A
+    /// newer build's file, one that can't be read, and a link with no target are refused.
+    fn on_disk_for_save(path: &Path) -> Result<Option<toml::Table>, ToolError> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return match link_without_target(path) {
+                    None => Ok(None),
+                    Some(why) => Err(ToolError::new(ErrorCode::BadSettings, format!("Settings weren't saved: {why}."))),
+                };
+            }
+            Err(e) => return Err(ToolError::io(path.display(), e)),
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let version =
+            toml::from_str::<toml::Table>(&text).ok().and_then(|t| t.get("version").and_then(toml::Value::as_integer)).and_then(|n| u32::try_from(n).ok());
+        if let Some(version) = version.filter(|v| *v > SETTINGS_VERSION) {
+            return Err(newer_on_disk(path, version));
+        }
+        Ok(std::str::from_utf8(&bytes).ok().and_then(|text| read_settings(text).ok()).and_then(|s| toml::Table::try_from(&s).ok()))
+    }
+
+    pub fn save(&mut self) -> Result<(), ToolError> {
+        self.save_to(&Settings::path())
+    }
+
+    /// After `snapshot`, a copy of these settings taken when their saved view was `before`, was
+    /// saved without holding them: what it wrote now counts as saved here too, unless these
+    /// settings were saved again meanwhile (then their own newer view stays).
+    pub fn saved_by(&mut self, before: &SavedView, snapshot: &Settings) {
+        if self.saved.same(before) {
+            self.saved = snapshot.saved.clone();
+        }
+    }
+
+    pub fn engine_store_dir(&self) -> PathBuf {
+        self.engines.store_dir.clone().unwrap_or_else(|| config_dir().join("engines"))
+    }
+
+    /// Ghidra's headless launcher, when Deep mode can really use Ghidra (`None`: not installed).
+    pub fn ghidra_launcher(&self) -> Option<PathBuf> {
+        let (dir, store) = (self.engines.ghidra.install_dir.as_deref(), self.engine_store_dir());
+        if self.engines.only_configured {
+            craft_anything_engines::ghidra::get::headless_configured(dir, &store)
+        } else {
+            craft_anything_engines::ghidra::get::headless(dir, &store)
+        }
+    }
+
+    /// Whether the Ghidra folder set in Settings selects an install other than `launcher`. Once a
+    /// guided setup has `launcher` ready, that folder would still win the search, so it stops
+    /// selecting anything (the other copy stays on disk). `engines_install` and the app's own
+    /// dialog ask this, so both switch to the same install.
+    pub fn ghidra_folder_selects_other(&self, launcher: &Path) -> bool {
+        self.engines.ghidra.install_dir.is_some() && self.ghidra_launcher().as_deref() != Some(launcher)
+    }
+
+    /// The one verdict on Ghidra that every listing shows (`engines_list`, the Settings page, the
+    /// doctor, `Requires::Ghidra`): usable or not, found where, on which Java. All four take
+    /// theirs from here, so none can disagree with what Deep mode does. A test session
+    /// (`engines.only_configured`) keeps to the settings and the store, as everywhere here.
+    pub fn ghidra_status(&self) -> craft_anything_engines::ghidra::get::GhidraStatus {
+        craft_anything_engines::ghidra::get::status_limited(
+            self.engines.ghidra.install_dir.as_deref(),
+            self.engines.ghidra.java_home.as_deref(),
+            &self.engine_store_dir(),
+            !self.engines.only_configured,
+        )
+    }
+
+    /// The Java runtime Ghidra runs on (`None`: let Ghidra find its own). The floor follows the
+    /// Ghidra that would run: a kept 12.1.4 takes the managed Java 21 beside a Java 25.
+    pub fn ghidra_java(&self) -> Option<PathBuf> {
+        let launcher = self.ghidra_launcher();
+        craft_anything_engines::ghidra::get::java_home(launcher.as_deref(), self.engines.ghidra.java_home.as_deref(), &self.engine_store_dir())
+    }
+
+    /// Where an external engine is on this computer, honouring every setting that can name one:
+    /// the path overrides (`engines.tools`) and, for Ghidra, its own folder setting
+    /// (`engines.ghidra.install_dir`). The one lookup behind every listing (`engines_list`,
+    /// `doctor`, `capabilities`) and behind `Requires::Engine`, so they all agree with what Deep
+    /// mode actually runs.
+    pub fn engine_path(&self, id: &str) -> Option<PathBuf> {
+        if id == craft_anything_engines::ghidra::get::ID {
+            return self.ghidra_launcher();
+        }
+        if let Some(java) = (id == "java").then(|| self.java_set_for_ghidra()).flatten() {
+            return Some(java);
+        }
+        if self.engines.only_configured {
+            craft_anything_engines::locate_configured(id, &self.engines.tools, &self.engine_store_dir())
+        } else {
+            craft_anything_engines::locate(id, &self.engines.tools, &self.engine_store_dir())
+        }
+    }
+
+    /// The `java` in the Java folder set for Ghidra, unless a path is set for the Java runtime
+    /// itself: the other Java tools (Vineflower, JADX…) run on it too.
+    pub fn java_set_for_ghidra(&self) -> Option<PathBuf> {
+        use craft_anything_engines::ToolPathLookup;
+        if self.engines.tools.override_for("java").is_some() {
+            return None;
+        }
+        let home = self.engines.ghidra.java_home.as_deref()?;
+        Some(home.join("bin").join(if cfg!(windows) { "java.exe" } else { "java" })).filter(|p| p.is_file())
+    }
+
+    /// Why an engine wasn't found and what to do about it, as (reason, remediation).
+    pub fn engine_not_found(&self, id: &str) -> (String, String) {
+        use craft_anything_engines::ToolPathLookup;
+        craft_anything_engines::not_found_help(id, self.engines.tools.override_for(id).as_deref(), craft_anything_platform::in_flatpak())
+    }
+}
+
+/// How long startup waits before each new try at a config.toml that couldn't be read: 2 s in all.
+const STARTUP_READ_WAITS: [Duration; 6] = [
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(300),
+    Duration::from_millis(400),
+    Duration::from_millis(500),
+    Duration::from_millis(500),
+];
+
+/// Read `path`, trying again after each wait while it fails in a way that may pass (a lock, a
+/// sharing violation, a denied access), not when it is missing or isn't a file at all.
+fn read_waiting(path: &Path, waits: &[Duration], mut read: impl FnMut(&Path) -> std::io::Result<Vec<u8>>) -> std::io::Result<Vec<u8>> {
+    use std::io::ErrorKind::{InvalidFilename, InvalidInput, IsADirectory, NotADirectory, NotFound};
+    let mut waits = waits.iter();
+    loop {
+        match read(path) {
+            Err(e) if !matches!(e.kind(), NotFound | IsADirectory | NotADirectory | InvalidFilename | InvalidInput) => match waits.next() {
+                Some(wait) => {
+                    log::info!("{} couldn't be read ({e}); trying again in {} ms", path.display(), wait.as_millis());
+                    std::thread::sleep(*wait);
+                }
+                None => return Err(e),
+            },
+            done => return done,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ui_scale_round_trips_without_migrating_older_settings() {
+        let old: super::Settings = toml::from_str("version = 1").unwrap();
+        assert_eq!(old.ui_scale, None);
+        assert!(!toml::to_string(&old).unwrap().contains("ui_scale"));
+
+        let saved = super::Settings { ui_scale: Some(1.5), ..old };
+        let reloaded: super::Settings = toml::from_str(&toml::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(reloaded.ui_scale, Some(1.5));
+    }
+
+    #[test]
+    fn build_settings_have_safe_widths_and_old_configs_get_defaults() {
+        let b = BuildSettings { web_widths: vec![10, 1280, 99_999, 375, 200], ..BuildSettings::default() };
+        assert_eq!(b.widths(), [1280, 375], "widths a capture can't take are dropped");
+        assert_eq!(BuildSettings { web_widths: vec![], ..BuildSettings::default() }.widths(), [1440, 768, 390]);
+        // A command ceiling of none, or of a week, is held to 1 minute to 8 hours.
+        let limit = |command_limit_minutes| BuildSettings { command_limit_minutes, ..BuildSettings::default() }.command_limit();
+        assert!(limit(0) >= Duration::from_secs(60) && limit(0) <= limit(1), "{:?}", limit(0));
+        assert!(limit(10_000) <= Duration::from_secs(8 * 3600) && limit(10_000) >= limit(480), "{:?}", limit(10_000));
+        let old: Settings = toml::from_str(
+            "version = 1
+auto_mode = true
+",
+        )
+        .unwrap();
+        assert_eq!(old.build, BuildSettings::default());
+        assert_eq!(old.build.picture_good_enough, None, "picture likeness is only reported unless set");
+    }
+
+    use super::*;
+
+    #[test]
+    fn only_configured_finds_no_engine_from_this_computer_but_keeps_the_ones_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Settings::default();
+        s.engines.store_dir = Some(dir.path().join("engines"));
+        s.engines.only_configured = true;
+        assert_eq!(s.ghidra_launcher(), None, "PATH and the usual install folders aren't searched");
+        assert_eq!(s.engine_path("java"), None);
+        // The folder the person picked still counts, and so does the managed store.
+        let launcher_name = if cfg!(windows) { "analyzeHeadless.bat" } else { "analyzeHeadless" };
+        let picked = dir.path().join("picked").join("ghidra_12_PUBLIC");
+        std::fs::create_dir_all(picked.join("support")).unwrap();
+        std::fs::write(picked.join("support").join(launcher_name), "").unwrap();
+        s.engines.ghidra.install_dir = Some(dir.path().join("picked"));
+        assert_eq!(s.ghidra_launcher(), Some(picked.join("support").join(launcher_name)));
+        assert_eq!(s.engine_path("ghidra"), s.ghidra_launcher());
+        s.engines.ghidra.install_dir = None;
+        let managed = dir.path().join("engines").join("ghidra").join("ghidra_12_PUBLIC").join("support");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::write(managed.join(launcher_name), "").unwrap();
+        assert_eq!(s.ghidra_launcher(), Some(managed.join(launcher_name)));
+        // The Java Ghidra's setup brings is the Java runtime the listing and `Requires` see.
+        let java = dir.path().join("engines").join("jdk").join("jdk-21").join("bin").join(if cfg!(windows) { "java.exe" } else { "java" });
+        std::fs::create_dir_all(java.parent().unwrap()).unwrap();
+        std::fs::write(&java, "").unwrap();
+        assert_eq!(s.engine_path("java"), Some(java));
+        // It is never written to config.toml, and a loaded config looks around the computer.
+        let text = toml::to_string_pretty(&s).unwrap();
+        assert!(!text.contains("only_configured"), "{text}");
+        let loaded: Settings = toml::from_str(&text).unwrap();
+        assert!(!loaded.engines.only_configured);
+    }
+
+    /// The one verdict, everywhere: `ghidra_status` and `engine_path` agree on whether Ghidra is
+    /// usable and where it is, so no listing can contradict the Settings page or Deep mode. (The
+    /// `engines_list` tool takes both from the same calls, so it cannot drift apart.)
+    #[test]
+    fn the_ghidra_verdict_is_the_same_in_every_listing() {
+        use craft_anything_engines::ghidra::get::GhidraState;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Settings::default();
+        s.engines.store_dir = Some(dir.path().join("engines"));
+        s.engines.only_configured = true;
+        // Nothing set up: not found, and no listing claims otherwise.
+        assert_eq!(s.ghidra_status().state, GhidraState::NotFound, "{:?}", s.ghidra_status());
+        assert_eq!(s.engine_path("ghidra"), None);
+        // A managed 12.2 install with a good Java: ready, and both say the same launcher.
+        let launcher_name = if cfg!(windows) { "analyzeHeadless.bat" } else { "analyzeHeadless" };
+        let managed = dir.path().join("engines").join("ghidra").join("ghidra_12.2_PUBLIC").join("support");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::write(managed.join(launcher_name), "").unwrap();
+        let jdk = dir.path().join("jdk-25");
+        std::fs::create_dir_all(jdk.join("bin")).unwrap();
+        std::fs::write(jdk.join("bin").join(if cfg!(windows) { "java.exe" } else { "java" }), "").unwrap();
+        std::fs::write(jdk.join("release"), "JAVA_VERSION=\"25.0.1\"\n").unwrap();
+        s.engines.ghidra.java_home = Some(jdk);
+        let st = s.ghidra_status();
+        assert_eq!(st.state, GhidraState::Ready, "{st:?}");
+        assert_eq!(st.install.as_ref().map(|i| i.launcher.as_path()), s.engine_path("ghidra").as_deref());
+        // A Java too old for this release doesn't hide the launcher (a listing still says where
+        // Ghidra is), but the state says Deep mode can't use it yet.
+        let old = dir.path().join("jdk-21");
+        std::fs::create_dir_all(old.join("bin")).unwrap();
+        std::fs::write(old.join("bin").join(if cfg!(windows) { "java.exe" } else { "java" }), "").unwrap();
+        std::fs::write(old.join("release"), "JAVA_VERSION=\"21.0.5\"\n").unwrap();
+        s.engines.ghidra.java_home = Some(old);
+        let st = s.ghidra_status();
+        assert_eq!(st.state, GhidraState::JavaTooOld, "{st:?}");
+        assert!(s.engine_path("ghidra").is_some(), "the launcher is still listed");
+        // A kept legacy install stays usable and says its real version — in a store of its own:
+        // with 12.2 beside it, the newest version wins and the Java floor follows it.
+        s.engines.store_dir = Some(dir.path().join("legacy-engines"));
+        s.engines.ghidra.install_dir = None;
+        let legacy = dir.path().join("legacy-engines").join("ghidra").join("ghidra_12.1.4_PUBLIC").join("support");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join(launcher_name), "").unwrap();
+        let st = s.ghidra_status();
+        assert_eq!(st.state, GhidraState::Legacy, "{st:?}");
+        assert_eq!(st.install.as_ref().unwrap().version_hint.as_ref().map(|v| v.to_string()).as_deref(), Some("12.1.4"));
+    }
+
+    #[test]
+    fn a_java_set_for_ghidra_runs_the_other_java_tools_unless_one_is_set_for_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Settings::default();
+        s.engines.store_dir = Some(dir.path().join("engines"));
+        s.engines.only_configured = true;
+        let exe = if cfg!(windows) { "java.exe" } else { "java" };
+        let empty = dir.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        s.engines.ghidra.java_home = Some(empty);
+        assert_eq!(s.engine_path("java"), None, "a folder with no bin/java isn't a Java");
+        let home = dir.path().join("jdk");
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        std::fs::write(home.join("bin").join(exe), "").unwrap();
+        s.engines.ghidra.java_home = Some(home.clone());
+        assert_eq!(s.engine_path("java"), Some(home.join("bin").join(exe)));
+        let own = dir.path().join("own");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join(exe), "").unwrap();
+        s.engines.tools.java = Some(own.clone());
+        assert_eq!(s.java_set_for_ghidra(), None, "a path set for Java itself wins");
+        assert_eq!(s.engine_path("java"), Some(own.join(exe)));
+    }
+
+    #[test]
+    fn the_test_session_looks_only_where_its_settings_say() {
+        assert!(crate::testing::session().settings.engines.only_configured);
+    }
+
+    #[test]
+    fn path_overrides_match_the_engine_table_exactly() {
+        use craft_anything_engines::ToolPathLookup;
+        let mut paths = ToolPaths::default();
+        let ids: Vec<&str> = paths.entries_mut().into_iter().map(|(id, _)| id).collect();
+        let table: Vec<&str> = craft_anything_engines::path_setting_ids().collect();
+        assert_eq!(ids, table, "tool_paths! must list the engine table's path-setting ids, in table order");
+        for (id, v) in paths.entries_mut() {
+            *v = Some(PathBuf::from(format!("/opt/{id}")));
+        }
+        for id in table {
+            assert_eq!(paths.override_for(id), Some(PathBuf::from(format!("/opt/{id}"))), "no override for {id}");
+        }
+        // An older config.toml without the newer fields still loads.
+        let old: ToolPaths = toml::from_str("adb = \"/x/adb\"\n").unwrap();
+        assert_eq!(old.adb, Some(PathBuf::from("/x/adb")));
+        assert_eq!(old.tshark, None);
+    }
+
+    /// A config.toml as written before versions existed.
+    const CONFIG_V0: &str = r#"mode = "experienced"
+theme = "studio-light"
+language = ""
+first_run_done = true
+ask_before_running = true
+auto_mode = false
+recent = ["/home/me/app.exe"]
+
+[engines]
+store_dir = "/data/engines"
+
+[engines.ghidra]
+enabled = true
+
+[engines.tools]
+adb = "/x/adb"
+
+[ai]
+default = "Claude Code"
+"#;
+
+    /// One of two processes saving config.toml at once (`saves_from_two_processes_keep_both`):
+    /// it loads the file, waits for the other to be ready, then saves its own field many times.
+    #[test]
+    fn settings_saver_child() {
+        let Ok(path) = std::env::var("CRAFT_TEST_SETTINGS_PATH") else { return };
+        let path = PathBuf::from(path);
+        let label = std::env::var("CRAFT_TEST_SETTINGS_LABEL").unwrap();
+        let mut s = Settings::load_from(&path);
+        assert!(s.not_loaded.is_none());
+        let dir = path.parent().unwrap();
+        std::fs::write(dir.join(format!("{label}.ready")), "").unwrap();
+        let started = std::time::Instant::now();
+        while !(dir.join("a.ready").exists() && dir.join("b.ready").exists()) {
+            assert!(started.elapsed() < Duration::from_secs(20), "the other process never started");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        for i in 0..SAVES_PER_PROCESS {
+            match label.as_str() {
+                "a" => s.language = format!("a-{i}"),
+                _ => s.theme = format!("b-{i}"),
+            }
+            s.save_to(&path).unwrap();
+        }
+    }
+
+    const SAVES_PER_PROCESS: u32 = 40;
+
+    /// Two processes (the app and the CLI, say) saving different settings at the same time both
+    /// keep theirs: each save reads the file again under the lock and writes only what it changed.
+    #[test]
+    fn saves_from_two_processes_keep_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        Settings::default().save_to(&path).unwrap();
+        let children: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|label| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    craft_anything_platform::Process::new(std::env::current_exe().unwrap())
+                        .args(["--exact", "settings::tests::settings_saver_child", "--test-threads=1"])
+                        .env("CRAFT_TEST_SETTINGS_PATH", &path)
+                        .env("CRAFT_TEST_SETTINGS_LABEL", label)
+                        .timeout(Duration::from_secs(60))
+                        .stdout_cap(64 * 1024)
+                        .stderr_cap(64 * 1024)
+                        .run_checked()
+                })
+            })
+            .collect();
+        for child in children {
+            child.join().unwrap().unwrap();
+        }
+        let last = SAVES_PER_PROCESS - 1;
+        let saved = Settings::load_from(&path);
+        assert_eq!((saved.language.as_str(), saved.theme.as_str()), (format!("a-{last}").as_str(), format!("b-{last}").as_str()));
+    }
+
+    /// A newer build that saved after these settings were loaded keeps its file: an older build
+    /// refuses rather than writing an older version over it.
+    #[test]
+    fn a_newer_version_saved_meanwhile_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        Settings::default().save_to(&path).unwrap();
+        let mut s = Settings::load_from(&path);
+        let newer = "version = 9\nlanguage = \"fr\"\nsomething_new = 1\n";
+        std::fs::write(&path, newer).unwrap();
+        s.language = "de".into();
+        let e = s.save_to(&path).unwrap_err();
+        assert_eq!(e.code, ErrorCode::BadSettings);
+        assert!(e.message.contains("newer"), "{e:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+    }
+
+    /// The app saves a copy of the session's settings without holding the session; once that copy
+    /// is saved, the session doesn't write its changes again over a later change from elsewhere.
+    #[test]
+    fn a_snapshot_saved_aside_counts_as_saved_for_the_settings_it_came_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        Settings::default().save_to(&path).unwrap();
+        let mut session = Settings::load_from(&path);
+        session.language = "de".into();
+        let (mut snapshot, before) = (session.clone(), session.saved.clone());
+        snapshot.save_to(&path).unwrap();
+        session.saved_by(&before, &snapshot);
+        let mut other = Settings::load_from(&path);
+        other.language = "fr".into();
+        other.save_to(&path).unwrap();
+        session.theme = "studio".into();
+        session.save_to(&path).unwrap();
+        let saved = Settings::load_from(&path);
+        assert_eq!((saved.language.as_str(), saved.theme.as_str()), ("fr", "studio"));
+        // Saved again meanwhile: that newer view is kept, not the snapshot's.
+        let before = session.saved.clone();
+        session.save_to(&path).unwrap();
+        let newer = session.saved.clone();
+        session.saved_by(&before, &snapshot);
+        assert!(session.saved.same(&newer));
+    }
+
+    /// A save waits for another process's save only so long, then says so and writes nothing.
+    #[test]
+    fn a_save_waits_for_another_save_a_bounded_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        Settings::default().save_to(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let other = craft_anything_platform::fs::lock_exclusive(&save_lock_path(&path), Duration::ZERO, None).unwrap();
+        let mut s = Settings::load_from(&path);
+        s.language = "de".into();
+        let started = std::time::Instant::now();
+        let e = s.save_to_waiting(&path, |_| Ok(()), Duration::from_millis(100)).unwrap_err();
+        assert_eq!(e.code, ErrorCode::TimedOut, "{e:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(std::fs::read(&path).unwrap(), before, "nothing was written");
+        drop(other);
+        s.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path).language, "de");
+    }
+
+    #[test]
+    fn configs_from_before_versions_load_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, CONFIG_V0).unwrap();
+        let mut s = Settings::load_from(&path);
+        assert_eq!(s.version, SETTINGS_VERSION);
+        assert_eq!((s.mode, s.theme.as_str(), s.first_run_done, s.auto_mode), (Mode::Experienced, "studio-light", true, false));
+        assert!(s.deep_mode, "the old Ghidra switch becomes Deep mode");
+        assert_eq!(s.engines.tools.adb, Some(PathBuf::from("/x/adb")));
+        assert_eq!(s.ai.get("default").and_then(|v| v.as_str()), Some("Claude Code"));
+        assert!(!path.with_extension("toml.broken").exists());
+        s.save_to(&path).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.starts_with(&format!("version = {SETTINGS_VERSION}\n")) && saved.contains("deep_mode = true") && !saved.contains("enabled"), "{saved}");
+        assert_eq!(Settings::load_from(&path), s);
+    }
+
+    #[test]
+    fn newer_configs_load_but_are_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let newer = format!("version = 9\nsomething_new = 3\n{CONFIG_V0}");
+        std::fs::write(&path, &newer).unwrap();
+        let mut s = Settings::load_from(&path);
+        assert_eq!((s.version, s.mode), (9, Mode::Experienced));
+        let err = s.save_to(&path).unwrap_err();
+        assert!(err.message.contains("newer") && err.remediation.is_some());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+        // Newer and unreadable here: defaults, but the file stays where it is and isn't saved over.
+        let unreadable = "version = 9\nmode = { kind = \"pro\" }\n";
+        std::fs::write(&path, unreadable).unwrap();
+        let mut s = Settings::load_from(&path);
+        assert_eq!(s, Settings { version: 9, ..Settings::default() });
+        assert!(s.save_to(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), unreadable);
+        assert!(!path.with_extension("toml.broken").exists());
+        // A version that isn't a number is a broken file: set aside, defaults used.
+        std::fs::write(&path, "version = \"two\"\n").unwrap();
+        assert_eq!(Settings::load_from(&path), Settings::default());
+        assert!(path.with_extension("toml.broken").exists());
+        assert!(read_settings("version = -1").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_is_saved_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        Settings::default().save_to(&path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let nested = dir.path().join("cfg").join("config.toml");
+        Settings::default().save_to(&nested).unwrap();
+        assert_eq!(std::fs::metadata(nested.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn directory_permission_failure_leaves_config_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let old = b"previous settings";
+        std::fs::write(&path, old).unwrap();
+        let mut changed = Settings { language: "de".into(), ..Settings::default() };
+        let error = changed
+            .save_to_with_dir_permissions(&path, |parent| {
+                assert_eq!(parent, dir.path());
+                assert_eq!(std::fs::read(&path).unwrap(), old);
+                Err(ToolError::io(parent.display(), std::io::Error::new(std::io::ErrorKind::PermissionDenied, "injected chmod refusal")))
+            })
+            .unwrap_err();
+        assert!(error.message.contains("injected chmod refusal"));
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        let new_path = dir.path().join("new-config").join("config.toml");
+        assert!(
+            changed
+                .save_to_with_dir_permissions(&new_path, |parent| {
+                    assert!(parent.is_dir());
+                    assert!(!new_path.exists());
+                    Err(ToolError::io(parent.display(), std::io::Error::new(std::io::ErrorKind::PermissionDenied, "injected chmod refusal")))
+                })
+                .is_err()
+        );
+        assert!(!new_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_selected_existing_config_directory_is_made_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("selected-config");
+        let unrelated = root.path().join("unrelated");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::create_dir(&unrelated).unwrap();
+        for path in [root.path(), parent.as_path(), unrelated.as_path()] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = parent.join("config.toml");
+        Settings::default()
+            .save_to_with_dir_permissions(&path, |dir| {
+                assert!(!path.exists(), "the file must not be written before securing its directory");
+                craft_anything_platform::fs::set_private_dir(dir)
+            })
+            .unwrap();
+        for (path, mode) in [(root.path(), 0o755), (parent.as_path(), 0o700), (unrelated.as_path(), 0o755), (path.as_path(), 0o600)] {
+            assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, mode);
+        }
+    }
+
+    #[test]
+    fn round_trip_and_corrupt_file_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut s = Settings { mode: Mode::Experienced, ..Default::default() };
+        s.deep_mode = true;
+        s.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path), s);
+        std::fs::write(&path, "mode = [[[").unwrap();
+        assert_eq!(Settings::load_from(&path), Settings::default());
+        assert!(path.with_extension("toml.broken").exists());
+    }
+
+    /// A config.toml that isn't UTF-8 used to read as "no file": defaults, then the next save over it.
+    #[test]
+    fn a_config_that_isnt_utf8_is_set_aside_whole_before_anything_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let first: &[u8] = b"mode = \"experienced\"\ntheme = \"caf\xe9\"\n";
+        std::fs::write(&path, first).unwrap();
+        let mut s = Settings::load_from(&path);
+        assert_eq!(s, Settings::default(), "defaults that may be saved: the file is kept under another name");
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(path.with_extension("toml.broken")).unwrap(), first, "every byte of it");
+        s.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path), s);
+        // A later file that can't be used gets its own name; the earlier copy isn't replaced.
+        let second: &[u8] = b"\xff\xfe not text at all";
+        std::fs::write(&path, second).unwrap();
+        assert_eq!(Settings::load_from(&path), Settings::default());
+        assert_eq!(std::fs::read(path.with_extension("toml.broken")).unwrap(), first);
+        assert_eq!(std::fs::read(path.with_extension("toml.broken.1")).unwrap(), second);
+        // Not UTF-8, but plainly from a newer version: left where it is, like any newer file.
+        let newer: &[u8] = b"version = 9\nmode = { kind = \"caf\xe9\" }\n";
+        std::fs::write(&path, newer).unwrap();
+        let mut s = Settings::load_from(&path);
+        assert_eq!(s, Settings { version: 9, ..Settings::default() });
+        assert!(s.save_to(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), newer);
+        assert!(!path.with_extension("toml.broken.2").exists());
+    }
+
+    /// Any read failure but "not found" used to read as "no file" too. The defaults it gives now
+    /// refuse to be saved (or deferred) over a file nobody could read or copy.
+    #[test]
+    fn a_config_that_cant_be_read_is_never_saved_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        // A folder in its place can't be read as a file on any system, and can't be backed up as one.
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("mine.txt"), "mine").unwrap();
+        let s = Settings::load_from(&path);
+        assert!(s.not_loaded.as_deref().is_some_and(|why| why.contains("couldn't be read")), "{:?}", s.not_loaded);
+        assert_eq!(Settings { not_loaded: None, ..s.clone() }, Settings::default());
+        let mut edited = s.clone();
+        edited.language = "de".into();
+        for mut settings in [s.clone(), edited] {
+            let err = settings.save_to(&path).unwrap_err();
+            assert_eq!(err.code, ErrorCode::BadSettings);
+            assert!(err.message.contains("couldn't be read") && err.remediation.is_some(), "{err:?}");
+            assert!(settings.defer_save_to(&path).is_err(), "a deferred save would be merged over it at the next start");
+        }
+        assert!(!path.with_extension("pending.toml").exists());
+        assert!(!path.with_extension("toml.broken").exists());
+        assert_eq!(std::fs::read_to_string(path.join("mine.txt")).unwrap(), "mine");
+        // The reason is not part of the file, and a missing file is still plain defaults.
+        assert!(!toml::to_string_pretty(&s).unwrap().contains("not_loaded"));
+        assert_eq!(Settings::load_from(&dir.path().join("none.toml")), Settings::default());
+        assert_eq!(Settings::load_from(&dir.path().join("no-folder").join("config.toml")).not_loaded, None);
+    }
+
+    /// The file a person has, unreadable only for a moment (another program holds it): the
+    /// defaults loaded meanwhile must not replace it once it can be written again.
+    #[cfg(windows)]
+    #[test]
+    fn a_config_another_program_holds_is_not_replaced_by_defaults() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        Settings { language: "de".into(), first_run_done: true, ..Settings::default() }.save_to(&path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        // Held with no sharing: reading fails with a sharing violation, not "not found".
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let mut s = Settings::load_from(&path);
+        assert!(s.not_loaded.is_some(), "a held file isn't a missing file");
+        drop(held);
+        assert!(s.save_to(&path).is_err(), "readable again, but what's in memory is still only defaults");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(Settings::load_from(&path).language, "de", "the next start reads it as usual");
+        // Held so it can be read but not renamed: a file that can't be used can't be set aside
+        // either, so it stays, and isn't saved over.
+        let garbled: &[u8] = b"mode = [[[ \xff";
+        std::fs::write(&path, garbled).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        let mut s = Settings::load_from(&path);
+        assert!(s.not_loaded.as_deref().is_some_and(|why| why.contains("couldn't be set aside")), "{:?}", s.not_loaded);
+        drop(held);
+        assert!(s.save_to(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), garbled);
+        assert!(!path.with_extension("toml.broken").exists());
+    }
+
+    /// The same on Unix, where it is a permission that stops the read.
+    #[cfg(unix)]
+    #[test]
+    fn a_config_without_read_permission_is_not_replaced_by_defaults() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        Settings { language: "de".into(), first_run_done: true, ..Settings::default() }.save_to(&path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&path).is_ok() {
+            return; // Run as root: nothing is unreadable.
+        }
+        let mut s = Settings::load_from(&path);
+        let refused = s.save_to(&path);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(s.not_loaded.is_some() && refused.is_err());
+        assert!(s.save_to(&path).is_err(), "readable again, but what's in memory is still only defaults");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(!path.with_extension("toml.broken").exists());
+        assert_eq!(Settings::load_from(&path).language, "de");
+    }
+
+    /// Startup tries a file it couldn't read again, after each wait, and stops at "not found".
+    #[test]
+    fn a_config_that_cant_be_read_is_tried_again() {
+        let path = Path::new("config.toml");
+        let held = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let waits = [Duration::ZERO; 3];
+        let mut tries = 0;
+        let read = read_waiting(path, &waits, |_| {
+            tries += 1;
+            if tries < 3 { Err(held()) } else { Ok(b"language = \"de\"".to_vec()) }
+        });
+        assert_eq!((read.unwrap(), tries), (b"language = \"de\"".to_vec(), 3));
+        tries = 0;
+        let read = read_waiting(path, &waits, |_| {
+            tries += 1;
+            Err(held())
+        });
+        assert_eq!((read.unwrap_err().kind(), tries), (std::io::ErrorKind::PermissionDenied, 4));
+        tries = 0;
+        let read = read_waiting(path, &waits, |_| {
+            tries += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        });
+        assert_eq!((read.unwrap_err().kind(), tries), (std::io::ErrorKind::NotFound, 1));
+        // Nor is a folder where the file should be.
+        let dir = tempfile::tempdir().unwrap();
+        tries = 0;
+        let read = read_waiting(dir.path(), &waits, |p| {
+            tries += 1;
+            std::fs::read(p)
+        });
+        assert!(read.is_err());
+        if cfg!(unix) {
+            assert_eq!(tries, 1);
+        }
+        assert_eq!(STARTUP_READ_WAITS.iter().sum::<Duration>(), Duration::from_secs(2));
+    }
+
+    /// A file unreadable for a moment at startup is read once it can be, instead of the session
+    /// running on defaults that refuse every save.
+    #[cfg(unix)]
+    #[test]
+    fn a_config_readable_again_within_the_waits_is_loaded() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        Settings { language: "de".into(), first_run_done: true, ..Settings::default() }.save_to(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&path).is_ok() {
+            return; // Run as root: nothing is unreadable.
+        }
+        // Without waits, as before: defaults standing in for it.
+        assert!(Settings::from_read(&path, read_waiting(&path, &[], |p| std::fs::read(p))).not_loaded.is_some());
+        let mut tries = 0;
+        let s = Settings::from_read(
+            &path,
+            read_waiting(&path, &[Duration::ZERO; 3], |p| {
+                tries += 1;
+                if tries == 3 {
+                    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
+                }
+                std::fs::read(p)
+            }),
+        );
+        assert_eq!((s.not_loaded, s.language.as_str(), tries), (None, "de", 3));
+    }
+
+    /// Edits deferred at the last exit are merged only into a file startup could read: while it
+    /// can't, they stay beside it (the session's save at exit would otherwise discard them).
+    #[cfg(unix)]
+    #[test]
+    fn deferred_edits_wait_for_a_config_startup_can_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        Settings { language: "de".into(), first_run_done: true, ..Settings::default() }.save_to(&path).unwrap();
+        Settings { language: "fr".into(), first_run_done: true, ..Settings::default() }.defer_save_to(&path).unwrap();
+        let pending = path.with_extension("pending.toml");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&path).is_ok() {
+            return; // Run as root: nothing is unreadable.
+        }
+        let mut s = Settings::load_waiting(&path, &[Duration::ZERO; 2], &mut |p| std::fs::read(p));
+        assert!(s.not_loaded.is_some() && s.save_to(&path).is_err());
+        assert!(pending.exists(), "kept for the next start");
+        // Readable on the second try: the edits are merged, not left for an exit save to discard.
+        let mut tries = 0;
+        let s = Settings::load_waiting(&path, &[Duration::ZERO; 2], &mut |p| {
+            tries += 1;
+            if tries == 2 {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            std::fs::read(p)
+        });
+        assert_eq!((s.not_loaded, s.language.as_str(), pending.exists()), (None, "fr", false));
+    }
+
+    /// A file that can't be used and can't be set aside (here: every backup name is taken) stays
+    /// where it is, and the defaults used instead are never saved over it.
+    #[test]
+    fn a_config_that_cant_be_set_aside_is_never_saved_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let kept = |n: u32| path.with_extension(if n == 0 { "toml.broken".to_string() } else { format!("toml.broken.{n}") });
+        for n in 0..BROKEN_KEPT {
+            std::fs::write(kept(n), format!("earlier {n}")).unwrap();
+        }
+        let garbled = "mode = [[[";
+        std::fs::write(&path, garbled).unwrap();
+        let mut s = Settings::load_from(&path);
+        assert!(s.not_loaded.as_deref().is_some_and(|why| why.contains("couldn't be set aside")), "{:?}", s.not_loaded);
+        assert_eq!(s.save_to(&path).unwrap_err().code, ErrorCode::BadSettings);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), garbled);
+        for n in 0..BROKEN_KEPT {
+            assert_eq!(std::fs::read_to_string(kept(n)).unwrap(), format!("earlier {n}"), "no earlier copy is replaced");
+        }
+        // With a name free again it is set aside there, and settings can be saved.
+        std::fs::remove_file(kept(7)).unwrap();
+        let mut s = Settings::load_from(&path);
+        assert_eq!(s, Settings::default());
+        assert_eq!(std::fs::read_to_string(kept(7)).unwrap(), garbled);
+        s.save_to(&path).unwrap();
+    }
+
+    /// Deferred saves cannot replace damaged/newer data, and failed recovery keeps both originals.
+    #[test]
+    fn deferred_settings_keep_ai_and_refuse_unsupported_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let pending_path = path.with_extension("pending.toml");
+        let mut pending = Settings { language: "de".into(), ..Settings::default() };
+        pending.ai.insert("model".into(), "stale".into());
+        pending.defer_save_to(&path).unwrap();
+        let pending_text = std::fs::read_to_string(&pending_path).unwrap();
+        assert!(read_settings(&pending_text).unwrap().ai.is_empty());
+        assert!(!path.exists(), "deferring never writes the shared config");
+        for invalid in ["mode = [[[", "version = 999\n", "version = 999\nmode = []"] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(Settings::recover_pending(&path).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+            assert_eq!(std::fs::read_to_string(&pending_path).unwrap(), pending_text);
+        }
+        let mut current = Settings::default();
+        current.ai.insert("model".into(), "latest".into());
+        // The loop left a newer build's file, which no save replaces: start from none.
+        std::fs::remove_file(&path).unwrap();
+        current.save_to(&path).unwrap();
+        let original = std::fs::read_to_string(&path).unwrap();
+        for invalid in ["mode = [[[", "version = 999\n"] {
+            std::fs::write(&pending_path, invalid).unwrap();
+            assert!(Settings::recover_pending(&path).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+            assert_eq!(std::fs::read_to_string(&pending_path).unwrap(), invalid);
+        }
+        std::fs::write(&pending_path, &pending_text).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(Settings::recover_pending(&path).is_err(), "I/O failure must not consume pending edits");
+        assert_eq!(std::fs::read_to_string(&pending_path).unwrap(), pending_text);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, original).unwrap();
+        // An old sidecar migrates through the existing settings schema before recovery.
+        std::fs::write(&pending_path, "language = \"de\"\n[ai]\nmodel = \"stale\"\n").unwrap();
+        Settings::recover_pending(&path).unwrap();
+        let recovered = Settings::load_from(&path);
+        assert_eq!(recovered.version, SETTINGS_VERSION);
+        assert_eq!(recovered.language, "de");
+        assert_eq!(recovered.ai, current.ai);
+        assert!(!pending_path.exists());
+    }
+
+    #[test]
+    fn the_asset_budget_is_a_setting_and_old_configs_load() {
+        let old: Settings = toml::from_str("mode = \"experienced\"\nauto_mode = false\n").unwrap();
+        assert_eq!(old.assets.budget(), 5.0, "a config without [assets] gets the built-in budget");
+        assert_eq!(old.assets.image_model, None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut s = Settings::default();
+        s.assets.budget_usd = 12.5;
+        s.assets.image_model = Some("flux-schnell".into());
+        s.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path), s);
+        let odd: Settings = toml::from_str("[assets]\nbudget_usd = -3.0\n").unwrap();
+        assert_eq!(odd.assets.budget(), 5.0, "a negative budget isn't used");
+    }
+
+    /// #399: new projects' build spending limit is on unless the person turned it off, and "no
+    /// limit" survives a save, though TOML has no null.
+    #[test]
+    fn the_build_spending_limit_is_on_by_default_and_no_limit_is_kept() {
+        let old: Settings = toml::from_str("mode = \"experienced\"\n").unwrap();
+        assert!(old.build.spending_limit().is_some(), "a config from before the setting gets a limit");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut off = crate::tools::setup_tools::with_setting(&Settings::default(), "build.spending_limit_usd", serde_json::Value::Null).unwrap();
+        off.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path).build.spending_limit(), None, "no limit is kept");
+        let mut raised = crate::tools::setup_tools::with_setting(&off, "build.spending_limit_usd", serde_json::json!(25)).unwrap();
+        raised.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path).build.spending_limit(), Some(25.0));
+        let odd: Settings = toml::from_str("[build]\nspending_limit_usd = -3.0\n").unwrap();
+        assert!(odd.build.spending_limit().is_some_and(|l| l >= 0.0), "a damaged amount is never no limit");
+        // Changing any setting goes through JSON, which has no NaN: a damaged amount stays a limit.
+        let nan: Settings = toml::from_str("[build]\nspending_limit_usd = nan\n").unwrap();
+        let changed = crate::tools::setup_tools::with_setting(&nan, "auto_mode", serde_json::json!(false)).unwrap();
+        assert!(changed.build.spending_limit().is_some_and(|l| l >= 0.0), "{:?}", changed.build.spending_limit_usd);
+    }
+
+    #[test]
+    fn projects_are_listed_from_more_folders_and_a_picked_one_is_remembered() {
+        let mut s = Settings { projects_dir: Some(PathBuf::from("/p/.")), ..Settings::default() };
+        assert_eq!(s.project_locations(), [PathBuf::from("/p/.")]);
+        assert!(!s.remember_project(Path::new("/p/notes")), "already listed: it's in the projects folder");
+        assert!(s.remember_project(Path::new("/work/mine")));
+        assert!(!s.remember_project(Path::new("/work/mine")), "once");
+        assert!(!s.remember_project(Path::new("/work/./mine/")), "normalized duplicate is not added again");
+        assert!(s.lists_project(Path::new("/p/notes")));
+        assert!(s.lists_project(Path::new("/work/mine")));
+        assert!(s.lists_project(Path::new("/work/./mine/")));
+        assert!(!s.lists_project(Path::new("/other/app")));
+        s.project_folders.push(PathBuf::from("/extra/./folder/"));
+        assert!(s.lists_project(Path::new("/extra/folder/demo")), "normalized stored project_folder matches child");
+        s.project_folders.pop();
+        s.project_folders.push(PathBuf::from("/p/."));
+        assert_eq!(s.project_locations(), [PathBuf::from("/p/."), PathBuf::from("/work/mine")], "each place once");
+        // Saved and read back, with the answer about a picked folder's files.
+        s.existing_files = Some(crate::workspace::ExistingFiles::StartFrom);
+        let back = read_settings(&toml::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.project_folders, s.project_folders);
+        assert_eq!(back.existing_files, s.existing_files);
+        // A version 2 config has neither, and asks.
+        let v2 = read_settings("version = 2\ndeep_mode = true\n").unwrap();
+        assert_eq!(v2.version, SETTINGS_VERSION);
+        assert!(v2.project_folders.is_empty() && v2.existing_files.is_none() && v2.deep_mode);
+    }
+
+    /// A config.toml that is a link to a file that isn't there answers "not found" like a missing
+    /// file. Only a path with nothing at it is one: the decision, from what the system says.
+    #[test]
+    fn a_link_without_its_target_isnt_a_missing_file() {
+        use std::io::{Error, ErrorKind};
+        let path = Path::new("cfg").join("config.toml");
+        // Nothing there, or a file another program has saved since the read: plain defaults.
+        assert_eq!(link_without_target_from(&path, Err(Error::from(ErrorKind::NotFound)), None), None);
+        assert_eq!(link_without_target_from(&path, Ok(false), None), None);
+        // A link is named, with where it points when that could be read.
+        let why = link_without_target_from(&path, Ok(true), Some(Path::new("elsewhere").join("config.toml"))).unwrap();
+        assert!(why.contains("config.toml is a link to elsewhere") && why.ends_with("which isn't there"), "{why}");
+        let why = link_without_target_from(&path, Ok(true), None).unwrap();
+        assert!(why.ends_with("config.toml is a link to a file that isn't there"), "{why}");
+        // Not knowing what is there isn't knowing that nothing is.
+        let why = link_without_target_from(&path, Err(Error::from(ErrorKind::PermissionDenied)), None).unwrap();
+        assert!(why.contains("couldn't be looked at"), "{why}");
+        // On disk: no file and an ordinary file are both nothing left behind.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert_eq!(link_without_target(&path), None);
+        assert_eq!(Settings::load_from(&path), Settings::default());
+        std::fs::write(&path, "language = \"de\"\n").unwrap();
+        assert_eq!(link_without_target(&path), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_through_a_config_link_updates_its_target_and_keeps_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("away")).unwrap();
+        let target = dir.path().join("away").join("config.toml");
+        std::fs::write(&target, "language = \"fr\"\n").unwrap();
+        let path = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let mut s = Settings::load_from(&path);
+        s.language = "de".into();
+        s.save_to(&path).unwrap();
+        assert_eq!(std::fs::read_link(&path).unwrap(), target);
+        assert_eq!(Settings::load_from(&target).language, "de");
+    }
+
+    /// The same through a real link: it used to load as plain defaults, and the next save, or a
+    /// deferred one recovered at the start, put a file where the link was.
+    #[test]
+    fn a_config_link_without_its_target_is_never_saved_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let target = dir.path().join("away").join("config.toml");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&target, &path);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&target, &path);
+        // Only Windows may refuse: creating a link there needs Developer Mode or an admin. Anywhere
+        // else a link that can't be made fails the test rather than passing it unexamined.
+        #[cfg(windows)]
+        if made.is_err() {
+            eprintln!("skipped: this Windows account can't create symbolic links");
+            return;
+        }
+        made.unwrap();
+        let mut s = Settings::load_from(&path);
+        assert!(s.not_loaded.as_deref().is_some_and(|why| why.contains("is a link to") && why.ends_with("which isn't there")), "{:?}", s.not_loaded);
+        assert_eq!(Settings { not_loaded: None, ..s.clone() }, Settings::default());
+        assert_eq!(s.save_to(&path).unwrap_err().code, ErrorCode::BadSettings);
+        assert_eq!(std::fs::read_link(&path).unwrap(), target, "the link is still there");
+        // Edits kept by a busy exit aren't recovered over it either, and they stay kept.
+        Settings { language: "de".into(), ..Settings::default() }.defer_save_to(&path).unwrap();
+        assert_eq!(Settings::recover_pending(&path).unwrap_err().code, ErrorCode::BadSettings);
+        assert!(path.with_extension("pending.toml").exists());
+        assert_eq!(std::fs::read_link(&path).unwrap(), target);
+        // With its target back, the link is read through as any config.toml is.
+        std::fs::create_dir(dir.path().join("away")).unwrap();
+        std::fs::write(&target, "language = \"fr\"\n").unwrap();
+        let s = Settings::load_from(&path);
+        assert_eq!((s.language.as_str(), s.not_loaded), ("fr", None));
+    }
+}

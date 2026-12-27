@@ -30,7 +30,6 @@ const MAX_COUNT: u64 = 1_000_000_000_000;
 #[serde(rename_all = "snake_case")]
 pub enum BackendCategory {
     PseudoAi,
-    SeededAi,
     Gguf,
 }
 
@@ -39,21 +38,43 @@ impl BackendCategory {
     pub fn from_app_label(label: &str) -> Option<Self> {
         match label {
             "Pseudo-AI" => Some(Self::PseudoAi),
-            "Seeded AI" => Some(Self::SeededAi),
             "GGUF" => Some(Self::Gguf),
             _ => None,
         }
     }
 
-    pub const ALL: [Self; 3] = [Self::PseudoAi, Self::SeededAi, Self::Gguf];
+    pub const ALL: [Self; 2] = [Self::PseudoAi, Self::Gguf];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::PseudoAi => "Pseudo-AI",
-            Self::SeededAi => "Seeded AI",
             Self::Gguf => "GGUF",
         }
     }
+}
+
+fn deserialize_backend_counts<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<BackendCategory, OutcomeCounts>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let legacy: BTreeMap<String, OutcomeCounts> = BTreeMap::deserialize(deserializer)?;
+    let mut counts = BTreeMap::new();
+    for (label, value) in legacy {
+        let category = match label.as_str() {
+            "pseudo_ai" => Some(BackendCategory::PseudoAi),
+            "gguf" => Some(BackendCategory::Gguf),
+            // Old counters are deliberately dropped instead of resurfacing
+            // a retired category in the current UI or exported packs.
+            "seeded_ai" | "seeded" => None,
+            _ => return Err(serde::de::Error::unknown_variant(&label, &["pseudo_ai", "gguf"])),
+        };
+        if let Some(category) = category {
+            counts.insert(category, value);
+        }
+    }
+    Ok(counts)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +122,7 @@ pub enum GenerationOutcome {
 pub struct ContributionPack {
     pub format: String,
     pub version: u32,
+    #[serde(deserialize_with = "deserialize_backend_counts")]
     pub counts: BTreeMap<BackendCategory, OutcomeCounts>,
 }
 
@@ -254,7 +276,7 @@ fn valid_queued_record(record: &QueuedKnowledgeRecord) -> bool {
 fn valid_pack_record(record: &KnowledgePackRecord) -> bool {
     let valid_source = matches!(
         record.source.as_str(),
-        "seeded" | "gguf" | "frontier_agent" | "human_authored" | "other"
+        "pseudo_ai" | "chimera" | "gguf" | "external_api" | "frontier_agent" | "human_authored" | "other"
     );
     let evidence: Vec<_> = record
         .evidence
@@ -309,6 +331,7 @@ fn normalized_review_key(question: &str) -> String {
 struct StoreFile {
     version: u32,
     enabled: bool,
+    #[serde(deserialize_with = "deserialize_backend_counts")]
     counts: BTreeMap<BackendCategory, OutcomeCounts>,
     #[serde(default)]
     knowledge_records: Vec<QueuedKnowledgeRecord>,
@@ -879,16 +902,29 @@ mod tests {
     fn settings_round_trip_and_opt_out_clears_staged_counts() {
         let path = temp_path("settings");
         let mut store = ContributionStore::default();
-        store.record_outcome("Seeded AI", GenerationOutcome::Nonempty);
+        store.record_outcome("Pseudo-AI", GenerationOutcome::Nonempty);
         store.save(&path).unwrap();
         let mut loaded = ContributionStore::load(&path).unwrap();
         assert!(loaded.is_enabled());
-        assert_eq!(loaded.counts_for(BackendCategory::SeededAi).nonempty, 1);
+        assert_eq!(loaded.counts_for(BackendCategory::PseudoAi).nonempty, 1);
         loaded.set_enabled(false);
         loaded.save(&path).unwrap();
         let reloaded = ContributionStore::load(&path).unwrap();
         assert!(!reloaded.is_enabled());
-        assert_eq!(reloaded.counts_for(BackendCategory::SeededAi).total(), 0);
+        assert_eq!(reloaded.counts_for(BackendCategory::PseudoAi).total(), 0);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn legacy_seeded_counts_are_ignored_when_loading_settings() {
+        let path = temp_path("legacy-seeded-settings");
+        let legacy = r#"{"version":2,"enabled":true,"counts":{"pseudo_ai":{"nonempty":2,"empty":0,"error":0},"seeded_ai":{"nonempty":9,"empty":1,"error":0},"gguf":{"nonempty":1,"empty":0,"error":0}},"knowledge_records":[]}"#;
+        fs::write(&path, legacy).unwrap();
+        let loaded = ContributionStore::load(&path).unwrap();
+        assert_eq!(loaded.counts_for(BackendCategory::PseudoAi).nonempty, 2);
+        assert_eq!(loaded.counts_for(BackendCategory::Gguf).nonempty, 1);
+        let exported = loaded.pack().unwrap().to_json().unwrap();
+        assert!(!exported.contains("seeded_ai"));
         let _ = fs::remove_file(path);
     }
 

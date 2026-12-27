@@ -1,22 +1,27 @@
 [package]
-name = "seedcore-lab"
-version = "0.3.20"
+name = "keimkern-studio"
+version = "0.3.21"
 edition = "2021"
 license = "MIT"
 description = "Pseudo-AI + Chimera + recurrent reasoning core studio with No-Auth/BYOK API and local GGUF escalation"
 build = "build.rs"
 
 [lib]
-name = "seedcore_lab"
+name = "keimkern_studio"
 crate-type = ["cdylib", "rlib"]
 path = "src/lib.rs"
 
 [[bin]]
-name = "seedcore-lab"
+name = "keimkern-studio"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow"] }
+eframe_37 = { package = "eframe", version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "accesskit", "links", "clipboard"] }
+egui_37 = { package = "egui", version = "0.37", default-features = false, features = ["default_fonts", "monochrome_emoji_fonts"] }
+craft-anything-ui-egui = { path = "vendor/craft-anything/crates/ui-egui" }
+craft-anything-engine = { path = "vendor/craft-anything/crates/engine" }
+craft-anything-ai = { path = "vendor/craft-anything/crates/ai" }
+craft-anything-setup = { path = "vendor/craft-anything/crates/setup" }
 image = { version = "0.25.10", default-features = false, features = ["bmp", "jpeg", "png"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -27,22 +32,23 @@ syn = { version = "2.0.119", features = ["full", "visit"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 rfd = { version = "0.15.4", default-features = false, features = ["async-std", "xdg-portal"] }
+rfd_17 = { package = "rfd", version = "0.17" }
 llama-cpp-2 = { version = "=0.1.161", default-features = false, optional = true }
 
 [target.'cfg(all(target_os = "windows", target_env = "gnu"))'.dependencies]
 llama-cpp-sys-2 = { version = "=0.1.161", default-features = false, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-eframe = { version = "0.31.1", default-features = false, features = ["wayland", "x11"] }
+eframe_37 = { package = "eframe", version = "0.37", default-features = false, features = ["wayland", "x11"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6.1", features = ["native-activity"] }
-eframe = { version = "0.31.1", default-features = false, features = ["android-native-activity"] }
+eframe_37 = { package = "eframe", version = "0.37", default-features = false, features = ["android-native-activity"] }
 jni = "0.22.4"
 
 [package.metadata.android]
 package = "com.synthexis.keimkernstudio"
-apk_name = "Synthexis-KeimKern-Studio-0.3.20"
+apk_name = "Synthexis-KeimKern-Studio-0.3.21"
 
 [package.metadata.android.sdk]
 min_sdk_version = 23
@@ -83,6 +89,21 @@ gguf-llama-rocm = ["gguf-llama-cpu", "llama-cpp-2/rocm"]
 
 [patch.crates-io]
 llama-cpp-2 = { path = "vendor/llama-cpp-2" }
+wgpu-hal = { path = "vendor/craft-anything/vendor/wgpu-hal" }
+winit = { git = "https://github.com/storytold/winit.git", rev = "3fd7ae64762f82a73b78bd24f453f82c4291067d" }
+ecolor = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+emath = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+epaint = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+egui = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+egui-winit = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+egui_glow = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+egui_extras = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+eframe = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+
+[patch."https://github.com/storytold/egui.git"]
+egui-wgpu = { path = "vendor/craft-anything/vendor/egui-wgpu" }
 
 [target.'cfg(not(target_os = "android"))'.dependencies.wgpu]
 version = "24"

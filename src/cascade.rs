@@ -1,8 +1,7 @@
 //! Predictive cascade before Orion-Synthexis (standalone, no crate deps).
 //!
-//! Stanley's idea: keep memory low by resolving as much as possible with
-//! predictive mechanisms that are not (or barely) "AI" before reaching the
-//! seeded experts. Tiers, cheapest first:
+//! Keep memory low by resolving as much as possible with predictive
+//! mechanisms before optional external model routes. Tiers, cheapest first:
 //!   0 exact cache / memoization (normalized query -> answer, byte-capped)
 //!   1 rule / template engine (arithmetic, unit conversion, greetings)
 //!   1b pseudo-AI (src/pseudo_ai.rs): symbolic math, units/dates,
@@ -16,15 +15,15 @@
 //!   5 JEPA latent-predictor gate (latent-prediction MSE energy decides
 //!     core vs expert; novelty-energy proxy retained as fallback/baseline)
 //!   6 small KeimKern core (trait; real core wires in at integration)
-//!   7 seeded experts, 1-2B active (trait; Orion-Synthexis).
-//!     Mixing policy (MixingExpert): single-best has priority;
-//!     blending only on demonstrated need (low confidence / high
-//!     JEPA energy / cross-domain / verifier failure).
+//!   7 optional external model routes (GGUF or BYOK). Pseudo-AI
+//!     composes the final answer; a second route is considered only
+//!     when need is demonstrated (low confidence / high JEPA energy /
+//!     cross-domain / verifier failure).
 //! Every tier reports bytes resident; stats track resolution share, latency,
 //! and correctness when ground truth is supplied. Escalation is thresholded
 //! per tier and fail-upward: a tier answers only above its confidence bar.
 //!
-//! Unified architecture (Stanley): the calculator and the 100M
+//! Unified architecture: the calculator and the 100M
 //! reasoning core are NOT separate from the Pseudo-AI — perception/
 //! calculator, structured candidate generators, Chimera/reasoning,
 //! voting, citation and code verification are stages of ONE
@@ -956,8 +955,8 @@ pub use pseudo_tools::{
     ToolRouter, ToolSession, WebSummary,
 };
 
-/// Expert-tier wrapper enforcing the mixing policy: `single` is the
-/// single-best seeded model, `blend` is the conductor-blended pair.
+/// Optional external-model wrapper enforcing the mixing policy: `single` is the
+/// best configured model route, `blend` is a candidate pair.
 /// Single runs first unless need is demonstrated pre-generation
 /// (low confidence / high JEPA energy / cross-domain); verifier
 /// failure on single triggers blend rescue; a blend that verifies

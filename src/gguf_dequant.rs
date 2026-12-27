@@ -1,6 +1,6 @@
-//! GGUF lower-quant dequantizers for seedify input (Stanley 2026-12-12:
-//! Q8/full-precision sources are storage-heavy; seedify should accept
-//! Q6/Q4-class GGUFs directly).
+//! GGUF lower-quant dequantizers for model loading and inspection.
+//! These support Q6/Q4-class GGUF tensors as well as higher-precision
+//! formats, reducing memory and enabling broader local-model support.
 //!
 //! Layouts/formulas follow ggml's `dequantize_row_*` (llama.cpp
 //! ggml-quants.c / ggml-common.h block structs). Supported tensor

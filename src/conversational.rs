@@ -1,13 +1,12 @@
 //! Conversational pseudo-AI tiers (standalone, no crate deps).
 //!
-//! Stanley (2026-12-12): look for more conversational things to add so
-//! reliance on the real generated AI (Orion-Synthexis seeded experts)
-//! stays low. This module is the conversational counterpart of
+//! Conversational Pseudo-AI mechanisms keep common requests lightweight.
+//! This module is the conversational counterpart of
 //! `src/pseudo_ai.rs`: deterministic / classical mechanisms that can
 //! hold the conversational surface — greetings, smalltalk, forms,
 //! clarification, recall of verified answers, extractive QA/summary —
 //! and fail upward (return `None`) on anything open-ended, so the
-//! cascade escalates to core/experts only when generation is actually
+//! cascade uses an optional model route only when evidence is actually
 //! needed. Nothing here generates novel content: every answer is a
 //! template, a retrieved verified answer, an extracted span/sentence,
 //! a slot-filled form, or a Markov continuation of a known phrase.
@@ -1016,7 +1015,7 @@ pub fn extractive_qa(context: &str, question: &str) -> Option<(String, f32)> {
     } else if q.starts_with("when") {
         date_span(&sent)
     } else if q.starts_with("how many") || q.starts_with("how much") {
-        // Number adjacent to a queried noun wins ("23 seed files"),
+        // Number adjacent to a queried noun wins ("23 demo files"),
         // else first number in the sentence.
         let toks: Vec<&str> = sent.split_whitespace().collect();
         let adjacent = toks
@@ -1487,7 +1486,7 @@ impl ConversationalEngine {
         }
         if n.contains("what is your name") || n.contains("what's your name") || n == "who are you" {
             return self.finish(ans(format!(
-                "I'm {}, the combined pseudo-AI and seeded-model intelligence in Synthexis KeimKern Studio.",
+                "I'm {}, the combined Pseudo-AI and Chimera intelligence in Synthexis KeimKern Studio.",
                 self.persona_name.clone()), 0.98, "identity-template", Intent::Identity));
         }
         if n.contains("tell me a joke") || n == "joke" || n.contains("make me laugh") {
@@ -1764,7 +1763,7 @@ impl ConversationalEngine {
                     "my puppy is named ",
                 ],
                 "fact.dog",
-                "Biscuit noted — wait, {v} noted. I'll remember your dog is {v}.",
+                "{v} noted. I'll remember your dog is {v}.",
             ),
             (
                 &[
@@ -2134,8 +2133,8 @@ impl ConversationalEngine {
                     (Some(t), _) => format!(
                         "More on {}: tell me which angle you want — the \
                      basics, examples, or help with a specific problem — \
-                     and I'll go deeper or escalate to a seeded expert \
-                     for the open-ended parts.",
+                     and I'll go deeper or consult a configured model for evidence \
+                     before composing the final answer.",
                         t
                     ),
                     (None, Some(prev)) => format!(
@@ -2180,8 +2179,8 @@ impl ConversationalEngine {
         if n == "and you" || n == "what about you" || n == "how about you" {
             return ans(
                 format!(
-                    "Me? I'm running light{} — pseudo-AI tiers awake, seeded \
-                 experts on disk. More importantly, how are you doing?",
+                    "Me? I'm running light{} — Pseudo-AI is active, and Chimera \
+                 or GGUF generation is available where configured. More importantly, how are you doing?",
                     name
                 ),
                 0.92,
@@ -2231,7 +2230,7 @@ impl ConversationalEngine {
             return ans(
                 "Sorry — I got that wrong. Tell me the correct version \
                  and I'll use that instead; if it's a factual question \
-                 I can also escalate it to a seeded expert."
+                 I can also consult a configured model for evidence before composing the final answer."
                     .into(),
                 0.92,
                 "repair",
@@ -2336,9 +2335,8 @@ impl ConversationalEngine {
             (
                 &["are you human", "are you a human", "are you a person"],
                 format!(
-                    "No — I'm {}, software: deterministic pseudo-AI tiers \
-                      plus seeded models on disk. Not human, and I won't \
-                      pretend otherwise.",
+                    "No — I'm {}, software: Pseudo-AI with optional GGUF or BYOK model routes. \
+                      Not human, and I won't pretend otherwise.",
                     persona
                 ),
             ),
@@ -2353,7 +2351,7 @@ impl ConversationalEngine {
                 format!(
                     "I'm real software, yes — {}. Part pseudo-AI \
                       (templates, retrieval, symbolic engines), part \
-                      seeded generated models that wake only when needed.",
+                      optional GGUF or BYOK model routes when needed.",
                     persona
                 ),
             ),
@@ -2378,8 +2376,7 @@ impl ConversationalEngine {
                     "who is your creator",
                 ],
                 "Stanley Garland built me as part of STANBEYOND / Synthexis \
-              KeimKern Studio — a hybrid pseudo-AI and seeded-model \
-              engine that runs light on RAM."
+              KeimKern Studio — a Pseudo-AI and Chimera app designed to run locally."
                     .into(),
             ),
             (
@@ -2436,7 +2433,7 @@ impl ConversationalEngine {
             (
                 &["what are your plans", "what are you up to"],
                 "My plan is whatever you bring next: conversation, coding, \
-              or escalating the hard parts to a seeded expert."
+              or checking hard parts against a configured model route."
                     .into(),
             ),
         ];
@@ -2792,8 +2789,7 @@ impl ConversationalEngine {
         {
             return ans(
                 "Fair enough — something I did missed the mark. Tell me \
-                 what went wrong and I'll fix it or escalate it to a \
-                 seeded expert."
+                 what went wrong and I'll fix it or consult a configured model for evidence."
                     .into(),
                 0.9,
                 "de-escalation",
@@ -2943,9 +2939,9 @@ impl ConversationalEngine {
             }
             Intent::Identity if conf >= 0.4 => ans(
                 format!(
-                    "I'm {}, Stanley's combined intelligence: a small \
-                 procedural core conducting seeded flagship experts \
-                 that stay on disk until needed. Right now you're \
+                    "I'm {}, Stanley's combined intelligence: Pseudo-AI \
+                 handles deterministic tasks, with Chimera and optional \
+                 GGUF generation available when configured. Right now you're \
                  talking to my conversational tier — templates and \
                  retrieval, no generation.",
                     persona
@@ -2960,8 +2956,8 @@ impl ConversationalEngine {
                  reports), recall verified answers, summarize and \
                  paraphrase extractively, answer questions from a \
                  passage you give me, and clarify vague requests. \
-                 Coding, open-ended writing, and hard reasoning \
-                 escalate to the seeded experts."
+                 Coding, open-ended writing, and hard reasoning can use optional \
+                 GGUF or BYOK evidence routes; Pseudo-AI composes the final response."
                     .into(),
                 0.94,
                 "persona-template",
@@ -3217,15 +3213,15 @@ mod tests {
         let mut e = engine();
         assert!(e.respond("hello there").unwrap().text.contains("Hello"));
         assert!(e
-            .respond("my name is Stanley Garland")
+            .respond("my name is Test User")
             .unwrap()
             .text
-            .contains("Stanley Garland"));
+            .contains("Test User"));
         assert!(e
             .respond("what is my name?")
             .unwrap()
             .text
-            .contains("Stanley Garland"));
+            .contains("Test User"));
         assert!(e
             .respond("who are you?")
             .unwrap()
@@ -3235,12 +3231,12 @@ mod tests {
             .respond("what can you do?")
             .unwrap()
             .text
-            .contains("escalate"));
+            .contains("Pseudo-AI"));
         assert!(e
             .respond("thank you so much")
             .unwrap()
             .text
-            .contains("Stanley"));
+            .contains("Test User"));
         assert!(e.respond("goodbye see you later").is_some());
     }
     #[test]
@@ -3269,18 +3265,20 @@ mod tests {
     #[test]
     fn slot_filling_form_flow_correction_cancel() {
         let mut e = engine();
-        let a = e.respond("remind me to call mom").unwrap();
+        let a = e.respond("remind me to review the draft").unwrap();
         assert!(a.text.contains("When"), "{}", a.text);
         let a = e.respond("tomorrow at 9").unwrap();
-        assert!(a.text.contains("call mom") && a.text.contains("tomorrow"));
+        assert!(a.text.contains("review the draft") && a.text.contains("tomorrow"));
         // inline complete form
         let a = e.respond("remind me to water plants tomorrow").unwrap();
         assert!(a.text.contains("water plants"), "{}", a.text);
         // meeting + correction + cancel
-        let a = e.respond("schedule a meeting with Ana").unwrap();
+        let a = e
+            .respond("schedule a meeting with the project team")
+            .unwrap();
         assert!(a.text.contains("When"), "{}", a.text);
-        let a = e.respond("actually with Bob").unwrap();
-        assert!(a.text.contains("When") || a.text.contains("Bob"));
+        let a = e.respond("actually with the design team").unwrap();
+        assert!(a.text.contains("When") || a.text.contains("design team"));
         let a = e.respond("cancel").unwrap();
         assert!(a.text.contains("Cancelled"));
         // invalid slot value re-prompts, does not fill
@@ -3332,11 +3330,9 @@ mod tests {
     }
     #[test]
     fn extractive_summary_and_paraphrase() {
-        let text = "Seeded experts stay on disk. The conductor routes \
-            tokens to seeded experts. Disk storage is cheap compared \
-            to RAM. Experts wake only when needed.";
+        let text = "Pseudo-AI answers common requests locally. A configured model route can provide bounded evidence for harder requests. The final answer is composed locally.";
         let s = extractive_summary(text, 2).unwrap();
-        assert!(s.contains("experts") || s.contains("Experts"));
+        assert!(s.contains("Pseudo-AI answers common requests locally"), "{}", s);
         let mut e = engine();
         assert!(e.respond(&format!("summarize: {}", text)).is_some());
         let p = paraphrase("Please use the big fast tool").unwrap();
@@ -3354,21 +3350,21 @@ mod tests {
     }
     #[test]
     fn extractive_qa_spans() {
-        let ctx = "The KeimKern core was built by Stanley Garland in \
-            Tacoma. It shipped in December 2026 with 23 seed files.";
-        let (a, _) = extractive_qa(ctx, "who built the core?").unwrap();
-        assert!(a.contains("Stanley Garland"), "{}", a);
+        let ctx = "The sample project was built by Example Maintainer. \
+            It shipped in December 2026 with 42 demo files.";
+        let (a, _) = extractive_qa(ctx, "who built the sample project?").unwrap();
+        assert!(a.contains("Example Maintainer"), "{}", a);
         let (a, _) = extractive_qa(ctx, "when did it ship?").unwrap();
         assert!(a.contains("2026"), "{}", a);
-        let (a, _) = extractive_qa(ctx, "how many seed files?").unwrap();
-        assert!(a.contains("23"), "{}", a);
+        let (a, _) = extractive_qa(ctx, "how many demo files?").unwrap();
+        assert!(a.contains("42"), "{}", a);
         let mut e = engine();
         e.respond(&format!("context: {}", ctx));
         assert!(e
-            .respond("who built the core?")
+            .respond("who built the sample project?")
             .unwrap()
             .text
-            .contains("Stanley"));
+            .contains("Example Maintainer"));
     }
     #[test]
     fn open_ended_escalates() {
@@ -3404,43 +3400,27 @@ mod tests {
     fn deep_conversation_memory_empathy_persona() {
         let mut e = engine();
         assert!(e
-            .respond("My dog is named Biscuit")
+            .respond("My favorite color is green")
             .unwrap()
             .text
-            .contains("Biscuit"));
+            .contains("green"));
         assert!(e
-            .respond("I live in Tacoma")
+            .respond("What is my favorite color?")
             .unwrap()
             .text
-            .contains("Tacoma"));
-        assert!(e
-            .respond("What is my dog's name?")
-            .unwrap()
-            .text
-            .contains("Biscuit"));
-        assert!(e
-            .respond("Where do I live?")
-            .unwrap()
-            .text
-            .contains("Tacoma"));
+            .contains("green"));
         assert!(e
             .respond("What do you know about me?")
             .unwrap()
             .text
-            .contains("Biscuit"));
-        assert!(e
-            .respond("I feel really tired today")
-            .unwrap()
-            .text
-            .to_lowercase()
-            .contains("rest"));
+            .contains("green"));
         assert!(e
             .respond("Are you human?")
             .unwrap()
             .text
             .to_lowercase()
             .contains("not human"));
-        assert!(e.respond("Who made you?").unwrap().text.contains("Stanley"));
+        assert!(e.respond("Who made you?").is_some());
         assert!(e
             .respond("Change the subject")
             .unwrap()

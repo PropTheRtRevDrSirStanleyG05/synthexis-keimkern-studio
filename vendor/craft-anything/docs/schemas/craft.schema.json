@@ -1,0 +1,567 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Manifest",
+  "description": "A workspace's manifest (`craft.json`): what the person asked for, the target, status and history.\nIts schema is published in `docs/schemas/craft.schema.json` (`cargo xtask schemas`).",
+  "type": "object",
+  "properties": {
+    "agent_session": {
+      "description": "The coding agent's session, so a later request continues the same conversation.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "agent_session_by": {
+      "description": "The coding agent that saved `agent_session` (`claude-code`, `codex`…); none: saved before\nthis was kept.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "agent_session_deep": {
+      "description": "The mode `agent_session` was saved in (`true`: Deep); none: saved before the mode was\nkept, so it is only resumed in Deep (it may have read the original there).",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "allowed_actions": {
+      "description": "Kinds of agent action the person allowed for this workspace (\"bash:npm\", \"web_fetch\"…).",
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "string"
+      }
+    },
+    "app_in_root": {
+      "description": "The app is the project folder itself: the person's own files, which the builder edits in\nplace, instead of app/.",
+      "type": "boolean"
+    },
+    "approvals": {
+      "description": "What the builder's approvals get in this project, by kind of action; a kind that isn't here\nfollows Auto mode ([`ActionKind::default_in`]). The person's, like the budget.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/Approval"
+      },
+      "propertyNames": {
+        "enum": [
+          "web",
+          "commands",
+          "outside_files",
+          "publish",
+          "delete_outside",
+          "system",
+          "other_tools"
+        ]
+      }
+    },
+    "asset_budget_usd": {
+      "description": "What generated pictures and 3D models may cost before the person is asked (US dollars).",
+      "type": "number",
+      "format": "double",
+      "default": 5.0
+    },
+    "awaiting_check": {
+      "description": "The builder finished its turn and the run's checks haven't reported on it yet, so a run\nthat picks this up only needs to check: nothing is left to build.",
+      "type": "boolean"
+    },
+    "build_budget_usd": {
+      "description": "What builds billed to an API key may spend in this project before the build stops and asks\n(US dollars); none: no limit. Subscription and local-model builds don't count against it.\nThe person's, like the asset budget: read it through [`Manifest::build_budget`].",
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "double"
+    },
+    "build_stage": {
+      "description": "The stage of the build method the next build run without a saved session works on (#2186).\nThe person sets it; nothing moves it on by itself. None, or a stage this build doesn't\nknow: the whole method, as before stages were kept.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BuildStage"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "builder": {
+      "description": "The AI the person chose to build this project (a backend's name); none: the default\nbuilder. The person's, like the budget.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "capture_deep": {
+      "description": "The mode the current `capture/` was studied in (`true`: Deep); none: no study by this\nbuild recorded it (a failed study, or a capture copied in), so a run studies again.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "checks": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/CheckResult"
+      }
+    },
+    "command_limit_minutes": {
+      "description": "The most minutes one of the builder's own shell commands may run in this project; none:\nthe ceiling in Settings (`build.command_limit_minutes`). The person's, like the spending\nlimit: read it through [`crate::settings::BuildSettings::command_limit_for`].",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0
+    },
+    "created_ms": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "decompiled": {
+      "description": "The builder has read the original's code (a decompiled function) in this project, in any run.\nDeep mode reminds a builder that hasn't; kept here because every request starts a new run, so\na run-only flag repeated the reminder after each request. An older build drops it when it\nsaves, which costs at most one more reminder, so the format version stays.",
+      "type": "boolean"
+    },
+    "fresh_conversation": {
+      "description": "The person asked for the builder's next turn to start a new conversation instead of\ncontinuing the saved one (#2436): a long conversation is sent again on every turn, so it\ngrows costly. The next build sends the brief and what the project kept, and clears this\nonce that turn is done. The person's, like the budget ([`Workspace::start_fresh_conversation`]).",
+      "type": "boolean"
+    },
+    "generate_assets": {
+      "description": "The person lets the builder generate pictures and 3D models (paid, so off until they turn\nit on; it also needs a key for an asset provider).",
+      "type": "boolean",
+      "default": false
+    },
+    "last_reply": {
+      "description": "The agent's last plain-words summary, shown when the project is reopened.",
+      "type": "string",
+      "default": ""
+    },
+    "last_reply_deep": {
+      "description": "The mode `last_reply` was written in (`true`: Deep); none: not recorded, so it counts as\nDeep. Read the reply for a builder through [`Manifest::last_reply_for_mode`].",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "limits_to_tell": {
+      "description": "What the project's next build first tells the person about its build limits; none once\nthey were told. A new project starts with `new` (set where the app, CLI and MCP make one), a\nproject from before version 10 with `changed`. The person's, like the spending limit.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/LimitsToTell"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "name": {
+      "type": "string"
+    },
+    "not_working_checks": {
+      "description": "Checks in a row, across runs, that found the build not working (it didn't build or serve).\nA run stops when this reaches the limit; a new request from the person starts it again.\nKept in the project so \"Try again\" can't restart the count.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "note": {
+      "description": "One line on what's happening or what went wrong.",
+      "type": "string",
+      "default": ""
+    },
+    "questions": {
+      "description": "What the builder's questions get in this project; none: the app's default\n(`Settings::questions`). The person's, like the budget.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Questions"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "request": {
+      "description": "What the person asked for, in their words.",
+      "type": "string"
+    },
+    "stack": {
+      "description": "The stack chosen for the build (\"React + TypeScript (Vite)\", \"Rust + Bevy\"…).",
+      "type": "string",
+      "default": ""
+    },
+    "start_files": {
+      "description": "The names in the person's folder when the project started there (at most\n[`START_FILES_SHOWN`]), so the builder knows what to start from.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "status": {
+      "$ref": "#/$defs/Status",
+      "default": "new"
+    },
+    "target": {
+      "$ref": "#/$defs/TargetRef"
+    },
+    "toolchain": {
+      "description": "The toolchain a move to `stack` was confirmed with (\"Gradle\", for a Java port that wrote\nbuild.gradle.kts beside an old pom.xml), when the stack has more than one; none: not recorded.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "updated_ms": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "version": {
+      "description": "The craft.json format version. Missing means 0: written before files had versions.",
+      "type": "integer",
+      "format": "uint32",
+      "default": 0,
+      "minimum": 0
+    },
+    "website_language": {
+      "description": "The person's most recent explicit website-language request, after it reached the builder.\nNone predates this record or means no language was explicitly requested.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WebsiteLanguage"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "name",
+    "request",
+    "target",
+    "created_ms",
+    "updated_ms"
+  ],
+  "$defs": {
+    "Approval": {
+      "description": "What an action of one [`ActionKind`] gets.",
+      "oneOf": [
+        {
+          "description": "Done without asking.",
+          "type": "string",
+          "const": "allow"
+        },
+        {
+          "description": "A card for the person, and the builder waits for the answer.",
+          "type": "string",
+          "const": "ask"
+        },
+        {
+          "description": "Not done, without asking: the builder is told to find another way.",
+          "type": "string",
+          "const": "refuse"
+        }
+      ]
+    },
+    "BuildStage": {
+      "description": "One stage of the build method (#2186), in the order a build goes through them. A later build\nrun with no saved session to carry on is told only its stage's part of the method; the first\nbuild, and a project with no stage recorded, get the whole method.",
+      "oneOf": [
+        {
+          "description": "Study the evidence and settle the open questions.",
+          "type": "string",
+          "const": "investigate"
+        },
+        {
+          "description": "Plan the work as a checklist.",
+          "type": "string",
+          "const": "map"
+        },
+        {
+          "description": "Write the code.",
+          "type": "string",
+          "const": "code"
+        },
+        {
+          "description": "Make it build.",
+          "type": "string",
+          "const": "compile"
+        },
+        {
+          "description": "Check it against the original.",
+          "type": "string",
+          "const": "test"
+        }
+      ]
+    },
+    "CheckResult": {
+      "description": "One check of the build: whether it works and, when it could be compared with the original,\nhow alike it is. Decisions read `passed` and `similarity`, never `note` (which is for people).",
+      "type": "object",
+      "properties": {
+        "artifacts": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "at_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "check": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "claims": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Claim"
+          }
+        },
+        "good_enough": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "default": null
+        },
+        "note": {
+          "type": "string"
+        },
+        "number": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "minimum": 0
+        },
+        "pages": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/PageLikeness"
+          }
+        },
+        "passed": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "round": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "similarity": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "skipped": {
+          "type": "boolean",
+          "default": false
+        },
+        "unknowns": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "round",
+        "note",
+        "at_ms"
+      ]
+    },
+    "Claim": {
+      "description": "One thing a build must do, checked on its own (\"The start page doesn't scroll sideways at\n390 px\").",
+      "type": "object",
+      "properties": {
+        "detail": {
+          "description": "Why it failed, in plain words (empty when it passed).",
+          "type": "string"
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "passed"
+      ]
+    },
+    "LimitsToTell": {
+      "description": "What a project still has to be told about its build limits before its next build (R5.3).",
+      "oneOf": [
+        {
+          "description": "A new project: the limits it will use, before its first build.",
+          "type": "string",
+          "const": "new"
+        },
+        {
+          "description": "A project from before the limits' defaults changed: the command time limit's new ceiling,\nand a spending limit offered when it has none.",
+          "type": "string",
+          "const": "changed"
+        }
+      ]
+    },
+    "PageLikeness": {
+      "description": "How alike one page of a website and its rebuild are.",
+      "type": "object",
+      "properties": {
+        "dir": {
+          "description": "Its screenshots' folder inside `capture/` and `checks/round-N/`: \"\" for the start page,\n`routes/<slug>` for another.",
+          "type": "string"
+        },
+        "name": {
+          "description": "What people see: \"start page\" or the page's path (\"/about\").",
+          "type": "string"
+        },
+        "similarity": {
+          "description": "0..=100, as [`CheckResult::similarity`].",
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "name",
+        "dir",
+        "similarity"
+      ]
+    },
+    "Questions": {
+      "description": "What the builder's questions (`core_person_ask`) get.",
+      "oneOf": [
+        {
+          "description": "Shown to the person as a card; the builder waits for the answer.",
+          "type": "string",
+          "const": "ask"
+        },
+        {
+          "description": "Answered at once with \"decide yourself and say what you chose\".",
+          "type": "string",
+          "const": "decide"
+        }
+      ]
+    },
+    "Status": {
+      "description": "Where a workspace is in its life.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "new",
+            "inspecting",
+            "building",
+            "checking",
+            "ready",
+            "stopped"
+          ]
+        },
+        {
+          "description": "Waiting for the person (a question, an approval, or after an error).",
+          "type": "string",
+          "const": "needs_you"
+        }
+      ]
+    },
+    "TargetRef": {
+      "description": "What is being rebuilt.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "website"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "url"
+          ]
+        },
+        {
+          "description": "An app, game, executable, archive or folder on this computer.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "local"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ]
+        },
+        {
+          "description": "Only a description.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "none"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
+      ]
+    },
+    "WebsiteLanguage": {
+      "description": "The latest explicit language instruction handed to a website's builder. `Original` is kept\nexplicitly: clearing the field would revive a language named in the initial request.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "original"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "requested"
+            },
+            "tag": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "tag"
+          ]
+        }
+      ]
+    }
+  }
+}

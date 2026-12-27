@@ -1,7 +1,6 @@
 //! CPU/GPU dispatch for the Pseudo-AI Tier dense brain ops and the
-//! Titans layer of the Chimera stack (Stanley, 2026-12-18: the entire
-//! Pseudo-AI Tier and Chimera Layers run on CPU and GPU like the GGUF
-//! and Seed AI tiers).
+//! Titans layer of the Chimera stack. The Pseudo-AI Tier, Chimera Layers,
+//! GGUF path, and stored-weight KeimKern core have CPU/GPU execution paths.
 //!
 //! Audit context: Chimera inference already had wgpu kernels with CPU
 //! fallback for dense/procedural projections, State Matrix, TTT-E2E,
