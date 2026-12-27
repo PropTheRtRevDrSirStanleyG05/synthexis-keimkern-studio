@@ -1,14 +1,33 @@
 # Release workflow
 
-`.github/workflows/release.yml` builds the Linux `.deb` and AppImage, a Windows `.exe` and `.zip`, and an arm64 Android APK signed with the required production keystore (plus a Linux tarball). The current Android Cargo build command still uses the debug profile; production-key signing does not make that build optimized or Play Store-ready. The workflow checks the artifacts and creates a SHA-256 manifest before publishing the tagged GitHub Release. Package versions must match the `vMAJOR.MINOR.PATCH` tag. If `ota-assets/assets.json` is empty, no OTA catalog is emitted and no OTA signing key is needed. If it lists curated assets, the workflow requires the matching Ed25519 trust key and signing seed, then publishes only those listed files with a signed catalog. The app rejects unsigned, expired, malformed, incompatible, or untrusted catalogs.
+`.github/workflows/release.yml` builds the Linux `.deb` and AppImage, a Windows `.exe` and `.zip`, and an arm64 Android APK signed with the required production keystore (plus a Linux tarball). The current Android Cargo build command still uses the debug profile; production-key signing does not make that build optimized or Play Store-ready. The workflow checks the artifacts and creates a SHA-256 manifest (`Synthexis-KeimKern-Studio_<version>_SHA256SUMS.txt`) before publishing the tagged GitHub Release. Package versions must match the `vMAJOR.MINOR.PATCH` tag. If `ota-assets/assets.json` is empty, no OTA catalog is emitted and no OTA signing key is needed. If it lists curated assets, the workflow requires the matching Ed25519 trust key and signing seed, then publishes only those listed files with a signed catalog. The app rejects unsigned, expired, malformed, incompatible, or untrusted catalogs.
 
 Separately, the public Pseudo-AI service worker polls the repository's `main` branch every six hours by default; operators can disable it with `KEIMKERN_AUTO_IMPORT_COMMUNITY_PACKS=0`. The desktop client also syncs merged packs from **Library updates** by default, with a device-level opt-out. In both cases, each poll is pinned to a GitHub commit and does not require a separate signed catalog. Importers validate bounded pack schemas and the declared `local_verifier_passed` attestation fields, but do not rerun the original answer verifier; maintainer review and merge approve the content. Desktop imports go to a separate local community store that a running local Pseudo-AI API refreshes before answering. This provides exact-question retrieval only, not model-weight training. Signed, per-asset opt-in and install flows still apply to release assets and checkpoint downloads.
 
 The release workflow runs on a `v*` tag or from **Actions → Release → Run workflow**. A manual run defaults to `publish=false`, building and uploading verified artifacts without creating a release; manual publication requires `publish=true`. A tag push is the normal release path. Publication waits for the Linux, Windows, and Android jobs, verifies the `.deb`, AppImage, standalone `.exe`, APK, package versions, and checksums, then attaches the artifacts. The release job uses `contents: write` to publish assets and `id-token: write` for keyless Sigstore signatures.
 
+## Artifact naming scheme
+
+All release assets use one uniform scheme —
+`Synthexis-KeimKern-Studio_<version>_<platform>-<arch>.<ext>`:
+
+| Asset | Name |
+|---|---|
+| Linux tarball | `Synthexis-KeimKern-Studio_<version>_linux-x86_64.tar.gz` |
+| Linux .deb | `Synthexis-KeimKern-Studio_<version>_linux-amd64.deb` |
+| Linux AppImage | `Synthexis-KeimKern-Studio_<version>_linux-x86_64.AppImage` |
+| Windows exe | `Synthexis-KeimKern-Studio_<version>_windows-x86_64.exe` |
+| Windows zip | `Synthexis-KeimKern-Studio_<version>_windows-x86_64.zip` |
+| Android APK | `Synthexis-KeimKern-Studio_<version>_android-arm64.apk` |
+| Checksums | `Synthexis-KeimKern-Studio_<version>_SHA256SUMS.txt` |
+
+Each asset also gets a detached `<asset>.sigstore.json` bundle. (Renamed
+2026-12-27; earlier releases used mixed lowercase/underscore and
+`-production-key` names.)
+
 ## Signing and Android update continuity
 
-Every built package, binary, archive, and `SHA256SUMS.txt` receives a detached Sigstore bundle named `<artifact>.sigstore.json`; the release job verifies each bundle against its GitHub Actions OIDC workflow identity. This does not require a long-lived Sigstore private key. Detached Sigstore signatures are separate from native package-manager signatures and do not make a Windows executable Authenticode-trusted.
+Every built package, binary, archive, and the SHA256SUMS file receives a detached Sigstore bundle named `<artifact>.sigstore.json`; the release job verifies each bundle against its GitHub Actions OIDC workflow identity. This does not require a long-lived Sigstore private key. Detached Sigstore signatures are separate from native package-manager signatures and do not make a Windows executable Authenticode-trusted.
 
 Every Actions build, including a manual preflight, fails closed unless these four GitHub Actions repository secrets are set: `SYNTHEXIS_ANDROID_PRODUCTION_KEYSTORE_BASE64` (base64-encoded production keystore), `SYNTHEXIS_ANDROID_PRODUCTION_KEYSTORE_PASSWORD`, `SYNTHEXIS_ANDROID_PRODUCTION_KEY_ALIAS`, and `SYNTHEXIS_ANDROID_PRODUCTION_KEY_PASSWORD`. Also set repository variable `SYNTHEXIS_ANDROID_PRODUCTION_CERT_SHA256` to the new certificate's SHA-256 fingerprint; CI accepts plain or colon-separated hex. CI uses the keystore only in the ephemeral runner's temporary directory, validates the alias and APK signature against that fingerprint, then removes the temporary file. It never falls back to a runner-generated debug key.
 
