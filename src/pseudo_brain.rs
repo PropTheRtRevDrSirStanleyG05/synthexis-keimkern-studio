@@ -1109,14 +1109,50 @@ fn citation_stage(query: &str, draft: &str) -> (String, Option<String>) {
     let t = draft.trim();
     let letter_choice = t.len() > 2
         && t.as_bytes()[0].is_ascii_uppercase() && t.as_bytes()[1] == b'.';
+    if t.starts_with("```") || crate::code_verify::is_code_like(t) {
+        return (draft.to_string(), None);
+    }
+    // Exact payloads are citation-checked too (previously skipped,
+    // so grounded answers recorded checked=0): a letter choice is
+    // supported when its choice text is passage-supported, a span
+    // when it occurs in the passage, a numeral when it occurs in
+    // the passage. The payload itself is never rewritten except
+    // hedging an unsupported span.
     if letter_choice
         || t.split_whitespace().count() <= 6
-        || t.starts_with("```")
-        || crate::code_verify::is_code_like(t)
         || t.parse::<f64>().is_ok()
         || matches!(t.to_ascii_lowercase().as_str(), "yes" | "no" | "true" | "false")
     {
-        return (draft.to_string(), None);
+        let passage_lower = passage.to_ascii_lowercase();
+        let supported = if letter_choice {
+            let choice_text = t[2..].trim().to_ascii_lowercase();
+            let words: Vec<&str> = choice_text
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| w.len() > 3)
+                .collect();
+            !words.is_empty()
+                && words.iter().filter(|w| passage_lower.contains(*w)).count() * 2
+                    >= words.len()
+        } else if t.parse::<f64>().is_ok() {
+            passage_lower.contains(&t.to_ascii_lowercase())
+        } else {
+            passage_lower.contains(&t.to_ascii_lowercase())
+        };
+        if supported {
+            return (draft.to_string(), Some(
+                "citation-hybrid[checked=1 supported=1 dropped=0 hedged=false exact=true]"
+                    .to_string()));
+        }
+        if !letter_choice && t.parse::<f64>().is_err()
+            && !matches!(t.to_ascii_lowercase().as_str(), "yes" | "no" | "true" | "false")
+        {
+            return (format!("Based on the passage, {t}"), Some(
+                "citation-hybrid[checked=1 supported=0 dropped=0 hedged=true exact=true]"
+                    .to_string()));
+        }
+        return (draft.to_string(), Some(
+            "citation-hybrid[checked=1 supported=0 dropped=0 hedged=false exact=true]"
+                .to_string()));
     }
     let sentences = split_sentences(t);
     if sentences.len() < 2 {
@@ -1191,9 +1227,13 @@ impl CentralExecutive {
         // block the draft already produced (escalation ordering
         // stays with the host cascade in api.rs).
         let task_type = crate::architecture_additions::task_type_for(query, mechanism);
+        // Provisional route only governs reasoning compute below.
+        // The recorded route decision is made AFTER calculator /
+        // citation / code evidence exists (see route_choice_final):
+        // deciding abstain/escalate before verification meant the
+        // router never saw the evidence it was routing on.
         let route_choice = self.router.choose(
             task_type, self.tier2_available, self.tier3_available);
-        self.last_route = Some(route_choice);
         self.last_task_type = task_type;
         let skill_hit = self.skills_library.retrieve(query)
             .map(|skill| skill.name.clone());
@@ -1240,7 +1280,11 @@ impl CentralExecutive {
             None => Vec::new(),
         };
         let reasoning_report = self.reasoning_core.as_ref().map(|core| {
-            let anchor = core.embed(&format!("{query} {raw}"), &bundle(query));
+            let traces_text = grounding.calculations.iter()
+                .map(|t| format!("{} = {}", t.source, t.result_text))
+                .collect::<Vec<_>>().join("; ");
+            let anchor = core.embed(
+                &format!("{query} {raw} {traces_text}"), &bundle(query));
             let expected = grounding.calculations.first().and_then(|t| t.value).map(|v| v as f32);
             let out = core.reason(&anchor, effective_preset, expected, &negative_latents);
             self.reasoning_runs += 1;
@@ -1300,6 +1344,16 @@ impl CentralExecutive {
                     }
                     }
                 }
+                // Verifier-feedback round: candidates generated
+                // from the failing report itself join the static
+                // repair shapes before selection.
+                for (name, cand) in crate::code_verify::feedback_repair_candidates(
+                    &block.code, lang, &report)
+                {
+                    if !candidates.iter().any(|(_, c)| c.trim() == cand.trim()) {
+                        candidates.push((name, cand));
+                    }
+                }
                 let attempted = candidates.len();
                 let mut selected: Option<(String, String, crate::code_verify::CodeVerificationReport)> = None;
                 for (name, cand) in candidates {
@@ -1335,6 +1389,21 @@ impl CentralExecutive {
             code_reports.reverse();
         }
         let raw: &str = &raw_owned;
+        // Router decision AFTER evidence: verified calculator /
+        // citation / code outcomes keep the answer at Tier 1;
+        // unverified code or a corrected/hedged draft lets the
+        // calibrated router abstain/escalate. This is the route
+        // the cascade acts on.
+        let evidence_verified = confidence >= 0.85
+            && grounding.corrected.is_empty()
+            && grounding.hedged.is_empty()
+            && code_reports.iter().all(|r| r.passed());
+        let route_choice = if evidence_verified {
+            crate::architecture_additions::RouteChoice::Tier1(effective_preset)
+        } else {
+            self.router.choose(task_type, self.tier2_available, self.tier3_available)
+        };
+        self.last_route = Some(route_choice);
         self.finalized_answers += 1;
         self.discourse.turns += 1;
         let coreference = self.discourse.resolve_coreference(query).map(|(_, e)| e);
@@ -1413,13 +1482,42 @@ impl CentralExecutive {
                 candidates.push(format!("Here's the short version first: {}", raw.trim_start()));
             }
         }
+        // Diverse candidate: the calculator-verified rendering
+        // joins the fluency variants in voting when the draft does
+        // not already carry the verified value. Fluency variants of
+        // one draft are not an ensemble; a verified candidate from
+        // another stage is.
+        let mut evidence_bonus: std::collections::HashMap<String, f32> =
+            std::collections::HashMap::new();
+        if let Some(trace) = grounding.calculations.first() {
+            if let Some(v) = trace.value.filter(|v| v.is_finite()) {
+                let rendered = format!("The answer is {}.", trace.result_text.trim());
+                let draft_has_value = crate::calc_grounding::numerals_in(raw)
+                    .iter()
+                    .any(|n| n.trim_end_matches('%').replace(',', "")
+                        .parse::<f64>()
+                        .map(|x| (x - v).abs() <= 1e-9 * v.abs().max(1.0))
+                        .unwrap_or(false));
+                if !draft_has_value
+                    && crate::calc_nl::looks_like_math_question(query)
+                    && !candidates.contains(&rendered)
+                {
+                    evidence_bonus.insert(rendered.clone(), 0.85);
+                    candidates.push(rendered);
+                }
+            }
+        }
         let raw_bundle = bundle(raw);
         let query_terms: Vec<String> = tokenize(query).into_iter()
             .filter(|t| t.len() > 3).collect();
         let score = |cand: &str| -> f32 {
             if !protected_preserved(raw, cand) { return f32::MIN; }
             let semantic = cosine(&raw_bundle, &bundle(cand));
-            if semantic < 0.55 { return f32::MIN; } // paraphrase drift gate
+            // Evidence-backed candidates (calculator-verified) are
+            // not paraphrases of the draft and bypass the drift
+            // gate; their verification evidence is the score input.
+            let bonus = evidence_bonus.get(cand).copied().unwrap_or(0.0);
+            if semantic < 0.55 && bonus == 0.0 { return f32::MIN; } // paraphrase drift gate
             let coverage = if query_terms.is_empty() { 1.0 } else {
                 let lower = cand.to_lowercase();
                 query_terms.iter().filter(|t| lower.contains(t.as_str())).count() as f32
@@ -1432,7 +1530,7 @@ impl CentralExecutive {
             let unique: std::collections::HashSet<&String> = toks.iter().collect();
             let repetition = if toks.is_empty() { 0.0 }
                 else { 1.0 - unique.len() as f32 / toks.len() as f32 };
-            semantic + 0.3 * coverage - length_penalty - 0.4 * repetition
+            semantic + bonus + 0.3 * coverage - length_penalty - 0.4 * repetition
                 + if cand != raw && semantic > 0.7 { 0.22 } else { 0.0 } // anti-canned bias within semantic gate
                 // Reasoning-core score is a selection input of the
                 // one executive: failed calculator checkpoints in
@@ -2251,10 +2349,13 @@ mod tests {
         assert!(out.attribution.contains("citation-hybrid[checked=2 supported=1 dropped=1"),
             "{}", out.attribution);
         assert!(out.citation.is_some());
-        // Exact short span answers are never rewritten by the gate.
+        // Exact short span answers are citation-checked (recorded)
+        // but never rewritten by the gate.
         let out = brain.finalize_answer(query, "1962", "extractive-span", 0.75);
         assert_eq!(out.text, "1962");
-        assert!(out.citation.is_none());
+        assert!(out.citation.as_deref().is_some_and(|c|
+            c.contains("checked=1 supported=1") && c.contains("exact=true")),
+            "{:?}", out.citation);
         // No passage in query: gate inapplicable.
         let out = brain.finalize_answer("when did it open?",
             "It opened in 1962 in the city center. Tickets cost ten dollars.",

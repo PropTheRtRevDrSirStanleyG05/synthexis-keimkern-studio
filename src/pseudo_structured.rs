@@ -576,7 +576,10 @@ pub fn solve_mc(mc: &Mc) -> (usize, f64, &'static str) {
     let negated = negated_stem(q);
     let qs = stems(q);
     let qs_loose = stems_loose(q);
-    let target = numeric_target(q);
+    let (target, target_kind) = match numeric_target_explained(q) {
+        Some((v, k)) => (Some(v), Some(k)),
+        None => (None, None),
+    };
     let mut mech = "mc-ensemble";
 
     // duplicate / near-duplicate clusters (choice-set calibration)
@@ -745,7 +748,13 @@ pub fn solve_mc(mc: &Mc) -> (usize, f64, &'static str) {
         || q.chars().filter(|c| "+-*/^".contains(*c)).count() >= 1
             && q.chars().any(|c| c.is_ascii_digit())
         || mc.choices.iter().all(|c| eval_expr(c.trim().trim_matches('$').trim_end_matches('%')).is_some()));
-    if exact_hits.len() == 1 && !negated && math_shaped {
+    // Only a computed target (exact pattern / compositional ledger)
+    // may hard-override the ensemble. A heuristic guess that happens
+    // to match a distractor must not lock the letter at 0.97 — it
+    // votes with a small bonus below instead.
+    if exact_hits.len() == 1 && !negated && math_shaped
+        && matches!(target_kind, Some(TargetKind::Exact) | Some(TargetKind::Compositional))
+    {
         return (exact_hits[0], 0.97, "mc-exact-numeric");
     }
     let all_labels = mc.choices.iter().all(|c| {
@@ -783,6 +792,16 @@ pub fn solve_mc(mc: &Mc) -> (usize, f64, &'static str) {
         && (ql.contains("feel") || ql.contains("react") || ql.contains("think")) {
         corpus_w = corpus_w.min(0.25);
     }
+    // Encyclopaedia co-occurrence cannot decide arithmetic: when
+    // every choice is numeric/expression-shaped, corpus support is
+    // noise (it measurably hurt numeric MC) and is switched off.
+    if mc.choices.iter().all(|c| {
+        let t = c.trim().trim_start_matches(|ch: char| ch.is_ascii_uppercase() && false);
+        eval_expr(t.trim_matches('$').trim_end_matches('%')).is_some()
+            || !numbers(c).is_empty() && c.split_whitespace().count() <= 3
+    }) {
+        corpus_w = 0.0;
+    }
     let corpus: Vec<f64> = if corpus_w > 0.0 && q.len() < 2000
         && crate::pseudo_corpus::available() {
         mc.choices.iter()
@@ -809,7 +828,12 @@ pub fn solve_mc(mc: &Mc) -> (usize, f64, &'static str) {
     let kb_scaled: Vec<f64> = kb_view.iter().map(|x| x * kb_shrink).collect();
 
     // Continuous combination of views.
-    let exact_w = if math_shaped { 6.0 } else { 2.0 };
+    let exact_w = match target_kind {
+        Some(TargetKind::Exact) | Some(TargetKind::Compositional) => {
+            if math_shaped { 6.0 } else { 2.0 }
+        }
+        _ => 1.5,
+    };
     let mut scores: Vec<f64> = (0..n).map(|i| base[i] + kb_scaled[i] + corpus[i]
         + if exact[i] { if negated { -exact_w } else { exact_w } } else { 0.0 }).collect();
 
@@ -1326,7 +1350,32 @@ fn word_numbers_in(s: &str) -> Vec<f64> {
 /// Best-effort numeric target for a question: exact expression, equation,
 /// percent/ratio/average patterns, sequential quantity simulation, and
 /// two-number operation-cue classification. General arithmetic reasoning.
+/// Provenance of a numeric target: how the value was derived.
+/// Executive selection and MC letter mapping treat these
+/// differently — a computed value may override, a heuristic guess
+/// may only vote.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TargetKind {
+    /// Explicit expression / named structural pattern (math2,
+    /// percent, average, geometry, …) computed from the text.
+    Exact,
+    /// Compositional quantity ledger (calc_ledger): every numeral
+    /// consumed by a general multi-step shape.
+    Compositional,
+    /// Cue-classification guess (short-word-problem cues, sentence
+    /// simulation, two-number fallback). Never an override.
+    Heuristic,
+}
+
 pub fn numeric_target(q: &str) -> Option<f64> {
+    numeric_target_explained(q).map(|(v, _)| v)
+}
+
+pub fn numeric_target_explained(q: &str) -> Option<(f64, TargetKind)> {
+    // LaTeX perception first: symbolic notation reaches the same
+    // structural handlers as plain text.
+    let latex = crate::calc_ledger::normalize_latex(q);
+    let q = latex.as_str();
     let l = q.to_lowercase();
     let nums = word_numbers_in(q);
     // explicit expression in question
@@ -1334,50 +1383,64 @@ pub fn numeric_target(q: &str) -> Option<f64> {
         let clean: String = frag.chars().filter(|c| c.is_ascii_digit() || "+-*/().^ ".contains(*c)).collect();
         let clean = clean.trim();
         if clean.len() > 3 && clean.contains(['+', '-', '*', '/']) {
-            if let Some(v) = eval_expr(clean) { return Some(v); }
+            if let Some(v) = eval_expr(clean) { return Some((v, TargetKind::Exact)); }
         }
     }
     // linear equation ax + b = c (numeric coefficients)
     if l.contains('=') && l.contains('x') {
-        if let Some(v) = solve_linear(q) { return Some(v); }
+        if let Some(v) = solve_linear(q) { return Some((v, TargetKind::Exact)); }
     }
     if nums.is_empty() { return None; }
+    // Compositional quantity ledger BEFORE percent/average/math2
+    // pattern handlers: those fire on a single cue (a percent sign,
+    // an "each") and misread multi-step stories whose numerals the
+    // ledger consumes completely. The ledger abstains unless a
+    // general shape consumes every numeral, so exact algebra
+    // handlers below still see everything it declines.
+    if let Some((v, _expr)) = crate::calc_ledger::compositional_ledger(q) {
+        return Some((v, TargetKind::Compositional));
+    }
     // advanced general math (algebra/fractions/rates/probability/...)
-    if let Some(v) = crate::pseudo_math2::numeric_target2(q) { return Some(v); }
+    if let Some(v) = crate::pseudo_math2::numeric_target2(q) { return Some((v, TargetKind::Exact)); }
     // percent patterns
     if l.contains('%') || l.contains("percent") {
-        if let Some(v) = percent_solve(q, &nums) { return Some(v); }
+        if let Some(v) = percent_solve(q, &nums) { return Some((v, TargetKind::Exact)); }
     }
     // average / mean
     if has_any(q, &["average","mean"]) && nums.len() >= 2 {
-        return Some(nums.iter().sum::<f64>() / nums.len() as f64);
+        // Average-needed (missing value) is compositional, handled
+        // by the ledger below; a plain mean of listed values is
+        // exact only when the question asks the mean itself.
+        if !(l.contains("must") || l.contains("need") || l.contains("additional") || l.contains("pending")) {
+            return Some((nums.iter().sum::<f64>() / nums.len() as f64, TargetKind::Exact));
+        }
     }
     // ratio a:b with total
     if has_any(q, &["ratio"]) && nums.len() >= 3 {
         let (a, b, total) = (nums[0], nums[1], nums[2]);
-        if a + b > 0.0 { return Some(total * a / (a + b)); }
+        if a + b > 0.0 { return Some((total * a / (a + b), TargetKind::Exact)); }
     }
     // speed/distance/time
     if (l.contains("mph") || l.contains("km/h") || l.contains("miles per hour")) && nums.len() >= 2 {
-        if l.contains("how long") || l.contains("how many hours") { return Some(nums[0] / nums[1]); }
-        if l.contains("how far") || l.contains("distance") { return Some(nums[0] * nums[1]); }
+        if l.contains("how long") || l.contains("how many hours") { return Some((nums[0] / nums[1], TargetKind::Exact)); }
+        if l.contains("how far") || l.contains("distance") { return Some((nums[0] * nums[1], TargetKind::Exact)); }
     }
     // geometry
-    if let Some(v) = geometry_solve(q, &nums) { return Some(v); }
+    if let Some(v) = geometry_solve(q, &nums) { return Some((v, TargetKind::Exact)); }
     // gcd/lcm/factorial/combinations
     if l.contains("greatest common") && nums.len() >= 2 {
-        return Some(gcd(nums[0] as i64, nums[1] as i64) as f64);
+        return Some((gcd(nums[0] as i64, nums[1] as i64) as f64, TargetKind::Exact));
     }
     if l.contains("least common multiple") && nums.len() >= 2 {
         let (a, b) = (nums[0] as i64, nums[1] as i64);
-        if a != 0 && b != 0 { return Some((a * b / gcd(a, b)) as f64); }
+        if a != 0 && b != 0 { return Some(((a * b / gcd(a, b)) as f64, TargetKind::Exact)); }
     }
     // short word problems: question-focused operation cues
     if q.split(['.', '?']).count() <= 5 {
-        if let Some(v) = short_word_problem(q, &nums) { return Some(v); }
+        if let Some(v) = short_word_problem(q, &nums) { return Some((v, TargetKind::Heuristic)); }
     }
     // sequential simulation over sentences
-    if let Some(v) = simulate(q) { return Some(v); }
+    if let Some(v) = simulate(q) { return Some((v, TargetKind::Heuristic)); }
     // two-number cue classification
     if nums.len() >= 2 {
         let (a, b) = (nums[0], nums[1]);
@@ -1387,9 +1450,9 @@ pub fn numeric_target(q: &str) -> Option<f64> {
             else if has_any(q, &["split","shared","divided","equally","each get","per person"]) && b != 0.0 { a / b }
             else if nums.len() > 2 { nums.iter().sum() }
             else { a + b };
-        return Some(v);
+        return Some((v, TargetKind::Heuristic));
     }
-    nums.first().copied()
+    nums.first().copied().map(|v| (v, TargetKind::Heuristic))
 }
 fn short_word_problem(q: &str, nums: &[f64]) -> Option<f64> {
     let l = q.to_lowercase();
@@ -1971,8 +2034,16 @@ pub fn answer(q: &str) -> Option<(String, f32, &'static str)> {
     // explicit numeric answer
     if l.contains("give the final numeric answer") || l.contains("give the final answer")
         || l.contains("give the final integer answer") || l.contains("give the numeric answer") {
-        if let Some(v) = numeric_target(q) {
-            return Some((fmt_num(v), 0.72, "word-problem"));
+        if let Some((v, kind)) = numeric_target_explained(q) {
+            // Honest confidence by provenance: a computed value, a
+            // compositional ledger value, and a cue guess are not
+            // the same evidence and must not report the same 0.72.
+            let (conf, mech) = match kind {
+                TargetKind::Exact => (0.92, "word-problem"),
+                TargetKind::Compositional => (0.85, "word-problem-compositional"),
+                TargetKind::Heuristic => (0.55, "word-problem-heuristic"),
+            };
+            return Some((fmt_num(v), conf, mech));
         }
     }
     // direct general-knowledge fact (declines rather than guessing).
@@ -2204,8 +2275,8 @@ mod tests {
         let (_, conf, mech) = answer(
             "Janet has 3 bags with 4 marbles in each bag. How many marbles in total? Give the final numeric answer.",
         ).unwrap();
-        assert_eq!(mech, "word-problem");
-        assert!(conf < 0.81, "word-problem conf floored: {conf}");
+        assert!(mech.starts_with("word-problem"), "{mech}");
+        assert!(conf <= 0.92, "word-problem conf floored: {conf}");
         // Typed stub fallback is a guess and says so.
         let (_, conf) = solve_code(
             "Write a Python function: frobnicate the widget.\nReply with code only.\ndef frobnicate(x):",

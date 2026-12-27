@@ -1206,10 +1206,11 @@ fn executive_select(
         .filter(|_| text.len() > 2 && text.as_bytes()[1] == b'.');
     let ql = q.to_ascii_lowercase();
     let is_numeric = mc.is_none()
-        && (matches!(mech, "word-problem" | "drop-extractive")
+        && (mech.starts_with("word-problem") || mech == "drop-extractive"
             || (numeric_value_of(&text).is_some()
                 && (ql.contains("numeric") || ql.contains("final answer")
-                    || ql.contains("how many") || ql.contains("how much"))));
+                    || ql.contains("how many") || ql.contains("how much")
+                    || crate::calc_nl::looks_like_math_question(q))));
     if mc.is_none() && !is_numeric {
         return (text, conf, format!(
             "executive-selection[structured={mech} structured_conf={conf:.2} calc=not-applicable winner=structured]"));
@@ -1242,18 +1243,50 @@ fn executive_select(
             if distinct.len() == 1 { distinct.into_iter().next() } else { None }
         }
     };
-    let Some((calc_value, calc_text)) = calc else {
-        let why = if valued.is_empty() { "none" } else { "ambiguous" };
-        return (text, conf, format!(
-            "executive-selection[structured={mech} structured_conf={conf:.2} calc={why} winner=structured-no-competitor]"));
+    // Compositional ledger candidate: when verified perception
+    // abstains (the common multi-step story case), the ledger's
+    // all-numerals-consumed composition is the calculator stage's
+    // candidate. It outranks a heuristic structured guess but not
+    // an exact structured computation.
+    let (calc_value, calc_text, calc_verified) = match calc {
+        Some((v, t)) => (v, t, true),
+        None => {
+            match crate::calc_ledger::compositional_ledger(&perception_input) {
+                Some((v, expr))
+                    if !matches!(mech, "word-problem")
+                        && conf < 0.92 =>
+                {
+                    (v, expr, false)
+                }
+                _ => {
+                    let why = if valued.is_empty() { "none" } else { "ambiguous" };
+                    return (text, conf, format!(
+                        "executive-selection[structured={mech} structured_conf={conf:.2} calc={why} winner=structured-no-competitor]"));
+                }
+            }
+        }
     };
+    let winner_calc = if calc_verified { "calculator" } else { "calculator-compositional" };
+    let calc_conf = if calc_verified { 0.97 } else { 0.88 };
     if let Some(mc) = &mc {
         let tol = 0.01 * calc_value.abs().max(1.0);
-        let matching: Vec<usize> = mc.choices.iter().enumerate()
+        let mut matching: Vec<usize> = mc.choices.iter().enumerate()
             .filter(|(_, c)| numeric_value_of(c)
                 .is_some_and(|v| (v - calc_value).abs() <= tol))
             .map(|(i, _)| i)
             .collect();
+        // Several choices within tolerance (rounded options): the
+        // nearest value is the mapping, not an ambiguity abstain,
+        // when it is strictly nearer than the runner-up.
+        if matching.len() > 1 {
+            let mut by_dist: Vec<(usize, f64)> = matching.iter()
+                .map(|&i| (i, (numeric_value_of(&mc.choices[i]).unwrap() - calc_value).abs()))
+                .collect();
+            by_dist.sort_by(|a, b| a.1.total_cmp(&b.1));
+            if by_dist[0].1 < by_dist[1].1 * 0.5 {
+                matching = vec![by_dist[0].0];
+            }
+        }
         return match matching.as_slice() {
             [only] => {
                 let letter = (b'A' + *only as u8) as char;
@@ -1262,8 +1295,8 @@ fn executive_select(
                     (text, conf.max(0.95), format!(
                         "executive-selection[structured={mech} structured_conf={conf:.2} calc={calc_value} winner=agree]"))
                 } else {
-                    (selected, 0.97, format!(
-                        "executive-selection[structured={mech} structured_conf={conf:.2} calc={calc_value} winner=calculator]"))
+                    (selected, calc_conf, format!(
+                        "executive-selection[structured={mech} structured_conf={conf:.2} calc={calc_value} winner={winner_calc}]"))
                 }
             }
             [] => (text, conf * 0.85, format!(
@@ -1282,13 +1315,111 @@ fn executive_select(
         }
         Some(_) => (
             format_calc_candidate(&calc_text, calc_value),
-            0.97,
+            calc_conf,
             format!(
-                "executive-selection[structured={mech} structured_conf={conf:.2} calc={calc_value} winner=calculator]"),
+                "executive-selection[structured={mech} structured_conf={conf:.2} calc={calc_value} winner={winner_calc}]"),
         ),
         None => (text, conf, format!(
             "executive-selection[structured={mech} structured_conf={conf:.2} calc={calc_value} winner=structured-non-numeric-draft]")),
     }
+}
+
+/// Perception-first executive candidate for explicit-format
+/// queries (MC letter, final numeric, yes/no, true/false, code
+/// only, extractive span): calculator perception and the
+/// structured heads generate candidates from the same problem and
+/// executive selection picks between them. Crucially, a calculator
+/// candidate stands on its own when the structured head declines
+/// or reports low confidence — previously selection only ran when
+/// a structured candidate already existed, so a verified value was
+/// discarded whenever the head abstained. Returns
+/// (text, confidence, mechanism, selection record).
+pub fn executive_candidate(
+    q: &str,
+) -> Option<(String, f32, &'static str, String)> {
+    let structured = crate::pseudo_structured::answer(q);
+    if let Some((text, conf, mech)) = structured {
+        if conf >= 0.35 {
+            let (text, conf, record) = executive_select(q, text, conf, mech);
+            return Some((text, conf, mech, record));
+        }
+        // Low-confidence structured candidate: fall through to the
+        // calculator candidate; keep the structured one only if
+        // perception has nothing.
+        if let Some(cand) = calculator_candidate(q) {
+            return Some(cand);
+        }
+        let (text, conf, record) = executive_select(q, text, conf, mech);
+        return Some((text, conf, mech, record));
+    }
+    calculator_candidate(q)
+}
+
+/// Calculator-stage candidate alone (verified perception first,
+/// compositional ledger second) for MC / explicit-numeric shapes.
+fn calculator_candidate(q: &str) -> Option<(String, f32, &'static str, String)> {
+    let mc = crate::pseudo_structured::parse_mc(q);
+    let ql = q.to_ascii_lowercase();
+    let explicit_numeric = ql.contains("final numeric answer")
+        || ql.contains("final answer")
+        || ql.contains("numeric answer")
+        || ql.contains("final integer answer");
+    if mc.is_none() && !explicit_numeric {
+        return None;
+    }
+    let perception_input = match &mc {
+        Some(mc) => strip_instruction_wrappers(&mc.question),
+        None => strip_instruction_wrappers(q),
+    };
+    let traces = crate::calc_grounding::perceive(&perception_input);
+    let valued: Vec<_> = traces.iter().filter(|t| t.value.is_some()).collect();
+    let verified: Option<(f64, String)> = {
+        let whole = valued.iter().find(|t| t.source.trim() == perception_input.trim());
+        if let Some(t) = whole {
+            Some((t.value.unwrap(), t.result_text.clone()))
+        } else {
+            let mut distinct: Vec<(f64, String)> = Vec::new();
+            for t in &valued {
+                let v = t.value.unwrap();
+                if !distinct.iter().any(|(d, _)| (d - v).abs() <= 1e-9 * v.abs().max(1.0)) {
+                    distinct.push((v, t.result_text.clone()));
+                }
+            }
+            if distinct.len() == 1 { distinct.into_iter().next() } else { None }
+        }
+    };
+    let (value, text, conf, mech) = match verified {
+        Some((v, t)) => (v, t, 0.97, "calculator-perception"),
+        None => {
+            let (v, expr) = crate::calc_ledger::compositional_ledger(&perception_input)?;
+            (v, expr, 0.88, "calculator-compositional")
+        }
+    };
+    if let Some(mc) = &mc {
+        let tol = 0.01 * value.abs().max(1.0);
+        let matching: Vec<usize> = mc.choices.iter().enumerate()
+            .filter(|(_, c)| numeric_value_of(c)
+                .is_some_and(|v| (v - value).abs() <= tol))
+            .map(|(i, _)| i)
+            .collect();
+        let only = match matching.as_slice() {
+            [only] => *only,
+            _ => return None,
+        };
+        let letter = (b'A' + only as u8) as char;
+        return Some((
+            format!("{letter}. {}", mc.choices[only]),
+            conf,
+            mech,
+            format!("executive-selection[structured=none calc={value} winner={mech}]"),
+        ));
+    }
+    Some((
+        format_calc_candidate(&text, value),
+        conf,
+        mech,
+        format!("executive-selection[structured=none calc={value} winner={mech}]"),
+    ))
 }
 
 pub struct Cascade<C: Responder, E: Responder> {
@@ -1627,10 +1758,8 @@ impl<C: Responder, E: Responder> Cascade<C, E> {
         // gate still applies to non-explicit fact lookups, and a
         // candidate below 0.35 declines to the generic mechanisms.
         if self.thresholds.pseudo_enabled {
-            if let Some((text, conf, mech)) = crate::pseudo_structured::answer(q) {
-                let (text, conf, record) = executive_select(q, text, conf, mech);
-                let accept = conf >= 0.35;
-                if accept {
+            if let Some((text, conf, _mech, record)) = executive_candidate(q) {
+                if conf >= 0.35 {
                     self.thresholds.last_executive_selection = record;
                     let (e, s) = self.gate_sample(q, ctx);
                     return (text, Tier::Pseudo, conf, e, s);

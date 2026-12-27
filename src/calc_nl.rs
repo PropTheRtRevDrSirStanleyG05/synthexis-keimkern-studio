@@ -1589,7 +1589,12 @@ fn convert_answer(amount: f64, source: &str, target: &str) -> Result<NlAnswer, S
 /// Answer a natural-language math question, or `Err` if it is not understood
 /// or cannot be computed exactly.  Never guesses.
 pub fn ask(question: &str) -> Result<NlAnswer, String> {
-    let stripped = strip_answer_wrapper(question);
+    // LaTeX perception: symbolic notation ($\frac{a}{b}$, \%, \cdot,
+    // $…$ delimiters) is normalized before any pattern stage, so a
+    // symbolic problem reaches the same calculator stages as its
+    // plain-text form instead of abstaining at tokenisation.
+    let latex = crate::calc_ledger::normalize_latex(question);
+    let stripped = strip_answer_wrapper(&latex);
     let original = stripped.trim();
     if original.is_empty() {
         return Err("empty query".to_string());
@@ -5368,7 +5373,8 @@ fn wp_ledger(wp: &Wp, q: &WpQuestion) -> Vec<WpSol> {
 /// Answer a word problem, or abstain. See the section header for the
 /// precision contract.
 pub fn word_problem(original: &str) -> Option<NlAnswer> {
-    let stripped = strip_answer_wrapper(original);
+    let latex = crate::calc_ledger::normalize_latex(original);
+    let stripped = strip_answer_wrapper(&latex);
     let wp = wp_parse(&stripped)?;
     let q = wp_question(&wp);
     if q == WpQuestion::Unknown {

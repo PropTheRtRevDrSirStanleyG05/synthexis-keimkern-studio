@@ -14,6 +14,7 @@ mod atomic_file;
 mod auto_learn;
 pub mod calc;
 pub mod calc_grounding;
+pub mod calc_ledger;
 pub mod calc_nl;
 pub mod calc_symbolic;
 pub mod calc_tools;

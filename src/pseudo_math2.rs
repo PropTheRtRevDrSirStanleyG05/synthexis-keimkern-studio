@@ -77,7 +77,7 @@ fn ok(v: f64) -> Option<f64> {
 }
 
 fn normalize(q: &str) -> String {
-    let mut s = q.to_lowercase();
+    let mut s = crate::calc_ledger::normalize_latex(q).to_lowercase();
     for (a, b) in [
         ("×", "*"),
         ("·", "*"),

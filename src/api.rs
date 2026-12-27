@@ -28,7 +28,7 @@ pub mod pseudo_more_media;
 pub mod pseudo_more_ml;
 #[path = "pseudo_more_symbolic.rs"]
 pub mod pseudo_more_symbolic;
-use crate::cascade::{rule_answer, CacheContext, ExactCache};
+use crate::cascade::{executive_candidate, rule_answer, CacheContext, ExactCache};
 pub use crate::conversational;
 use crate::core_multimodal::{
     base64_decode, generate_with_media, project_audio_bytes, project_image_bytes, CoreMediaToken,
@@ -411,8 +411,9 @@ impl Shared {
             );
             hit.text = finalized.text;
             hit.brain = format!(
-                "{} calibrated_confidence={:.3}",
-                finalized.attribution, finalized.calibrated_confidence
+                "{} calibrated_confidence={:.3}{}",
+                finalized.attribution, finalized.calibrated_confidence,
+                if hit.brain.is_empty() { String::new() } else { format!(" {}", hit.brain) }
             );
             return;
         }
@@ -424,8 +425,9 @@ impl Shared {
         let finalized = self.brain.lock().unwrap().finalize_answer(
             query, &hit.text, &hit.mechanism, hit.confidence);
         hit.text = finalized.text;
-        hit.brain = format!("{} calibrated_confidence={:.3}",
-            finalized.attribution, finalized.calibrated_confidence);
+        hit.brain = format!("{} calibrated_confidence={:.3}{}",
+            finalized.attribution, finalized.calibrated_confidence,
+            if hit.brain.is_empty() { String::new() } else { format!(" {}", hit.brain) });
     }
 
     fn persist_symbolic2_reservoir(&self) {
@@ -2333,6 +2335,43 @@ fn public_cascade_try(
     Some(hit)
 }
 
+
+/// Explicit-format shape (MC letter / final numeric / yes-no /
+/// true-false / code-only / extractive): the shapes the structured
+/// heads + calculator perception generate candidates for inside
+/// the one executive. Production previously never ran that stage —
+/// it existed only in the bench cascade — so a production MC or
+/// word-problem prompt was answered by generic pseudo mechanisms
+/// (or escalated) without calculator competition, and finalize
+/// grounding could only annotate the already-chosen draft.
+fn executive_format_hit(shared: &Shared, query: &str) -> Option<CascadeHit> {
+    let l = query.to_ascii_lowercase();
+    let explicit = l.contains("answer with the letter")
+        || l.contains("final numeric answer")
+        || l.contains("final answer")
+        || l.contains("numeric answer")
+        || l.contains("answer yes or no")
+        || l.contains("answer true or false")
+        || l.contains("entailed, neutral, or contradicted")
+        || l.contains("code only")
+        || l.contains("answer briefly");
+    if !explicit {
+        return None;
+    }
+    let (text, confidence, mechanism, record) = executive_candidate(query)?;
+    if confidence < 0.35 {
+        return None;
+    }
+    Some(CascadeHit {
+        text,
+        tier: "pseudo-ai",
+        mechanism: mechanism.to_string(),
+        confidence,
+        bytes_touched: shared.pseudo_bytes(),
+        brain: record,
+    })
+}
+
 fn public_cascade_try_raw(
     shared: &Shared,
     query: &str,
@@ -2356,6 +2395,9 @@ fn public_cascade_try_raw(
             bytes_touched: bytes,
             brain: String::new(),
         });
+    }
+    if let Some(hit) = executive_format_hit(shared, query) {
+        return Some(hit);
     }
     let direct = shared
         .pseudo
@@ -2459,6 +2501,9 @@ fn cascade_try_raw(
                 });
             }
         }
+    }
+    if let Some(hit) = executive_format_hit(shared, query) {
+        return Some(hit);
     }
     let mut pseudo = shared.pseudo.lock().unwrap();
     if let Err(error) = pseudo.refresh_community_knowledge_default_if_changed() {

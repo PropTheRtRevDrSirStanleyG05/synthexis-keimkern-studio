@@ -102,3 +102,62 @@ control for it):
   because they hold no `KeimState`.
 - Symbolic support is the JS engine's rule set; unsupported forms
   fail closed with `Err`.
+
+## Interconnection audit (2026-12-26): ordering fixes
+
+Pass-1 evidence (calculator calculations 649/19,221, winner=
+calculator 82, corrections 5; GSM8K/SVAMP up slightly, MATH/AQuA
+down) traced to stage ordering, not engine accuracy:
+
+1. **Calculator candidate existed only downstream of a structured
+   candidate.** `executive_select` ran only when a structured head
+   already answered; a verified value was discarded when the head
+   declined or was low-confidence. Fix: `cascade::executive_candidate`
+   is perception-first — calculator/compositional candidates stand
+   alone for MC/explicit-numeric shapes.
+2. **Production never ran the stage at all.** `api.rs` cascade had
+   no structured heads / executive selection (bench-only wiring);
+   generic pseudo at ≥0.8 pre-empted, finalize grounding annotated
+   the chosen draft. Fix: explicit-format executive stage in both
+   production cascades, after rules/tool-route, before generic
+   pseudo, selection record preserved in brain attribution.
+3. **Verified perception abstained on ~95% of story problems**
+   (all-numerals-consumed templates), so the heuristic structured
+   guess (fixed 0.72) won by default. Fix: `src/calc_ledger.rs`
+   compositional quantity ledger (rate products, fraction/percent
+   of tracked quantities, remainder sales, missing-part, asked-noun
+   division, average-needed, profit threshold, multiple chains,
+   overtime, inverse percent, ratio share, sum-difference,
+   percent-of-remaining, group products, sequential growth,
+   bundle/salary/zip purchases, clause-level balance simulation).
+   It abstains unless a general shape consumes the numerals; its
+   value is a candidate at honest confidence, not a verified trace.
+   Numeric-target provenance (`Exact`/`Compositional`/`Heuristic`)
+   now drives confidence and MC letter mapping: only computed
+   targets hard-override the MC ensemble; heuristic matches vote.
+4. **LaTeX perception gap.** `$…$`, `\frac`, `\%`, `\cdot`, `^{…}`
+   reached no handler. `normalize_latex` runs at ask/word-problem/
+   math2/structured entry (a `$` with no backslash commands stays
+   money).
+5. **Router decided before evidence; voting was fluency-only;
+   citation skipped exact payloads; code repair ignored verifier
+   feedback.** Router final decision now follows grounding/
+   citation/code evidence; the calculator-verified rendering joins
+   voting with an evidence bonus; letter/span/numeric payloads are
+   citation-checked and recorded; `feedback_repair_candidates`
+   generates repairs from the failing report.
+6. **Corpus grounding absent in bench, present in production**
+   (HOME=/tmp hid the index), and corpus support hurt numeric MC.
+   The eval harness binds the production index read-only and
+   records it; `solve_mc` zeroes corpus weight when every choice
+   is numeric.
+
+Targeted first-200 (pass-1 conditions: fresh per case, reasoning
+Off/full core, no corpus): GSM8K 11→22, MATH 8→11, SVAMP 38→52,
+AQuA 52→54, MMLU 46→46. With production corpus bound: AQuA 54
+(no longer hurt), MMLU 70. No full benchmark was run for this
+audit; remainders: reasoning latent still does not rerank
+candidates (untrained; checkpoints/penalty only), knowledge/
+longdoc indexes are empty in both paths, bench runner retrieval/
+suffix/HDC are empty while production cascade does not use them
+either.

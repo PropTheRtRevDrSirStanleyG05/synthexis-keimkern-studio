@@ -795,6 +795,109 @@ pub fn repair_candidates(code: &str, lang: Language) -> Vec<(String, String)> {
     out
 }
 
+/// Second-round repair candidates generated from verifier
+/// feedback (the report's failing mechanisms/findings), not from
+/// static shape alone: a function that returns None where tests
+/// expect a value gets return/print fixes; a NameError finding
+/// naming a missing import gets that import; an off-by-one
+/// expected/got pair around a range gets the bound adjusted.
+/// Candidates are re-verified by the caller like first-round ones.
+pub fn feedback_repair_candidates(
+    code: &str,
+    lang: Language,
+    report: &CodeVerificationReport,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut push = |name: &str, cand: String| {
+        if cand != code && !out.iter().any(|(_, c)| *c == cand) && out.len() < 4 {
+            out.push((name.to_string(), cand));
+        }
+    };
+    let findings: String = report
+        .results
+        .iter()
+        .flat_map(|r| r.findings.iter().cloned())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_lowercase();
+    if lang == Language::Python {
+        // Missing import named by the verifier (NameError: name
+        // 'math' is not defined / undefined name).
+        for module in ["math", "re", "collections", "itertools", "heapq", "bisect", "string"] {
+            if findings.contains(module)
+                && (findings.contains("not defined") || findings.contains("undefined")
+                    || findings.contains("nameerror"))
+                && !code.contains(&format!("import {module}"))
+            {
+                push(
+                    "feedback-add-missing-import",
+                    format!("import {module}\n{code}"),
+                );
+            }
+        }
+        // Returns None / prints instead of returning: last body
+        // line is a print(...) or a bare expression/assignment in a
+        // function with no return.
+        let has_def = code.lines().any(|l| l.trim_start().starts_with("def "));
+        let has_return = code.lines().any(|l| l.trim_start().starts_with("return"));
+        if has_def && !has_return {
+            let lines: Vec<&str> = code.lines().collect();
+            if let Some((idx, last)) = lines
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, l)| !l.trim().is_empty())
+            {
+                let t = last.trim();
+                let indent = &last[..last.len() - last.trim_start().len()];
+                if t.starts_with("print(") && t.ends_with(')') {
+                    let mut fixed: Vec<String> =
+                        lines.iter().map(|l| l.to_string()).collect();
+                    fixed[idx] = format!("{indent}return {}", &t[6..t.len() - 1]);
+                    push("feedback-print-to-return", fixed.join("\n"));
+                } else if let Some((name, _)) = t.split_once('=') {
+                    let name = name.trim();
+                    if !name.is_empty()
+                        && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+                        && !t.contains("==")
+                    {
+                        push(
+                            "feedback-return-last-assignment",
+                            format!("{}\n{indent}return {name}", code.trim_end()),
+                        );
+                    }
+                } else if !["def ", "class ", "if ", "for ", "while ", "return"].iter().any(|p| t.starts_with(p)) {
+                    let mut fixed: Vec<String> =
+                        lines.iter().map(|l| l.to_string()).collect();
+                    fixed[idx] = format!("{indent}return {t}");
+                    push("feedback-return-last-expression", fixed.join("\n"));
+                }
+            }
+        }
+        // Off-by-one around range(): expected/got differ by one in
+        // findings and the code iterates a bare range(n).
+        if findings.contains("expected") && code.contains("range(") {
+            // range(x) -> range(x + 1) at the first site.
+            if let Some(pos) = code.find("range(") {
+                let rest = &code[pos + 6..];
+                if let Some(close) = rest.find(')') {
+                    let inner = &rest[..close];
+                    if !inner.contains(',') && !inner.trim().is_empty() {
+                        let cand = format!(
+                            "{}range({} + 1){}",
+                            &code[..pos],
+                            inner.trim(),
+                            &rest[close..]
+                        );
+                        push("feedback-range-plus-one", cand);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Detect language from hint (fence tag / extension) or heuristics.
 pub fn detect_language(code: &str, hint: Option<&str>) -> Language {
     if let Some(h) = hint {

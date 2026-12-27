@@ -72,6 +72,7 @@ def mechanism_counts(receipts):
         "calculator_hedged": 0,
         "executive_selection_cases": 0,
         "executive_selection_winner_calculator": 0,
+        "executive_selection_winner_calculator_compositional": 0,
         "executive_selection_winner_agree": 0,
         "executive_selection_winner_structured_no_competitor": 0,
         "reasoning_core_cases": 0,
@@ -99,7 +100,9 @@ def mechanism_counts(receipts):
             counts["calculator_hedged"] += int(m.group(3))
         if "executive-selection[" in brain:
             counts["executive_selection_cases"] += 1
-            if "winner=calculator" in brain:
+            if "winner=calculator-compositional" in brain or "winner=calculator_compositional" in brain:
+                counts["executive_selection_winner_calculator_compositional"] += 1
+            elif "winner=calculator" in brain:
                 counts["executive_selection_winner_calculator"] += 1
             elif "winner=agree" in brain:
                 counts["executive_selection_winner_agree"] += 1
@@ -304,14 +307,23 @@ def _start_runner(executable, memory_file):
     staged = Path(executable).resolve(strict=True)
     cmd = bwrap_base() + ["--ro-bind", str(staged), "/runner", "--chdir", "/tmp", "/runner"]
     env = {"PATH": "/usr/bin:/bin", "HOME": "/tmp", "TMPDIR": "/tmp", "FRESH": "1", "LANG": "C.UTF-8"}
+    # Corpus-grounding parity with production: the installed
+    # Simple Wikipedia index (~/workspace/pseudo-corpus) is bound
+    # read-only when present; HOME=/tmp alone hid it, so the bench
+    # ran without a stage production has. Recorded in run metadata.
+    corpus = Path.home() / "workspace/pseudo-corpus/simplewiki.index.tsv"
+    if corpus.is_file():
+        cmd = bwrap_base() + ["--ro-bind", str(staged), "/runner",
+                              "--ro-bind", str(corpus), "/corpus.index.tsv",
+                              "--chdir", "/tmp", "/runner"]
+        env["KEIM_CORPUS_INDEX"] = "/corpus.index.tsv"
     for k in ("KEIMKERN_REASONING_PRESET", "KEIMKERN_REASONING_CORE"):
         if os.environ.get(k):
             env[k] = os.environ[k]
     if memory_file is not None:
         memory_file = Path(memory_file).resolve(strict=True)
-        cmd = bwrap_base() + ["--ro-bind", str(staged), "/runner",
-                              "--ro-bind", str(memory_file), "/memory.json",
-                              "--chdir", "/tmp", "/runner"]
+        cmd = cmd[:-3] + ["--ro-bind", str(memory_file), "/memory.json",
+                          "--chdir", "/tmp", "/runner"]
         env["PSEUDO_BENCH_GENERATION_MEMORY"] = "/memory.json"
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, env=env,
@@ -557,6 +569,7 @@ def main():
                                                "reasoning_core": os.environ.get("KEIMKERN_REASONING_CORE"),
                                                "reasoning_core_source": "preset-implied-full" if a.preset else "environment",
                                                "calculator_perception": "executive-default-on (observed counts in mechanism_counts)",
+                                               "corpus_grounding": ("bound-production-index" if (Path.home()/"workspace/pseudo-corpus/simplewiki.index.tsv").is_file() else "unavailable-no-index"),
                                                "escalation": "off-tier1-only (runner has no Tier2/Tier3 responder; Chimera Memory Layers remain shared across tiers via ChimeraState bus in production, not absorbed into Tier 1)",
                                                "mechanism_counts": aggregate_mechanism_counts(results),
                                                "jobs": a.jobs},
