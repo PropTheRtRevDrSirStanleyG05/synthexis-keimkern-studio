@@ -30,9 +30,21 @@
 //! Memory: article text stays on disk (snippets/facts are read by file
 //! offset on demand); only postings, vocabulary, titles and doc lengths
 //! are resident. `resident_bytes()` reports the in-memory estimate.
-//! First load parses the whole TSV and builds the index -- expect a few
-//! seconds in release for the full Simple Wikipedia index; warm it up
-//! once (e.g. call `available()`) before latency-sensitive work.
+//!
+//! Startup latency (2026-12-26): parsing + indexing the 149 MB TSV
+//! costs ~6.5 s of CPU per process; with 8 worker processes on a
+//! 1.5-CPU host that became 32-42 s each, so every worker blew its
+//! first-case timeout, was killed, restarted and re-parsed forever
+//! (zero progress). The parsed index is therefore cached in a compact
+//! binary sidecar (`<index>.kbin`, checksummed, keyed to the TSV's
+//! length + mtime): the first process to load a TSV writes it
+//! atomically (best effort), later processes deserialize it in a
+//! fraction of a second and share it through the OS page cache.
+//! `KEIM_CORPUS_CACHE=off` disables the sidecar;
+//! `KEIM_CORPUS_CACHE_PATH` overrides its location. Any mismatch or
+//! corruption falls back to the TSV parse -- the cache can only ever
+//! change load time, never results. Warm up once (e.g. call
+//! `available()`) before latency-sensitive work.
 //!
 //! No external crates: std only, so the module also compiles and tests
 //! standalone (`rustc --edition=2021 --test src/pseudo_corpus.rs`).
@@ -446,6 +458,10 @@ pub struct Corpus {
     terms: Vec<TermEntry>,
     postings: Vec<u32>,
     doc_len: Vec<u16>,
+    /// Precomputed BM25 denominator term per doc:
+    /// `BM25_K1 * (1 - B + B * dl / avgdl)` (identical float value to
+    /// computing it per posting, computed once).
+    doc_denom: Vec<f32>,
     avgdl: f32,
     title_blob: Vec<u8>,
     title_offsets: Vec<u32>, // len = docs + 1
@@ -584,16 +600,25 @@ impl Builder {
             });
             postings.extend_from_slice(plist);
         }
+        let doc_denom = doc_denoms(&self.doc_len, avgdl);
         Corpus {
             terms,
             postings,
             doc_len: self.doc_len,
+            doc_denom,
             avgdl,
             title_blob: self.title_blob,
             title_offsets: self.title_offsets,
             texts,
         }
     }
+}
+
+fn doc_denoms(doc_len: &[u16], avgdl: f32) -> Vec<f32> {
+    doc_len
+        .iter()
+        .map(|&dl| BM25_K1 * (1.0 - BM25_B + BM25_B * dl as f32 / avgdl.max(1.0)))
+        .collect()
 }
 
 /// Breakdown of a multiple-choice corpus bonus; see
@@ -610,6 +635,16 @@ pub struct McComponents {
     pub confidence: f64,
     /// Final bounded bonus in [-1, 3].
     pub bonus: f64,
+}
+
+/// Question-side MC state shared across choices (see `mc_bonuses`).
+struct McPrepared {
+    q_terms: Vec<String>,
+    q_docs: Vec<(u32, f64)>,
+    weights: Vec<f64>,
+    confidence: f64,
+    /// (normalised title, normalised title+text) for top-8 q_docs.
+    phrase_docs: Vec<(String, String)>,
 }
 
 /// Read one line storing at most `cap` bytes. Returns
@@ -696,8 +731,25 @@ impl Corpus {
         Corpus::from_documents(docs)
     }
 
-    /// Load and index a TSV index file. Article text stays on disk.
+    /// Load an index file: binary sidecar cache when present and
+    /// valid for this exact TSV (length + mtime), else parse the TSV
+    /// and write the sidecar for next time (best effort, atomic).
+    /// Article text stays on disk either way. Results are identical
+    /// on both paths; only load time differs.
     pub fn load(path: &std::path::Path) -> Option<Corpus> {
+        if cache_enabled() {
+            if let Some(corpus) = load_binary_cache(path) {
+                return Some(corpus);
+            }
+            let corpus = Corpus::load_tsv(path)?;
+            save_binary_cache(path, &corpus);
+            return Some(corpus);
+        }
+        Corpus::load_tsv(path)
+    }
+
+    /// Parse and index a TSV index file directly (no binary cache).
+    pub fn load_tsv(path: &std::path::Path) -> Option<Corpus> {
         let file = File::open(path).ok()?;
         let mut reader = BufReader::with_capacity(1 << 20, file);
         let mut builder = Builder::new();
@@ -817,77 +869,108 @@ impl Corpus {
             return Vec::new();
         }
         let n = self.doc_count();
-        let mut scores = vec![0f32; n];
-        let mut touched: Vec<u32> = Vec::new();
-        for term in terms {
-            let Some(entry) = self.term_entry(term) else {
-                continue;
-            };
-            // A term in over half the corpus carries almost no signal;
-            // skip it when other terms can discriminate.
-            if terms.len() > 1 && (entry.len as usize) > n / 2 {
-                continue;
-            }
-            let plist = &self.postings[entry.start as usize..(entry.start + entry.len) as usize];
-            let step = if plist.len() > MAX_POSTING_SCAN {
-                plist.len() / MAX_POSTING_SCAN + 1
-            } else {
-                1
-            };
-            let mut i = 0;
-            while i < plist.len() {
-                let packed = plist[i];
-                i += step;
-                let doc = packed >> 4;
-                let tf = (packed & 0xF) as f32;
-                let dl = self.doc_len[doc as usize] as f32;
-                let norm = 1.0 - BM25_B + BM25_B * dl / self.avgdl.max(1.0);
-                let add = entry.idf * (tf * (BM25_K1 + 1.0)) / (tf + BM25_K1 * norm);
-                if scores[doc as usize] == 0.0 {
-                    touched.push(doc);
-                }
-                scores[doc as usize] += add;
-            }
+        // Reusable per-thread score buffer with generation stamps:
+        // allocating + zeroing a fresh vec![0f32; n_docs] (~1 MB at
+        // 236k docs) on every search was pure overhead; only touched
+        // docs are ever read, and the stamp marks them for this call.
+        // No nested search_terms call happens while the borrow is held
+        // (title re-ranking below only tokenises titles).
+        thread_local! {
+            static SCORES: std::cell::RefCell<(Vec<f32>, Vec<u32>, u32)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new(), 0)) };
         }
-        let cmp = |a: &u32, b: &u32| {
-            scores[*b as usize]
-                .partial_cmp(&scores[*a as usize])
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.cmp(b))
-        };
-        // Candidate pool for title re-ranking: pure BM25 lets short
-        // documents that repeat a term outrank the entity's own
-        // article (searching "mars" must surface the Mars article),
-        // so exact/partial title matches get a multiplicative boost.
-        let pool = limit.saturating_mul(20).max(100).min(300).min(touched.len());
-        if touched.len() > pool {
-            touched.select_nth_unstable_by(pool - 1, cmp);
-            touched.truncate(pool);
-        }
-        let mut ranked: Vec<(u32, f64)> = touched
-            .into_iter()
-            .map(|doc| {
-                let title_terms = query_terms(self.title(doc));
-                let matched = terms.iter().filter(|t| title_terms.contains(t)).count();
-                let boost = if matched == terms.len() && title_terms.len() == terms.len() {
-                    1.6 // the article IS the query entity
-                } else if matched == terms.len() {
-                    1.3 // title contains every query term
-                } else if matched > 0 {
-                    1.0 + 0.1 * matched as f64 / terms.len() as f64
-                } else {
-                    1.0
+        SCORES.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let (scores, stamps, gen) = &mut *guard;
+            if scores.len() < n {
+                scores.resize(n, 0.0);
+                stamps.resize(n, 0);
+            }
+            *gen = gen.wrapping_add(1);
+            if *gen == 0 {
+                stamps.iter_mut().for_each(|x| *x = 0);
+                *gen = 1;
+            }
+            let gen = *gen;
+            let mut touched: Vec<u32> = Vec::new();
+            for term in terms {
+                let Some(entry) = self.term_entry(term) else {
+                    continue;
                 };
-                (doc, scores[doc as usize] as f64 * boost)
-            })
-            .collect();
-        ranked.sort_unstable_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
-        ranked.truncate(limit);
-        ranked
+                // A term in over half the corpus carries almost no
+                // signal; skip it when other terms can discriminate.
+                if terms.len() > 1 && (entry.len as usize) > n / 2 {
+                    continue;
+                }
+                let plist =
+                    &self.postings[entry.start as usize..(entry.start + entry.len) as usize];
+                let step = if plist.len() > MAX_POSTING_SCAN {
+                    plist.len() / MAX_POSTING_SCAN + 1
+                } else {
+                    1
+                };
+                let mut i = 0;
+                while i < plist.len() {
+                    let packed = plist[i];
+                    i += step;
+                    let doc = packed >> 4;
+                    let tf = (packed & 0xF) as f32;
+                    let add =
+                        entry.idf * (tf * (BM25_K1 + 1.0)) / (tf + self.doc_denom[doc as usize]);
+                    if stamps[doc as usize] != gen {
+                        stamps[doc as usize] = gen;
+                        scores[doc as usize] = add;
+                        touched.push(doc);
+                    } else {
+                        scores[doc as usize] += add;
+                    }
+                }
+            }
+            let cmp = |a: &u32, b: &u32| {
+                scores[*b as usize]
+                    .partial_cmp(&scores[*a as usize])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.cmp(b))
+            };
+            // Candidate pool for title re-ranking: pure BM25 lets
+            // short documents that repeat a term outrank the entity's
+            // own article (searching "mars" must surface the Mars
+            // article), so exact/partial title matches get a
+            // multiplicative boost.
+            let pool = limit
+                .saturating_mul(20)
+                .max(100)
+                .min(300)
+                .min(touched.len());
+            if touched.len() > pool {
+                touched.select_nth_unstable_by(pool - 1, cmp);
+                touched.truncate(pool);
+            }
+            let mut ranked: Vec<(u32, f64)> = touched
+                .into_iter()
+                .map(|doc| {
+                    let title_terms = query_terms(self.title(doc));
+                    let matched = terms.iter().filter(|t| title_terms.contains(t)).count();
+                    let boost = if matched == terms.len() && title_terms.len() == terms.len() {
+                        1.6 // the article IS the query entity
+                    } else if matched == terms.len() {
+                        1.3 // title contains every query term
+                    } else if matched > 0 {
+                        1.0 + 0.1 * matched as f64 / terms.len() as f64
+                    } else {
+                        1.0
+                    };
+                    (doc, scores[doc as usize] as f64 * boost)
+                })
+                .collect();
+            ranked.sort_unstable_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.0.cmp(&b.0))
+            });
+            ranked.truncate(limit);
+            ranked
+        })
     }
 
     /// Top documents for `query`: (title, snippet, BM25 score).
@@ -930,14 +1013,89 @@ impl Corpus {
     /// phrase support, retrieval confidence, final bonus). All zero
     /// when there is no signal.
     pub fn mc_components(&self, question: &str, choice: &str) -> McComponents {
-        let zero = McComponents::default();
+        match self.mc_prepare(question) {
+            Some(prep) => self.mc_components_prepared(question, choice, &prep),
+            None => McComponents::default(),
+        }
+    }
+
+    /// Batch form of `mc_bonus` for all choices of one question.
+    /// Question tokenisation, question retrieval, doc weights and the
+    /// top-doc phrase haystacks are computed ONCE instead of once per
+    /// choice (previously a 4-choice question ran the identical
+    /// question search 4 times). Results are identical to calling
+    /// `mc_bonus` per choice -- same terms, docs, weights and math.
+    pub fn mc_bonuses(&self, question: &str, choices: &[&str]) -> Vec<f64> {
+        match self.mc_prepare(question) {
+            Some(prep) => choices
+                .iter()
+                .map(|c| self.mc_components_prepared(question, c, &prep).bonus)
+                .collect(),
+            None => vec![0.0; choices.len()],
+        }
+    }
+
+    /// Question-side state shared by every choice of one MC question.
+    fn mc_prepare(&self, question: &str) -> Option<McPrepared> {
         if self.is_empty() {
-            return zero;
+            return None;
         }
         let q_terms = query_terms(question);
         if q_terms.is_empty() {
-            return zero;
+            return None;
         }
+        let q_docs = self.search_terms(&q_terms, MC_RETRIEVE);
+        if q_docs.is_empty() {
+            return None;
+        }
+        let top = q_docs[0].1;
+        if top <= 0.0 {
+            return None;
+        }
+        // Retrieval confidence: a strong top hit means the question
+        // really is about something in the corpus.
+        let confidence = top / (top + 3.0);
+        // Sharpened doc weights, top doc = 1.
+        let weights: Vec<f64> = q_docs
+            .iter()
+            .map(|(_, s)| {
+                let r = s / top;
+                r * r * r
+            })
+            .collect();
+        // Normalised title + title/text haystack for the top docs,
+        // once (phrase support scans these per choice).
+        let phrase_docs: Vec<(String, String)> = q_docs
+            .iter()
+            .take(8)
+            .map(|(doc, _)| {
+                let title = self.title(*doc);
+                (
+                    normalised_phrase(title),
+                    normalised_phrase(&format!("{} {}", title, self.text(*doc))),
+                )
+            })
+            .collect();
+        Some(McPrepared {
+            q_terms,
+            q_docs,
+            weights,
+            confidence,
+            phrase_docs,
+        })
+    }
+
+    fn mc_components_prepared(
+        &self,
+        question: &str,
+        choice: &str,
+        prep: &McPrepared,
+    ) -> McComponents {
+        let zero = McComponents::default();
+        let q_terms = &prep.q_terms;
+        let q_docs = &prep.q_docs;
+        let weights = &prep.weights;
+        let confidence = prep.confidence;
         // Choice terms that merely repeat the question carry no
         // discriminative signal for coverage, but the full choice is
         // still needed to find the choice's own article ("Pacific
@@ -958,26 +1116,6 @@ impl Corpus {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         c_terms.truncate(12);
-
-        let q_docs = self.search_terms(&q_terms, MC_RETRIEVE);
-        if q_docs.is_empty() {
-            return zero;
-        }
-        let top = q_docs[0].1;
-        if top <= 0.0 {
-            return zero;
-        }
-        // Retrieval confidence: a strong top hit means the question
-        // really is about something in the corpus.
-        let confidence = top / (top + 3.0);
-        // Sharpened doc weights, top doc = 1.
-        let weights: Vec<f64> = q_docs
-            .iter()
-            .map(|(_, s)| {
-                let r = s / top;
-                r * r * r
-            })
-            .collect();
 
         // IDF-weighted coverage of choice terms in the retrieved set.
         let mut covered = 0.0f64;
@@ -1010,21 +1148,19 @@ impl Corpus {
         let phrase = normalised_phrase(choice);
         let mut phrase_support = 0.0f64;
         if phrase.len() >= 3 {
-            for (idx, (doc, _)) in q_docs.iter().take(8).enumerate() {
-                let title = self.title(*doc);
-                if normalised_phrase(title) == phrase {
+            for (idx, (title_norm, hay_norm)) in prep.phrase_docs.iter().enumerate() {
+                if *title_norm == phrase {
                     phrase_support = phrase_support.max(weights[idx]);
                     break;
                 }
-                let hay = format!("{} {}", title, self.text(*doc));
-                if normalised_phrase(&hay).contains(&phrase) {
+                if hay_norm.contains(&phrase) {
                     phrase_support = phrase_support.max(0.85 * weights[idx]);
                     break;
                 }
             }
         }
 
-        let choice_doc = self.choice_doc_signal(&q_terms, &raw_choice_terms, &phrase);
+        let choice_doc = self.choice_doc_signal(q_terms, &raw_choice_terms, &phrase);
         let support = (0.50 * coverage + 0.30 * choice_doc + 0.20 * phrase_support).clamp(0.0, 1.0);
         let mut bonus = confidence * (-1.0 + 4.0 * support);
         if is_negated_question(question) {
@@ -1221,6 +1357,7 @@ impl Corpus {
         vocab
             + self.postings.len() * 4
             + self.doc_len.len() * 2
+            + self.doc_denom.len() * 4
             + self.title_blob.len()
             + self.title_offsets.len() * 4
             + texts
@@ -1341,6 +1478,277 @@ fn make_snippet(text: &str, terms: &[String]) -> String {
 }
 
 // ---------------------------------------------------------------------
+// Binary sidecar cache (`<index>.kbin`)
+//
+// Layout (all little-endian): magic "KEIMKBIN", u32 version=1,
+// u64 source TSV length, i64 source mtime secs, u32 mtime nanos,
+// f32 avgdl bits, u32 n_docs, u32 n_terms, u64 n_postings,
+// u16 doc_len[n_docs], u32 title_offsets[n_docs+1],
+// u64 title_blob_len + bytes, u64 text_offsets[n_docs],
+// u32 text_lens[n_docs], per term: u32 term_len + bytes +
+// u32 start + u32 len + f32 idf bits, u32 postings[n_postings],
+// u64 checksum (Fx-style chunk hash of all preceding bytes).
+// Every length/offset is bounds-checked on load; any mismatch,
+// truncation or checksum failure discards the cache and the caller
+// re-parses the TSV. The cache is a pure load-time optimisation.
+// ---------------------------------------------------------------------
+
+fn cache_enabled() -> bool {
+    !matches!(
+        std::env::var("KEIM_CORPUS_CACHE").as_deref(),
+        Ok("off") | Ok("0") | Ok("false")
+    )
+}
+
+fn cache_path(index_path: &std::path::Path) -> PathBuf {
+    if let Ok(explicit) = std::env::var("KEIM_CORPUS_CACHE_PATH") {
+        if !explicit.trim().is_empty() {
+            return PathBuf::from(explicit);
+        }
+    }
+    let mut os = index_path.as_os_str().to_owned();
+    os.push(".kbin");
+    PathBuf::from(os)
+}
+
+/// (len, mtime_secs, mtime_nanos) fingerprint of the source TSV.
+fn source_fingerprint(path: &std::path::Path) -> Option<(u64, i64, u32)> {
+    let md = std::fs::metadata(path).ok()?;
+    let mtime = md.modified().ok()?;
+    let (secs, nanos) = match mtime.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            (-(d.as_secs() as i64), d.subsec_nanos())
+        }
+    };
+    Some((md.len(), secs, nanos))
+}
+
+fn cache_checksum(bytes: &[u8]) -> u64 {
+    let mut h = FxHasher::default();
+    h.write(bytes);
+    h.finish() ^ (bytes.len() as u64).wrapping_mul(FX_SEED)
+}
+
+fn save_binary_cache(index_path: &std::path::Path, corpus: &Corpus) {
+    // Only file-backed corpora are cacheable (offsets refer to the TSV).
+    let TextStore::File { offsets, lens, .. } = &corpus.texts else {
+        return;
+    };
+    let Some((src_len, secs, nanos)) = source_fingerprint(index_path) else {
+        return;
+    };
+    let mut out: Vec<u8> = Vec::with_capacity(corpus.resident_bytes() + 4096);
+    out.extend_from_slice(b"KEIMKBIN");
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&src_len.to_le_bytes());
+    out.extend_from_slice(&secs.to_le_bytes());
+    out.extend_from_slice(&nanos.to_le_bytes());
+    out.extend_from_slice(&corpus.avgdl.to_bits().to_le_bytes());
+    out.extend_from_slice(&(corpus.doc_len.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(corpus.terms.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(corpus.postings.len() as u64).to_le_bytes());
+    for &v in &corpus.doc_len {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for &v in &corpus.title_offsets {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&(corpus.title_blob.len() as u64).to_le_bytes());
+    out.extend_from_slice(&corpus.title_blob);
+    for &v in offsets {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for &v in lens {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for e in &corpus.terms {
+        out.extend_from_slice(&(e.term.len() as u32).to_le_bytes());
+        out.extend_from_slice(e.term.as_bytes());
+        out.extend_from_slice(&e.start.to_le_bytes());
+        out.extend_from_slice(&e.len.to_le_bytes());
+        out.extend_from_slice(&e.idf.to_bits().to_le_bytes());
+    }
+    for &v in &corpus.postings {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    let sum = cache_checksum(&out);
+    out.extend_from_slice(&sum.to_le_bytes());
+
+    // Atomic publish: unique tmp file in the same directory + rename,
+    // so concurrent first-loaders never see a torn cache. Best
+    // effort: a read-only index directory simply skips caching.
+    let dest = cache_path(index_path);
+    let mut tmp_os = dest.as_os_str().to_owned();
+    tmp_os.push(format!(".tmp{}", std::process::id()));
+    let tmp = PathBuf::from(tmp_os);
+    if std::fs::write(&tmp, &out).is_ok() {
+        if std::fs::rename(&tmp, &dest).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+struct CacheReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> CacheReader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        let slice = self.bytes.get(self.pos..end)?;
+        self.pos = end;
+        Some(slice)
+    }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn i64(&mut self) -> Option<i64> {
+        Some(i64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn f32(&mut self) -> Option<f32> {
+        Some(f32::from_bits(self.u32()?))
+    }
+    fn u16_vec(&mut self, n: usize) -> Option<Vec<u16>> {
+        let raw = self.take(n.checked_mul(2)?)?;
+        Some(
+            raw.chunks_exact(2)
+                .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
+                .collect(),
+        )
+    }
+    fn u32_vec(&mut self, n: usize) -> Option<Vec<u32>> {
+        let raw = self.take(n.checked_mul(4)?)?;
+        Some(
+            raw.chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect(),
+        )
+    }
+    fn u64_vec(&mut self, n: usize) -> Option<Vec<u64>> {
+        let raw = self.take(n.checked_mul(8)?)?;
+        Some(
+            raw.chunks_exact(8)
+                .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                .collect(),
+        )
+    }
+}
+
+fn load_binary_cache(index_path: &std::path::Path) -> Option<Corpus> {
+    let (src_len, secs, nanos) = source_fingerprint(index_path)?;
+    let bytes = std::fs::read(cache_path(index_path)).ok()?;
+    if bytes.len() < 8 {
+        return None;
+    }
+    let (body, sum_bytes) = bytes.split_at(bytes.len() - 8);
+    let stored = u64::from_le_bytes(sum_bytes.try_into().ok()?);
+    if cache_checksum(body) != stored {
+        return None;
+    }
+    let mut r = CacheReader {
+        bytes: body,
+        pos: 0,
+    };
+    if r.take(8)? != b"KEIMKBIN" || r.u32()? != 1 {
+        return None;
+    }
+    if r.u64()? != src_len || r.i64()? != secs || r.u32()? != nanos {
+        return None; // stale: TSV changed since the cache was written
+    }
+    let avgdl = r.f32()?;
+    if !avgdl.is_finite() || avgdl < 0.0 {
+        return None;
+    }
+    let n_docs = r.u32()? as usize;
+    let n_terms = r.u32()? as usize;
+    let n_postings = r.u64()? as usize;
+    if n_docs == 0 || n_docs > MAX_DOCS || n_terms > 8_000_000 {
+        return None;
+    }
+    let doc_len = r.u16_vec(n_docs)?;
+    let title_offsets = r.u32_vec(n_docs + 1)?;
+    let title_blob_len = r.u64()? as usize;
+    let title_blob = r.take(title_blob_len)?.to_vec();
+    // Title offsets must be monotonic and inside the blob.
+    if title_offsets.first() != Some(&0)
+        || title_offsets.last().map(|&v| v as usize) != Some(title_blob_len)
+        || title_offsets.windows(2).any(|w| w[0] > w[1])
+    {
+        return None;
+    }
+    let offsets = r.u64_vec(n_docs)?;
+    let lens = r.u32_vec(n_docs)?;
+    // Every text range must lie inside the source TSV.
+    if offsets.iter().zip(&lens).any(|(&off, &len)| {
+        off.checked_add(len as u64)
+            .map_or(true, |end| end > src_len)
+    }) {
+        return None;
+    }
+    let mut terms: Vec<TermEntry> = Vec::with_capacity(n_terms);
+    for _ in 0..n_terms {
+        let term_len = r.u32()? as usize;
+        if term_len == 0 || term_len > 256 {
+            return None;
+        }
+        let term = std::str::from_utf8(r.take(term_len)?).ok()?.to_string();
+        // Terms are stored strictly sorted (binary-search invariant).
+        if terms
+            .last()
+            .map_or(false, |e: &TermEntry| e.term.as_ref() >= term.as_str())
+        {
+            return None;
+        }
+        let start = r.u32()?;
+        let len = r.u32()?;
+        let idf = r.f32()?;
+        if !idf.is_finite() || (start as u64 + len as u64) > n_postings as u64 {
+            return None;
+        }
+        terms.push(TermEntry {
+            term: term.into_boxed_str(),
+            start,
+            len,
+            idf,
+        });
+    }
+    let postings = r.u32_vec(n_postings)?;
+    if r.pos != body.len() {
+        return None; // trailing bytes: not a cache we wrote
+    }
+    // Posting doc ids must be in range (search indexes doc arrays).
+    if postings
+        .iter()
+        .any(|&packed| (packed >> 4) as usize >= n_docs)
+    {
+        return None;
+    }
+    let doc_denom = doc_denoms(&doc_len, avgdl);
+    Some(Corpus {
+        terms,
+        postings,
+        doc_len,
+        doc_denom,
+        avgdl,
+        title_blob,
+        title_offsets,
+        texts: TextStore::File {
+            path: index_path.to_path_buf(),
+            #[cfg(unix)]
+            file: File::open(index_path).ok()?,
+            offsets,
+            lens,
+        },
+    })
+}
+
+// ---------------------------------------------------------------------
 // Global lazily-loaded corpus
 // ---------------------------------------------------------------------
 
@@ -1408,6 +1816,22 @@ pub fn mc_bonus(question: &str, choice: &str) -> f64 {
         Some(c) => c.mc_bonus(question, choice),
         None => 0.0,
     }
+}
+
+/// Batch `mc_bonus` for all choices of one question (question
+/// retrieval computed once; identical results to per-choice calls).
+pub fn mc_bonuses(question: &str, choices: &[&str]) -> Vec<f64> {
+    match global() {
+        Some(c) => c.mc_bonuses(question, choices),
+        None => vec![0.0; choices.len()],
+    }
+}
+
+/// Warm the corpus now (load + index / binary-cache deserialize) so
+/// the cost lands at startup, not on the first question. Returns
+/// availability. Idempotent; later calls are free.
+pub fn warm() -> bool {
+    available()
 }
 
 /// Conservative extractive fact answer, or None. See
@@ -1659,16 +2083,51 @@ mod tests {
         let c = Corpus::from_tsv_str(&tsv);
         assert_eq!(c.doc_count(), 2);
 
-        let path = std::env::temp_dir().join(format!(
-            "keim-corpus-oversize-{}.tsv",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("keim-corpus-oversize-{}.tsv", std::process::id()));
         std::fs::write(&path, &tsv).unwrap();
         let loaded = Corpus::load(&path).expect("valid docs around oversize line load");
         assert_eq!(loaded.doc_count(), 2);
         let hits = loaded.search("gamma rays high energy", 2);
         assert_eq!(hits[0].0, "Gamma");
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(cache_path(&path));
+    }
+
+    #[test]
+    fn binary_cache_roundtrip_identical_and_corruption_falls_back() {
+        let dir = std::env::temp_dir().join(format!("keim-corpus-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("index.tsv");
+        let tsv = "France\tFrance is a country in Western Europe. Paris is the capital city of France.\nMars\tMars is the fourth planet from the Sun. It is often called the Red Planet.\nVenus\tVenus is the second planet from the Sun and the hottest planet.\n";
+        std::fs::write(&path, tsv).unwrap();
+        let q = "Which planet is known as the Red Planet?";
+        let choices = ["Mars", "Venus", "France"];
+        // First load parses TSV and writes the sidecar.
+        let first = Corpus::load(&path).expect("tsv load");
+        assert!(cache_path(&path).is_file(), "sidecar written");
+        let want: Vec<f64> = choices.iter().map(|c| first.mc_bonus(q, c)).collect();
+        let want_search = first.search("capital city of France", 2);
+        // Second load comes from the binary cache: identical results.
+        let second = Corpus::load(&path).expect("cache load");
+        let got: Vec<f64> = choices.iter().map(|c| second.mc_bonus(q, c)).collect();
+        assert_eq!(want, got);
+        assert_eq!(want_search, second.search("capital city of France", 2));
+        assert_eq!(
+            second.fact_answer("What is the capital city of France?"),
+            first.fact_answer("What is the capital city of France?")
+        );
+        // Batch bonuses identical to per-choice calls.
+        assert_eq!(second.mc_bonuses(q, &choices), want);
+        // Corrupt cache: checksum mismatch -> TSV fallback, same answer.
+        std::fs::write(cache_path(&path), b"KEIMKBIN garbage").unwrap();
+        let third = Corpus::load(&path).expect("fallback load");
+        assert_eq!(third.mc_bonuses(q, &choices), want);
+        // Stale cache (TSV changed): fingerprint mismatch -> re-parse.
+        std::fs::write(&path, format!("{tsv}Ocean\tThe Pacific Ocean is the largest ocean on Earth.\n")).unwrap();
+        let fourth = Corpus::load(&path).expect("stale-cache load");
+        assert_eq!(fourth.doc_count(), 4);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -306,7 +306,11 @@ def _start_runner(executable, memory_file):
     # Bind the runner directly (no per-start copy: /tmp quota).
     staged = Path(executable).resolve(strict=True)
     cmd = bwrap_base() + ["--ro-bind", str(staged), "/runner", "--chdir", "/tmp", "/runner"]
-    env = {"PATH": "/usr/bin:/bin", "HOME": "/tmp", "TMPDIR": "/tmp", "FRESH": "1", "LANG": "C.UTF-8"}
+    env = {"PATH": "/usr/bin:/bin", "HOME": "/tmp", "TMPDIR": "/tmp", "FRESH": "1", "LANG": "C.UTF-8",
+           # Runner warms shared read-only state (corpus) and prints a
+           # ready line before accepting cases; startup load is waited
+           # on separately below, never charged to a case timeout.
+           "KEIM_RUNNER_READY": "1"}
     # Corpus-grounding parity with production: the installed
     # Simple Wikipedia index (~/workspace/pseudo-corpus) is bound
     # read-only when present; HOME=/tmp alone hid it, so the bench
@@ -314,8 +318,18 @@ def _start_runner(executable, memory_file):
     corpus = Path.home() / "workspace/pseudo-corpus/simplewiki.index.tsv"
     if corpus.is_file():
         cmd = bwrap_base() + ["--ro-bind", str(staged), "/runner",
-                              "--ro-bind", str(corpus), "/corpus.index.tsv",
-                              "--chdir", "/tmp", "/runner"]
+                              "--ro-bind", str(corpus), "/corpus.index.tsv"]
+        # Binary sidecar cache of the parsed index, when present:
+        # without it every runner re-parses the 149 MB TSV (~6.5 s
+        # CPU each; 32-42 s wall at 8 runners on 1.5 CPUs, blowing
+        # the per-case timeout and looping kill/restart/re-parse).
+        # With it, load is ~0.17 s. Generate it once by running any
+        # production entry point that loads the corpus (the loader
+        # writes it next to the TSV automatically).
+        cache = corpus.with_name(corpus.name + ".kbin")
+        if cache.is_file():
+            cmd += ["--ro-bind", str(cache), "/corpus.index.tsv.kbin"]
+        cmd += ["--chdir", "/tmp", "/runner"]
         env["KEIM_CORPUS_INDEX"] = "/corpus.index.tsv"
     for k in ("KEIMKERN_REASONING_PRESET", "KEIMKERN_REASONING_CORE"):
         if os.environ.get(k):
@@ -328,6 +342,20 @@ def _start_runner(executable, memory_file):
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, env=env,
                             preexec_fn=_persistent_limits)
+    # Wait for the ready handshake with a startup budget separate
+    # from the per-case timeout. This is the fix for the
+    # kill/restart/reload loop: previously the first case's timeout
+    # included corpus load, so under multi-runner contention every
+    # runner was killed mid-load and restarted into the same load.
+    ready, _, _ = _select.select([proc.stdout], [], [], 300)
+    line = proc.stdout.readline() if ready else ""
+    try:
+        ok = bool(json.loads(line).get("ready")) if line else False
+    except ValueError:
+        ok = False
+    if not ok:
+        proc.kill()
+        raise RuntimeError(f"runner did not signal ready (got {line!r})")
     _runner_local.proc = proc
     _runner_local.key = (str(executable), str(memory_file) if memory_file else None,
                          os.environ.get("KEIMKERN_REASONING_PRESET"),
@@ -513,8 +541,8 @@ def main():
     ap.add_argument("--pass-label", default="baseline", help="label stored in result metadata")
     ap.add_argument("--only", default="", help="comma-separated suite names (default: all 46)")
     ap.add_argument("--n", type=int, default=500)
-    ap.add_argument("--case-timeout", type=int, default=20, help="per-case runner timeout, seconds (1..120)")
-    ap.add_argument("--suite-timeout", type=int, default=3600, help="suite wall-clock budget, seconds (30..7200)")
+    ap.add_argument("--case-timeout", type=int, default=20, help="per-case runner timeout, seconds (1..3600)")
+    ap.add_argument("--suite-timeout", type=int, default=3600, help="suite wall-clock budget, seconds (30..604800)")
     ap.add_argument("--max-download-gb", type=float, default=2.0, help="maximum individual parquet shard size")
     ap.add_argument("--jobs", type=int, default=1, help="parallel case workers (scoring unchanged)")
     ap.add_argument("--preset", default="", help="reasoning preset label recorded in metadata")
@@ -525,7 +553,7 @@ def main():
             a.generation_memory_dir = safe_path(a.generation_memory_dir)
         a.runner = a.runner.resolve(strict=True)
         if not os.access(a.runner, os.X_OK): raise ValueError("--runner must be executable")
-        if not 1 <= a.case_timeout <= 120 or not 30 <= a.suite_timeout <= 7200 or a.n < 1:
+        if not 1 <= a.case_timeout <= 3600 or not 30 <= a.suite_timeout <= 604800 or a.n < 1:
             raise ValueError("timeout/sample bounds invalid")
         if a.preset:
             if a.preset.strip().lower() not in ("off", "0", "1b", "1", "4b", "4", "9b", "9"):

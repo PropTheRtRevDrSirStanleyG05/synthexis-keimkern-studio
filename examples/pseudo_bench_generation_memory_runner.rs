@@ -115,6 +115,16 @@ fn generation_memory() -> GenerationMemory {
 
 fn main() {
     let fresh = std::env::var("FRESH").is_ok();
+    // Startup handshake (opt-in): warm read-only shared state
+    // (corpus index) BEFORE signalling readiness, so load time is
+    // charged to runner startup, never to the first case's timeout.
+    // A case-timeout kill/restart then reloads from the binary
+    // corpus cache in well under a second instead of re-parsing.
+    if std::env::var_os("KEIM_RUNNER_READY").is_some() {
+        let corpus = seedcore_lab::pseudo_corpus::warm();
+        println!("{{\"ready\":true,\"corpus\":{corpus}}}");
+        std::io::stdout().flush().unwrap();
+    }
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     let mut cascade = make();

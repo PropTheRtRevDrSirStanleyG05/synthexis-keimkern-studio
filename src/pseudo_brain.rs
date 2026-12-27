@@ -752,6 +752,22 @@ impl CentralExecutive {
     /// Exact symbolic answers remain authoritative upstream (Gate 0);
     /// the brain decides how hard to think and whether to escalate.
     pub fn process(&mut self, query: &str, retrieved: bool) -> BrainDecision {
+        // Perception FIRST (parity with StanPress Brain.process):
+        // deterministic calculator numeric perception runs before
+        // CfC/Titans/router so every downstream stage sees the exact
+        // primary trace, not just the raw query. The verified value
+        // enters the DEQ latent; scratchpad is the fallback.
+        let perception: Vec<crate::calc_grounding::CalcTrace> =
+            if self.calculator_grounding {
+                crate::calc_grounding::perceive(query)
+            } else {
+                Vec::new()
+            };
+        let perception_latent = perception
+            .iter()
+            .filter_map(|t| t.value)
+            .find(|v| v.is_finite())
+            .map(|v| (v / (1.0 + v.abs())).clamp(-1.0, 1.0) as f32);
         let x = bundle(query);
         let mut task = [0f32; TASK_DIM];
         task.copy_from_slice(&x[..TASK_DIM]);
@@ -764,7 +780,13 @@ impl CentralExecutive {
         let mut input = [0f32; DIM];
         for i in 0..DIM { input[i] = 0.5 * cfc_state[i] + 0.25 * titans_read[i] + 0.25 * esn_pred[i]; }
         let latent = self.deq.solve(&input, modulation.deq_budget, &mut |k, z| {
-            if k == 0 { if let Some(v) = scratch_val { z[0] = (v / (1.0 + v.abs())).clamp(-1.0, 1.0); } }
+            if k == 0 {
+                if let Some(v) = perception_latent {
+                    z[0] = v;
+                } else if let Some(v) = scratch_val {
+                    z[0] = (v / (1.0 + v.abs())).clamp(-1.0, 1.0);
+                }
+            }
         });
         let (uncertainty, action) = active_inference(&[cfc_state, titans_read, esn_pred, latent], retrieved);
         // Surprise-gated Titans write + widening under persistent surprise.
@@ -772,7 +794,11 @@ impl CentralExecutive {
         self.widening.observe_surprise(surprise, true);
         // Calibrated uncertainty router (production call site):
         // pre-answer tier/preset decision from verified outcomes.
-        let task_type = crate::architecture_additions::task_type_for(query, "");
+        let task_type = if perception_latent.is_some() {
+            "arithmetic"
+        } else {
+            crate::architecture_additions::task_type_for(query, "")
+        };
         let route_choice = self.router.choose(
             task_type, self.tier2_available, self.tier3_available);
         self.last_route = Some(route_choice);
@@ -787,8 +813,9 @@ impl CentralExecutive {
                 self.deq.last_iterations, self.deq.last_residual, surprise,
                 modulation.route.map(|r| (r * 100.0).round() / 100.0), uncertainty, action,
                 crate::gpu_pseudo::status().summary())
-                + &format!(" router[{} task={} predicted={:.3}]",
-                    route_choice.label(), task_type, self.router.predict(task_type)),
+                + &format!(" router[{} task={} predicted={:.3}] calc-perception[traces={}]",
+                    route_choice.label(), task_type, self.router.predict(task_type),
+                    perception.len()),
         }
     }
     pub fn resident_bytes(&self) -> usize {

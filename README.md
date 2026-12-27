@@ -1,7 +1,7 @@
 # Synthexis KeimKern Studio
 
 **Repository slug:** `synthexis-keimkern-studio`  
-**Current package version:** `0.3.15` (validation-only; not production-ready)
+**Current package version:** `0.3.16` (validation-only; not production-ready)
 
 Synthexis KeimKern Studio is a GUI-first research project for **one unified executive architecture** — Pseudo-AI, the calculator, and the recurrent reasoning core are stages of a single executive, not separate modules or sidecars (Stanley's framing, 2026-12-26) — plus **Chimera Memory Layers as the shared memory layer across all tiers** (Tier 1 executive, Tier 2 No-Auth/BYOK APIs, Tier 3 local GGUF) via the `ChimeraState` bus, with escalation to No-Auth/BYOK APIs and local GGUF. Chimera is not absorbed solely into Tier 1 and is not a Tier-1-only stage; cross-tier trace capture/apply is preserved. **Seed AI / seedification was removed on 2026-12-25** (Stanley: "the seed stuff has turned out to be more effort than it is worth"); weights are stored (packed ternary/int8 + residuals), never regenerated from seeds. This repository contains an early, bounded prototype (CPU, with optional wgpu GPU kernels)—not a completed general-purpose language model, semantic coding agent, or finished harness.
 

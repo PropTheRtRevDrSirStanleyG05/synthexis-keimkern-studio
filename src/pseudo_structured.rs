@@ -804,9 +804,15 @@ pub fn solve_mc(mc: &Mc) -> (usize, f64, &'static str) {
     }
     let corpus: Vec<f64> = if corpus_w > 0.0 && q.len() < 2000
         && crate::pseudo_corpus::available() {
-        mc.choices.iter()
-            .map(|c| crate::pseudo_corpus::mc_bonus(q, c) * corpus_w)
-            .collect()
+        // Batch: question retrieval once for all choices (identical
+        // bonuses to per-choice mc_bonus calls).
+        crate::pseudo_corpus::mc_bonuses(
+            q,
+            &mc.choices.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+        )
+        .into_iter()
+        .map(|b| b * corpus_w)
+        .collect()
     } else { vec![0.0; n] };
     if corpus.iter().any(|v| *v != 0.0) { mech = "mc-ensemble+corpus"; }
 
