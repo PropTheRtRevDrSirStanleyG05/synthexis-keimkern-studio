@@ -16,7 +16,7 @@ name = "keimkern-studio"
 path = "src/main.rs"
 
 [dependencies]
-eframe_37 = { package = "eframe", version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "accesskit", "links", "clipboard"] }
+eframe_37 = { package = "eframe", version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "links", "clipboard"] }
 egui_37 = { package = "egui", version = "0.37", default-features = false, features = ["default_fonts", "monochrome_emoji_fonts"] }
 craft-anything-ui-egui = { path = "vendor/craft-anything/crates/ui-egui" }
 craft-anything-engine = { path = "vendor/craft-anything/crates/engine" }
@@ -31,6 +31,7 @@ proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 syn = { version = "2.0.119", features = ["full", "visit"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
+eframe_37 = { package = "eframe", version = "0.37", default-features = false, features = ["accesskit"] }
 rfd = { version = "0.15.4", default-features = false, features = ["async-std", "xdg-portal"] }
 rfd_17 = { package = "rfd", version = "0.17" }
 llama-cpp-2 = { version = "=0.1.161", default-features = false, optional = true }
@@ -90,6 +91,7 @@ gguf-llama-rocm = ["gguf-llama-cpu", "llama-cpp-2/rocm"]
 [patch.crates-io]
 llama-cpp-2 = { path = "vendor/llama-cpp-2" }
 wgpu-hal = { path = "vendor/craft-anything/vendor/wgpu-hal" }
+gpu-allocator = { path = "vendor/gpu-allocator-0.28.0" }
 winit = { git = "https://github.com/storytold/winit.git", rev = "3fd7ae64762f82a73b78bd24f453f82c4291067d" }
 ecolor = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
 emath = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }

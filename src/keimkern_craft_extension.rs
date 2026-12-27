@@ -607,7 +607,7 @@ fn android_spark_scaffold(project_name: &str, folder_name: &str) -> Result<Strin
     let temporary = std::env::temp_dir().join(format!("keimkern-spark-{}-{nonce}", std::process::id()));
     std::fs::create_dir(&temporary).map_err(|error| format!("Could not prepare the Spark starter: {error}"))?;
     let project = temporary.join(folder_name);
-    let payload_result = (|| {
+    let payload_result: std::result::Result<String, String> = (|| {
         craft_engines::engine_scaffold_value(&json!({
             "engine": "spark",
             "confirm": true,

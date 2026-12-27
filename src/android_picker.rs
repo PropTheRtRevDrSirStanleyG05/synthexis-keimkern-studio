@@ -92,6 +92,69 @@ pub fn start_picker(
     Ok(receiver)
 }
 
+pub struct CraftAnythingFileDialog;
+
+impl craft_anything_ui_egui::AndroidFileDialog for CraftAnythingFileDialog {
+    fn pick(&self, pick: craft_anything_ui_egui::Pick) -> Result<Vec<PathBuf>, String> {
+        use craft_anything_ui_egui::Pick;
+
+        let (mode, mime_types, allow_multiple, title) = match pick {
+            Pick::OpenFile => (MODE_FILE, "*/*", false, "Open an app or file"),
+            Pick::TargetFile => (MODE_FILE, "*/*", false, "Pick the app, game or file to rebuild"),
+            Pick::AgentProgram => (MODE_FILE, "*/*", false, "Where is the program?"),
+            Pick::Pictures => (MODE_FILES, "image/*", true, "Pictures of the original"),
+            Pick::Attach => (MODE_FILES, "image/*,video/*", true, "Attach pictures or videos"),
+            Pick::OpenFolder => (MODE_TREE, "*/*", false, "Open a folder or app bundle"),
+            Pick::GhidraDir => (MODE_TREE, "*/*", false, "Where is Ghidra installed?"),
+            Pick::TargetFolder => (MODE_TREE, "*/*", false, "Pick the app or game folder"),
+            Pick::ProjectsDir => (MODE_TREE, "*/*", false, "Where should new projects go?"),
+            Pick::ProjectFolder => (MODE_TREE, "*/*", false, "Pick the folder for this project"),
+            Pick::OwnProject => (MODE_TREE, "*/*", false, "Pick your project's folder"),
+            Pick::ExtraProjectsDir => (MODE_TREE, "*/*", false, "Pick a folder with projects in it"),
+            Pick::GameFolder => (MODE_TREE, "*/*", false, "Pick the game's folder"),
+            Pick::SavePicture => {
+                return Err("Saving a generated picture through this Craft Anything action is not available on Android.".into());
+            }
+        };
+        let receiver = start_picker(PickerRequest {
+            mode,
+            mime_types: mime_types.into(),
+            allow_multiple,
+            title: title.into(),
+            suggested_name: String::new(),
+            destination_directory: String::new(),
+            save_payload: String::new(),
+            backup_path: String::new(),
+        })?;
+        receiver
+            .recv()
+            .map_err(|_| "The Android document picker stopped before returning a result.".to_owned())?
+    }
+
+    fn save_text(
+        &self,
+        title: &str,
+        file_name: &str,
+        mime_type: &str,
+        content: &str,
+    ) -> Result<Option<PathBuf>, String> {
+        let receiver = start_picker(PickerRequest {
+            mode: MODE_SAVE,
+            mime_types: mime_type.into(),
+            allow_multiple: false,
+            title: title.into(),
+            suggested_name: file_name.into(),
+            destination_directory: String::new(),
+            save_payload: content.into(),
+            backup_path: String::new(),
+        })?;
+        let result = receiver
+            .recv()
+            .map_err(|_| "The Android document picker stopped before saving the report.".to_owned())?;
+        Ok(result?.into_iter().next())
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_synthexis_keimkernstudio_SafActivity_onSafResult<'local>(
     mut unowned_env: EnvUnowned<'local>,

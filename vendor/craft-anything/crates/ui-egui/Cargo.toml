@@ -24,7 +24,8 @@ egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"
 egui_extras = { workspace = true, features = ["svg"] }
 # `links`: without it `ctx.open_url` is a silent no-op, and `clipboard`: without it copy and paste
 # stay inside the app (the workspace turns eframe's defaults off).
-eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "links", "clipboard"] }
+# The root target-specific dependency enables accesskit only for non-Android builds.
+eframe = { workspace = true, features = ["default_fonts", "wgpu", "links", "clipboard"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
@@ -32,14 +33,15 @@ log = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 craft-ui = { workspace = true, features = ["system_fonts"] }
 craft-update = { workspace = true }
-
-# Native open/save dialogs, always shown from a worker thread (never blocks a frame).
-rfd = { workspace = true }
-# Pictures pasted from the clipboard (see `paste`).
-arboard = { workspace = true }
 pollster = "0.4"
 # Safe, small OS-language lookup; MIT OR Apache-2.0, no native runtime dependency.
 sys-locale = "0.3.2"
+
+[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))'.dependencies]
+# rfd has no Android backend; Android routes dialogs through the host's document-provider bridge.
+rfd = { workspace = true }
+# Pictures pasted from the clipboard (see `paste`); arboard has no Android backend.
+arboard = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The system menu bar (a safe API over AppKit); MIT OR Apache-2.0.

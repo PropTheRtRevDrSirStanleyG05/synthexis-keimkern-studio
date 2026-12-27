@@ -89,7 +89,7 @@ pub fn picture_wanted(ctx: &egui::Context) -> bool {
 /// A copied picture a message can't take (over 20 MB, or not a picture inside whatever its name
 /// says) refuses the paste, rather than showing as attached and being left out when the message
 /// goes, or sent as a file the builder can't read. Blocking: run it on a worker.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
 pub fn read_pictures(dir: &Path, keep: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("{} {e}", crate::i18n::tr("The clipboard can't be read:")))?;
     let files: Vec<PathBuf> = clipboard.get().file_list().unwrap_or_default().into_iter().filter(|p| craft_anything_engine::workspace::is_picture(p)).collect();
@@ -103,8 +103,14 @@ pub fn read_pictures(dir: &Path, keep: &[PathBuf]) -> Result<Vec<PathBuf>, Strin
     craft_anything_engine::workspace::save_pasted_picture(dir, width, height, image.bytes.into_owned(), keep).map(|p| vec![p]).map_err(|e| e.message)
 }
 
+/// The desktop clipboard API used for image paste has no Android backend.
+#[cfg(target_os = "android")]
+pub fn read_pictures(_dir: &Path, _keep: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    Err(crate::i18n::tr("Pasting pictures from the clipboard isn't supported on Android."))
+}
+
 /// Copied picture files, if a message can take every one; else which one it can't.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
 fn attachable(files: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
     use craft_anything_engine::workspace::{attachable_picture, picture_content};
     let name = |f: &Path| f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -130,6 +136,7 @@ mod tests {
         egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }
     }
 
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
     #[test]
     fn copied_picture_files_a_message_cant_take_refuse_the_paste() {
         let dir = tempfile::tempdir().unwrap();
@@ -284,6 +291,7 @@ mod tests {
     }
 
     /// Live: puts a picture on this computer's clipboard (replacing what's there) and reads it back.
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
     #[test]
     #[ignore = "replaces what's on the system clipboard"]
     fn live_a_picture_on_the_clipboard_is_read_back_as_a_png() {

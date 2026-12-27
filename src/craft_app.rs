@@ -20,6 +20,8 @@ fn build_app() -> CraftApp {
     app.set_keimkern_extension(Box::new(
         crate::keimkern_craft_extension::KeimKernCraftExtension::default(),
     ));
+    #[cfg(target_os = "android")]
+    app.set_android_file_dialog(Arc::new(crate::android_picker::CraftAnythingFileDialog));
     app
 }
 

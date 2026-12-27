@@ -74,6 +74,19 @@ pub trait KeimKernExtension {
     fn open_spark_setup(&mut self) {}
 }
 
+#[cfg(target_os = "android")]
+pub trait AndroidFileDialog: Send + Sync {
+    fn pick(&self, pick: Pick) -> Result<Vec<PathBuf>, String>;
+
+    fn save_text(
+        &self,
+        title: &str,
+        file_name: &str,
+        mime_type: &str,
+        content: &str,
+    ) -> Result<Option<PathBuf>, String>;
+}
+
 /// Every icon name the UI uses (checked against the embedded set by a test).
 pub const USED_ICONS: &[&str] = &[
     "activity",
@@ -551,6 +564,8 @@ pub struct CraftApp {
     pub engine: Arc<Engine>,
     pub hub: Arc<AiHub>,
     keimkern_extension: Option<Box<dyn KeimKernExtension>>,
+    #[cfg(target_os = "android")]
+    android_file_dialog: Option<Arc<dyn AndroidFileDialog>>,
     pub state: UiState,
     /// The UI's copy of the settings; pushed into the session (and saved) when changed.
     pub settings: Settings,
@@ -823,6 +838,8 @@ impl CraftApp {
             engine,
             hub,
             keimkern_extension: None,
+            #[cfg(target_os = "android")]
+            android_file_dialog: None,
             state: UiState::default(),
             settings,
             first_frames: None,
@@ -951,6 +968,11 @@ impl CraftApp {
     /// Install KeimKern's preserved feature workspace in Craft Anything's navigation.
     pub fn set_keimkern_extension(&mut self, extension: Box<dyn KeimKernExtension>) {
         self.keimkern_extension = Some(extension);
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn set_android_file_dialog(&mut self, dialog: Arc<dyn AndroidFileDialog>) {
+        self.android_file_dialog = Some(dialog);
     }
 
     /// Fonts and image loaders; call once with the egui context.
@@ -1655,9 +1677,9 @@ impl CraftApp {
         if self.headless {
             return;
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
         let suggested = game_files::suggested_name(self);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
         self.jobs.spawn("Choose a file", false, move |_| {
             let d = rfd::AsyncFileDialog::new();
             if matches!(pick, Pick::Pictures | Pick::Attach) {
@@ -1693,6 +1715,22 @@ impl CraftApp {
             };
             Ok(Done::Picked { pick, path: handle.map(|h| h.path().to_path_buf()) })
         });
+
+        #[cfg(target_os = "android")]
+        {
+            let dialog = self.android_file_dialog.clone();
+            self.jobs.spawn("Choose a file", false, move |_| {
+                let dialog = dialog.ok_or_else(|| "The Android document picker is not initialized.".to_owned())?;
+                let files = dialog.pick(pick)?;
+                if pick == Pick::Pictures {
+                    return Ok(Done::Pictures(files));
+                }
+                if pick == Pick::Attach {
+                    return Ok(Done::ToAttach(files));
+                }
+                Ok(Done::Picked { pick, path: files.into_iter().next() })
+            });
+        }
     }
 
     /// The overview tool used for a "first look" and for answering without an AI.
@@ -2137,8 +2175,9 @@ impl CraftApp {
             return;
         }
         let name = self.view.active_target().map(|t| format!("{} report.md", t.name)).unwrap_or_else(|| "Craft Anything report.md".into());
+        #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
         let engine = self.engine.clone();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
         self.jobs.spawn("Export report", true, move |_| {
             let picked = pollster::block_on(
                 rfd::AsyncFileDialog::new().set_title(tr("Save the report")).set_file_name(&name).add_filter("Markdown", &["md"]).save_file(),
@@ -2150,6 +2189,17 @@ impl CraftApp {
             engine.call("core_report_save", params, CallOptions::new(Caller::Ui)).map_err(|e| e.message)?;
             Ok(Done::Wrote { what: "report".into(), path: Some(path) })
         });
+
+        #[cfg(target_os = "android")]
+        {
+            let dialog = self.android_file_dialog.clone();
+            self.jobs.spawn("Export report", true, move |_| {
+                let dialog = dialog.ok_or_else(|| "The Android document picker is not initialized.".to_owned())?;
+                let title = tr("Save the report");
+                let path = dialog.save_text(&title, &name, "text/markdown", &md)?;
+                Ok(Done::Wrote { what: "report".into(), path })
+            });
+        }
     }
 
     // ---- results ----------------------------------------------------------------------------
