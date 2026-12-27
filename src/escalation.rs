@@ -145,7 +145,8 @@ impl EscalationConfig {
     pub fn disclosure(&self) -> String {
         format!(
             "Tier 2 API escalation is {}. When enabled, {} is sent to the configured provider(s) ({}). \
-             Private context/memory is {} sent. BYOK keys are your own, read from the named environment variable, never stored or shared. \
+             The provider may recall Tier 1 Pseudo-AI mid-answer (pseudo_recall, at most {} per answer): those recall requests and their Tier 1 results are also sent to the provider. \
+             Private context/memory is {} sent, and private-memory recalls are refused unless context sharing is enabled. BYOK keys are your own, read from the named environment variable, never stored or shared. \
              Tier 3 local GGUF remains the final offline tier.",
             if self.enabled { "ON" } else { "OFF (default)" },
             if self.send_context {
@@ -159,6 +160,7 @@ impl EscalationConfig {
                 .map(|p| p.name.as_str())
                 .collect::<Vec<_>>()
                 .join(", "),
+            crate::pseudo_recall::MAX_RECALLS,
             if self.send_context { "" } else { "never" },
         )
     }
@@ -248,9 +250,50 @@ pub struct EscalationAnswer {
     pub provider: String,
 }
 
+/// One provider turn in a recall loop: text and/or tool calls.
+#[derive(Clone, Debug, Default)]
+pub struct ProviderTurn {
+    pub content: Option<String>,
+    pub tool_calls: Vec<ProviderToolCall>,
+}
+#[derive(Clone, Debug)]
+pub struct ProviderToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
 pub trait EscalationProvider {
     fn name(&self) -> &str;
     fn complete(&self, req: &EscalationRequest) -> Result<String, String>;
+    /// Multi-turn completion for the pseudo_recall loop. Default:
+    /// single-shot providers see system context + the latest user
+    /// message (recall results arrive as user messages, so the text
+    /// marker fallback still works).
+    fn complete_turn(
+        &self,
+        messages: &[serde_json::Value],
+        _use_tools: bool,
+    ) -> Result<ProviderTurn, String> {
+        let context = messages
+            .iter()
+            .filter(|m| m["role"] == "system")
+            .filter_map(|m| m["content"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let prompt = messages
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "user")
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        let text = self.complete(&EscalationRequest {
+            prompt,
+            context: if context.is_empty() { None } else { Some(context) },
+        })?;
+        Ok(ProviderTurn { content: Some(text), tool_calls: Vec::new() })
+    }
     fn health_check(&self) -> Result<(), String> {
         Ok(())
     }
@@ -311,11 +354,6 @@ impl EscalationProvider for HttpProvider {
         }
     }
     fn complete(&self, req: &EscalationRequest) -> Result<String, String> {
-        validate_endpoint(&self.config.base_url)?;
-        let url = format!(
-            "{}/chat/completions",
-            self.config.base_url.trim_end_matches('/')
-        );
         let mut messages = Vec::new();
         if let Some(ctx) = &req.context {
             if !ctx.trim().is_empty() {
@@ -323,11 +361,70 @@ impl EscalationProvider for HttpProvider {
             }
         }
         messages.push(serde_json::json!({"role":"user","content":req.prompt}));
-        let body = serde_json::json!({
+        let v = self.post_chat(&messages, false)?;
+        v["choices"][0]["message"]["content"]
+            .as_str()
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "provider returned no message content".to_string())
+    }
+    fn complete_turn(
+        &self,
+        messages: &[serde_json::Value],
+        use_tools: bool,
+    ) -> Result<ProviderTurn, String> {
+        let v = self.post_chat(messages, use_tools)?;
+        let message = &v["choices"][0]["message"];
+        let content = message["content"]
+            .as_str()
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty());
+        let mut tool_calls = Vec::new();
+        if let Some(calls) = message["tool_calls"].as_array() {
+            for (i, call) in calls.iter().take(crate::pseudo_recall::MAX_RECALLS + 1).enumerate() {
+                let name = call["function"]["name"].as_str().unwrap_or_default().to_string();
+                let raw_args = &call["function"]["arguments"];
+                let arguments = match raw_args {
+                    serde_json::Value::String(text) => {
+                        serde_json::from_str(text).unwrap_or_else(|_| raw_args.clone())
+                    }
+                    other => other.clone(),
+                };
+                tool_calls.push(ProviderToolCall {
+                    id: call["id"].as_str().map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("call_{i}")),
+                    name,
+                    arguments,
+                });
+            }
+        }
+        if content.is_none() && tool_calls.is_empty() {
+            return Err("provider returned no message content".into());
+        }
+        Ok(ProviderTurn { content, tool_calls })
+    }
+}
+
+impl HttpProvider {
+    fn post_chat(
+        &self,
+        messages: &[serde_json::Value],
+        use_tools: bool,
+    ) -> Result<serde_json::Value, String> {
+        validate_endpoint(&self.config.base_url)?;
+        let url = format!(
+            "{}/chat/completions",
+            self.config.base_url.trim_end_matches('/')
+        );
+        let mut body = serde_json::json!({
             "model": self.config.model,
             "messages": messages,
             "max_tokens": self.max_tokens,
         });
+        if use_tools {
+            body["tools"] = serde_json::json!([crate::pseudo_recall::tool_definition()]);
+            body["tool_choice"] = serde_json::json!("auto");
+        }
         let mut http = self.client()?.post(&url).header("content-type","application/json").body(body.to_string());
         if let Some(key) = self.api_key()? {
             http = http.bearer_auth(key);
@@ -350,13 +447,7 @@ impl EscalationProvider for HttpProvider {
             let excerpt: String = text.chars().take(300).collect();
             return Err(format!("provider HTTP {status}: {excerpt}"));
         }
-        let v: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| format!("provider JSON: {e}"))?;
-        v["choices"][0]["message"]["content"]
-            .as_str()
-            .map(|s| s.to_string())
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| "provider returned no message content".to_string())
+        serde_json::from_str(&text).map_err(|e| format!("provider JSON: {e}"))
     }
 }
 
@@ -372,6 +463,127 @@ impl EscalationProvider for MockProvider {
     fn complete(&self, _req: &EscalationRequest) -> Result<String, String> {
         self.reply.clone()
     }
+}
+
+/// Tier 2 completion with bounded Pseudo-AI recall (Stanley,
+/// 2026-12-27). Offers the OpenAI `pseudo_recall` tool; providers
+/// that reject tools (HTTP 400/422) are retried marker-only, and a
+/// text marker in any reply is honored as fallback. Recall requests
+/// and results go back to the provider (disclosed); private memory
+/// is gated by `allow_private` (the send_context opt-in). Returns
+/// the final text plus the recall ledger for attribution.
+pub fn complete_with_recall<P: EscalationProvider, F>(
+    provider: &P,
+    req: &EscalationRequest,
+    allow_private: bool,
+    mut executor: F,
+) -> Result<(String, crate::pseudo_recall::RecallLedger), String>
+where
+    F: FnMut(&crate::pseudo_recall::RecallRequest) -> crate::pseudo_recall::RecallOutcome,
+{
+    use crate::pseudo_recall::{MarkerParse, RecallLedger, RecallRequest};
+    let mut messages: Vec<serde_json::Value> = vec![serde_json::json!({
+        "role": "system",
+        "content": crate::pseudo_recall::instruction(true),
+    })];
+    if let Some(ctx) = &req.context {
+        if !ctx.trim().is_empty() {
+            messages.push(serde_json::json!({"role":"system","content":ctx}));
+        }
+    }
+    messages.push(serde_json::json!({"role":"user","content":req.prompt}));
+    let mut ledger = RecallLedger::default();
+    let mut use_tools = true;
+    // At most one provider call per recall plus the final answer,
+    // plus one tool-rejection retry.
+    for _round in 0..(crate::pseudo_recall::MAX_RECALLS + 2) {
+        let turn = match provider.complete_turn(&messages, use_tools) {
+            Ok(turn) => turn,
+            Err(e) if use_tools
+                && (e.contains("HTTP 400") || e.contains("HTTP 422")
+                    || e.to_ascii_lowercase().contains("tool")) =>
+            {
+                // Provider does not support tools: marker fallback.
+                use_tools = false;
+                provider.complete_turn(&messages, false)?
+            }
+            Err(e) => return Err(e),
+        };
+        if !turn.tool_calls.is_empty() {
+            let calls_json: Vec<serde_json::Value> = turn
+                .tool_calls
+                .iter()
+                .map(|c| serde_json::json!({
+                    "id": c.id, "type": "function",
+                    "function": {"name": c.name, "arguments": c.arguments.to_string()},
+                }))
+                .collect();
+            messages.push(serde_json::json!({
+                "role": "assistant",
+                "content": turn.content.clone().unwrap_or_default(),
+                "tool_calls": calls_json,
+            }));
+            for call in &turn.tool_calls {
+                let outcome = if call.name != "pseudo_recall" {
+                    ledger.record_malformed(format!(
+                        "unknown tool {:?} rejected; only pseudo_recall is available.",
+                        call.name
+                    ))
+                } else {
+                    match RecallRequest::from_tool_args(&call.arguments) {
+                        Ok(request) => ledger.attempt(&request, allow_private, &mut executor),
+                        Err(reason) => ledger.record_malformed(reason),
+                    }
+                };
+                messages.push(serde_json::json!({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": outcome.to_model_text(),
+                }));
+            }
+            continue;
+        }
+        let content = turn.content.unwrap_or_default();
+        match crate::pseudo_recall::parse_marker(&content) {
+            MarkerParse::None => {
+                if content.trim().is_empty() {
+                    return Err("provider returned empty answer".into());
+                }
+                return Ok((content, ledger));
+            }
+            MarkerParse::Request { request, .. } if !ledger.exhausted() => {
+                let outcome = ledger.attempt(&request, allow_private, &mut executor);
+                messages.push(serde_json::json!({"role":"assistant","content":content}));
+                messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": format!(
+                        "{} Continue your answer using this Tier 1 result; do not repeat the marker unless you need another recall.",
+                        outcome.to_model_text()
+                    ),
+                }));
+            }
+            MarkerParse::Malformed { reason, .. } if !ledger.exhausted() => {
+                let outcome = ledger.record_malformed(reason);
+                messages.push(serde_json::json!({"role":"assistant","content":content}));
+                messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": format!(
+                        "{} Continue your answer; emit a valid marker or none.",
+                        outcome.to_model_text()
+                    ),
+                }));
+            }
+            // Recall budget exhausted: strip the marker, keep text.
+            _ => {
+                let stripped = crate::pseudo_recall::strip_marker(&content);
+                if stripped.trim().is_empty() {
+                    return Err("provider returned only recall markers".into());
+                }
+                return Ok((stripped, ledger));
+            }
+        }
+    }
+    Err("provider recall loop did not converge".into())
 }
 
 /// Route one request through the tiers. `tier1` is the already-tried
@@ -683,5 +895,108 @@ mod tests {
         ] {
             assert!(validate_endpoint(good).is_ok(), "must accept {good}");
         }
+    }
+    #[test]
+    fn recall_loop_tool_calls_marker_fallback_and_privacy() {
+        use crate::pseudo_recall::{RecallKind, RecallOutcome, RecallStatus};
+        // Scripted provider: first turn tool_call, then final answer
+        // that must contain the tool result it was handed.
+        struct Scripted(RefCell<Vec<Result<ProviderTurn, String>>>);
+        impl EscalationProvider for Scripted {
+            fn name(&self) -> &str { "scripted" }
+            fn complete(&self, _req: &EscalationRequest) -> Result<String, String> {
+                Err("unused".into())
+            }
+            fn complete_turn(&self, messages: &[serde_json::Value], _use_tools: bool)
+                -> Result<ProviderTurn, String> {
+                let mut turns = self.0.borrow_mut();
+                if turns.len() == 1 {
+                    // Final turn: assert tool result was delivered.
+                    let tool_msg = messages.iter().rev()
+                        .find(|m| m["role"] == "tool")
+                        .and_then(|m| m["content"].as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    assert!(tool_msg.contains("42"), "tool result missing: {tool_msg}");
+                }
+                turns.remove(0)
+            }
+        }
+        let provider = Scripted(RefCell::new(vec![
+            Ok(ProviderTurn {
+                content: None,
+                tool_calls: vec![ProviderToolCall {
+                    id: "call_1".into(),
+                    name: "pseudo_recall".into(),
+                    arguments: serde_json::json!({"kind":"calculate","query":"6*7"}),
+                }],
+            }),
+            Ok(ProviderTurn { content: Some("It is 42.".into()), tool_calls: vec![] }),
+        ]));
+        let (text, ledger) = complete_with_recall(&provider, &req(), false, |r| {
+            RecallOutcome::answered(r, "42".into(), "exact-math".into(), 1.0, false)
+        }).unwrap();
+        assert_eq!(text, "It is 42.");
+        assert_eq!(ledger.answered(), 1);
+
+        // Marker fallback + private memory refused without opt-in:
+        // executor must never run for the memory request.
+        struct Marker(RefCell<usize>);
+        impl EscalationProvider for Marker {
+            fn name(&self) -> &str { "marker" }
+            fn complete(&self, _req: &EscalationRequest) -> Result<String, String> {
+                let mut n = self.0.borrow_mut();
+                *n += 1;
+                if *n == 1 {
+                    Ok("[[PSEUDO_RECALL {\"kind\":\"memory\",\"query\":\"my address\"}]]".into())
+                } else {
+                    Ok("I cannot recall private memory here.".into())
+                }
+            }
+        }
+        let provider = Marker(RefCell::new(0));
+        let executed = RefCell::new(0);
+        let (text, ledger) = complete_with_recall(&provider, &req(), false, |r| {
+            *executed.borrow_mut() += 1;
+            RecallOutcome::answered(r, "secret".into(), "teacher".into(), 0.9, true)
+        }).unwrap();
+        assert!(text.contains("cannot recall"));
+        assert_eq!(*executed.borrow(), 0, "private executor ran");
+        assert_eq!(ledger.outcomes[0].kind, RecallKind::Memory);
+        assert_eq!(ledger.outcomes[0].status, RecallStatus::Rejected);
+
+        // Tool-rejecting provider (HTTP 400 with tools) retries
+        // marker-only and still answers.
+        struct NoTools;
+        impl EscalationProvider for NoTools {
+            fn name(&self) -> &str { "no-tools" }
+            fn complete(&self, _req: &EscalationRequest) -> Result<String, String> {
+                Ok("plain answer".into())
+            }
+            fn complete_turn(&self, messages: &[serde_json::Value], use_tools: bool)
+                -> Result<ProviderTurn, String> {
+                if use_tools {
+                    return Err("provider HTTP 400: tools not supported".into());
+                }
+                // Default single-shot path via complete().
+                let prompt = messages.iter().rev()
+                    .find(|m| m["role"] == "user")
+                    .and_then(|m| m["content"].as_str()).unwrap_or_default();
+                Ok(ProviderTurn {
+                    content: Some(format!("answer to {prompt}")),
+                    tool_calls: vec![],
+                })
+            }
+        }
+        let (text, ledger) = complete_with_recall(&NoTools, &req(), false, |r| {
+            RecallOutcome::declined(r, "unused")
+        }).unwrap();
+        assert!(text.contains("hard question"));
+        assert_eq!(ledger.attempts(), 0);
+
+        // Disclosure names the recall data flow.
+        let d = EscalationConfig::default().disclosure();
+        assert!(d.contains("pseudo_recall"), "{d}");
+        assert!(d.contains("private-memory recalls are refused"), "{d}");
     }
 }

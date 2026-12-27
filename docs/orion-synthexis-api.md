@@ -6,6 +6,33 @@ advantage of it. The API therefore presents one intelligence with tier
 attribution, not a bare generator: deterministic/conversational tiers
 answer first, generation is an escalation ("expert wake").
 
+## Pseudo-AI recall from escalated tiers (2026-12-27)
+
+Escalation is no longer one-way. After Tier 1 declines and Tier 2
+(No-Auth/BYOK APIs) or Tier 3 (local GGUF) takes over, that tier may
+recall Tier 1 mid-answer for exact sub-tasks — calculation, retrieval,
+code verification, structured solving, memory, or general Pseudo-AI —
+via the bounded `pseudo_recall` protocol (`src/pseudo_recall.rs`):
+
+- Tier 2 providers are offered the OpenAI `pseudo_recall` function
+  tool; providers rejecting tools are retried marker-only, and a text
+  marker `[[PSEUDO_RECALL {"kind":"calculate","query":"..."}]]` in any
+  reply is honored as fallback.
+- Tier 3 GGUF uses the marker protocol: generation pauses at the
+  marker, Tier 1 runs locally, and generation resumes in a new segment
+  with the verified result (or honest decline) in context.
+- At most 4 recall attempts per answer; duplicates and malformed
+  requests are rejected and count against the cap (loop prevention).
+  Recall results pass the Tier 1 CfC+DEQ brain bottleneck and are
+  attributed in `orion_synthexis.pseudo_recall` response metadata.
+- Privacy: Tier 2 recall requests and results are sent back to the
+  provider (stated in the escalation disclosure). Private-memory
+  recalls and private-mechanism results are refused unless the user
+  enabled `send_context`; the public profile never reaches Tier 2.
+  Tier 3 is local, so private recall is permitted there (the
+  generation-memory toggle still applies).
+- `pseudo_recall` is also a direct tool in `GET /v1/orion-synthexis/tools`.
+
 ## Models (OpenAI-compatible)
 
 `GET /v1/models` exposes exactly one model ID: `orion-synthexis`. Chat and

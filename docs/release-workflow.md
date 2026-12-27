@@ -18,7 +18,7 @@ The new signer differs from the certificate used by v0.3.10/v0.3.9. Those instal
 
 The Windows `.exe` and `.zip` receive detached Sigstore bundles, but this candidate does not perform native Authenticode signing. Windows-trusted signing would require the existing code-signing PFX and password to be available to CI, plus an Authenticode signing step.
 
-v0.3.11 is a validation candidate adding bounded support traces and single-premise counterfactual checks, HDC variable binding/unbinding with orthogonal updates, and bounded decomposition/re-query/scoring for supported procedural questions. It builds on v0.3.10; the recurrent-core study is excluded. A passing package build is not production readiness: this remains validation-only and makes no frontier-parity claim. Earlier release details below are historical.
+v0.3.19 is a validation candidate adding the Craft Anything sidecar harness integration, bounded Pseudo-AI recall for Tier 2/Tier 3, and STANBEYOND Spark in the Craft engine catalog (additive; Unity/Unreal/Godot/Rust kept). It builds on v0.3.18. A passing package build is not production readiness: this remains validation-only and makes no frontier-parity claim. Earlier release details below are historical.
 
 ## Pre-release gates
 

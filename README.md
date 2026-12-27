@@ -1,13 +1,13 @@
 # Synthexis KeimKern Studio
 
 **Repository slug:** `synthexis-keimkern-studio`  
-**Current package version:** `0.3.18` (validation-only; not production-ready)
+**Current package version:** `0.3.19` (validation-only; not production-ready)
 
 Synthexis KeimKern Studio is a GUI-first research project for **one unified executive architecture** — Pseudo-AI, the calculator, and the recurrent reasoning core are stages of a single executive, not separate modules or sidecars (Stanley's framing, 2026-12-26) — plus **Chimera Memory Layers as the shared memory layer across all tiers** (Tier 1 executive, Tier 2 No-Auth/BYOK APIs, Tier 3 local GGUF) via the `ChimeraState` bus, with escalation to No-Auth/BYOK APIs and local GGUF. Chimera is not absorbed solely into Tier 1 and is not a Tier-1-only stage; cross-tier trace capture/apply is preserved. **Seed AI / seedification was removed on 2026-12-25** (Stanley: "the seed stuff has turned out to be more effort than it is worth"); weights are stored (packed ternary/int8 + residuals), never regenerated from seeds. This repository contains an early, bounded prototype (CPU, with optional wgpu GPU kernels)—not a completed general-purpose language model, semantic coding agent, or finished harness.
 
 **One executive architecture, staged; Chimera shared across tiers:** every Tier 1 answer is produced by one executive pipeline — perception (including calculator numeric perception) → the 100M reasoning core → candidate generation → verification → selection — reading/writing the shared Chimera Memory Layers through the `ChimeraState` bus. That same Chimera memory is shared with Tier 2 (No-Auth/BYOK) and Tier 3 (GGUF): all tiers capture/apply traces through the bus, so Chimera belongs to no single tier. "Pseudo-AI", "calculator grounding", and "reasoning core" name stages/mechanisms inside the Tier 1 executive, not bolt-ons beside it; separate source files, lazy loading, and settings toggles are packaging and executive stage controls (how much of a stage runs), not separate AIs. (StanPress distinction: the Orion-Synthexis plugin has no GGUF/API tiers, so there Chimera is fully unified inside the one executive.) The selection-path unification, interconnection, latency/parity, and citation-hedge fixes landed 2026-12-26 (v0.3.14–v0.3.18); the hedge-fixed full benchmark pass 1 (preset OFF, pre-memory) measured **7,698/19,221 = 40.05%**, with pass 2 (9B post-memory) dropped per Stanley's 30-second inference-speed rule — see [docs/benchmarks/pseudo-benchmarks.md](docs/benchmarks/pseudo-benchmarks.md).
 
-**Escalation tiers (2026-12-25):** Tier 1 — the unified executive above — answers first. Tier 2 No-Auth APIs and BYOK APIs share one tier — outbound **OFF by default**, explicit opt-in, only the current prompt sent unless context sharing is separately enabled, BYOK keys are the user's own (env-var referenced, never stored/shared). Tier 3 local GGUF is the **final**, offline tier (lazy load). The Chimera Memory Layers / `ChimeraState` bus are shared across all three tiers (cross-tier trace capture/apply preserved); verified Tier 2/3 answers distill back through that shared memory so repeats answer locally.
+**Escalation tiers (2026-12-25):** Tier 1 — the unified executive above — answers first. Tier 2 No-Auth APIs and BYOK APIs share one tier — outbound **OFF by default**, explicit opt-in, only the current prompt sent unless context sharing is separately enabled, BYOK keys are the user's own (env-var referenced, never stored/shared). Tier 3 local GGUF is the **final**, offline tier (lazy load). The Chimera Memory Layers / `ChimeraState` bus are shared across all three tiers (cross-tier trace capture/apply preserved); verified Tier 2/3 answers distill back through that shared memory so repeats answer locally. Escalated tiers can also recall Tier 1 mid-answer via bounded `pseudo_recall` (OpenAI tool_calls or text marker for Tier 2, marker generation segments for Tier 3; max 4/answer, duplicates rejected, private memory gated by the context-sharing opt-in for Tier 2) — see docs/orion-synthexis-api.md.
 
 **Reasoning-core stage (2026-12-25):** a ~104M-parameter recurrent latent reasoning core (Chimera formula, d=768, 12 macro-blocks, no token head, no persistent-memory role) as the executive's latent-reasoning stage, between perception/shared-Chimera-memory access and candidate generation (the core itself has no persistent-memory role; persistent memory is the cross-tier Chimera layers). Its presets are an executive stage control for effective reasoning **compute**, not stored knowledge and not an optional add-on model: Off = single pass, **1B = 10 passes (default)**, 4B = 40, 9B = 90 (loops × JEPA-guided branches, FiLM conditioning, anchor re-injection, calculator checkpoints, adaptive halting). Stored packed ternary ≈ 25 MB / Q8 ≈ 104 MB. See [docs/reasoning-core.md](docs/reasoning-core.md). Architecture additions (sleep consolidation, calibrated router, proof-carrying answers, code verification loop, multi-hop retrieval, skill library, injection isolation, latency governor, per-user adapters) are documented there too.
 
@@ -322,7 +322,7 @@ cargo test --locked --no-fail-fast
 cargo fmt --all -- --check
 ```
 
-These commands are for building and validating the application, not for the intended GUI-first training workflow. See [`docs/release-notes-v0.3.18.md`](docs/release-notes-v0.3.18.md) for the current v0.3.18 release notes ([`RELEASE-NOTES.md`](RELEASE-NOTES.md) is the historical v0.3.11 notes) and [`docs/release-workflow.md`](docs/release-workflow.md) for release details; the v0.3.0 package notes below are historical.
+These commands are for building and validating the application, not for the intended GUI-first training workflow. See [`docs/release-notes-v0.3.19.md`](docs/release-notes-v0.3.19.md) for the current v0.3.19 release notes ([`RELEASE-NOTES.md`](RELEASE-NOTES.md) is the historical v0.3.11 notes) and [`docs/release-workflow.md`](docs/release-workflow.md) for release details; the v0.3.0 package notes below are historical.
 
 ## Community knowledge contributions
 
@@ -379,10 +379,40 @@ RTX 3070 validation. The v0.3.4 release remains validation-only and does not
 clear these product-readiness gates. See the
 [release workflow](docs/release-workflow.md).
 
-## Craft Anything (planned)
+## Craft Anything (implemented locally, unreleased)
 
-Craft Anything integration is planned for a later round — plan only in
-this release, no code shipped: [docs/craft-anything-plan.md](docs/craft-anything-plan.md).
+Craft Anything (upstream `storytold/craft-anything` `fa670de`,
+v0.8.0, MIT OR Apache-2.0; 320 MCP tools) is integrated as a
+clean-room build harness surface of Orion-Synthexis — not a model,
+and no upstream code or model weights are bundled. The sidecar is
+user-installed (`craft-anything-cli`, discovered via
+`$KEIMKERN_CRAFT_ANYTHING_BIN`, then bundled-adjacent beside the
+Studio executable, then `PATH`) and driven through
+`GET`/`POST /v1/orion-synthexis/craft-anything` and the
+`craft_anything` tool, with `tier: "craft-anything"` attribution.
+Rebuilds run Study → Build → Check → Ready, Clean room by default
+(Deep requires `"mode": "deep"` plus `"deep_acknowledged": true`);
+mutating actions
+(`rebuild_start`, `job_cancel`, `job_answer`, `configure_backend`,
+`mcp_call`, `engine_download`, `engine_scaffold`) require explicit
+`confirm: true` in `args`. Rebuilds can target an engine
+(`"engine": "unity" | "unreal" | "godot" | "rust" | "spark"`, GUI
+dropdown included); the selection briefs Craft on that engine's
+project format, scripting and check step. STANBEYOND Spark v0.1.2 is
+discovered via `$KEIMKERN_SPARK_BIN`, the KeimKern engine store, or
+`PATH`, and can be downloaded from its pinned GitHub release only via
+the explicit confirm-gated `engine_download` action (checksum-verified
+or SHA-256-recorded, atomic, never auto-installed or auto-run; Linux
+prefers the portable AppImage, the `.deb`/APK are listed but never
+installed, no macOS target); `engine_scaffold` writes a minimal Spark
+project (project/scene JSON, Lua + STANBEYOND Basic, MCP guidance). The routes
+inherit the private API's bearer-token auth and limits and are
+absent from the public profile; no shell invocation, no autonomous
+publishing, no secrets handed to the sidecar, and Android reports
+the integration unavailable. Real-sidecar/agent/hardware runs are
+still untested, and nothing is pushed or released yet. Guide:
+[docs/craft-anything.md](docs/craft-anything.md); implementation
+record: [docs/craft-anything-plan.md](docs/craft-anything-plan.md).
 
 - Clustering (v0.3.10): general universal device pool (ADB/USB-NCM/mDNS/WireGuard/LAN), capability probe (RAM/VRAM/bandwidth/ISA), tensor-split/MoE allocator, weak-node specialists, hot-swap hysteresis/checkpoint, pool tiers, Q4 KV, swap/RAM-Boost guard, pre-cache planning; exact profiles for Stanley's fleet (N4000 HP Stream + Phaser 360, i9+RTX 3070, OptiPlex 3010 i3-3220 MoE vault, Duet 5, Pixel 7 Pro, moto g stylus 2025, Nord N200, Tab A7 Lite, Honor P20 Lite) plus generic unknown-device profile — see [docs/clustering.md](docs/clustering.md). Simulated-fleet tested; real-node RPC execution needs hardware proof.
 - Bug-hunt hardening (v0.3.10): cluster fuzz/backtracking/NaN/checkpoint guards, unicode/recursion panic fixes, prompt `file:` local-read removal, API bind-token/CORS/Host/worker/session limits, isolated public-profile brain, context-keyed exact cache, training/video/corpus caps, attachment routing.

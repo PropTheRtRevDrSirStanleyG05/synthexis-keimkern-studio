@@ -30,6 +30,8 @@ pub mod community_contributions;
 pub mod community_contributions_ui;
 pub mod community_knowledge;
 pub mod conversational;
+pub mod craft_anything;
+pub mod craft_engines;
 pub mod core_multimodal;
 mod corpus_index;
 mod corpus_semantics;
@@ -93,6 +95,7 @@ pub mod pseudo_foundations;
 pub mod pseudo_hypernet;
 pub mod pseudo_ir;
 pub mod pseudo_longform;
+pub mod pseudo_recall;
 pub mod pseudo_structured;
 pub mod pseudo_corpus;
 pub mod pseudo_kb;
@@ -8110,6 +8113,10 @@ impl SeedCoreApp {
         ui.add_space(8.0);
         ui.group(|ui| {
             cluster::cluster_panel(ui);
+        });
+        ui.add_space(8.0);
+        ui.group(|ui| {
+            craft_anything::craft_panel(ui);
         });
         ui.add_space(8.0);
         ui.group(|ui| {
