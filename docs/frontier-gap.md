@@ -13,7 +13,12 @@ perception/attribution gaps that were then fixed (calculator gate on
 Core/Expert tiers, preset env, word-problem perception). No updated
 benchmark doc was published; Dec 23 results stand and are not hidden.
 Rerun only when Stanley orders it, same Off/9B protocol, new-vs-old
-side by side.
+side by side. **Update 2026-12-26 (later): Stanley ordered the reruns;
+unified pass 1 = 7,188 (37.40%), interconnection/latency rerun =
+7,054 (36.70%, citation-hedge NLI collapse), hedge-fixed v0.3.17
+rerun = 7,698/19,221 = 40.05% pre-memory preset OFF; pass 2 9B
+dropped per his 30-second inference-speed rule. Consolidated record:
+docs/benchmarks/pseudo-benchmarks.md.**
 
 All items are local-only work; nothing was pushed, tagged, or
 released. No frontier/parity claim is made anywhere below — gains are

@@ -14,6 +14,7 @@ Consolidated 2026-12-26 per Stanley: every benchmark run in one place, old resul
 | Dec 23 exact-reference-memory repeat | 16,554 / 18,925 / 19,221 | 86.12% | Exposure-assisted retrieval, not learned weights; hits 15,344, hit precision 98.39%, no-hit 37.58% |
 | Dec 26 aborted pass 1 (pre-unification) | 7,183 / — / 19,221 | 37.4% | Identical per-suite: calculator/code-verify/reasoning were sidecars, selection unchanged; run2 partial (32/46 suites) also identical |
 | **Dec 26 pass 1 pre-memory, preset OFF, unified executive (v0.3.14, 063ed46)** | **7,188 / 17,723 / 19,221** | **37.40%** | **+3 vs Dec 23 baseline (+0.016 pp)** |
+| **Dec 26/27 pass 1 rerun, preset OFF, interconnection+latency+hedge-fix (v0.3.17, 58899f9)** | **7,698 / 18,081 / 19,221** | **40.05%** | **+510 vs unified pass 1 (7,188), +513 vs Dec 23 baseline, +94 vs Dec 19 max corpus run (7,604)** |
 | Dec 26 pass 2 post-memory, preset 9B | could-not-complete | — | See infeasibility section below; memory built (46 files, 15,337 records), 0/46 suites finished in 9 min before stop |
 | **Dec 26 pass 1 rerun, preset OFF, interconnection+latency/parity (v0.3.16, 378c29d)** | **7,054 / 16,651 / 19,221** | **36.70%** | **−134 vs unified pass 1, −131 vs Dec 23; math/knowledge gains outweighed by NLI collapse (see below)** |
 | Dec 26 pass 2 rerun, preset 9B, timeout 600s | dropped per Stanley 30s rule | — | Memory built (46 files, 15,337 records); 0 suites/cases completed in first ~40s, speed unchanged vs 45.8s/case, dropped, no number claimed |
@@ -122,3 +123,104 @@ Same 46 suites, selected rows, prompts, scorers as Dec 23; cached datasets. Rele
 ## Historical docs
 
 - [Dec 19 first run](pseudo-benchmarks-2026-12-19.md) · [rerun](pseudo-benchmarks-rerun-2026-12-19.md) · [boost](pseudo-benchmarks-boost-2026-12-19.md) · [max](pseudo-benchmarks-max-2026-12-19.md) · [Dec 23 comparison](pseudo-benchmarks-2026-12-23.md)
+
+## Dec 26/27 hedge-fixed rerun pass 1 (v0.3.17) — new headline
+
+**7,698 / 18,081 answered / 19,221 = 40.05%**, preset OFF pre-memory, 4 shards x 2 jobs, escalation off, corpus parity bound (.kbin sidecar). +510 vs unified-executive pass 1 (7,188 = 37.40%), +513 vs Dec 23 baseline (7,185), +94 vs Dec 19 max corpus run (7,604 = 39.6%). The v0.3.16 rerun (7,054) NLI collapse was citation-hedge format breakage, fixed in v0.3.17 (ANLI 173, CB 12, MNLI 230, XNLI 241 restored). Pass 2 post-memory 9B dropped per Stanley 30-second rule: 600s case timeout applied, 0 suites in probe window, inference rate unchanged (~45.8s/case prior probe); no pass-2 number claimed, Dec 23 memory repeat 86.12% remains last completed post-memory result.
+
+Mechanism counts: calculator calculations=653 corrected=5 hedged=3, executive winner=calculator 83 + compositional 17, agree 299, structured-no-competitor 11218, citation checked=2707 hedged cases=2280 (metadata-only for structured), code-verify blocks=421 unverified=317 repair applied=0, router abstain/escalate 0/0. Latency mean 693ms p95 1508ms max 15412ms. Taxonomy failures 11,523: reasoning 5,553 (48.2%), parse 2,020 (17.5%), arithmetic 1,984 (17.2%), missing-knowledge 1,961 (17.0%), format 5.
+
+| Suite | Dec 26 unified pass1 | Hedge-fixed rerun | Delta |
+|---|---:|---:|---:|
+
+| ag_news | 345/500/500 | 351/500/500 | +6 |
+
+| aime24 | 0/29/30 | 0/29/30 | +0 |
+
+| anli_r3 | 172/499/500 | 173/500/500 | +1 |
+
+| aqua_rat | 67/246/254 | 69/246/254 | +2 |
+
+| arc_challenge | 126/500/500 | 125/500/500 | -1 |
+
+| arc_easy | 159/500/500 | 263/500/500 | +104 |
+
+| bbh_boolean | 250/250/250 | 250/250/250 | +0 |
+
+| bbh_tracking | 208/250/250 | 208/250/250 | +0 |
+
+| boolq | 304/500/500 | 304/500/500 | +0 |
+
+| cb | 12/56/56 | 12/56/56 | +0 |
+
+| commonsenseqa | 118/500/500 | 164/500/500 | +46 |
+
+| copa | 50/100/100 | 64/100/100 | +14 |
+
+| drop | 32/303/304 | 31/304/304 | -1 |
+
+| gsm8k | 20/500/500 | 24/500/500 | +4 |
+
+| hellaswag | 155/500/500 | 155/500/500 | +0 |
+
+| hotpotqa | 1/7/500 | 16/134/500 | +15 |
+
+| humaneval | 15/164/164 | 15/164/164 | +0 |
+
+| imdb | 363/500/500 | 364/500/500 | +1 |
+
+| lambada | 0/10/500 | 0/10/500 | +0 |
+
+| logiqa_agieval | 150/500/500 | 150/500/500 | +0 |
+
+| math | 22/489/500 | 33/489/500 | +11 |
+
+| mbpp | 18/257/257 | 18/257/257 | +0 |
+
+| medmcqa | 146/500/500 | 152/500/500 | +6 |
+
+| mmlu | 119/499/500 | 130/499/500 | +11 |
+
+| mmlu_pro | 58/499/500 | 64/500/500 | +6 |
+
+| mnli | 230/500/500 | 230/500/500 | +0 |
+
+| mrpc | 274/408/408 | 274/408/408 | +0 |
+
+| openbookqa | 165/500/500 | 128/500/500 | -37 |
+
+| paws | 233/500/500 | 233/500/500 | +0 |
+
+| piqa | 271/500/500 | 292/500/500 | +21 |
+
+| qasc | 42/500/500 | 168/500/500 | +126 |
+
+| qnli | 387/500/500 | 387/500/500 | +0 |
+
+| qqp | 321/500/500 | 321/500/500 | +0 |
+
+| race | 205/500/500 | 203/500/500 | -2 |
+
+| rte | 166/277/277 | 166/277/277 | +0 |
+
+| sciq | 181/500/500 | 301/500/500 | +120 |
+
+| siqa | 197/500/500 | 200/500/500 | +3 |
+
+| squad | 254/495/500 | 254/496/500 | +0 |
+
+| sst2 | 339/500/500 | 344/500/500 | +5 |
+
+| svamp | 62/300/300 | 77/300/300 | +15 |
+
+| triviaqa | 2/14/500 | 52/241/500 | +50 |
+
+| truthfulqa_mc1 | 162/500/500 | 146/500/500 | -16 |
+
+| wic | 264/500/500 | 264/500/500 | +0 |
+
+| winogrande | 252/500/500 | 252/500/500 | +0 |
+
+| wnli | 30/71/71 | 30/71/71 | +0 |
+
+| xnli_en | 241/500/500 | 241/500/500 | +0 |

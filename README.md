@@ -5,7 +5,7 @@
 
 Synthexis KeimKern Studio is a GUI-first research project for **one unified executive architecture** — Pseudo-AI, the calculator, and the recurrent reasoning core are stages of a single executive, not separate modules or sidecars (Stanley's framing, 2026-12-26) — plus **Chimera Memory Layers as the shared memory layer across all tiers** (Tier 1 executive, Tier 2 No-Auth/BYOK APIs, Tier 3 local GGUF) via the `ChimeraState` bus, with escalation to No-Auth/BYOK APIs and local GGUF. Chimera is not absorbed solely into Tier 1 and is not a Tier-1-only stage; cross-tier trace capture/apply is preserved. **Seed AI / seedification was removed on 2026-12-25** (Stanley: "the seed stuff has turned out to be more effort than it is worth"); weights are stored (packed ternary/int8 + residuals), never regenerated from seeds. This repository contains an early, bounded prototype (CPU, with optional wgpu GPU kernels)—not a completed general-purpose language model, semantic coding agent, or finished harness.
 
-**One executive architecture, staged; Chimera shared across tiers:** every Tier 1 answer is produced by one executive pipeline — perception (including calculator numeric perception) → the 100M reasoning core → candidate generation → verification → selection — reading/writing the shared Chimera Memory Layers through the `ChimeraState` bus. That same Chimera memory is shared with Tier 2 (No-Auth/BYOK) and Tier 3 (GGUF): all tiers capture/apply traces through the bus, so Chimera belongs to no single tier. "Pseudo-AI", "calculator grounding", and "reasoning core" name stages/mechanisms inside the Tier 1 executive, not bolt-ons beside it; separate source files, lazy loading, and settings toggles are packaging and executive stage controls (how much of a stage runs), not separate AIs. (StanPress distinction: the Orion-Synthexis plugin has no GGUF/API tiers, so there Chimera is fully unified inside the one executive.) A selection-path unification fix is in progress (2026-12-26) so candidates from the generation stage compete in the executive's selection stage rather than an early route pre-empting later candidates; no benchmark result is claimed for it yet.
+**One executive architecture, staged; Chimera shared across tiers:** every Tier 1 answer is produced by one executive pipeline — perception (including calculator numeric perception) → the 100M reasoning core → candidate generation → verification → selection — reading/writing the shared Chimera Memory Layers through the `ChimeraState` bus. That same Chimera memory is shared with Tier 2 (No-Auth/BYOK) and Tier 3 (GGUF): all tiers capture/apply traces through the bus, so Chimera belongs to no single tier. "Pseudo-AI", "calculator grounding", and "reasoning core" name stages/mechanisms inside the Tier 1 executive, not bolt-ons beside it; separate source files, lazy loading, and settings toggles are packaging and executive stage controls (how much of a stage runs), not separate AIs. (StanPress distinction: the Orion-Synthexis plugin has no GGUF/API tiers, so there Chimera is fully unified inside the one executive.) The selection-path unification, interconnection, latency/parity, and citation-hedge fixes landed 2026-12-26 (v0.3.14–v0.3.17); the hedge-fixed full benchmark pass 1 (preset OFF, pre-memory) measured **7,698/19,221 = 40.05%**, with pass 2 (9B post-memory) dropped per Stanley's 30-second inference-speed rule — see [docs/benchmarks/pseudo-benchmarks.md](docs/benchmarks/pseudo-benchmarks.md).
 
 **Escalation tiers (2026-12-25):** Tier 1 — the unified executive above — answers first. Tier 2 No-Auth APIs and BYOK APIs share one tier — outbound **OFF by default**, explicit opt-in, only the current prompt sent unless context sharing is separately enabled, BYOK keys are the user's own (env-var referenced, never stored/shared). Tier 3 local GGUF is the **final**, offline tier (lazy load). The Chimera Memory Layers / `ChimeraState` bus are shared across all three tiers (cross-tier trace capture/apply preserved); verified Tier 2/3 answers distill back through that shared memory so repeats answer locally.
 
@@ -63,10 +63,18 @@ these), and 4/4 deliberately wrong drafts corrected/hedged by the gate
 
 ### Current public-suite comparison
 
-The Pseudo-AI-only 46-suite reconstruction was run against Synthexis revision
-`e4350feebffa401fa0ef7a8395049b01be6f1c56`. The baseline and the same-question
-exact-reference-memory-assisted repeat are reported separately in the
-[benchmark report](docs/benchmarks/pseudo-benchmarks-2026-12-23.md). The repeat
+The consolidated 46-suite record (Dec 19/23 runs, Dec 26 unified /
+interconnection / latency-parity reruns, and the v0.3.17 hedge-fixed
+rerun) is in
+[docs/benchmarks/pseudo-benchmarks.md](docs/benchmarks/pseudo-benchmarks.md),
+old and new results side by side. Latest: pass 1 pre-memory, preset
+OFF, **7,698/19,221 = 40.05%** (v0.3.17, `58899f9`); pass 2
+post-memory 9B dropped per Stanley's 30-second rule (inference rate
+unchanged), so the Dec 23 exact-reference-memory repeat below remains
+the last completed post-memory result. The Dec 23 baseline/repeat were
+run against Synthexis revision
+`e4350feebffa401fa0ef7a8395049b01be6f1c56` and are reported in the
+[Dec 23 benchmark report](docs/benchmarks/pseudo-benchmarks-2026-12-23.md). The repeat
 is not an independent held-out result or evidence of learned-weight
 performance. Only aggregate scores are intended for publication; raw benchmark
 questions, labels and memory files remain local. The report states source
@@ -314,7 +322,7 @@ cargo test --locked --no-fail-fast
 cargo fmt --all -- --check
 ```
 
-These commands are for building and validating the application, not for the intended GUI-first training workflow. See [`RELEASE-NOTES.md`](RELEASE-NOTES.md) for v0.3.11 release notes and [`docs/release-workflow.md`](docs/release-workflow.md) for release details; the v0.3.0 package notes below are historical.
+These commands are for building and validating the application, not for the intended GUI-first training workflow. See [`docs/release-notes-v0.3.17.md`](docs/release-notes-v0.3.17.md) for the current v0.3.17 release notes ([`RELEASE-NOTES.md`](RELEASE-NOTES.md) is the historical v0.3.11 notes) and [`docs/release-workflow.md`](docs/release-workflow.md) for release details; the v0.3.0 package notes below are historical.
 
 ## Community knowledge contributions
 
