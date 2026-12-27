@@ -2863,11 +2863,15 @@ fn wp_parse(original: &str) -> Option<Wp> {
         return None;
     }
     // Ordinals (1st, 2nd, ...) are positions, not quantities here.
+    // Suffix-strip, never split_at(len-2): that panics mid-char on
+    // multibyte tokens ("león" split at byte 3, inside 'ó' — DROP
+    // runner panic; IPA token with 'ə' likewise in SQuAD).
     if flat.iter().any(|t| {
-        let (digits, suffix) = t.split_at(t.len().saturating_sub(2));
-        t.len() > 2
-            && digits.chars().all(|c| c.is_ascii_digit())
-            && matches!(suffix, "st" | "nd" | "rd" | "th")
+        ["st", "nd", "rd", "th"].iter().any(|suf| {
+            t.strip_suffix(suf).is_some_and(|digits| {
+                !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+            })
+        })
     }) {
         return None;
     }
@@ -6291,5 +6295,23 @@ mod tests {
         ] {
             assert!(word_problem(q).is_none(), "must abstain: {q} -> {:?}", word_problem(q));
         }
+    }
+
+    #[test]
+    fn multibyte_tokens_no_char_boundary_panic() {
+        // Regression: ordinal check split_at(len-2) panicked inside
+        // 'ó' (DROP "Nuevo León", byte 3) and 'ə' (SQuAD IPA token).
+        for q in [
+            "Nuevo León had 30 apples. Chiapas had 3 apples. How many more apples did Nuevo León have?",
+            "The word is pronounced ˈnjuːkɑːsəl and there are 1974 people. How many people are there?",
+            "María bought 5 piñatas. José bought 2 piñatas. How many piñatas did they buy in total?",
+        ] {
+            let _ = word_problem(q); // must not panic; answer or abstain
+            let _ = ask(q);
+        }
+        // Ordinal abstention still fires for real ordinals.
+        assert!(word_problem(
+            "Ana finished 1st and Ben finished 2nd in a race with 9 runners. How many runners were there?"
+        ).is_none());
     }
 }

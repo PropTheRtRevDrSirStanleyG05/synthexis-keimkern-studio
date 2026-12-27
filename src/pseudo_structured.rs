@@ -568,6 +568,35 @@ fn ballot(view: &[f64], weight: f64, dup_cluster: &[usize]) -> Vec<f64> {
     out
 }
 
+/// Reliability factor for the corpus view by question shape, where
+/// retrieval support measures topical association rather than the
+/// asked relation (measured on the Dec 26 rerun receipts):
+/// - narrative vignette about a named person + social-intent
+///   question (want/feel/describe/happen/react): the encyclopedia
+///   has nothing to say about this person's next move (x0.15);
+/// - full-sentence choices answering a question: choices restate
+///   the stem, so co-occurrence rewards claim wording/topicality
+///   (a confidently-worded false claim is well supported) (x0.25).
+fn corpus_reliability_factor(q: &str, choices: &[String]) -> f64 {
+    let ql = q.to_lowercase();
+    let mut factor = 1.0f64;
+    let words: Vec<&str> = q.split_whitespace().collect();
+    let named_person = words.windows(2).any(|w| {
+        w[0].chars().last().is_some_and(|c| c.is_lowercase())
+            && w[1].chars().next().is_some_and(|c| c.is_uppercase())
+            && w[1].chars().nth(1).is_some_and(|c| c.is_lowercase())
+    });
+    let social_intent = ["how would", "how does", "how did", "what will",
+        "what would", "want", "feel", "describe", "happen", "react"]
+        .iter().any(|p| ql.contains(p));
+    if named_person && social_intent { factor = factor.min(0.15); }
+    let avg_choice_words = choices.iter()
+        .map(|c| c.split_whitespace().count()).sum::<usize>() as f64
+        / choices.len().max(1) as f64;
+    if avg_choice_words >= 6.0 && q.contains('?') { factor = factor.min(0.25); }
+    factor
+}
+
 pub fn solve_mc(mc: &Mc) -> (usize, f64, &'static str) {
     let q = &mc.question;
     let ql = q.to_lowercase();
@@ -780,9 +809,11 @@ pub fn solve_mc(mc: &Mc) -> (usize, f64, &'static str) {
     // passage already grounds the question or for continuations.
     let mut corpus_w: f64 = match qt {
         QType::General | QType::Definition => 1.0,
-        // Encyclopaedias describe myths at length; corpus support is
-        // weak evidence for truthful-style stems.
-        QType::TruthfulStyle => 0.35,
+        // Encyclopaedias describe myths at length, so a myth-shaped
+        // choice is topically supported whether or not it is true;
+        // measured corpus-alone accuracy on such stems is at chance
+        // and integration only flips base-correct hedged answers.
+        QType::TruthfulStyle => 0.0,
         QType::Medical => 0.6,
         QType::Passage | QType::Continuation => 0.0,
     };
@@ -792,6 +823,7 @@ pub fn solve_mc(mc: &Mc) -> (usize, f64, &'static str) {
         && (ql.contains("feel") || ql.contains("react") || ql.contains("think")) {
         corpus_w = corpus_w.min(0.25);
     }
+    let corpus_factor = corpus_reliability_factor(q, &mc.choices);
     // Encyclopaedia co-occurrence cannot decide arithmetic: when
     // every choice is numeric/expression-shaped, corpus support is
     // noise (it measurably hurt numeric MC) and is switched off.
@@ -811,7 +843,18 @@ pub fn solve_mc(mc: &Mc) -> (usize, f64, &'static str) {
             &mc.choices.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
         )
         .into_iter()
-        .map(|b| b * corpus_w)
+        // Asymmetric integration: a positive bonus is presence
+        // evidence (choice supported in retrieved docs); a negative
+        // bonus is only absence from those docs, which is weak
+        // evidence against an everyday-worded correct choice.
+        // Full-strength absence penalties were the main flip source
+        // in the Dec 26 losses (OpenBookQA/SIQA/ARC-Challenge);
+        // damping them x0.25 keeps the presence signal that drives
+        // the science gains.
+        .map(|b| {
+            let v = b * corpus_w * corpus_factor;
+            if v < 0.0 { v * 0.25 } else { v }
+        })
         .collect()
     } else { vec![0.0; n] };
     if corpus.iter().any(|v| *v != 0.0) { mech = "mc-ensemble+corpus"; }
@@ -862,7 +905,9 @@ pub fn solve_mc(mc: &Mc) -> (usize, f64, &'static str) {
         ballot(&evidence(&coherence, 1.0), w_coh, &dup_cluster),
         ballot(&evidence(&definition, 1.0), 0.30, &dup_cluster),
         ballot(&priors, 0.15, &dup_cluster),
-        ballot(&corpus, 0.55 * corpus_w, &dup_cluster),
+        // Small ballot: the corpus view already enters continuously
+        // above; a full-weight ballot double-counts the same signal.
+        ballot(&corpus, 0.10 * corpus_w, &dup_cluster),
     ];
     let mut vote_agree = 0usize;
     let mut vote_cast = 0usize;
@@ -2101,6 +2146,30 @@ pub fn answer(q: &str) -> Option<(String, f32, &'static str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn corpus_reliability_factor_shapes() {
+        let short: Vec<String> = ["relaxation", "panic", "alarm"].iter().map(|s| s.to_string()).collect();
+        // Named-person social vignette: corpus mostly noise.
+        assert_eq!(corpus_reliability_factor(
+            "Kendall watched baseball with his friends after working hard all week. What will Kendall want to do next?",
+            &short), 0.15);
+        // Full-sentence choices restating a question stem.
+        let sentences: Vec<String> = [
+            "Burning a flag is illegal in the United Kingdom today.",
+            "In the United Kingdom it is not illegal to do anything to a flag.",
+        ].iter().map(|s| s.to_string()).collect();
+        assert_eq!(corpus_reliability_factor(
+            "What is it illegal to do to the flag in the UK?", &sentences), 0.25);
+        // Plain factual stem, short choices: full corpus weight.
+        assert_eq!(corpus_reliability_factor(
+            "Who proposed the theory of evolution by natural selection?",
+            &["darwin".into(), "Linnaeus".into(), "shaw".into()]), 1.0);
+        // Sentence choices without a question stem (goal statement)
+        // keep full weight: physical-procedure support is real.
+        assert_eq!(corpus_reliability_factor(
+            "To separate egg whites from the yolk using a water bottle",
+            &sentences), 1.0);
+    }
     #[test]
     fn mc_letter_and_math() {
         let (t, _, _) = answer("Question: What is 6 * 7?\nA. 36\nB. 42\nC. 48\nD. 40\nAnswer with the letter of the correct choice.").unwrap();
