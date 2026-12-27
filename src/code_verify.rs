@@ -1,9 +1,13 @@
 //! Code verification (Stanley, Phase 2, 2026-12-26): ALL practical
-//! code-verification mechanisms as an active internal part of the
-//! Pseudo-AI architecture — like calculator grounding, NOT a callable
-//! tool. `CentralExecutive::finalize_answer` runs this on fenced code
-//! blocks in every draft (bounded budget); the direct API here runs
-//! full budgets.
+//! code-verification mechanisms as the verification stage of the
+//! ONE Pseudo-AI executive — perception/calculator, structured
+//! candidate generators, Chimera/reasoning, voting, citation and
+//! this stage are one architecture, not separate modules or
+//! optional sidecars, and not a callable tool.
+//! `CentralExecutive::finalize_answer` runs this stage on code
+//! blocks (fenced or unfenced code-like) in every draft (bounded
+//! budget) and selects a re-verified repair on failure; the direct
+//! API here runs full budgets.
 //!
 //! 12 mechanisms + dependency/license audit, across 18 language
 //! adapters. Execution honesty (fail-closed labeling):
@@ -434,6 +438,361 @@ pub fn extract_code_blocks(text: &str) -> Vec<(Option<String>, String)> {
         }
     }
     blocks
+}
+
+/// A code block located in a draft, with the byte span of its body
+/// inside the draft text so a verified repair can replace exactly
+/// that span (fence/prose around it untouched).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DraftCodeBlock {
+    pub hint: Option<String>,
+    pub code: String,
+    pub start: usize,
+    pub end: usize,
+    /// True when the block was fenced; false for an unfenced
+    /// code-like draft/region (code-only answers are usually
+    /// unfenced, and previously escaped verification entirely).
+    pub fenced: bool,
+}
+
+/// True when a single line is shaped like code rather than prose.
+/// Conservative: declaration keywords, block punctuation, indented
+/// bodies, calls/assignments with operators. Ordinary sentences
+/// (capitalised words, terminal period, no operators) are not code.
+fn code_like_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return false;
+    }
+    const STARTERS: &[&str] = &[
+        "def ", "class ", "import ", "from ", "return ", "return;", "if ", "elif ",
+        "else:", "else {", "for ", "while ", "try:", "except", "with ", "fn ",
+        "func ", "function ", "pub fn ", "impl ", "struct ", "enum ", "let ",
+        "let mut ", "const ", "var ", "public ", "private ", "static ", "package ",
+        "using ", "#include", "#!/", "select ", "insert into", "update ",
+        "delete from", "create table", "local ", "end", "}", "});", "print(",
+        "println!", "console.log", "echo ", "set -e",
+    ];
+    let lower = t.to_ascii_lowercase();
+    if STARTERS.iter().any(|s| lower.starts_with(s)) {
+        return true;
+    }
+    if line.starts_with("    ") || line.starts_with('\t') {
+        // Indented body line with any code punctuation.
+        return t.chars().any(|c| "()[]{}=<>+-*/%".contains(c));
+    }
+    // Assignment / call / block punctuation shapes.
+    let has_op = t.contains(" = ") || t.contains("==") || t.contains("=>")
+        || t.contains(":=") || t.contains("+=") || t.contains("-=");
+    let call_shape = t.contains('(') && t.contains(')')
+        && !t.contains(". ")
+        && t.split_whitespace().count() <= 12;
+    (has_op && !t.ends_with('.'))
+        || (call_shape && (t.ends_with(';') || t.ends_with('{') || t.ends_with('}')
+            || t.ends_with(':') || t.ends_with(')')))
+        || t.ends_with('{') || t.ends_with("};")
+}
+
+/// True when a text region is predominantly code. Requires a
+/// declaration starter or a clear majority of code-like lines, so
+/// prose that merely mentions code is not treated as a code block.
+pub fn is_code_like(text: &str) -> bool {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return false;
+    }
+    let code_lines = lines.iter().filter(|l| code_like_line(l)).count();
+    // A prose first line means this region is not itself code
+    // (draft_code_blocks extracts the code region after an intro).
+    let first_raw = lines[0].trim();
+    if !code_like_line(first_raw)
+        && !first_raw.starts_with('#')
+        && !first_raw.starts_with("//")
+        && first_raw.split_whitespace().count() >= 3
+    {
+        return false;
+    }
+    let first = lines[0].trim().to_ascii_lowercase();
+    let decl_start = [
+        "def ", "class ", "import ", "from ", "fn ", "func ", "function ",
+        "pub fn ", "impl ", "#include", "package ", "public ", "#!/",
+        "select ", "const ", "let ", "var ",
+    ]
+    .iter()
+    .any(|s| first.starts_with(s));
+    if decl_start && code_lines * 2 >= lines.len() {
+        return true;
+    }
+    lines.len() >= 2 && code_lines * 3 >= lines.len() * 2 && code_lines >= 2
+}
+
+/// Code blocks in a draft for verification: fenced blocks when
+/// present; otherwise an unfenced code-like draft (whole text, or
+/// the region from the first declaration line to the end when a
+/// short prose intro precedes it) as a single block.
+pub fn draft_code_blocks(text: &str) -> Vec<DraftCodeBlock> {
+    let mut blocks = Vec::new();
+    let mut rest_start = 0usize;
+    loop {
+        let rest = &text[rest_start..];
+        let Some(start) = rest.find("```") else { break };
+        let after = &rest[start + 3..];
+        let Some(nl) = after.find('\n') else { break };
+        let hint_raw = after[..nl].trim();
+        let hint = if hint_raw.is_empty() { None } else { Some(hint_raw.to_string()) };
+        let body_start = rest_start + start + 3 + nl + 1;
+        let body = &text[body_start..];
+        match body.find("```") {
+            Some(end) => {
+                blocks.push(DraftCodeBlock {
+                    hint,
+                    code: body[..end].to_string(),
+                    start: body_start,
+                    end: body_start + end,
+                    fenced: true,
+                });
+                rest_start = body_start + end + 3;
+            }
+            None => {
+                blocks.push(DraftCodeBlock {
+                    hint,
+                    code: body.to_string(),
+                    start: body_start,
+                    end: text.len(),
+                    fenced: true,
+                });
+                break;
+            }
+        }
+    }
+    if !blocks.is_empty() {
+        return blocks;
+    }
+    // Unfenced: whole draft code-like?
+    let trimmed_start = text.len() - text.trim_start().len();
+    let trimmed = text.trim();
+    if is_code_like(trimmed) {
+        return vec![DraftCodeBlock {
+            hint: None,
+            code: trimmed.to_string(),
+            start: trimmed_start,
+            end: trimmed_start + trimmed.len(),
+            fenced: false,
+        }];
+    }
+    // Short prose intro followed by a declaration-led code region.
+    let mut offset = 0usize;
+    for line in text.lines() {
+        let t = line.trim().to_ascii_lowercase();
+        let decl = ["def ", "class ", "fn ", "func ", "function ", "pub fn "]
+            .iter()
+            .any(|s| t.starts_with(s));
+        if decl {
+            let raw_region = &text[offset..];
+            let lead = raw_region.len() - raw_region.trim_start().len();
+            let region = raw_region.trim();
+            if is_code_like(region) {
+                return vec![DraftCodeBlock {
+                    hint: None,
+                    code: region.to_string(),
+                    start: offset + lead,
+                    end: offset + lead + region.len(),
+                    fenced: false,
+                }];
+            }
+            break;
+        }
+        offset += line.len() + 1;
+        if offset > text.len() {
+            break;
+        }
+    }
+    Vec::new()
+}
+
+/// Verification spec extracted from a query's own assert examples
+/// (`assert f(2) == 4` lines, incl. after "It must pass:"). These
+/// are the caller's stated tests, so executing the draft against
+/// them in finalize is verification, not benchmark fitting.
+/// Returns None when the query states no assert examples.
+pub fn spec_from_query(query: &str) -> Option<String> {
+    let mut specs: Vec<String> = Vec::new();
+    for line in query.lines() {
+        let mut t = line.trim();
+        if let Some(pos) = t.find("assert ") {
+            t = &t[pos + "assert ".len()..];
+        } else {
+            continue;
+        }
+        let t = t.trim().trim_end_matches(';');
+        // Only equality examples map onto the spec DSL.
+        if t.contains("==") && t.contains('(') && t.len() <= 512 {
+            specs.push(t.to_string());
+        }
+        if specs.len() >= 8 {
+            break;
+        }
+    }
+    if specs.is_empty() { None } else { Some(specs.join("\n")) }
+}
+
+/// Bounded deterministic repair candidates for a failing code
+/// block: (repair name, repaired code). Each candidate fixes one
+/// well-defined static defect class; the caller re-verifies every
+/// candidate and selects only one that passes — a repair is never
+/// served on the strength of the transformation alone. At most 4
+/// candidates, deduplicated, never equal to the input.
+pub fn repair_candidates(code: &str, lang: Language) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut push = |name: &str, cand: String| {
+        if cand != code && !out.iter().any(|(_, c)| *c == cand) && out.len() < 4 {
+            out.push((name.to_string(), cand));
+        }
+    };
+    match lang {
+        Language::Python => {
+            // Mutable default argument -> None sentinel + guard.
+            for line in code.lines() {
+                let t = line.trim_start();
+                if !t.starts_with("def ") {
+                    continue;
+                }
+                for (pat, empty) in [("=[]", "[]"), ("= []", "[]"), ("={}", "{}"), ("= {}", "{}")] {
+                    if let Some(pos) = line.find(pat) {
+                        let before = &line[..pos];
+                        let param: String = before
+                            .rsplit(|c: char| c == '(' || c == ',' || c.is_whitespace())
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if param.is_empty()
+                            || !param.chars().all(|c| c.is_alphanumeric() || c == '_')
+                        {
+                            continue;
+                        }
+                        let indent_len = line.len() - t.len();
+                        let indent = &line[..indent_len];
+                        let fixed_line = format!(
+                            "{}={}{}",
+                            before,
+                            "None",
+                            &line[pos + pat.len()..]
+                        );
+                        let mut repaired = code.replacen(line, &fixed_line, 1);
+                        // Insert the guard as the first body line
+                        // (after the fixed def line itself).
+                        if let Some(def_end) = repaired.find(&fixed_line)
+                            .map(|pos| pos + fixed_line.len())
+                        {
+                            let guard = format!(
+                                "\n{indent}    if {param} is None:\n{indent}        {param} = {empty}"
+                            );
+                            repaired.insert_str(def_end, &guard);
+                        }
+                        push("mutable-default-to-none", repaired);
+                        break;
+                    }
+                }
+            }
+            // Bare except -> except Exception.
+            if code.lines().any(|l| matches!(l.trim(), "except:" | "except :")) {
+                let repaired = code
+                    .lines()
+                    .map(|l| {
+                        if matches!(l.trim(), "except:" | "except :") {
+                            format!("{}except Exception:", &l[..l.len() - l.trim_start().len()])
+                        } else {
+                            l.to_string()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                push("bare-except-to-exception", repaired);
+            }
+            // Missing colon on a block header followed by an
+            // indented body.
+            let lines: Vec<&str> = code.lines().collect();
+            let mut fixed: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+            let mut changed = false;
+            for i in 0..lines.len() {
+                let t = lines[i].trim();
+                let header = ["def ", "class ", "if ", "elif ", "else", "for ",
+                    "while ", "try", "except", "finally", "with "]
+                    .iter()
+                    .any(|s| t.starts_with(s));
+                let next_indented = lines.get(i + 1)
+                    .is_some_and(|n| n.starts_with("    ") || n.starts_with('\t'));
+                if header && !t.ends_with(':') && !t.ends_with('\\') && next_indented {
+                    fixed[i] = format!("{}:", lines[i].trim_end());
+                    changed = true;
+                }
+            }
+            if changed {
+                push("missing-block-colon", fixed.join("\n"));
+            }
+        }
+        Language::JavaScript | Language::TypeScript => {
+            if code.contains("var ") {
+                push("var-to-let", code.replace("var ", "let "));
+            }
+            if code.contains(" == ") || code.contains(" != ") {
+                let repaired = code.lines().map(|l| {
+                    if l.contains("== null") || l.contains("!= null")
+                        || l.contains("== undefined") || l.contains("!= undefined") {
+                        l.to_string()
+                    } else {
+                        l.replace(" == ", " === ").replace(" != ", " !== ")
+                    }
+                }).collect::<Vec<_>>().join("\n");
+                push("loose-to-strict-equality", repaired);
+            }
+        }
+        Language::Shell => {
+            if code.lines().count() > 3 && !code.contains("set -e") {
+                let repaired = if code.starts_with("#!") {
+                    match code.find('\n') {
+                        Some(nl) => format!("{}\nset -e{}", &code[..nl], &code[nl..]),
+                        None => format!("{code}\nset -e\n"),
+                    }
+                } else {
+                    format!("set -e\n{code}")
+                };
+                push("add-set-e", repaired);
+            }
+        }
+        _ => {}
+    }
+    // Unclosed brackets at EOF (any language): append the missing
+    // closers in reverse order, computed on string/comment-stripped
+    // code so brackets inside literals do not count.
+    {
+        let stripped = strip_strings_comments(code, lang);
+        let mut stack: Vec<char> = Vec::new();
+        let mut balanced = true;
+        for c in stripped.chars() {
+            match c {
+                '(' | '[' | '{' => stack.push(c),
+                ')' | ']' | '}' => {
+                    let want = match c { ')' => '(', ']' => '[', _ => '{' };
+                    if stack.pop() != Some(want) {
+                        balanced = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if balanced && !stack.is_empty() && stack.len() <= 8 {
+            let closers: String = stack.iter().rev().map(|c| match c {
+                '(' => ')',
+                '[' => ']',
+                _ => '}',
+            }).collect();
+            push("close-unclosed-brackets", format!("{}\n{closers}\n", code.trim_end()));
+        }
+    }
+    out
 }
 
 /// Detect language from hint (fence tag / extension) or heuristics.
@@ -4133,6 +4492,63 @@ mod tests {
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0].0.as_deref(), Some("python"));
         assert_eq!(blocks[1].0, None);
+    }
+
+    #[test]
+    fn unfenced_code_like_draft_is_a_block_prose_is_not() {
+        // Code-only answers are unfenced; they must still verify.
+        let draft = "def add(a, b):\n    return a + b";
+        let blocks = draft_code_blocks(draft);
+        assert_eq!(blocks.len(), 1);
+        assert!(!blocks[0].fenced);
+        assert_eq!(&draft[blocks[0].start..blocks[0].end], draft);
+        // Short prose intro + unfenced code region.
+        let draft2 = "Here is the function:\ndef add(a, b):\n    return a + b";
+        let blocks = draft_code_blocks(draft2);
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].code.starts_with("def add"));
+        // Prose, incl. prose mentioning code, is not a code block.
+        assert!(draft_code_blocks("Plain prose answer here.").is_empty());
+        assert!(draft_code_blocks(
+            "The function returns the sum of its two arguments. \
+             It is written in Python and handles integers.").is_empty());
+        assert!(draft_code_blocks("42").is_empty());
+        // Fenced blocks keep body spans for repair replacement.
+        let draft3 = "Try:\n```python\ndef f():\n    return 1\n```\nDone.";
+        let blocks = draft_code_blocks(draft3);
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].fenced);
+        assert_eq!(&draft3[blocks[0].start..blocks[0].end], "def f():\n    return 1\n");
+    }
+
+    #[test]
+    fn repair_candidates_fix_static_defects_and_reverify() {
+        let cfg = VerifyConfig::bounded();
+        let buggy = "def collect(x, acc=[]):\n    acc.append(x)\n    return acc";
+        assert_eq!(verify_code(buggy, Some("python"), None, None, &cfg).label, "UNVERIFIED");
+        let cands = repair_candidates(buggy, Language::Python);
+        assert!(cands.iter().any(|(n, _)| n == "mutable-default-to-none"), "{cands:?}");
+        let (_, fixed) = cands.iter()
+            .find(|(n, _)| n == "mutable-default-to-none").unwrap();
+        assert!(fixed.contains("acc=None") && fixed.contains("if acc is None:"));
+        // Selection rule: only a candidate that re-verifies passes.
+        let report = verify_code(fixed, Some("python"),
+            Some("collect(1) == [1]\ncollect(2) == [2]"), None, &cfg);
+        assert!(report.passed(), "{}", report.summary());
+        // Bare except + missing colon + unclosed bracket repairs.
+        let cands = repair_candidates(
+            "def f(x)\n    try:\n        return int(x)\n    except:\n        return 0",
+            Language::Python);
+        assert!(cands.iter().any(|(n, _)| n == "bare-except-to-exception"));
+        assert!(cands.iter().any(|(n, _)| n == "missing-block-colon"));
+        let cands = repair_candidates("def f(x):\n    return (x + 1", Language::Python);
+        assert!(cands.iter().any(|(n, c)| n == "close-unclosed-brackets" && c.trim_end().ends_with(')')));
+        // Clean code yields no candidates; spec extraction is assert-only.
+        assert!(repair_candidates("def add(a, b):\n    return a + b", Language::Python).is_empty());
+        assert_eq!(
+            spec_from_query("Write it.\nIt must pass: assert add(2, 3)==5\nassert add(0, 0) == 0").as_deref(),
+            Some("add(2, 3)==5\nadd(0, 0) == 0"));
+        assert_eq!(spec_from_query("write add"), None);
     }
 
     #[test]

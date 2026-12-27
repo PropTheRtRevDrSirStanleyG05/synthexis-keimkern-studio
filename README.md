@@ -1,13 +1,15 @@
 # Synthexis KeimKern Studio
 
 **Repository slug:** `synthexis-keimkern-studio`  
-**Current package version:** `0.3.13` (validation-only; not production-ready)
+**Current package version:** `0.3.14` (validation-only; not production-ready)
 
-Synthexis KeimKern Studio is a GUI-first research project for **Pseudo-AI + Chimera + a recurrent reasoning core**, with escalation to No-Auth/BYOK APIs and local GGUF. **Seed AI / seedification was removed on 2026-12-25** (Stanley: "the seed stuff has turned out to be more effort than it is worth"); weights are stored (packed ternary/int8 + residuals), never regenerated from seeds. This repository contains an early, bounded prototype (CPU, with optional wgpu GPU kernels)—not a completed general-purpose language model, semantic coding agent, or finished harness.
+Synthexis KeimKern Studio is a GUI-first research project for **one unified executive architecture** — Pseudo-AI, the calculator, and the recurrent reasoning core are stages of a single executive, not separate modules or sidecars (Stanley's framing, 2026-12-26) — plus **Chimera Memory Layers as the shared memory layer across all tiers** (Tier 1 executive, Tier 2 No-Auth/BYOK APIs, Tier 3 local GGUF) via the `ChimeraState` bus, with escalation to No-Auth/BYOK APIs and local GGUF. Chimera is not absorbed solely into Tier 1 and is not a Tier-1-only stage; cross-tier trace capture/apply is preserved. **Seed AI / seedification was removed on 2026-12-25** (Stanley: "the seed stuff has turned out to be more effort than it is worth"); weights are stored (packed ternary/int8 + residuals), never regenerated from seeds. This repository contains an early, bounded prototype (CPU, with optional wgpu GPU kernels)—not a completed general-purpose language model, semantic coding agent, or finished harness.
 
-**Escalation tiers (2026-12-25):** Tier 1 Pseudo-AI + Chimera + calculator grounding (+ reasoning core) answers first. Tier 2 No-Auth APIs and BYOK APIs share one tier — outbound **OFF by default**, explicit opt-in, only the current prompt sent unless context sharing is separately enabled, BYOK keys are the user's own (env-var referenced, never stored/shared). Tier 3 local GGUF is the **final**, offline tier (lazy load). Verified Tier 2/3 answers distill back into Tier 1 memory so repeats answer locally.
+**One executive architecture, staged; Chimera shared across tiers:** every Tier 1 answer is produced by one executive pipeline — perception (including calculator numeric perception) → the 100M reasoning core → candidate generation → verification → selection — reading/writing the shared Chimera Memory Layers through the `ChimeraState` bus. That same Chimera memory is shared with Tier 2 (No-Auth/BYOK) and Tier 3 (GGUF): all tiers capture/apply traces through the bus, so Chimera belongs to no single tier. "Pseudo-AI", "calculator grounding", and "reasoning core" name stages/mechanisms inside the Tier 1 executive, not bolt-ons beside it; separate source files, lazy loading, and settings toggles are packaging and executive stage controls (how much of a stage runs), not separate AIs. (StanPress distinction: the Orion-Synthexis plugin has no GGUF/API tiers, so there Chimera is fully unified inside the one executive.) A selection-path unification fix is in progress (2026-12-26) so candidates from the generation stage compete in the executive's selection stage rather than an early route pre-empting later candidates; no benchmark result is claimed for it yet.
 
-**Reasoning core (2026-12-25):** a ~104M-parameter recurrent latent reasoning core (Chimera formula, d=768, 12 macro-blocks, no token head, no persistent-memory role) inside the Pseudo-AI bottleneck. Presets are effective reasoning **compute**, not stored knowledge: Off = single pass, **1B = 10 passes (default)**, 4B = 40, 9B = 90 (loops × JEPA-guided branches, FiLM conditioning, anchor re-injection, calculator checkpoints, adaptive halting). Stored packed ternary ≈ 25 MB / Q8 ≈ 104 MB. See [docs/reasoning-core.md](docs/reasoning-core.md). Architecture additions (sleep consolidation, calibrated router, proof-carrying answers, code verification loop, multi-hop retrieval, skill library, injection isolation, latency governor, per-user adapters) are documented there too.
+**Escalation tiers (2026-12-25):** Tier 1 — the unified executive above — answers first. Tier 2 No-Auth APIs and BYOK APIs share one tier — outbound **OFF by default**, explicit opt-in, only the current prompt sent unless context sharing is separately enabled, BYOK keys are the user's own (env-var referenced, never stored/shared). Tier 3 local GGUF is the **final**, offline tier (lazy load). The Chimera Memory Layers / `ChimeraState` bus are shared across all three tiers (cross-tier trace capture/apply preserved); verified Tier 2/3 answers distill back through that shared memory so repeats answer locally.
+
+**Reasoning-core stage (2026-12-25):** a ~104M-parameter recurrent latent reasoning core (Chimera formula, d=768, 12 macro-blocks, no token head, no persistent-memory role) as the executive's latent-reasoning stage, between perception/shared-Chimera-memory access and candidate generation (the core itself has no persistent-memory role; persistent memory is the cross-tier Chimera layers). Its presets are an executive stage control for effective reasoning **compute**, not stored knowledge and not an optional add-on model: Off = single pass, **1B = 10 passes (default)**, 4B = 40, 9B = 90 (loops × JEPA-guided branches, FiLM conditioning, anchor re-injection, calculator checkpoints, adaptive halting). Stored packed ternary ≈ 25 MB / Q8 ≈ 104 MB. See [docs/reasoning-core.md](docs/reasoning-core.md). Architecture additions (sleep consolidation, calibrated router, proof-carrying answers, code verification loop, multi-hop retrieval, skill library, injection isolation, latency governor, per-user adapters) are documented there too.
 
 ## Orion-Synthexis and Pseudo-AI
 
@@ -29,12 +31,12 @@ claims inside the CfC+DEQ bottleneck. The current source-audited map of
 the components, request flows, memory stores and limits is
 [Pseudo-AI: components and how they work together](docs/pseudo-ai-architecture.md).
 
-**Calculator grounding (2026-12-25).** The STANBEYOND Labs Calculator engines
+**Calculator stage / grounding (2026-12-25).** The calculator is the executive's numeric-perception and numeric-verification stage. The STANBEYOND Labs Calculator engines
 are ported to Rust (`src/calc.rs` exact-rational expression evaluator,
 `src/calc_tools.rs` units/matrix/stats/number-theory/TVM/complex,
 `src/calc_symbolic.rs` differentiate/integrate/expand/Taylor,
 `src/calc_nl.rs` natural-language ask incl. word numbers) and wired as an
-active internal part of the Pseudo-AI — not a callable tool, no tool-call
+active internal stage of the one executive architecture — not a callable tool, no tool-call
 round trip, no model discretion about whether to compute. Every answer
 through `CentralExecutive::finalize_answer` deterministically perceives
 numeric content in the query, computes exact results, injects them into the
@@ -42,9 +44,10 @@ DEQ latent and the protected-span set, verifies draft numerals and explicit
 `expr = num` step claims (wrong results are corrected; a bare numeric answer
 disagreeing with the calculator is replaced; an uncomputable expression
 fails closed with a cannot-compute-exactly statement), and writes verified
-traces to brain Titans (`calc_grounding::absorb_traces` writes the Chimera
-Titans branch for session-state callers). Default ON
-(`CentralExecutive::calculator_grounding`); status rides the brain
+traces to brain Titans (`calc_grounding::absorb_traces` writes the shared
+Chimera Titans branch for session-state callers — shared cross-tier memory, not Tier-1-only). Default ON; the setting
+(`CentralExecutive::calculator_grounding`) is an executive stage control
+for this stage, not a switch for a separate module; status rides the brain
 attribution (`calculator-grounding=on calculations=N verified_numerals=N
 corrected=N hedged=N`). Exactness: decimal literals and `+ - * /`, integer
 powers, factorial/nCr/nPr/gcd/lcm and perfect-square roots stay exact
@@ -83,7 +86,7 @@ Request-supplied PCFG/FST generators are rule-driven and do not use Seed AI;
 see [generation methods](docs/pseudo-generative-methods.md).
 
 The local API defaults to an unauthenticated LAN bind; an optional Cloudflare
-Tunnel API is separately opt-in and restricted to Pseudo-AI + Chimera. In local
+Tunnel API is separately opt-in and restricted to the unified executive (Tier 1; it does not expose the Tier 2/3 escalation paths — the shared Chimera memory it touches remains the cross-tier `ChimeraState` bus). In local
 GGUF mode, a configured model is loaded only after a request reaches GGUF
 inference; the desktop GUI can reuse an explicitly loaded runtime. See the
 [API guide](docs/orion-synthexis-api.md) for routing, backend and binding details.
@@ -389,9 +392,8 @@ measured evidence: [docs/frontier-gap.md](docs/frontier-gap.md).
 
 ## Code verification (Phase 2, 2026-12-26, local)
 
-All practical code-verification mechanisms run as an active internal
-part of the Pseudo-AI architecture (like calculator grounding, not a
-callable tool): `finalize_answer` checks fenced code blocks in every
+All practical code-verification mechanisms run in the executive's
+verification stage (like the calculator stage, not a callable tool): `finalize_answer` checks fenced code blocks in every
 draft with a bounded budget, and `crate::code_verify::verify_code`
 runs full budgets. 12 mechanisms (static/lint, type/shape, generated
 unit tests, property testing with shrinking, fuzzing, differential,

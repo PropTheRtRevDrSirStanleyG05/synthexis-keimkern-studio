@@ -1,22 +1,33 @@
-//! Calculator grounding: the STANBEYOND Labs Calculator as an active
-//! internal part of the Pseudo-AI (Stanley, 2026-12-25) — not a
-//! callable tool. There is no tool-call round trip and no model
-//! discretion about whether to compute: every answer traverses the
+//! Calculator grounding: numeric perception and exact calculation as
+//! a stage of the one executive (Stanley, 2026-12-25/26).
+//! Pseudo-AI, the STANBEYOND Labs Calculator, and the 100M Chimera
+//! reasoning core are not separate systems with a bolt-on checker
+//! between them: they are one unified architecture, and this module
+//! is its perception/calculation stage. Every answer traverses the
 //! CfC+DEQ brain bottleneck (`CentralExecutive::finalize_answer`),
 //! which deterministically runs numeric perception over the query,
 //! computes exact results with the ported calculator engines
-//! (`calc`, `calc_tools`, `calc_symbolic`, `calc_nl`), injects them
-//! into the DEQ latent and the protected-span set, verifies every
-//! numeral in the draft answer against input/calculator traces, and
-//! corrects or hedges anything untraced before output. Verified
-//! calculation traces are written to Titans memory (brain branch in
-//! `finalize_answer`; Chimera branch via `absorb_traces`).
+//! (`calc`, `calc_tools`, `calc_symbolic`, `calc_nl`), and feeds
+//! those verified traces into the DEQ latent, the protected-span
+//! set, and answer selection. Verification is likewise an active
+//! stage of the executive, not a label: draft numerals are checked
+//! against input/calculator traces and the result drives repair
+//! (correction/hedging) and selection before output. There is no tool-call round trip and no
+//! model discretion about whether to compute.
+//!
+//! The Chimera Memory Layers are shared across all tiers — Tier 1
+//! Pseudo-AI, Tier 2 No-Auth/BYOK APIs, and Tier 3 local GGUF —
+//! through the shared ChimeraState bus; they are not absorbed into
+//! Tier 1 alone. Verified calculation traces are therefore captured
+//! into that shared memory (brain branch in `finalize_answer`;
+//! Chimera branch via `absorb_traces` here) and applied cross-tier,
+//! whichever tier produced or later consumes the answer.
 //!
 //! Fail-closed: when a query contains an explicit arithmetic
 //! expression the calculator cannot evaluate exactly (division by
-//! zero, domain error, unknown function), the gate replaces a bare
-//! numeric draft with an explicit cannot-compute-exactly statement
-//! rather than letting a guessed numeral through.
+//! zero, domain error, unknown function), the executive replaces a
+//! bare numeric draft with an explicit cannot-compute-exactly
+//! statement rather than letting a guessed numeral through.
 
 use crate::calc::{eval_expression, format_calc_value, format_calc_value_full, format_f64_result};
 use crate::calc_nl;
@@ -333,8 +344,51 @@ fn is_phone_shaped(text: &str, candidate: &str) -> bool {
         .any(|p| lower.starts_with(p))
 }
 
+/// True when the candidate contains a binary operator with an operand
+/// on both sides. A lone fraction (`1/2` inside a story), a signed
+/// fragment (`-5`), a bare percent, or a postfix factorial is not an
+/// arithmetic ask and must not become a trace; a fraction only counts
+/// when it participates in a larger expression (`1/2 + 1/3`).
+fn has_binary_operator(candidate: &str) -> bool {
+    let t = candidate.trim();
+    // Exactly a simple fraction a/b (optionally signed/parenthesised).
+    let core = t.trim_matches(|c| c == '(' || c == ')').trim();
+    if let Some((a, b)) = core.split_once('/') {
+        let num = |x: &str| {
+            let x = x.trim().trim_start_matches(['-', '+']);
+            !x.is_empty()
+                && x.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',')
+                && x.chars().any(|c| c.is_ascii_digit())
+        };
+        if num(a) && num(b) {
+            // A zero denominator is an uncomputable expression the
+            // executive must fail closed on, not a story fragment.
+            return b.trim().trim_start_matches(['-', '+']).replace(',', "")
+                .parse::<f64>().map(|v| v == 0.0).unwrap_or(false);
+        }
+    }
+    let chars: Vec<char> = t.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if !"+-*/^%".contains(c) {
+            continue;
+        }
+        let prev = chars[..i].iter().rev().find(|c| !c.is_whitespace());
+        let next = chars[i + 1..].iter().find(|c| !c.is_whitespace());
+        let prev_operand = prev
+            .map(|c| c.is_ascii_digit() || matches!(c, ')' | '%' | '!'))
+            .unwrap_or(false);
+        let next_operand = next
+            .map(|c| c.is_ascii_digit() || matches!(c, '(' | '.' | '-' | '+'))
+            .unwrap_or(false);
+        if prev_operand && next_operand {
+            return true;
+        }
+    }
+    false
+}
+
 /// Scan text for arithmetic substrings worth evaluating: maximal runs
-/// of expression characters containing a digit and an operator.
+/// of expression characters containing a digit and a binary operator.
 /// Returns (byte_start, byte_end, candidate). Date, range, phone, and
 /// bare-percent candidates are filtered out (they are not arithmetic
 /// asks).
@@ -346,7 +400,7 @@ fn expression_candidates(text: &str) -> Vec<(usize, usize, String)> {
         let raw = cur.clone();
         let t = raw.trim().trim_matches(|c| c == '.' || c == ',').trim().to_string();
         if t.chars().any(|c| c.is_ascii_digit())
-            && t.chars().any(|c| "+-*/^%!".contains(c))
+            && has_binary_operator(&t)
             && t.len() >= 3
             && !contains_date(&t)
             && !is_bare_percent(&t)
@@ -375,6 +429,10 @@ fn expression_candidates(text: &str) -> Vec<(usize, usize, String)> {
 /// in the query. NL ask first (word problems, percent-of, unit
 /// conversion, symbolic), then explicit expression substrings.
 pub fn perceive(query: &str) -> Vec<CalcTrace> {
+    // Harness wrapper (trailing instruction / options block) is not
+    // part of the question the executive perceives.
+    let stripped = calc_nl::strip_answer_wrapper(query);
+    let query = stripped.as_str();
     let mut traces: Vec<CalcTrace> = Vec::new();
     let mut nl_value: Option<f64> = None;
     // A verified word-problem trace already accounts for every numeral
@@ -584,14 +642,125 @@ fn verify_step_claims(draft: &str) -> (String, Vec<(String, String)>) {
     (text, corrected)
 }
 
-/// The verification gate. Runs inside the brain bottleneck on every
-/// answer when enabled (default ON).
+/// Bare numeric rendering of a verified trace: unit and currency
+/// stripped (`$60` -> `60`, `15 marbles` -> `15`); an exact fraction
+/// trace keeps its exact form (`1/2 = 0.5` -> `1/2`).
+fn bare_numeric_text(trace: &CalcTrace) -> String {
+    let t = trace.result_text.trim();
+    if let Some((frac, _)) = t.split_once('=').or_else(|| t.split_once('≈')) {
+        let frac = frac.trim();
+        if frac.contains('/')
+            && frac.chars().all(|c| c.is_ascii_digit() || "/-+. ".contains(c))
+        {
+            return frac.replace(' ', "");
+        }
+    }
+    if let Some(v) = trace.value.filter(|v| v.is_finite()) {
+        return format_f64_result(v);
+    }
+    t.trim_start_matches('$')
+        .split_whitespace()
+        .next()
+        .unwrap_or(t)
+        .to_string()
+}
+
+/// Multiple-choice options in the original (unstripped) query:
+/// (letter, numeric value) per option line, accepting the AQuA
+/// double-label shape `A. A)32400`. Non-numeric options are skipped.
+fn query_options(query: &str) -> Vec<(char, f64)> {
+    let mut out = Vec::new();
+    for line in query.lines() {
+        let t = line.trim_start();
+        let mut chars = t.chars();
+        let (Some(letter), Some(sep)) = (chars.next(), chars.next()) else {
+            continue;
+        };
+        if !('A'..='J').contains(&letter) || (sep != '.' && sep != ')') {
+            continue;
+        }
+        let mut rest = chars.as_str().trim_start();
+        // Optional repeated label: "A)32400" after "A.".
+        let rc: Vec<char> = rest.chars().collect();
+        if rc.len() >= 2 && rc[0] == letter && (rc[1] == ')' || rc[1] == '.') {
+            rest = rest[rc[0].len_utf8() + rc[1].len_utf8()..].trim_start();
+        }
+        let rest = rest.trim_start_matches('$').trim_start();
+        // Fraction option value "1/2" or plain numeral.
+        let value = if let Some((a, b)) = rest.split_once('/') {
+            let a_ok = a.trim().chars().all(|c| c.is_ascii_digit() || ".,-+".contains(c));
+            let b_tok: String = b
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || ".,".contains(*c))
+                .collect();
+            if a_ok && !b_tok.is_empty() {
+                eval_expression(&format!("{}/{}", a.trim(), b_tok))
+                    .ok()
+                    .map(|v| v.value)
+            } else {
+                None
+            }
+        } else {
+            numerals_in(rest).first().and_then(|tok| numeral_value(tok))
+        };
+        if let Some(v) = value.filter(|v| v.is_finite()) {
+            if !out.iter().any(|(l, _)| *l == letter) {
+                out.push((letter, v));
+            }
+        }
+    }
+    out
+}
+
+/// Parse an option-style draft: `A`, `A. 32400`, `A)32400`,
+/// `A. A)32400`. Returns (letter, draft value if present).
+fn parse_option_draft(draft: &str) -> Option<(char, Option<f64>)> {
+    let t = draft.trim().trim_end_matches('.').trim();
+    let mut chars = t.chars();
+    let letter = chars.next()?;
+    if !('A'..='J').contains(&letter) {
+        return None;
+    }
+    let rest = chars.as_str().trim_start();
+    if rest.is_empty() {
+        return Some((letter, None));
+    }
+    let rest = rest.strip_prefix(['.', ')'])?.trim_start();
+    // Optional repeated label.
+    let rc: Vec<char> = rest.chars().collect();
+    let rest = if rc.len() >= 2 && rc[0] == letter && (rc[1] == ')' || rc[1] == '.') {
+        rest[rc[0].len_utf8() + rc[1].len_utf8()..].trim_start()
+    } else {
+        rest
+    };
+    if rest.is_empty() {
+        return Some((letter, None));
+    }
+    let rest = rest.trim_start_matches('$').trim_start();
+    let value = if rest.contains('/') {
+        eval_expression(&normalize_thousands(rest))
+            .ok()
+            .map(|v| v.value)
+    } else {
+        numeral_value(rest)
+    };
+    value.filter(|v| v.is_finite()).map(|v| (letter, Some(v)))
+}
+
+/// The verification stage of the executive. Runs inside the brain
+/// bottleneck on every answer when enabled (default ON), feeding
+/// selection the verified traces perception computed.
 pub fn ground_answer(query: &str, draft: &str, enabled: bool) -> (String, GroundingReport) {
     let mut report = GroundingReport { enabled, ..Default::default() };
     if !enabled {
         return (draft.to_string(), report);
     }
-    report.calculations = perceive(query);
+    // Perception sees the question itself, not the harness wrapper;
+    // options are read from the original query for letter mapping.
+    let stripped_query = calc_nl::strip_answer_wrapper(query);
+    let options = query_options(query);
+    report.calculations = perceive(&stripped_query);
 
     // 1. Step-by-step arithmetic claims are recomputed and corrected.
     let (mut text, corrected) = verify_step_claims(draft);
@@ -633,7 +802,7 @@ pub fn ground_answer(query: &str, draft: &str, enabled: bool) -> (String, Ground
         (verified, untraced)
     };
 
-    let math_question = calc_nl::looks_like_math_question(query);
+    let math_question = calc_nl::looks_like_math_question(&stripped_query);
     let primary_value = report
         .calculations
         .iter()
@@ -647,7 +816,7 @@ pub fn ground_answer(query: &str, draft: &str, enabled: bool) -> (String, Ground
     //    is undefined / cannot be computed is left alone.
     if math_question
         && primary_value.is_none()
-        && has_uncomputable_expression(query)
+        && has_uncomputable_expression(&stripped_query)
     {
         let lower = text.to_ascii_lowercase();
         let already_hedged = lower.contains("undefined")
@@ -672,17 +841,28 @@ pub fn ground_answer(query: &str, draft: &str, enabled: bool) -> (String, Ground
     }
 
     // 4. Bare numeric answer (including a bare fraction `1/3`,
-    //    decimal `.5`, or scientific `1e3`) to a math question that
-    //    disagrees with the calculator: the calculator wins.
+    //    decimal `.5`, or scientific `1e3`) or option-style answer
+    //    (`A. A)32400`) to a math question: the verified trace wins,
+    //    emitted as a bare numeric (unit/currency stripped), or —
+    //    when the query carries multiple-choice options and the
+    //    verified value matches exactly one — mapped to that
+    //    option's letter.
     let bare = text.trim().trim_end_matches('.').trim().to_string();
     let bare_numeric_draft = !bare.is_empty()
         && bare
             .chars()
             .all(|c| c.is_ascii_digit() || ".,%+-/eE ".contains(c))
         && bare.chars().any(|c| c.is_ascii_digit());
-    if bare_numeric_draft && math_question {
+    let option_draft = if options.len() >= 2 {
+        parse_option_draft(&text)
+    } else {
+        None
+    };
+    if (bare_numeric_draft || option_draft.is_some()) && math_question {
         if let Some(trace) = report.calculations.first() {
-            let draft_value = if bare.contains('/') {
+            let draft_value = if let Some((_, v)) = option_draft {
+                v
+            } else if bare.contains('/') {
                 eval_expression(&normalize_thousands(&bare))
                     .ok()
                     .map(|v| v.value)
@@ -690,12 +870,53 @@ pub fn ground_answer(query: &str, draft: &str, enabled: bool) -> (String, Ground
             } else {
                 numeral_value(&bare)
             };
-            if let (Some(tv), Some(dv)) = (trace.value, draft_value) {
-                if !values_match(tv, dv) {
+            if let Some(tv) = trace.value.filter(|v| v.is_finite()) {
+                let matching: Vec<char> = options
+                    .iter()
+                    .filter(|(_, v)| values_match(*v, tv))
+                    .map(|(l, _)| *l)
+                    .collect();
+                let value_wrong = draft_value
+                    .map(|dv| !values_match(tv, dv))
+                    .unwrap_or(false);
+                let letter_wrong = match (option_draft, matching.as_slice()) {
+                    (Some((letter, _)), [only]) => letter != *only,
+                    _ => false,
+                };
+                if matching.len() == 1 && options.len() >= 2 {
+                    let canonical =
+                        format!("{}. {}", matching[0], bare_numeric_text(trace));
+                    if text.trim() != canonical {
+                        if value_wrong || letter_wrong {
+                            report
+                                .corrected
+                                .push((text.trim().to_string(), canonical.clone()));
+                        }
+                        text = canonical;
+                        let (verified, untraced) = account(&text, &traced);
+                        report.verified_numerals = verified.max(1);
+                        report.untraced = untraced;
+                        return (text, report);
+                    }
+                } else if bare_numeric_draft && value_wrong {
+                    let replacement = bare_numeric_text(trace);
                     report
                         .corrected
-                        .push((bare.clone(), trace.result_text.clone()));
-                    text = trace.result_text.clone();
+                        .push((bare.clone(), replacement.clone()));
+                    text = replacement;
+                    let (verified, untraced) = account(&text, &traced);
+                    report.verified_numerals = verified.max(1);
+                    report.untraced = untraced;
+                    return (text, report);
+                } else if option_draft.is_some() && value_wrong {
+                    // Verified value matches no (or several) options:
+                    // emit the bare verified numeric, never a guessed
+                    // letter.
+                    let replacement = bare_numeric_text(trace);
+                    report
+                        .corrected
+                        .push((text.trim().to_string(), replacement.clone()));
+                    text = replacement;
                     let (verified, untraced) = account(&text, &traced);
                     report.verified_numerals = verified.max(1);
                     report.untraced = untraced;
@@ -713,7 +934,7 @@ pub fn ground_answer(query: &str, draft: &str, enabled: bool) -> (String, Ground
     //    hedge by appending the calculator result. Multiple
     //    untraced numerals (intermediate steps, context numbers)
     //    are counted in the report but prose is not rewritten.
-    if math_question && !bare_numeric_draft {
+    if math_question && !bare_numeric_draft && option_draft.is_none() {
         if let Some(tv) = primary_value {
             let spans = numeral_spans(&text);
             let answer_present = spans.iter().any(|(_, _, tok)| {
@@ -770,9 +991,12 @@ pub fn ground_answer(query: &str, draft: &str, enabled: bool) -> (String, Ground
     (text, report)
 }
 
-/// Write verified traces into the Chimera Titans branch via the
-/// model's absorb path (which steps/writes Titans+RMA exactly like
-/// generation). Returns traces written.
+/// Capture verified traces into the shared Chimera Memory Layers
+/// (Titans branch of the ChimeraState bus) via the model's absorb
+/// path, which steps/writes Titans+RMA exactly like generation.
+/// The bus is shared across Tier 1 Pseudo-AI, Tier 2 No-Auth/BYOK,
+/// and Tier 3 GGUF, so traces captured here apply cross-tier.
+/// Returns traces written.
 pub fn absorb_traces(
     model: &crate::keimkern::KeimModel,
     state: &mut crate::keimkern::KeimState,
@@ -987,13 +1211,13 @@ mod tests {
     #[test]
     fn bare_fraction_draft_corrected() {
         let (text, report) = ground_answer("what is 1/2?", "1/3", true);
-        assert_eq!(text.trim(), "1/2 = 0.5");
+        assert_eq!(text.trim(), "1/2");
         assert_eq!(report.corrected.len(), 1);
         let (text, report) = ground_answer("what is 1/2?", "1/2", true);
         assert_eq!(text.trim(), "1/2");
         assert!(report.corrected.is_empty());
         let (text, _) = ground_answer("what is 1/2?", ".25", true);
-        assert_eq!(text.trim(), "1/2 = 0.5");
+        assert_eq!(text.trim(), "1/2");
     }
 
     #[test]
@@ -1033,7 +1257,7 @@ mod tests {
         let (text, _) = ground_answer(q, "15", true);
         assert_eq!(text.trim(), "15");
         let (text, report) = ground_answer(q, "12", true);
-        assert_eq!(text.trim(), "15 marbles");
+        assert_eq!(text.trim(), "15");
         assert_eq!(report.corrected.len(), 1);
     }
 
@@ -1053,4 +1277,62 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn bench_wrapper_perceives_and_bare_correction_is_bare_numeric() {
+        // Trailing instruction after '?' (bench shape): perception and
+        // the gate see the question itself; correction emits a bare
+        // numeric with unit/currency stripped.
+        let q = "Tom has 17 marbles. He loses 5 marbles and then finds 3 marbles. How many marbles does he have now?\nGive the final numeric answer.";
+        let traces = perceive(q);
+        assert_eq!(traces.len(), 1, "{traces:?}");
+        assert_eq!(traces[0].value, Some(15.0));
+        let (text, report) = ground_answer(q, "12", true);
+        assert_eq!(text.trim(), "15");
+        assert_eq!(report.corrected.len(), 1);
+        let q = "A meal costs $50. Sara adds a 20% tip. How much does she pay in total?\nGive the final numeric answer.";
+        let (text, _) = ground_answer(q, "55", true);
+        assert_eq!(text.trim(), "60");
+        // Same-line instruction and bare production prompt unchanged.
+        let (text, _) = ground_answer(
+            "what is 17 * 24? Give the final numeric answer.",
+            "400",
+            true,
+        );
+        assert_eq!(text.trim(), "408");
+    }
+
+    #[test]
+    fn lone_fraction_and_signed_fragment_are_not_traces() {
+        assert!(perceive("Sara eats 1/2 of a pizza. How much is left?").is_empty());
+        assert!(perceive("The temperature is -5 degrees today.").is_empty());
+        // A fraction inside a larger expression still computes.
+        let traces = perceive("what is 1/2 + 1/3?");
+        assert!(
+            traces.iter().any(|t| t.value.map(|v| (v - 5.0 / 6.0).abs() < 1e-9).unwrap_or(false)),
+            "{traces:?}"
+        );
+    }
+
+    #[test]
+    fn aqua_options_stripped_and_letter_mapped() {
+        let q = "Question: Sara has 12 marbles. She buys 3 more marbles. How many marbles does she have?\nA. A)9\nB. B)15\nC. C)36\nD. D)4\nE. E)3\nAnswer with the letter of the correct choice.";
+        let traces = perceive(q);
+        assert_eq!(traces.len(), 1, "{traces:?}");
+        assert_eq!(traces[0].value, Some(15.0));
+        // AQuA-style draft with wrong letter+value maps to verified option.
+        let (text, report) = ground_answer(q, "A. A)9", true);
+        assert_eq!(text.trim(), "B. 15");
+        assert_eq!(report.corrected.len(), 1);
+        // Bare numeric draft maps to the matching letter (format only).
+        let (text, report) = ground_answer(q, "15", true);
+        assert_eq!(text.trim(), "B. 15");
+        assert!(report.corrected.is_empty(), "{report:?}");
+        // Letter-only and already-canonical drafts.
+        let (text, _) = ground_answer(q, "B", true);
+        assert_eq!(text.trim(), "B. 15");
+        let (text, report) = ground_answer(q, "B. 15", true);
+        assert_eq!(text.trim(), "B. 15");
+        assert!(report.corrected.is_empty());
+    }
 }

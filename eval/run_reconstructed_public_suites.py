@@ -11,6 +11,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import resource
 import shutil
@@ -34,6 +35,104 @@ def sha(data):
 
 def stamp():
     return dt.datetime.now(dt.timezone.utc).isoformat()
+
+def git_revision():
+    """Actual tested revision from the worktree (never hardcoded):
+    HEAD sha plus dirty state, since uncommitted changes are part
+    of what was tested."""
+    try:
+        head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+                              capture_output=True, text=True, timeout=10)
+        status = subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain"],
+                                capture_output=True, text=True, timeout=10)
+        if head.returncode != 0:
+            return {"tested_revision": None, "worktree_dirty": None,
+                    "revision_error": (head.stderr or "git rev-parse failed").strip()[:200]}
+        changed = [ln for ln in status.stdout.splitlines() if ln.strip()]
+        return {"tested_revision": head.stdout.strip(),
+                "worktree_dirty": bool(changed),
+                "worktree_changed_files": len(changed)}
+    except Exception as e:
+        return {"tested_revision": None, "worktree_dirty": None,
+                "revision_error": f"{type(e).__name__}: {e}"}
+
+def mechanism_counts(receipts):
+    """Aggregate executive-stage invocation counts from per-case
+    brain attribution: how often each stage of the unified
+    executive (calculator perception, executive selection,
+    reasoning core, citation, code verification/repair, router)
+    actually ran and changed/kept the selected candidate. A stage
+    with zero invocations was not exercised by the run, whatever
+    the metadata label says."""
+    counts = {
+        "cases_with_attribution": 0,
+        "calculator_perception_cases": 0,
+        "calculator_calculations": 0,
+        "calculator_corrected": 0,
+        "calculator_hedged": 0,
+        "executive_selection_cases": 0,
+        "executive_selection_winner_calculator": 0,
+        "executive_selection_winner_agree": 0,
+        "executive_selection_winner_structured_no_competitor": 0,
+        "reasoning_core_cases": 0,
+        "citation_checked_sentences": 0,
+        "citation_dropped_sentences": 0,
+        "citation_hedged_cases": 0,
+        "code_verify_blocks": 0,
+        "code_verify_unverified_blocks": 0,
+        "code_repair_applied": 0,
+        "code_repair_none_passed": 0,
+        "router_cases": 0,
+        "router_abstain_decline": 0,
+        "router_escalate_expert_selected": 0,
+    }
+    for r in receipts:
+        brain = r.get("brain") or ""
+        if not brain:
+            continue
+        counts["cases_with_attribution"] += 1
+        m = re.search(r"calculator-grounding=on calculations=(\d+) verified_numerals=\d+ corrected=(\d+) hedged=(\d+)", brain)
+        if m:
+            counts["calculator_perception_cases"] += 1
+            counts["calculator_calculations"] += int(m.group(1))
+            counts["calculator_corrected"] += int(m.group(2))
+            counts["calculator_hedged"] += int(m.group(3))
+        if "executive-selection[" in brain:
+            counts["executive_selection_cases"] += 1
+            if "winner=calculator" in brain:
+                counts["executive_selection_winner_calculator"] += 1
+            elif "winner=agree" in brain:
+                counts["executive_selection_winner_agree"] += 1
+            elif "winner=structured-no-competitor" in brain:
+                counts["executive_selection_winner_structured_no_competitor"] += 1
+        if "reasoning-core preset=" in brain:
+            counts["reasoning_core_cases"] += 1
+        m = re.search(r"citation-hybrid\[checked=(\d+) supported=\d+ dropped=(\d+) hedged=(true|false)", brain)
+        if m:
+            counts["citation_checked_sentences"] += int(m.group(1))
+            counts["citation_dropped_sentences"] += int(m.group(2))
+            if m.group(3) == "true":
+                counts["citation_hedged_cases"] += 1
+        counts["code_verify_blocks"] += brain.count("code-verify[")
+        counts["code_verify_unverified_blocks"] += brain.count(":UNVERIFIED")
+        if "code-repair[applied=" in brain and "code-repair[applied=none" not in brain:
+            counts["code_repair_applied"] += 1
+        if "code-repair[applied=none" in brain:
+            counts["code_repair_none_passed"] += 1
+        if "router[" in brain:
+            counts["router_cases"] += 1
+        if "router-abstain[" in brain and "action=decline" in brain:
+            counts["router_abstain_decline"] += 1
+        if "router-escalate[" in brain and "action=expert-selected" in brain:
+            counts["router_escalate_expert_selected"] += 1
+    return counts
+
+def aggregate_mechanism_counts(results):
+    total = {}
+    for result in results:
+        for key, value in (result.get("mechanism_counts") or {}).items():
+            total[key] = total.get(key, 0) + value
+    return total
 
 def safe_path(path):
     p = Path(path).expanduser().resolve()
@@ -333,12 +432,14 @@ def run_suite(name, spec, args, module, past):
                     answered, correct = module.score(item, text) if answered_tier else (False, False)
                     tiers[tier] = tiers.get(tier, 0) + 1
                     memory_hit = bool(resp.get("memory_hit", False))
+                    reasoning_core_observed = resp.get("reasoning_core")
                     brain = resp.get("brain")
                     confidence = resp.get("confidence")
                     err = None
                 except Exception as e:
                     tier, text, answered, correct = None, "", False, False
                     memory_hit = False
+                    reasoning_core_observed = None
                     brain = None
                     confidence = None
                     err = f"{type(e).__name__}: {e}"
@@ -347,6 +448,7 @@ def run_suite(name, spec, args, module, past):
                                  "predicted_output": text, "tier": tier, "answered": bool(answered),
                                  "correct": bool(correct), "memory_hit": memory_hit,
                                  "brain": brain, "confidence": confidence,
+                                 "reasoning_core_observed": reasoning_core_observed,
                                  "training_partition": row_roles.get(global_index),
                                  "selected_for_training": query_was_trained(global_index, item["prompt"]),
                                  "error": err, "seconds": round(time.monotonic()-case_start, 4)})
@@ -376,6 +478,7 @@ def run_suite(name, spec, args, module, past):
                 "license": spec["license"], "mode": "pseudo-only", "n_total_split": total, "n": len(receipts),
                 "answered": answered, "correct": correct, "accuracy": correct/len(receipts) if receipts else 0,
                 "answered_rate": answered/len(receipts) if receipts else 0, "tiers": tiers,
+                "mechanism_counts": mechanism_counts(receipts),
                 "generation_memory_file_sha256": training_sha256,
                 "generation_memory_records_loaded_from_file": training_count,
                 "generation_memory_hits": sum(r.get("memory_hit", False) for r in receipts),
@@ -415,8 +518,11 @@ def main():
         if a.preset:
             if a.preset.strip().lower() not in ("off", "0", "1b", "1", "4b", "4", "9b", "9"):
                 raise ValueError(f"invalid --preset {a.preset!r} (expected off/1b/4b/9b)")
-            # Actually drive the runner, not just metadata.
+            # Actually drive the runner, not just metadata. A preset
+            # label without an installed reasoning core is invalid
+            # bench metadata, so --preset implies the full core.
             os.environ["KEIMKERN_REASONING_PRESET"] = a.preset.strip().lower()
+            os.environ["KEIMKERN_REASONING_CORE"] = "full"
         if shutil.which("bwrap") is None: raise RuntimeError("bwrap unavailable")
         a.out_dir.mkdir(parents=True, exist_ok=True); a.cache_dir.mkdir(parents=True, exist_ok=True)
         out = a.out_dir / ("reconstructed-" + dt.datetime.now().strftime("%Y%m%dT%H%M%S") + ".json")
@@ -442,14 +548,17 @@ def main():
             # Incremental, exclusive output protects receipts if interrupted.
             tmp = out.with_suffix(".tmp")
             tmp.write_text(json.dumps({"warning": "Reconstructed results; do not interpret as historical exact rerun.",
-                                       "run": {"pass_label": a.pass_label, "tested_revision": "e4350feebffa401fa0ef7a8395049b01be6f1c56",
+                                       "run": {"pass_label": a.pass_label, **git_revision(),
                                                "n_requested": a.n, "case_timeout_seconds": a.case_timeout,
                                                "suite_timeout_seconds": a.suite_timeout,
                                                "runner_sha256": sha(a.runner.read_bytes()),
                                                "generation_memory_dir": str(a.generation_memory_dir) if a.generation_memory_dir else None,
-                                               "reasoning_preset": a.preset or os.environ.get("KEIMKERN_REASONING_PRESET"),
+                                               "reasoning_preset": os.environ.get("KEIMKERN_REASONING_PRESET"),
                                                "reasoning_core": os.environ.get("KEIMKERN_REASONING_CORE"),
-                                               "calculator_grounding": True, "escalation": "off-tier1-only",
+                                               "reasoning_core_source": "preset-implied-full" if a.preset else "environment",
+                                               "calculator_perception": "executive-default-on (observed counts in mechanism_counts)",
+                                               "escalation": "off-tier1-only (runner has no Tier2/Tier3 responder; Chimera Memory Layers remain shared across tiers via ChimeraState bus in production, not absorbed into Tier 1)",
+                                               "mechanism_counts": aggregate_mechanism_counts(results),
                                                "jobs": a.jobs},
                                        "results": results}, indent=2, ensure_ascii=False, default=str))
             os.replace(tmp, out)

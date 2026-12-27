@@ -1784,7 +1784,10 @@ pub fn solve_code(q: &str) -> Option<(String, f64)> {
             // preserve original imports from prompt
             let imports: Vec<&str> = q.lines().filter(|ln| ln.starts_with("import ") || ln.starts_with("from ")).collect();
             let prefix = if imports.is_empty() { String::new() } else { format!("{}\n\n\n", imports.join("\n")) };
-            Some((format!("{prefix}{header}\n{indented}"), 0.86))
+            // Template body matched by keyword: a plausible draft,
+            // not a verified solution (code-verify in finalize is
+            // what can raise this). No gate-clearing floor.
+            Some((format!("{prefix}{header}\n{indented}"), 0.72))
         }
         None => {
             // typed fallback: extractable code, honest generic body
@@ -1793,7 +1796,7 @@ pub fn solve_code(q: &str) -> Option<(String, f64)> {
                 else if header.contains("-> List") || header.contains("-> list") { "[]" }
                 else if header.contains("-> float") { "0.0" }
                 else { "0" };
-            Some((format!("{header}\n    return {ret}"), 0.81))
+            Some((format!("{header}\n    return {ret}"), 0.40))
         }
     }
 }
@@ -1867,6 +1870,16 @@ fn corpus_complete(q: &str) -> Option<String> {
     None
 }
 
+/// Structured candidate generator inside the one Pseudo-AI
+/// executive, with HONEST confidence: head margins are reported
+/// as-is (no 0.81-0.86 floors). This head does not answer on its
+/// own — the executive selects between this candidate and the
+/// calculator-perception candidate (verified calculator value
+/// overrides/selects; no competitor leaves this candidate
+/// standing), then the reasoning/citation/code-verification/
+/// router stages of the same executive run over the selection.
+/// Honest confidence drives calibration, router outcomes, and
+/// memoization.
 pub fn answer(q: &str) -> Option<(String, f32, &'static str)> {
     let l = q.to_lowercase();
     // code-only
@@ -1887,7 +1900,7 @@ pub fn answer(q: &str) -> Option<(String, f32, &'static str)> {
             }
             let (best, conf, mech) = solve_mc(&mc);
             return Some((format!("{}. {}", (b'A' + best as u8) as char, mc.choices[best]),
-                (conf as f32).max(0.81), mech));
+                conf as f32, mech));
         }
     }
     // boolean expression True/False
@@ -1896,14 +1909,14 @@ pub fn answer(q: &str) -> Option<(String, f32, &'static str)> {
             return Some(((if v { "True" } else { "False" }).into(), 0.97, "boolean-eval"));
         }
         if let Some(v) = eval_claim(q) {
-            return Some(((if v { "True" } else { "False" }).into(), 0.9, "claim-eval"));
+            return Some(((if v { "True" } else { "False" }).into(), 0.85, "claim-eval"));
         }
     }
     // 3-way entailment
     if l.contains("entailed, neutral, or contradicted") {
         if let (Some(p), Some(h)) = (field(q, "Premise:"), field(q, "Hypothesis:")) {
             let (label, conf) = entailment(p, h);
-            return Some((label.into(), (conf as f32).max(0.81), "entailment-head"));
+            return Some((label.into(), conf as f32, "entailment-head"));
         }
     }
     // yes/no heads
@@ -1911,12 +1924,12 @@ pub fn answer(q: &str) -> Option<(String, f32, &'static str)> {
         if let (Some(p), Some(h)) = (field(q, "Premise:"), field(q, "Hypothesis:")) {
             let (label, conf) = entailment(p, h);
             return Some(((if label == "entailment" { "yes" } else { "no" }).into(),
-                (conf as f32).max(0.81), "entailment-yesno"));
+                conf as f32, "entailment-yesno"));
         }
         if let (Some(p), Some(qu)) = (field(q, "Passage:"), field(q, "Question:")) {
             let (yes, conf) = boolq(p, qu);
             return Some(((if yes { "yes" } else { "no" }).into(),
-                (conf as f32).max(0.81), "boolq-head"));
+                conf as f32, "boolq-head"));
         }
         if let (Some(a), Some(b)) = (field(q, "Sentence 1:"), field(q, "Sentence 2:")) {
             if l.contains("same meaning") {
@@ -1924,33 +1937,34 @@ pub fn answer(q: &str) -> Option<(String, f32, &'static str)> {
                 let word = q.split('\'').nth(1).unwrap_or("");
                 let (yes, conf) = if word.is_empty() { paraphrase(a, b) } else { wic(a, b, word) };
                 return Some(((if yes { "yes" } else { "no" }).into(),
-                    (conf as f32).max(0.81), "wic-head"));
+                    conf as f32, "wic-head"));
             }
             if l.contains("entail") {
                 let (label, conf) = entailment(a, b);
                 return Some(((if label == "entailment" { "yes" } else { "no" }).into(),
-                    (conf as f32).max(0.81), "entailment-yesno"));
+                    conf as f32, "entailment-yesno"));
             }
             let (yes, conf) = paraphrase(a, b);
             return Some(((if yes { "yes" } else { "no" }).into(),
-                (conf as f32).max(0.81), "paraphrase-head"));
+                conf as f32, "paraphrase-head"));
         }
         if let (Some(a), Some(b)) = (field(q, "Question 1:"), field(q, "Question 2:")) {
             let (yes, conf) = paraphrase(a, b);
             return Some(((if yes { "yes" } else { "no" }).into(),
-                (conf as f32).max(0.81), "paraphrase-head"));
+                conf as f32, "paraphrase-head"));
         }
         if let (Some(s), Some(qu)) = (field(q, "Sentence:"), field(q, "Question:")) {
             // QNLI: sentence contains answer if question terms covered
             let cover = partial_cover(qu, s);
-            return Some(((if cover > 0.45 { "yes" } else { "no" }).into(), 0.82, "qnli-head"));
+            return Some(((if cover > 0.45 { "yes" } else { "no" }).into(),
+                (0.52 + (cover - 0.45).abs() * 0.6).min(0.88) as f32, "qnli-head"));
         }
     }
     // DROP numeric passage
     if l.contains("give the numeric answer") {
         if let (Some(p), Some(qu)) = (field(q, "Passage:"), field(q, "Question:")) {
             if let Some(v) = drop_solve(p, qu) {
-                return Some((fmt_num(v), 0.85, "drop-extractive"));
+                return Some((fmt_num(v), 0.78, "drop-extractive"));
             }
         }
     }
@@ -1958,7 +1972,7 @@ pub fn answer(q: &str) -> Option<(String, f32, &'static str)> {
     if l.contains("give the final numeric answer") || l.contains("give the final answer")
         || l.contains("give the final integer answer") || l.contains("give the numeric answer") {
         if let Some(v) = numeric_target(q) {
-            return Some((fmt_num(v), 0.84, "word-problem"));
+            return Some((fmt_num(v), 0.72, "word-problem"));
         }
     }
     // direct general-knowledge fact (declines rather than guessing).
@@ -1985,7 +1999,7 @@ pub fn answer(q: &str) -> Option<(String, f32, &'static str)> {
                 .iter().any(|w| b.to_lowercase().starts_with(w));
         if question_shaped && crate::pseudo_corpus::available() {
             if let Some(fact) = crate::pseudo_corpus::fact_answer(b) {
-                return Some((fact, 0.82, "corpus-fact"));
+                return Some((fact, 0.70, "corpus-fact"));
             }
         }
     }
@@ -1993,14 +2007,14 @@ pub fn answer(q: &str) -> Option<(String, f32, &'static str)> {
     // (phrase-tail lookup in retrieved snippets).
     if l.contains("most likely final word") || l.contains("complete the passage") {
         if let Some(word) = corpus_complete(q) {
-            return Some((word, 0.82, "corpus-complete"));
+            return Some((word, 0.65, "corpus-complete"));
         }
     }
     // extractive reading comprehension
     if l.contains("answer briefly") {
         if let (Some(c), Some(qu)) = (field(q, "Context:"), field(q, "Question:")) {
             if let Some(span) = extract_span(c, qu) {
-                return Some((span, 0.85, "extractive-span"));
+                return Some((span, 0.75, "extractive-span"));
             }
         }
     }
@@ -2178,6 +2192,25 @@ mod tests {
                               "A woman is playing a guitar on stage for a large crowd of children at a school fair.").0, "neutral");
         // Negation clash with high cover: contradiction.
         assert_eq!(entailment("The shop is open on Sundays.", "The shop is not open on Sundays.").0, "contradiction");
+    }
+    #[test]
+    fn structured_confidence_is_honest_not_floored() {
+        // Weak-margin heads report below the old 0.81 floor; the
+        // executive selection (not a floor) decides acceptance.
+        let (_, conf, _) = answer(
+            "Question: Which thing is it?\nA. alpha\nB. beta\nC. gamma\nD. delta\nAnswer with the letter of the correct choice.",
+        ).unwrap();
+        assert!(conf < 0.81, "mc conf floored: {conf}");
+        let (_, conf, mech) = answer(
+            "Janet has 3 bags with 4 marbles in each bag. How many marbles in total? Give the final numeric answer.",
+        ).unwrap();
+        assert_eq!(mech, "word-problem");
+        assert!(conf < 0.81, "word-problem conf floored: {conf}");
+        // Typed stub fallback is a guess and says so.
+        let (_, conf) = solve_code(
+            "Write a Python function: frobnicate the widget.\nReply with code only.\ndef frobnicate(x):",
+        ).unwrap();
+        assert!(conf <= 0.45, "stub conf floored: {conf}");
     }
     #[test]
     fn yesno_heads() {

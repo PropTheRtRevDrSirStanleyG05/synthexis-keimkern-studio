@@ -1,10 +1,23 @@
-# Calculator grounding in the Pseudo-AI (2026-12-25)
+# Calculator stage: grounding in the unified executive (2026-12-25)
 
 Stanley's ruling: implement the STANBEYOND Labs Calculator into the
 Pseudo-AI "not as a callable tool but as an active part of the
 Pseudo-AI doing accurate calculations to ground it and prevent
 hallucinations." No tool-call round trip; no model discretion about
-whether to compute.
+whether to compute. Per Stanley's 2026-12-26 framing, the calculator
+is a stage of the one unified executive architecture (Pseudo-AI +
+calculator + 100M reasoning core: perception (including calculator
+numeric perception) → the 100M reasoning core → candidate generation
+→ verification → selection), which reads/writes the Chimera Memory
+Layers shared across all tiers (Tier 1 executive, Tier 2
+No-Auth/BYOK, Tier 3 GGUF) via the `ChimeraState` bus:
+it supplies numeric perception at the front of the pipeline and the
+numeric verification gate near the end, and its verified traces are
+captured into that shared cross-tier Chimera memory (trace
+capture/apply preserved). It is not an optional
+bolt-on or a sidecar beside Pseudo-AI/the reasoning core, and Chimera
+is not absorbed solely into Tier 1;
+its on/off setting is an executive stage control.
 
 ## Engines (Rust ports of the JS engines)
 
@@ -21,8 +34,9 @@ source was read/ported, per Stanley's approval.
 ## Grounding mechanism (`src/calc_grounding.rs`)
 
 Every Pseudo-AI answer traverses `CentralExecutive::finalize_answer`
-(the CfC+DEQ brain bottleneck). With grounding enabled (default ON,
-`CentralExecutive::calculator_grounding`):
+(the CfC+DEQ brain bottleneck). With this stage enabled (default ON;
+`CentralExecutive::calculator_grounding` is the executive stage
+control for it):
 
 1. **Numeric perception** — `perceive(query)` runs NL ask, then scans
    for explicit arithmetic substrings and evaluates each exactly.
@@ -45,12 +59,14 @@ Every Pseudo-AI answer traverses `CentralExecutive::finalize_answer`
 4. **Memory** — verified traces are written to brain Titans inside
    `finalize_answer`; `calc_grounding::absorb_traces(model, state,
    report)` writes them into the Chimera Titans branch via the model
-   absorb path for session-state callers.
+   absorb path for session-state callers (into the shared cross-tier
+   Chimera memory, not a Tier-1-only store).
 5. **Surface** — grounding status rides the brain attribution on
    every finalized answer
    (`calculator-grounding=on calculations=N verified_numerals=N
    corrected=N hedged=N`) and `FinalizedAnswer::grounding`. It is
-   **not** exposed as a callable calculator tool endpoint. The NL
+   **not** exposed as a callable calculator tool endpoint — it is an
+   internal stage of the executive, not a tool beside it. The NL
    tier also answers directly in `PseudoEngine::answer`
    (mechanism `calculator-grounding`) for phrasings the older exact
    tiers miss.

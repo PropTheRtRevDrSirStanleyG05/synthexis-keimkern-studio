@@ -3,6 +3,11 @@
 //! then applies an exact-query reference-memory overlay on a hit. This is not
 //! ordinary production fallback behavior, and no model weights change.
 //! JSONL in: {"id": ..., "prompt": "..."}; JSONL out includes memory_hit.
+//! The runner exercises the ONE unified executive: Pseudo-AI +
+//! calculator perception + reasoning core are stages of it, not
+//! separate modules. Chimera Memory Layers stay shared across
+//! tiers via the ChimeraState bus in production and are not
+//! absorbed into this Tier-1 runner.
 use seedcore_lab::cascade::*;
 use seedcore_lab::pseudo_ai_generation_learning::GenerationMemory;
 use std::collections::{HashMap, HashSet};
@@ -22,38 +27,61 @@ fn make() -> Cascade<Decline, Decline> {
         match std::env::var("KEIMKERN_REASONING_PRESET") {
             Ok(v) => match seedcore_lab::reasoning_core::ReasoningPreset::from_label(&v) {
                 Some(preset) => brain.reasoning_preset = preset,
-                None => eprintln!(
-                    "warning: invalid KEIMKERN_REASONING_PRESET={v:?} (expected off/1b/4b/9b); keeping default"
-                ),
+                // Bench validity: an invalid preset must error, never
+                // silently run under a different label.
+                None => {
+                    eprintln!(
+                        "error: invalid KEIMKERN_REASONING_PRESET={v:?} (expected off/1b/4b/9b)"
+                    );
+                    std::process::exit(2);
+                }
             },
             Err(_) => {}
         }
         // Benchmark protocol: full 104M core installed, preset from env
-        // (pre-memory Off, post-memory 9B). Calculator grounding stays
-        // default ON; escalation tiers are not present in this runner.
-        if let Ok(other) = std::env::var("KEIMKERN_REASONING_CORE") {
-            if other != "full" && other != "tiny" {
-                eprintln!(
-                    "warning: invalid KEIMKERN_REASONING_CORE={other:?} (expected full); no core installed"
+        // (pre-memory Off, post-memory 9B). Calculator perception is a
+        // stage of the same executive and stays default ON; escalation
+        // tiers are not present in this runner. "tiny" installs the
+        // tiny core (smoke runs); any other value errors instead of
+        // silently running coreless under a core label.
+        // Weights are deterministic and reason() takes &self with
+        // ephemeral scratch, so one shared core across fresh per-case
+        // cascades preserves fresh-inference semantics without
+        // reconstructing params per case.
+        match std::env::var("KEIMKERN_REASONING_CORE").as_deref() {
+            Ok("full") => {
+                static CORE: std::sync::OnceLock<
+                    std::sync::Arc<seedcore_lab::reasoning_core::ReasoningCore>,
+                > = std::sync::OnceLock::new();
+                brain.reasoning_core = Some(
+                    CORE.get_or_init(|| {
+                        std::sync::Arc::new(seedcore_lab::reasoning_core::ReasoningCore::new(
+                            seedcore_lab::reasoning_core::ReasoningConfig::full(),
+                        ))
+                    })
+                    .clone(),
                 );
             }
-        }
-        if std::env::var("KEIMKERN_REASONING_CORE").as_deref() == Ok("full") {
-            // Weights are deterministic and reason() takes &self with
-            // ephemeral scratch, so one shared core across fresh
-            // per-case cascades preserves fresh-inference semantics
-            // without reconstructing 104M params per case.
-            static CORE: std::sync::OnceLock<
-                std::sync::Arc<seedcore_lab::reasoning_core::ReasoningCore>,
-            > = std::sync::OnceLock::new();
-            brain.reasoning_core = Some(
-                CORE.get_or_init(|| {
-                    std::sync::Arc::new(seedcore_lab::reasoning_core::ReasoningCore::new(
-                        seedcore_lab::reasoning_core::ReasoningConfig::full(),
-                    ))
-                })
-                .clone(),
-            );
+            Ok("tiny") => {
+                static CORE: std::sync::OnceLock<
+                    std::sync::Arc<seedcore_lab::reasoning_core::ReasoningCore>,
+                > = std::sync::OnceLock::new();
+                brain.reasoning_core = Some(
+                    CORE.get_or_init(|| {
+                        std::sync::Arc::new(seedcore_lab::reasoning_core::ReasoningCore::new(
+                            seedcore_lab::reasoning_core::ReasoningConfig::tiny(),
+                        ))
+                    })
+                    .clone(),
+                );
+            }
+            Ok(other) => {
+                eprintln!(
+                    "error: invalid KEIMKERN_REASONING_CORE={other:?} (expected full or tiny)"
+                );
+                std::process::exit(2);
+            }
+            Err(_) => {}
         }
     }
     let mut cascade = Cascade {
@@ -123,6 +151,13 @@ fn main() {
         let response = serde_json::json!({
             "id": value["id"], "text": text, "tier": tier,
             "confidence": confidence, "brain": brain, "memory_hit": memory_hit,
+            "reasoning_core": match std::env::var("KEIMKERN_REASONING_CORE").as_deref() {
+                Ok("full") => "full",
+                Ok("tiny") => "tiny",
+                _ => "none",
+            },
+            "reasoning_preset": cascade.thresholds.brain.lock().unwrap()
+                .reasoning_preset.label(),
         });
         writeln!(out, "{response}").unwrap();
         out.flush().unwrap();

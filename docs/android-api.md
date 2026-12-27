@@ -31,7 +31,7 @@ Add `--token` / a GUI token to require `Authorization: Bearer <token>`, or
 the default `127.0.0.1` bind is loopback-only. CORS headers and OPTIONS preflight
 are included for browser/WebView clients. There is no TLS; do not expose the
 normal API directly to the internet. The optional desktop Cloudflare Tunnel
-API is a separate unauthenticated listener restricted to Pseudo-AI + Chimera;
+API is a separate unauthenticated listener restricted to the unified executive (Tier 1: Pseudo-AI/calculator/reasoning-core stages, reading/writing the Chimera Memory Layers that are shared across all tiers via the `ChimeraState` bus — Chimera is not a Tier-1-only stage);
 see [the API guide](orion-synthexis-api.md#optional-cloudflare-tunnel-api).
 
 For the phone-as-client case, connect the phone to the host's network and use

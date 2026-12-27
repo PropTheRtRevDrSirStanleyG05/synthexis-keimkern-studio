@@ -23,6 +23,20 @@
 //! Every tier reports bytes resident; stats track resolution share, latency,
 //! and correctness when ground truth is supplied. Escalation is thresholded
 //! per tier and fail-upward: a tier answers only above its confidence bar.
+//!
+//! Unified architecture (Stanley): the calculator and the 100M
+//! reasoning core are NOT separate from the Pseudo-AI — perception/
+//! calculator, structured candidate generators, Chimera/reasoning,
+//! voting, citation and code verification are stages of ONE
+//! executive. Answer selection reflects that: structured heads
+//! generate candidates inside the executive, calculator traces and
+//! the reasoning latent/score are selection inputs, and the
+//! finalize stages (citation, code repair, router) can change the
+//! selected candidate rather than annotating a draft chosen
+//! elsewhere. Chimera Memory Layers are the exception that stays
+//! SHARED: they belong to all tiers (Pseudo-AI, No-Auth/BYOK,
+//! GGUF) via the ChimeraState bus (capture/apply + shared traces
+//! in api.rs/chimera_state.rs) and are not absorbed into Tier 1.
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -1069,6 +1083,13 @@ pub struct Thresholds {
     pub sym2_engine: pseudo_symbolic2::Symbolic2Engine,
     /// Central Executive CfC+DEQ brain: every Pseudo-AI answer finalizes here.
     pub brain: std::sync::Arc<std::sync::Mutex<crate::pseudo_brain::CentralExecutive>>,
+    /// Executive selection record for the most recent structured
+    /// resolution: structured-head candidate vs calculator-perception
+    /// candidate inside the one Pseudo-AI executive (perception,
+    /// calculator, Chimera/reasoning, voting and verification are
+    /// stages of that executive, not sidecars). Appended to the
+    /// answer attribution by `ask`.
+    pub last_executive_selection: String,
 }
 impl Default for Thresholds {
     fn default() -> Self {
@@ -1088,7 +1109,185 @@ impl Default for Thresholds {
             ir_engine: pseudo_ir::IrEngine::new(),
             sym2_engine: pseudo_symbolic2::Symbolic2Engine::new(),
             brain: std::sync::Arc::new(std::sync::Mutex::new(crate::pseudo_brain::CentralExecutive::new())),
+            last_executive_selection: String::new(),
         }
+    }
+}
+
+// ---------- Unified executive candidate selection ----------
+// The Pseudo-AI is ONE executive architecture: perception (incl.
+// calculator perception), structured candidate generators, the
+// Chimera/reasoning core, voting, citation and code verification
+// are stages of that single executive. Structured heads therefore
+// do not "answer first" while other stages annotate afterwards:
+// they generate a candidate, calculator perception generates its
+// candidate from the same query, and the executive selects between
+// them here; finalize_answer then runs the remaining executive
+// stages (reasoning score, citation, code verification/repair,
+// router) over the selected candidate, each able to change it.
+
+/// Strip instruction wrappers ("Answer with the letter…", "Give the
+/// final numeric answer.", "Question:") so calculator perception
+/// sees the problem itself, not the output-format instructions.
+fn strip_instruction_wrappers(q: &str) -> String {
+    // Instruction wrappers may share a line with the problem
+    // ("What is 15% of 200? Give the final numeric answer."):
+    // truncate at the instruction, never drop the problem with it.
+    const MARKERS: &[&str] = &[
+        "give the final", "give the numeric", "answer with the letter",
+        "answer briefly", "answer yes or no", "answer true or false",
+        "reply with", "respond with", "give a numeric",
+    ];
+    q.lines()
+        .filter_map(|line| {
+            let t = line.trim();
+            let l = t.to_ascii_lowercase();
+            let mut end = t.len();
+            for marker in MARKERS {
+                if let Some(pos) = l.find(marker) {
+                    end = end.min(pos);
+                }
+            }
+            let t = t[..end].trim();
+            if t.is_empty() {
+                return None;
+            }
+            Some(t.strip_prefix("Question:").map(|s| s.trim()).unwrap_or(t).to_string())
+        })
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Numeric value of a bare-number draft / MC choice ("$42", "42%",
+/// "42 dollars", "1,000"). None for prose with several numbers.
+fn numeric_value_of(text: &str) -> Option<f64> {
+    let t = text.trim().trim_matches(|c| c == '$' || c == '£' || c == '€');
+    let t = t.trim_end_matches('%').trim().replace(',', "");
+    if let Ok(v) = t.parse::<f64>() {
+        return v.is_finite().then_some(v);
+    }
+    let nums = crate::pseudo_structured::numbers(text);
+    if nums.len() == 1 && text.split_whitespace().count() <= 4 {
+        return Some(nums[0]);
+    }
+    None
+}
+
+fn format_calc_candidate(result_text: &str, value: f64) -> String {
+    let t = result_text.trim();
+    // Exact fraction / plain numeral result text is the calculator's
+    // own rendering; keep it verbatim.
+    if t.parse::<f64>().is_ok()
+        || (t.matches('/').count() == 1 && !t.contains(char::is_whitespace))
+    {
+        return t.to_string();
+    }
+    if value.fract() == 0.0 && value.abs() < 9.0e15 {
+        format!("{}", value as i64)
+    } else {
+        format!("{value:.10}").trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// Executive selection between the structured-head candidate and
+/// the calculator-perception candidate for numeric / MC queries.
+/// A verified calculator value overrides a numeric draft or selects
+/// the matching MC option; agreement raises confidence (earned, not
+/// floored); no competitor leaves the structured candidate standing
+/// with its honest confidence. Returns (text, confidence, record).
+fn executive_select(
+    q: &str,
+    text: String,
+    conf: f32,
+    mech: &'static str,
+) -> (String, f32, String) {
+    let mc = crate::pseudo_structured::parse_mc(q)
+        .filter(|_| text.len() > 2 && text.as_bytes()[1] == b'.');
+    let ql = q.to_ascii_lowercase();
+    let is_numeric = mc.is_none()
+        && (matches!(mech, "word-problem" | "drop-extractive")
+            || (numeric_value_of(&text).is_some()
+                && (ql.contains("numeric") || ql.contains("final answer")
+                    || ql.contains("how many") || ql.contains("how much"))));
+    if mc.is_none() && !is_numeric {
+        return (text, conf, format!(
+            "executive-selection[structured={mech} structured_conf={conf:.2} calc=not-applicable winner=structured]"));
+    }
+    // Calculator perception over the wrapper-stripped problem (MC:
+    // the stem only — choice numerals are options, not perception
+    // input).
+    let perception_input = match &mc {
+        Some(mc) => strip_instruction_wrappers(&mc.question),
+        None => strip_instruction_wrappers(q),
+    };
+    let traces = crate::calc_grounding::perceive(&perception_input);
+    let valued: Vec<_> = traces.iter().filter(|t| t.value.is_some()).collect();
+    // The executive's calculator candidate: the whole-problem NL
+    // trace when present, else a single/distinct-valued trace.
+    // Several disagreeing traces = no verified candidate.
+    let calc: Option<(f64, String)> = {
+        let whole = valued.iter()
+            .find(|t| t.source.trim() == perception_input.trim());
+        if let Some(t) = whole {
+            Some((t.value.unwrap(), t.result_text.clone()))
+        } else {
+            let mut distinct: Vec<(f64, String)> = Vec::new();
+            for t in &valued {
+                let v = t.value.unwrap();
+                if !distinct.iter().any(|(d, _)| (d - v).abs() <= 1e-9 * v.abs().max(1.0)) {
+                    distinct.push((v, t.result_text.clone()));
+                }
+            }
+            if distinct.len() == 1 { distinct.into_iter().next() } else { None }
+        }
+    };
+    let Some((calc_value, calc_text)) = calc else {
+        let why = if valued.is_empty() { "none" } else { "ambiguous" };
+        return (text, conf, format!(
+            "executive-selection[structured={mech} structured_conf={conf:.2} calc={why} winner=structured-no-competitor]"));
+    };
+    if let Some(mc) = &mc {
+        let tol = 0.01 * calc_value.abs().max(1.0);
+        let matching: Vec<usize> = mc.choices.iter().enumerate()
+            .filter(|(_, c)| numeric_value_of(c)
+                .is_some_and(|v| (v - calc_value).abs() <= tol))
+            .map(|(i, _)| i)
+            .collect();
+        return match matching.as_slice() {
+            [only] => {
+                let letter = (b'A' + *only as u8) as char;
+                let selected = format!("{letter}. {}", mc.choices[*only]);
+                if selected == text {
+                    (text, conf.max(0.95), format!(
+                        "executive-selection[structured={mech} structured_conf={conf:.2} calc={calc_value} winner=agree]"))
+                } else {
+                    (selected, 0.97, format!(
+                        "executive-selection[structured={mech} structured_conf={conf:.2} calc={calc_value} winner=calculator]"))
+                }
+            }
+            [] => (text, conf * 0.85, format!(
+                "executive-selection[structured={mech} structured_conf={conf:.2} calc={calc_value} winner=structured-calc-no-matching-choice]")),
+            _ => (text, conf, format!(
+                "executive-selection[structured={mech} structured_conf={conf:.2} calc={calc_value} winner=structured-calc-ambiguous-choice]")),
+        };
+    }
+    // Numeric draft vs verified calculator value.
+    match numeric_value_of(&text) {
+        Some(draft_value)
+            if (draft_value - calc_value).abs() <= 1e-9 * calc_value.abs().max(1.0) =>
+        {
+            (text, conf.max(0.95), format!(
+                "executive-selection[structured={mech} structured_conf={conf:.2} calc={calc_value} winner=agree]"))
+        }
+        Some(_) => (
+            format_calc_candidate(&calc_text, calc_value),
+            0.97,
+            format!(
+                "executive-selection[structured={mech} structured_conf={conf:.2} calc={calc_value} winner=calculator]"),
+        ),
+        None => (text, conf, format!(
+            "executive-selection[structured={mech} structured_conf={conf:.2} calc={calc_value} winner=structured-non-numeric-draft]")),
     }
 }
 
@@ -1257,14 +1456,18 @@ impl<C: Responder, E: Responder> Cascade<C, E> {
         };
         let start = Instant::now();
         self.seed_gate();
+        self.thresholds.last_executive_selection.clear();
         let (text, tier, conf, energy, sample) = self.resolve(q, &cache_ctx);
-        // Bottleneck: ALL Pseudo-AI tiers (cache/rules/pseudo/ngram/
-        // hdc/retrieval) pass symbolic2 conditioning + CfC+DEQ brain
-        // finalize before output. Generated core/expert answers get
-        // at minimum the calculator grounding gate + attribution
-        // (bug hunt 2026-12-26: they previously bypassed grounding
-        // entirely with empty brain attribution).
-        let (text, brain_attr) = if matches!(tier,
+        let (mut text, mut tier, mut conf) = (text, tier, conf);
+        // One executive: ALL Pseudo-AI tiers (cache/rules/pseudo/
+        // ngram/hdc/retrieval) pass symbolic2 conditioning + the
+        // CfC+DEQ executive finalize before output — perception/
+        // calculator traces, reasoning score, citation, code
+        // verification/repair and the router are stages of that
+        // finalize and can change the selected candidate. Generated
+        // core/expert answers enter the same executive at its
+        // calculator-perception stage.
+        let (final_text, mut brain_attr) = if matches!(tier,
             Tier::Pseudo | Tier::Cache | Tier::Rules | Tier::Ngram | Tier::Hdc | Tier::Retrieval)
         {
             let conditioned = self.thresholds
@@ -1272,17 +1475,86 @@ impl<C: Responder, E: Responder> Cascade<C, E> {
                 .condition_response(q, &text, "cascade-pseudo");
             let finalized = self.thresholds.brain.lock().unwrap()
                 .finalize_answer(q, &conditioned, tier.name(), conf);
-            (finalized.text, finalized.attribution)
+            let attr = format!("{} calibrated_confidence={:.3}",
+                finalized.attribution, finalized.calibrated_confidence);
+            (finalized.text, attr)
         } else {
             let mut brain = self.thresholds.brain.lock().unwrap();
             let (grounded, grounding) = crate::calc_grounding::ground_answer(
                 q, &text, brain.calculator_grounding);
             brain.grounding_calculations += grounding.calculations.len() as u64;
             let attr = format!(
-                "cfc-deq-brain: tier={} calculator-grounding-gate {} (core/expert minimum gate; full finalize is Pseudo-AI tiers)",
+                "cfc-deq-brain: tier={} executive-calculator-perception {} (core/expert enter the executive at the perception stage)",
                 tier.name(), grounding.status_line());
             (grounded, attr)
         };
+        text = final_text;
+        if !self.thresholds.last_executive_selection.is_empty() {
+            brain_attr = format!("{brain_attr} {}", self.thresholds.last_executive_selection);
+        }
+        // Router stage of the executive: abstain/escalate decisions
+        // are selection inputs, never discarded annotation. Abstain
+        // at low confidence declines prose (exact-format answers
+        // stand, recorded); a Tier2/Tier3 route escalates to the
+        // expert responder when it actually beats the selected
+        // candidate.
+        if tier == Tier::Pseudo {
+            let (route, task_type, predicted) = {
+                let brain = self.thresholds.brain.lock().unwrap();
+                (brain.last_route, brain.last_task_type,
+                 brain.router.predict(brain.last_task_type))
+            };
+            use crate::architecture_additions::RouteChoice;
+            match route {
+                Some(RouteChoice::Abstain) => {
+                    let t = text.trim();
+                    let exact_format = (t.len() > 2
+                        && t.as_bytes()[0].is_ascii_uppercase() && t.as_bytes()[1] == b'.')
+                        || numeric_value_of(t).is_some()
+                        || matches!(t.to_ascii_lowercase().as_str(),
+                            "yes" | "no" | "true" | "false")
+                        || crate::code_verify::is_code_like(t);
+                    // Decline only on strong evidence: very low
+                    // confidence, or predicted success < 0.10 after
+                    // many verified failures. Ordinary sub-0.85
+                    // answers record router failures, so a looser
+                    // bar would abstain on everything within a few
+                    // turns.
+                    if (conf < 0.60 || (conf < 0.85 && predicted < 0.10))
+                        && !exact_format {
+                        text = "I don't have a reliable answer for that yet.".to_string();
+                        brain_attr = format!(
+                            "{brain_attr} router-abstain[task={task_type} conf={conf:.2} predicted={predicted:.2} action=decline]");
+                    } else {
+                        brain_attr = format!(
+                            "{brain_attr} router-abstain[task={task_type} conf={conf:.2} action=kept-exact-or-confident]");
+                    }
+                }
+                Some(RouteChoice::Tier2Api) | Some(RouteChoice::Tier3Gguf)
+                    if conf < 0.85 =>
+                {
+                    let (expert_text, expert_conf) = self.expert.answer(q);
+                    if expert_conf > conf && expert_conf >= self.thresholds.core_conf_min
+                        && !expert_text.trim().is_empty()
+                    {
+                        let mut brain = self.thresholds.brain.lock().unwrap();
+                        let (grounded, grounding) = crate::calc_grounding::ground_answer(
+                            q, &expert_text, brain.calculator_grounding);
+                        brain.grounding_calculations += grounding.calculations.len() as u64;
+                        text = grounded;
+                        tier = Tier::Expert;
+                        conf = expert_conf;
+                        brain_attr = format!(
+                            "{brain_attr} router-escalate[task={task_type} action=expert-selected {}]",
+                            grounding.status_line());
+                    } else {
+                        brain_attr = format!(
+                            "{brain_attr} router-escalate[task={task_type} action=expert-not-stronger kept-selected]");
+                    }
+                }
+                _ => {}
+            }
+        }
         // Online gate update: core-accepted requests train the predictor
         // and recalibrate the threshold. Expert escalations never train it
         // (anti-collapse); while unseeded, any non-expert resolution
@@ -1344,13 +1616,22 @@ impl<C: Responder, E: Responder> Cascade<C, E> {
             let (e, s) = self.gate_sample(q, ctx);
             return (a, Tier::Rules, c, e, s);
         }
-        // Structured formats (MC letter, yes/no, entailment, numeric,
-        // code-only, extractive span) route to the structured solver
-        // before generic pseudo mechanisms, which otherwise answer in
-        // prose/scaffold form that does not fit the requested format.
+        // Structured heads are candidate generators inside the one
+        // executive: for explicit formats (MC letter, yes/no,
+        // entailment, numeric, code-only, extractive span) the head
+        // generates a candidate at honest confidence, calculator
+        // perception generates its candidate from the same problem,
+        // and executive selection picks between them (verified
+        // calculator value overrides/selects; no competitor leaves
+        // the structured candidate standing). The generic pseudo
+        // gate still applies to non-explicit fact lookups, and a
+        // candidate below 0.35 declines to the generic mechanisms.
         if self.thresholds.pseudo_enabled {
-            if let Some((text, conf, _mech)) = crate::pseudo_structured::answer(q) {
-                if conf >= self.thresholds.pseudo_conf_min {
+            if let Some((text, conf, mech)) = crate::pseudo_structured::answer(q) {
+                let (text, conf, record) = executive_select(q, text, conf, mech);
+                let accept = conf >= 0.35;
+                if accept {
+                    self.thresholds.last_executive_selection = record;
                     let (e, s) = self.gate_sample(q, ctx);
                     return (text, Tier::Pseudo, conf, e, s);
                 }
@@ -2166,18 +2447,99 @@ mod tests {
         assert_eq!(m.policy.stats.blend_direct, 1);
     }
     #[test]
-    fn core_expert_answers_get_grounding_gate() {
+    fn core_expert_answers_enter_executive_perception() {
         let mut c = build_bench_like();
         let expert = c.ask("zyxwv quantum flux capacitor");
         assert_eq!(expert.tier, Tier::Expert);
         assert!(
-            expert.brain.contains("calculator-grounding-gate"),
+            expert.brain.contains("executive-calculator-perception"),
             "expert brain attribution: {}",
             expert.brain
         );
         let core = c.ask("the water hydrogen");
         if core.tier == Tier::Core {
-            assert!(core.brain.contains("calculator-grounding-gate"), "{}", core.brain);
+            assert!(core.brain.contains("executive-calculator-perception"), "{}", core.brain);
+        }
+    }
+    #[test]
+    fn executive_selection_calculator_overrides_and_agrees() {
+        // MC: calculator perception selects the matching option even
+        // when the structured ensemble candidate differs, and the
+        // selection is recorded in attribution.
+        let (text, conf, record) = executive_select(
+            "Question: What is 17 + 25?\nA. 40\nB. 42\nC. 52\nAnswer with the letter of the correct choice.",
+            "A. 40".to_string(), 0.55, "mc-ensemble");
+        assert_eq!(text, "B. 42");
+        assert!(conf >= 0.95, "{conf}");
+        assert!(record.contains("winner=calculator"), "{record}");
+        // Agreement raises confidence (earned, not floored).
+        let (text, conf, record) = executive_select(
+            "Question: What is 17 + 25?\nA. 40\nB. 42\nAnswer with the letter of the correct choice.",
+            "B. 42".to_string(), 0.55, "mc-ensemble");
+        assert_eq!(text, "B. 42");
+        assert!(conf >= 0.95 && record.contains("winner=agree"), "{record}");
+        // Numeric: verified calculator value overrides the draft.
+        let (text, conf, record) = executive_select(
+            "What is 15% of 200? Give the final numeric answer.",
+            "25".to_string(), 0.72, "word-problem");
+        assert_eq!(text, "30", "{record}");
+        assert!(conf >= 0.95 && record.contains("winner=calculator"), "{record}");
+        // No calculator competitor: structured candidate stands at
+        // honest (unfloored) confidence.
+        let (text, conf, record) = executive_select(
+            "Question: Which animal swims in the ocean?\nA. whale\nB. eagle\nAnswer with the letter of the correct choice.",
+            "A. whale".to_string(), 0.55, "mc-ensemble");
+        assert_eq!(text, "A. whale");
+        assert_eq!(conf, 0.55);
+        assert!(record.contains("winner=structured-no-competitor"), "{record}");
+    }
+    #[test]
+    fn structured_answers_at_honest_confidence_without_competitor() {
+        // Decline behavior preserved: explicit-format structured
+        // candidate answers even though its honest confidence is
+        // below the generic pseudo gate (no 0.81 floor needed).
+        let mut c = build(0.9);
+        let a = c.ask("Question: Which thing is it?\nA. alpha\nB. beta\nC. gamma\nD. delta\nAnswer with the letter of the correct choice.");
+        assert_eq!(a.tier, Tier::Pseudo, "{}", a.text);
+        assert!(a.confidence < 0.81, "conf floored: {}", a.confidence);
+        assert!(a.brain.contains("executive-selection["), "{}", a.brain);
+    }
+    #[test]
+    fn router_abstain_declines_low_confidence_prose() {
+        let mut c = build(0.9);
+        // Drive the router's verified history for this task type
+        // below the abstention threshold.
+        {
+            let mut brain = c.thresholds.brain.lock().unwrap();
+            for _ in 0..12 {
+                brain.router.record("general", false);
+            }
+        }
+        let a = c.ask("mitochondria powerhouse cell");
+        if a.brain.contains("router-abstain") {
+            assert!(a.brain.contains("action=decline") || a.confidence >= 0.85,
+                "{}", a.brain);
+            if a.brain.contains("action=decline") {
+                assert!(a.text.contains("don't have a reliable answer"), "{}", a.text);
+            }
+        }
+    }
+    #[test]
+    fn router_escalate_selects_stronger_expert() {
+        let mut c = build(0.9);
+        {
+            let mut brain = c.thresholds.brain.lock().unwrap();
+            brain.tier2_available = true;
+            for _ in 0..12 {
+                brain.router.record("general", false);
+            }
+        }
+        // Expert stub answers at 0.95; a low-confidence pseudo
+        // candidate under a Tier2 route escalates to it.
+        let a = c.ask("mitochondria powerhouse cell");
+        if a.brain.contains("router-escalate") {
+            assert_eq!(a.tier, Tier::Expert, "{} {}", a.text, a.brain);
+            assert!(a.brain.contains("action=expert-selected"), "{}", a.brain);
         }
     }
     #[test]

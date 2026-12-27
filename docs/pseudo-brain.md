@@ -1,6 +1,6 @@
 # Pseudo-AI Central Executive
 
-**Source audited:** Synthexis revision `e4350feebffa401fa0ef7a8395049b01be6f1c56`. The Central Executive in `src/pseudo_brain.rs` is a small deterministic dense-f32 state and answer-processing module. It is not a trained language model, general factual solver, or independent answer verifier. The complete Pseudo-AI component map is in [Pseudo-AI architecture](pseudo-ai-architecture.md); benchmark results are in the [completed 46-suite report](benchmarks/pseudo-benchmarks-2026-12-23.md).
+**Source audited:** Synthexis revision `e4350feebffa401fa0ef7a8395049b01be6f1c56`. The Central Executive in `src/pseudo_brain.rs` is the executive that runs the one unified Tier 1 architecture (Pseudo-AI + calculator + 100M reasoning core) — perception (including calculator numeric perception) → the 100M reasoning core → candidate generation → verification → selection — coordinating the calculator and reasoning-core stages rather than sitting beside them as a separate module, and reading/writing the Chimera Memory Layers that are **shared across all tiers** (Tier 1, Tier 2 No-Auth/BYOK, Tier 3 GGUF) via the `ChimeraState` bus. Chimera is not a Tier-1-only stage of this executive; cross-tier trace capture/apply is preserved. Its own state is a small deterministic dense-f32 state. It is not a trained language model, general factual solver, or independent answer verifier. The complete Pseudo-AI component map is in [Pseudo-AI architecture](pseudo-ai-architecture.md); benchmark results are in the [completed 46-suite report](benchmarks/pseudo-benchmarks-2026-12-23.md).
 
 ## What runs in the central processing path
 
@@ -21,7 +21,7 @@ The file includes additional helpers, but not all are part of `process` or `fina
 
 ## Answer finalization
 
-A pseudo mechanism first produces candidate text. Depending on the caller, symbolic-response conditioning can run before `CentralExecutive::finalize_answer`. The finalizer then tracks a small discourse state, selects a response plan/style, computes state-derived uncertainty, and scores a limited set of variants such as raw text, a denoised variant, a fluency variant, or a leading-answer variant. Exact, short and structured answers keep the raw text as the selected candidate.
+In the executive's candidate-generation stage, a pseudo mechanism produces candidate text; verification and selection then run in the same executive. A selection-path unification fix is in progress (2026-12-26) so candidates compete in selection rather than an early route pre-empting later ones; no benchmark result is claimed for it yet. Depending on the caller, symbolic-response conditioning can run before `CentralExecutive::finalize_answer`. The finalizer then tracks a small discourse state, selects a response plan/style, computes state-derived uncertainty, and scores a limited set of variants such as raw text, a denoised variant, a fluency variant, or a leading-answer variant. Exact, short and structured answers keep the raw text as the selected candidate.
 
 Before a rewritten candidate is eligible, the code checks selected protected spans and HDC-bundle cosine similarity against the original (threshold 0.55), then applies query-coverage, length, repetition and variation heuristics. The raw answer remains the fallback. The fixed-table denoising rewrite is used only for eligible non-exact prose.
 

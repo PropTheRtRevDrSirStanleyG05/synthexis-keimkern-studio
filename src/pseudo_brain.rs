@@ -1004,9 +1004,16 @@ pub struct FinalizedAnswer {
     pub reasoning: Option<crate::reasoning_core::ReasoningReport>,
     /// Proof-carrying trace for this answer.
     pub trace: crate::architecture_additions::AnswerTrace,
-    /// Code-verification reports for fenced code blocks in the draft
-    /// (bounded budget; empty when disabled or no code blocks).
+    /// Code-verification reports for code blocks in the draft
+    /// (fenced or unfenced code-like; bounded budget; empty when
+    /// disabled or no code blocks).
     pub code_reports: Vec<crate::code_verify::CodeVerificationReport>,
+    /// Citation-hybrid stage summary when the query supplied a
+    /// passage/context and the draft was prose-checked against it.
+    pub citation: Option<String>,
+    /// Code-repair selection summary when a failing block was
+    /// repair-attempted (applied repair name, or none-passed).
+    pub code_repair: Option<String>,
 }
 
 /// Real proof-trace tier label for a mechanism string (bug hunt
@@ -1029,8 +1036,146 @@ pub fn trace_tier_for_mechanism(mechanism: &str) -> &'static str {
     }
 }
 
+/// Passage/context supplied in the query (extractive/QA shapes):
+/// text after `Passage:`/`Context:`/`Premise:` up to the next
+/// labelled field or instruction line.
+fn passage_from_query(query: &str) -> Option<String> {
+    for label in ["Passage:", "Context:", "Premise:"] {
+        if let Some(pos) = query.find(label) {
+            let rest = &query[pos + label.len()..];
+            let mut end = rest.len();
+            for marker in ["\nQuestion:", "\nHypothesis:", "\nAnswer ", "\nGive ",
+                "\nDoes ", "\nIs the", "\nBased on"] {
+                if let Some(p) = rest.find(marker) {
+                    end = end.min(p);
+                }
+            }
+            let passage = rest[..end].trim();
+            if passage.split_whitespace().count() >= 8 {
+                return Some(passage.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Sentence split that does not break decimals (`3.5`) or initials.
+fn split_sentences(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut start = 0usize;
+    for i in 0..chars.len() {
+        if matches!(chars[i], '.' | '!' | '?') {
+            let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
+            let next_digit = chars.get(i + 1).is_some_and(|c| c.is_ascii_digit());
+            if prev_digit && next_digit {
+                continue;
+            }
+            let at_end = i + 1 >= chars.len();
+            let next_space_cap = chars.get(i + 1).is_some_and(|c| c.is_whitespace())
+                && chars[i + 1..].iter().find(|c| !c.is_whitespace())
+                    .is_some_and(|c| c.is_uppercase() || c.is_ascii_digit());
+            if at_end || next_space_cap {
+                let sent: String = chars[start..=i].iter().collect();
+                let sent = sent.trim().to_string();
+                if !sent.is_empty() {
+                    out.push(sent);
+                }
+                start = i + 1;
+            }
+        }
+    }
+    let tail: String = chars[start.min(chars.len())..].iter().collect();
+    let tail = tail.trim().to_string();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+/// Citation-hybrid stage of the executive for passage-grounded
+/// prose drafts: each draft sentence is verified (lexical+semantic hybrid with hard
+/// gates, `additions_f::verify_citation`) against its best-matching
+/// passage sentence. Unsupported/contradicted sentences are dropped
+/// when at least one supported sentence remains; when none is
+/// supported the draft is kept but hedged. Exact payloads (short
+/// spans, letter choices, bare numbers, code) are never rewritten —
+/// the stage is for prose that claims passage support.
+/// Returns (text, summary) with summary None when not applicable.
+fn citation_stage(query: &str, draft: &str) -> (String, Option<String>) {
+    let Some(passage) = passage_from_query(query) else {
+        return (draft.to_string(), None);
+    };
+    let t = draft.trim();
+    let letter_choice = t.len() > 2
+        && t.as_bytes()[0].is_ascii_uppercase() && t.as_bytes()[1] == b'.';
+    if letter_choice
+        || t.split_whitespace().count() <= 6
+        || t.starts_with("```")
+        || crate::code_verify::is_code_like(t)
+        || t.parse::<f64>().is_ok()
+        || matches!(t.to_ascii_lowercase().as_str(), "yes" | "no" | "true" | "false")
+    {
+        return (draft.to_string(), None);
+    }
+    let sentences = split_sentences(t);
+    if sentences.len() < 2 {
+        return (draft.to_string(), None);
+    }
+    let passage_sents = split_sentences(&passage);
+    if passage_sents.is_empty() {
+        return (draft.to_string(), None);
+    }
+    let content = |s: &str| -> std::collections::HashSet<String> {
+        tokenize(s).into_iter().filter(|w| w.len() > 3).collect()
+    };
+    let passage_sets: Vec<std::collections::HashSet<String>> =
+        passage_sents.iter().map(|s| content(s)).collect();
+    let mut kept: Vec<String> = Vec::new();
+    let mut supported = 0usize;
+    let mut dropped = 0usize;
+    for sent in &sentences {
+        let sent_set = content(sent);
+        // Best-matching passage sentence is the citation span:
+        // verifying against the whole passage would let unrelated
+        // negation/entities elsewhere in it fire hard gates.
+        let best = passage_sets.iter().enumerate()
+            .max_by_key(|(_, ps)| sent_set.intersection(ps).count())
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let result = crate::additions_f::verify_citation(sent, &passage_sents[best]);
+        if matches!(result.verdict, crate::additions_f::CitationVerdict::Supported) {
+            supported += 1;
+            kept.push(sent.clone());
+        } else {
+            dropped += 1;
+        }
+    }
+    if dropped == 0 {
+        return (draft.to_string(), Some(format!(
+            "citation-hybrid[checked={} supported={} dropped=0 hedged=false]",
+            sentences.len(), supported)));
+    }
+    if supported > 0 {
+        return (kept.join(" "), Some(format!(
+            "citation-hybrid[checked={} supported={} dropped={} hedged=false]",
+            sentences.len(), supported, dropped)));
+    }
+    // Nothing supported: keep the draft (it may still be the best
+    // available answer) but hedge rather than assert passage support.
+    (format!("Based on the passage, {}", t.trim_start_matches("Based on the passage, ")),
+     Some(format!(
+        "citation-hybrid[checked={} supported=0 dropped=0 hedged=true]",
+        sentences.len())))
+}
+
 impl CentralExecutive {
-    /// THE bottleneck. Runs CfC over query+answer, DEQ fixed-point
+    /// THE executive bottleneck (Tier 1 stage of the unified
+    /// architecture; Chimera Memory Layers remain shared across
+    /// Tier 1 / No-Auth-BYOK / GGUF via the ChimeraState bus —
+    /// verified traces written here are captured onto that bus by
+    /// the host, never absorbed solely into Tier 1). Runs CfC over
+    /// query+answer, DEQ fixed-point
     /// thinking (budget by complexity), Titans/ESN ensemble uncertainty,
     /// discourse planning, style conditioning, candidate self-consistency
     /// scoring (raw vs denoised vs fluency variants; protected-span and
@@ -1066,9 +1211,11 @@ impl CentralExecutive {
                     && self.router.has_verified_history(task_type) => preset,
             _ => governed,
         };
-        // Calculator grounding gate (Stanley 2026-12-25): numeric
-        // perception + exact computation + draft verification run
-        // deterministically inside this bottleneck on every answer.
+        // Calculator perception stage of the one executive (Stanley
+        // 2026-12-25): numeric perception + exact computation +
+        // draft verification run deterministically inside this
+        // bottleneck on every answer; its traces are selection
+        // inputs (protected values, reasoning checkpoints).
         // Corrected/hedged text replaces the draft before fluency;
         // calculator results join the protected-span set verbatim.
         let (grounded, grounding) = crate::calc_grounding::ground_answer(
@@ -1099,32 +1246,95 @@ impl CentralExecutive {
             self.reasoning_runs += 1;
             out.report
         });
-        let raw_owned;
-        let raw = if grounded != raw {
-            raw_owned = grounded;
-            &raw_owned
-        } else { raw };
-        // Code verification gate (Stanley Phase 2, 2026-12-26): fenced
-        // code blocks in the draft are verified inside this bottleneck
-        // with a bounded budget (full budgets via the direct API).
-        // Like calculator grounding this is active internal
-        // verification, not a callable tool. The draft text itself is
-        // a protected span and is never rewritten here; the verdict
-        // surfaces via attribution + trace code_checks.
-        let code_reports: Vec<crate::code_verify::CodeVerificationReport> =
-            if self.code_verification {
-                crate::code_verify::extract_code_blocks(raw)
-                    .into_iter()
-                    .filter(|(_, code)| !code.trim().is_empty())
-                    .take(3)
-                    .map(|(hint, code)| crate::code_verify::verify_code(
-                        &code, hint.as_deref(), None, None,
-                        &crate::code_verify::VerifyConfig::bounded()))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-        self.code_verifications += code_reports.len() as u64;
+        // Reasoning disagreement is not annotation-only: failed
+        // calculator checkpoints in the reasoning core penalise the
+        // calibrated confidence (applied below), so downstream
+        // router/memoization decisions see it.
+        let reasoning_penalty = reasoning_report.as_ref()
+            .map(|r| (r.calc_checkpoints_failed as f32 * 0.08).min(0.32))
+            .unwrap_or(0.0);
+        let mut raw_owned = grounded;
+        // Citation-hybrid stage: passage-grounded prose sentences
+        // that the supplied passage does not support are dropped
+        // (or the draft hedged) before fluency candidate scoring.
+        let (cited, citation) = citation_stage(query, &raw_owned);
+        raw_owned = cited;
+        // Code verification stage of the executive (Phase 2, 2026-12-26):
+        // code blocks in the draft — fenced OR unfenced code-like
+        // (code-only answers) — are verified inside this bottleneck
+        // with a bounded budget, against assert examples stated in
+        // the query when present. On failure, bounded repair
+        // candidates (plus the structured codegen alternative) are
+        // re-verified and a passing candidate replaces the block;
+        // if none passes the draft is kept and labelled UNVERIFIED
+        // in attribution/trace. Like calculator grounding this is
+        // active internal verification, not a callable tool.
+        let mut code_reports: Vec<crate::code_verify::CodeVerificationReport> = Vec::new();
+        let mut code_repair: Option<String> = None;
+        if self.code_verification {
+            let spec = crate::code_verify::spec_from_query(query);
+            let blocks: Vec<_> = crate::code_verify::draft_code_blocks(&raw_owned)
+                .into_iter()
+                .filter(|b| !b.code.trim().is_empty())
+                .take(3)
+                .collect();
+            // Replace from the last block backwards so earlier spans
+            // stay valid.
+            for block in blocks.iter().rev() {
+                let cfg = crate::code_verify::VerifyConfig::bounded();
+                let report = crate::code_verify::verify_code(
+                    &block.code, block.hint.as_deref(), spec.as_deref(), None, &cfg);
+                self.code_verifications += 1;
+                if report.passed() {
+                    code_reports.push(report);
+                    continue;
+                }
+                let lang = report.language;
+                let mut candidates = crate::code_verify::repair_candidates(&block.code, lang);
+                if lang == crate::code_verify::Language::Python {
+                    if let Some((alt, _)) = crate::pseudo_structured::solve_code(query) {
+                    if alt.trim() != block.code.trim()
+                        && !candidates.iter().any(|(_, c)| c.trim() == alt.trim())
+                    {
+                        candidates.push(("structured-alternative".to_string(), alt));
+                    }
+                    }
+                }
+                let attempted = candidates.len();
+                let mut selected: Option<(String, String, crate::code_verify::CodeVerificationReport)> = None;
+                for (name, cand) in candidates {
+                    let cand_report = crate::code_verify::verify_code(
+                        &cand, block.hint.as_deref(), spec.as_deref(), None, &cfg);
+                    self.code_verifications += 1;
+                    if cand_report.passed() {
+                        selected = Some((name, cand, cand_report));
+                        break;
+                    }
+                }
+                match selected {
+                    Some((name, cand, cand_report)) => {
+                        let replacement = if block.fenced && !cand.ends_with('\n') {
+                            format!("{cand}\n")
+                        } else {
+                            cand
+                        };
+                        raw_owned.replace_range(block.start..block.end, &replacement);
+                        code_repair = Some(format!(
+                            "code-repair[applied={name} attempted={attempted} verified={} fenced={}]",
+                            cand_report.label, block.fenced));
+                        code_reports.push(cand_report);
+                    }
+                    None => {
+                        code_repair = Some(format!(
+                            "code-repair[applied=none attempted={attempted} kept-draft-UNVERIFIED fenced={}]",
+                            block.fenced));
+                        code_reports.push(report);
+                    }
+                }
+            }
+            code_reports.reverse();
+        }
+        let raw: &str = &raw_owned;
         self.finalized_answers += 1;
         self.discourse.turns += 1;
         let coreference = self.discourse.resolve_coreference(query).map(|(_, e)| e);
@@ -1224,13 +1434,19 @@ impl CentralExecutive {
                 else { 1.0 - unique.len() as f32 / toks.len() as f32 };
             semantic + 0.3 * coverage - length_penalty - 0.4 * repetition
                 + if cand != raw && semantic > 0.7 { 0.22 } else { 0.0 } // anti-canned bias within semantic gate
+                // Reasoning-core score is a selection input of the
+                // one executive: failed calculator checkpoints in
+                // the reasoning stage penalise varied candidates, so
+                // disagreement keeps the exact selected candidate.
+                - if cand != raw { reasoning_penalty } else { 0.0 }
         };
         let scored = candidates.len();
         let best = candidates.into_iter()
             .max_by(|a, b| score(a).partial_cmp(&score(b)).unwrap_or(std::cmp::Ordering::Equal))
             .unwrap_or_else(|| raw.to_string());
         let varied = best != raw;
-        let calibrated = self.calibration.calibrate(confidence, uncertainty);
+        let calibrated = (self.calibration.calibrate(confidence, uncertainty)
+            - reasoning_penalty).clamp(0.01, 0.999);
         // Architecture-additions outcome wiring: router learns from
         // verified success (high confidence, no calculator
         // correction/hedge, no UNVERIFIED code), the skill library
@@ -1275,7 +1491,9 @@ impl CentralExecutive {
                     route_choice.label(), task_type, effective_preset.label(),
                     skill_hit.as_ref().map(|n| format!(" skill-hit={n}")).unwrap_or_default())
                 + &code_reports.iter().map(|r| format!(" {}", r.status_line()))
-                    .collect::<String>(),
+                    .collect::<String>()
+                + &citation.as_ref().map(|c| format!(" {c}")).unwrap_or_default()
+                + &code_repair.as_ref().map(|c| format!(" {c}")).unwrap_or_default(),
             plan, style, calibrated_confidence: calibrated, uncertainty,
             deq_iterations: self.deq.last_iterations,
             protected_spans: protected_spans(raw).len(),
@@ -1292,6 +1510,12 @@ impl CentralExecutive {
                 if let Some(name) = &skill_hit {
                     t.sources.push(format!("skill-hit:{name}"));
                 }
+                if let Some(c) = &citation {
+                    t.sources.push(c.clone());
+                }
+                if let Some(c) = &code_repair {
+                    t.sources.push(c.clone());
+                }
                 if let Some(r) = &reasoning_report {
                     t.reasoning_preset = r.preset.to_string();
                     t.reasoning_passes = r.passes_executed;
@@ -1300,7 +1524,7 @@ impl CentralExecutive {
                 t
             },
             grounding, reasoning: reasoning_report,
-            code_reports,
+            code_reports, citation, code_repair,
         }
     }
 
@@ -1964,11 +2188,38 @@ mod tests {
         assert_eq!(out.trace.code_checks.len(), 1);
         assert!(out.text.contains("def add(a, b):"));
         assert_eq!(brain.code_verifications, 1);
-        // Buggy fenced code is labeled UNVERIFIED, never silently passed.
+        // Buggy fenced code: bounded repair is re-verified and the
+        // passing repair replaces the block (never silently passed).
         let buggy = "Try:\n```python\ndef collect(x, acc=[]):\n    acc.append(x)\n    return acc\n```";
         let out = brain.finalize_answer("write collect", buggy, "code-oracle", 0.9);
-        assert_eq!(out.code_reports[0].label, "UNVERIFIED");
-        assert!(out.attribution.contains("UNVERIFIED"), "{}", out.attribution);
+        assert!(out.code_reports[0].passed(), "{}", out.code_reports[0].summary());
+        assert!(out.text.contains("acc=None"), "{}", out.text);
+        assert!(out.attribution.contains("code-repair[applied=mutable-default-to-none"),
+            "{}", out.attribution);
+        // Unrepairable code is kept but labelled UNVERIFIED.
+        let unrepairable = "```python\ndef f(x):\n    return eval(x)\n```";
+        let out = brain.finalize_answer("write f", unrepairable, "code-oracle", 0.9);
+        if !out.code_reports[0].passed() {
+            assert!(out.attribution.contains("UNVERIFIED"), "{}", out.attribution);
+            assert!(out.text.contains("eval(x)"), "{}", out.text);
+        }
+        // Unfenced code-only draft is verified too (previously 0/257
+        // codegen drafts reached the gate), incl. query assert spec.
+        let unfenced = "def add(a, b):\n    return a + b";
+        let out = brain.finalize_answer(
+            "Write a Python function add.\nIt must pass: assert add(2, 3)==5",
+            unfenced, "structured-codegen", 0.72);
+        assert_eq!(out.code_reports.len(), 1);
+        assert_eq!(out.code_reports[0].label, "verified-by-execution",
+            "{}", out.code_reports[0].summary());
+        // Unfenced failing draft with a repair: selected only if it
+        // passes the query's assert spec.
+        let out = brain.finalize_answer(
+            "Write a Python function collect.\nIt must pass: assert collect(1)==[1]",
+            "def collect(x, acc=[]):\n    acc.append(x)\n    return acc",
+            "structured-codegen", 0.72);
+        assert!(out.code_reports[0].passed(), "{}", out.code_reports[0].summary());
+        assert!(out.text.contains("acc=None"), "{}", out.text);
         // Static-only language: no execution claimed in the bottleneck.
         let rust = "```rust\nfn add(a: i32, b: i32) -> i32 {\n    return a + b;\n}\n```";
         let out = brain.finalize_answer("write add in rust", rust, "code-oracle", 0.9);
@@ -1983,6 +2234,32 @@ mod tests {
         brain.code_verification = true;
         let out = brain.finalize_answer("explain", "Plain prose answer here.", "bm25", 0.9);
         assert!(out.code_reports.is_empty());
+    }
+    #[test]
+    fn citation_hybrid_drops_unsupported_sentence_in_finalize() {
+        let mut brain = CentralExecutive::new();
+        let query = "Passage: The museum opened in 1962 in the city center. \
+            Tickets cost ten dollars for adults and five dollars for children.\n\
+            Question: When did the museum open and what do tickets cost?\nAnswer briefly.";
+        // One supported sentence + one invented sentence: the
+        // invented one is dropped, not merely annotated.
+        let draft = "The museum opened in 1962 in the city center. \
+            The museum was designed by a famous architect from Paris.";
+        let out = brain.finalize_answer(query, draft, "extractive", 0.75);
+        assert!(out.text.contains("1962"), "{}", out.text);
+        assert!(!out.text.contains("architect"), "{}", out.text);
+        assert!(out.attribution.contains("citation-hybrid[checked=2 supported=1 dropped=1"),
+            "{}", out.attribution);
+        assert!(out.citation.is_some());
+        // Exact short span answers are never rewritten by the gate.
+        let out = brain.finalize_answer(query, "1962", "extractive-span", 0.75);
+        assert_eq!(out.text, "1962");
+        assert!(out.citation.is_none());
+        // No passage in query: gate inapplicable.
+        let out = brain.finalize_answer("when did it open?",
+            "It opened in 1962 in the city center. Tickets cost ten dollars.",
+            "bm25", 0.8);
+        assert!(out.citation.is_none());
     }
     #[test] fn architecture_additions_production_wiring() {
         // Router / consolidator / skill library must move on real

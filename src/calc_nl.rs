@@ -2,6 +2,12 @@
 //! (`tools-engine.js` `nlAsk` / `wordsToNumbers`, as exposed by the CLI
 //! `calc ask "..."`).
 //!
+//! This is the natural-language perception stage of the one unified
+//! executive (Pseudo-AI + calculator + 100M Chimera reasoning core),
+//! feeding verified traces into selection and into the Chimera Memory
+//! Layers shared across all tiers via the ChimeraState bus — not an
+//! optional sidecar the model may choose to invoke.
+//!
 //! Fail-closed by design: [`ask`] returns `Err` for anything it does not
 //! recognise or cannot compute exactly, so a grounding layer can fall back
 //! instead of ever surfacing a guessed number.  Expression-based answers are
@@ -1374,6 +1380,116 @@ fn molar_mass(formula: &str) -> Result<f64, String> {
 // Question normalisation and pattern dispatch
 // ---------------------------------------------------------------------------
 
+/// True for a trailing bench/harness instruction line ("Give the final
+/// numeric answer.", "Answer with the letter of the correct choice.").
+/// Only whole-line / whole-suffix instructions qualify, so production
+/// prompts that merely contain these words are untouched.
+fn is_answer_instruction(s: &str) -> bool {
+    let t = s
+        .trim()
+        .trim_end_matches(['.', '!', ':'])
+        .trim()
+        .to_ascii_lowercase();
+    [
+        "give the final",
+        "give final",
+        "give your final",
+        "give the answer",
+        "give your answer",
+        "answer with the letter",
+        "answer with a letter",
+        "answer with the correct",
+        "answer with only",
+        "respond with the letter",
+        "respond with only",
+        "reply with the letter",
+        "choose the correct",
+        "choose the best",
+        "select the correct",
+        "select the best",
+        "pick the correct",
+        "final numeric answer",
+        "final answer",
+    ]
+    .iter()
+    .any(|p| t == *p || t.starts_with(&format!("{p} ")))
+}
+
+/// True for a multiple-choice option line: `A. 32400`, `B) 6000`,
+/// `C. C)600` (AQuA double-label shape). The label must be a single
+/// capital letter A–J followed by `.` or `)`.
+fn is_option_line(s: &str) -> bool {
+    let t = s.trim_start();
+    let mut chars = t.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), Some(sep)) => {
+            ('A'..='J').contains(&c)
+                && (sep == '.' || sep == ')')
+                && !chars.as_str().trim().is_empty()
+        }
+        _ => false,
+    }
+}
+
+/// Strip harness wrapper around a question: a leading `Question:`
+/// label, trailing answer-instruction lines, and a trailing
+/// multiple-choice options block (A. … E. …). Bare production prompts
+/// (no wrapper lines) are returned unchanged apart from trimming.
+/// Idempotent.
+pub fn strip_answer_wrapper(original: &str) -> String {
+    let mut text = original.trim().to_string();
+    // Leading "Question:" label (bench shape).
+    if text.len() > 9 && text.is_char_boundary(9) && text[..9].eq_ignore_ascii_case("question:") {
+        text = text[9..].trim_start().to_string();
+    }
+    loop {
+        let trimmed = text.trim_end().to_string();
+        // Same-line instruction after the question mark:
+        // "...? Give the final numeric answer."
+        if let Some(qpos) = trimmed.rfind('?') {
+            let suffix = trimmed[qpos + 1..].trim();
+            if !suffix.is_empty() && is_answer_instruction(suffix) {
+                text = trimmed[..=qpos].to_string();
+                continue;
+            }
+        }
+        let mut lines: Vec<&str> = trimmed.lines().collect();
+        // Drop trailing blank lines first (lines() already skips a
+        // single trailing newline; interior blanks at the end remain).
+        while lines.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+            lines.pop();
+        }
+        let Some(last) = lines.last().copied() else {
+            return String::new();
+        };
+        if lines.len() >= 2 && is_answer_instruction(last) {
+            lines.pop();
+            text = lines.join("\n");
+            continue;
+        }
+        // Trailing options block: >= 2 contiguous option lines with
+        // strictly increasing labels starting at A, preceded by
+        // non-option content. A lone option-looking line is kept
+        // (could be a list item in a real prompt).
+        let mut start = lines.len();
+        while start > 0 && is_option_line(lines[start - 1]) {
+            start -= 1;
+        }
+        let block = &lines[start..];
+        if start >= 1
+            && (2..=10).contains(&block.len())
+            && block
+                .iter()
+                .enumerate()
+                .all(|(i, l)| l.trim_start().chars().next() == Some((b'A' + i as u8) as char))
+        {
+            text = lines[..start].join("\n");
+            continue;
+        }
+        return trimmed;
+    }
+}
+
 fn normalize_question(q: &str) -> String {
     let pre = q
         .trim()
@@ -1473,7 +1589,8 @@ fn convert_answer(amount: f64, source: &str, target: &str) -> Result<NlAnswer, S
 /// Answer a natural-language math question, or `Err` if it is not understood
 /// or cannot be computed exactly.  Never guesses.
 pub fn ask(question: &str) -> Result<NlAnswer, String> {
-    let original = question.trim();
+    let stripped = strip_answer_wrapper(question);
+    let original = stripped.trim();
     if original.is_empty() {
         return Err("empty query".to_string());
     }
@@ -2752,12 +2869,68 @@ fn wp_parse(original: &str) -> Option<Wp> {
     // Ordinal words outside sentence-initial sequencing position.
     for sent in &sents {
         for (i, t) in sent.iter().enumerate() {
-            if matches!(t.as_str(), "first" | "second" | "third" | "fourth" | "fifth")
-                && i != 0
+            if matches!(
+                t.as_str(),
+                "first" | "second" | "third" | "fourth" | "fifth" | "sixth"
+                    | "seventh" | "eighth" | "ninth" | "tenth" | "eleventh"
+                    | "twelfth" | "thirteenth" | "fourteenth" | "fifteenth"
+                    | "sixteenth" | "seventeenth" | "eighteenth" | "nineteenth"
+                    | "twentieth"
+            ) && i != 0
             {
                 return None;
             }
         }
+    }
+    // Symbolic / analytic shapes no story template models: LaTeX,
+    // exponents, equations, coordinate tuples, sequences, fraction
+    // parts. Their numerals are not story quantities (a sum-chain over
+    // them is a false positive), so abstain before any template runs.
+    if text.contains('\\')
+        || text.contains('^')
+        || text.contains('{')
+        || text.contains('}')
+        || text.contains('#')
+        || text.contains('=')
+        || text.contains('<')
+        || text.contains('>')
+    {
+        return None;
+    }
+    {
+        // Coordinate tuple "(3, 1)" / "(-2,5)".
+        let chars: Vec<char> = text.chars().collect();
+        for i in 0..chars.len() {
+            if chars[i] == '(' {
+                let mut j = i + 1;
+                while j < chars.len() && (chars[j].is_whitespace() || chars[j] == '-') {
+                    j += 1;
+                }
+                let d0 = j;
+                while j < chars.len() && (chars[j].is_ascii_digit() || chars[j] == '.') {
+                    j += 1;
+                }
+                if j > d0 {
+                    let mut k = j;
+                    while k < chars.len() && chars[k].is_whitespace() {
+                        k += 1;
+                    }
+                    if k < chars.len() && chars[k] == ',' {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    if flat.iter().any(|t| {
+        matches!(
+            *t,
+            "coordinate" | "coordinates" | "midpoint" | "endpoint" | "endpoints"
+                | "numerator" | "denominator" | "exponent" | "exponents"
+                | "sequence" | "sequences" | "squared" | "cubed"
+        )
+    }) {
+        return None;
     }
 
     // Distributive "Sara and Tom each have 5 marbles" is not modelled.
@@ -3679,6 +3852,43 @@ fn wp_sum_diff_product(wp: &Wp, q: &WpQuestion) -> Vec<WpSol> {
         .collect();
     let has = |w: &str| all_words.iter().any(|t| *t == w);
 
+    // Precision guards: a chain template consumes only the numerals.
+    // An unconsumed multiplier ("which tripled", "doubled", "half of
+    // them") or a set-builder question ("sum of all possible values
+    // such that ...") changes the meaning, so chains abstain and any
+    // ledger template that does model the event decides alone.
+    if all_words.iter().any(|t| {
+        matches!(
+            *t,
+            "tripled" | "triples" | "triple" | "quadrupled" | "quadruples"
+                | "doubled" | "doubles" | "halved" | "halves"
+        )
+    }) || (wp.qsent() > 0
+        && wp.sents[..wp.qsent()]
+            .iter()
+            .flat_map(|sent| sent.iter())
+            .any(|t| matches!(t.as_str(), "half" | "twice" | "double")))
+    {
+        return out;
+    }
+    {
+        let qwords: Vec<&str> = wp.question().iter().map(|t| t.as_str()).collect();
+        let set_builder = qwords.windows(2).any(|w| {
+            matches!(
+                w,
+                ["such", "that"] | ["for", "which"] | ["possible", "values"]
+                    | ["possible", "value"] | ["all", "values"] | ["all", "numbers"]
+                    | ["all", "integers"] | ["integer", "values"]
+            )
+        }) || (qwords.contains(&"all")
+            && qwords.iter().any(|t| {
+                matches!(*t, "values" | "value" | "numbers" | "integers" | "possible")
+            }));
+        if set_builder {
+            return out;
+        }
+    }
+
     // Question-only chains: "What is the sum/product/difference of ...?",
     // "What is double/twice/half of N?" (no story sentence).
     if wp.qsent() == 0 {
@@ -3692,7 +3902,18 @@ fn wp_sum_diff_product(wp: &Wp, q: &WpQuestion) -> Vec<WpSol> {
                 rounded_cents: false,
             });
         }
-        if qnums.len() >= 2 && (has("sum") || has("product") || has("difference")) {
+        // Question-only chains must be a bare list ask: any other
+        // content word (coordinates, graph, values, ...) means the
+        // numerals are not a plain operand list.
+        let bare_list_ask = wp.question().iter().all(|t| {
+            matches!(
+                t.as_str(),
+                "what" | "is" | "the" | "sum" | "product" | "difference" | "of"
+                    | "between" | "and" | "total" | "+" | "-" | "*" | "/" | "("
+                    | ")" | "$" | "%"
+            ) || wp_is_number_token(t).is_some()
+        });
+        if bare_list_ask && qnums.len() >= 2 && (has("sum") || has("product") || has("difference")) {
             let vals: Vec<f64> = qnums.iter().map(|&i| wp.nums[i].value).collect();
             if qnums.iter().any(|&i| wp.nums[i].percent) {
                 return out;
@@ -3804,6 +4025,38 @@ fn wp_sum_diff_product(wp: &Wp, q: &WpQuestion) -> Vec<WpSol> {
             expr: format!("|{} − {}|", fmt_num(vals[0]), fmt_num(vals[1])),
             unit: unit.clone(),
             kind: "difference",
+            rounded_cents: false,
+        });
+    }
+    // Difference of two possessed parts in one list sentence:
+    // "had 22 bottles of regular soda and 61 bottles of diet soda.
+    // How many more bottles of diet soda than regular soda?" The
+    // parts share a noun; this is a subtraction, never a product of
+    // container counts.
+    if matches!(q, WpQuestion::Difference)
+        && story.len() == 2
+        && wp.nums[story[0]].sent == wp.nums[story[1]].sent
+        && !wp.sents[..wp.qsent()]
+            .iter()
+            .any(|sent| sent.iter().any(|t| t == "than"))
+        && (all_money
+            || (wp.nums[story[0]].noun.is_some()
+                && wp.nums[story[0]].noun == wp.nums[story[1]].noun))
+        && wp.sents[..wp.qsent()].iter().all(|sent| {
+            sent.iter().any(|t| {
+                matches!(
+                    t.as_str(),
+                    "has" | "have" | "had" | "are" | "is" | "contains" | "contain"
+                        | "owns"
+                )
+            })
+        })
+    {
+        out.push(WpSol {
+            value: (vals[0] - vals[1]).abs(),
+            expr: format!("|{} − {}|", fmt_num(vals[0]), fmt_num(vals[1])),
+            unit: unit.clone(),
+            kind: "difference of parts",
             rounded_cents: false,
         });
     }
@@ -4247,6 +4500,8 @@ fn wp_ledger_sentence(
         // "N groups of M students" / "M students in each of N groups" /
         // "N bags with M marbles in each bag".
         let shape = has_container
+            && !container(per)
+            && count.noun != per.noun
             && per.noun.is_some()
             && wp_is_int(count.value)
             && count.value > 0.0
@@ -5025,14 +5280,50 @@ fn wp_ledger(wp: &Wp, q: &WpQuestion) -> Vec<WpSol> {
         let split_q = question
             .iter()
             .any(|t| matches!(t.as_str(), "each" | "among" | "between" | "shared" | "equally"));
-        let gain_q = question.iter().any(|t| {
-            WP_GAIN_VERBS.contains(&t.as_str())
-                || WP_BUY_VERBS.contains(&t.as_str())
-                || t == "more"
-        }) && !question.iter().any(|t| t == "than");
-        let loss_q = question
-            .iter()
-            .any(|t| WP_LOSS_VERBS.contains(&t.as_str()) || t == "away");
+        // Question-embedded polarity. A buy/gain verb in the question
+        // is not automatically a gain for the tracked quantity:
+        // * a discount amount is subtracted from the price, even
+        //   though the question also says "buy";
+        // * "bought N from him/her/<name>" removes N from the tracked
+        //   holder ("how many would baker still have?");
+        // * "how many more can join/fit" asks capacity minus the N
+        //   already present;
+        // * a bare "more" only signals a gain when it quantifies the
+        //   embedded numeral ("buys 3 more"), not in "how many more".
+        let q_has = |words: &[&str]| question.iter().any(|t| words.contains(&t.as_str()));
+        let discount_q = q_has(&[
+            "discount", "discounted", "off", "sale", "reduced", "reduction",
+        ]);
+        let bought_from_q = q_has(WP_BUY_VERBS)
+            && question.windows(2).any(|w| {
+                w[0] == "from"
+                    && (matches!(w[1].as_str(), "him" | "her" | "them")
+                        || wp.names.contains(&w[1]))
+            });
+        let how_many_more = question
+            .windows(3)
+            .any(|w| w[0] == "how" && w[1] == "many" && w[2] == "more");
+        let capacity_q = how_many_more
+            && q_has(&["can", "could"])
+            && q_has(&["join", "fit", "enter", "board", "ride"]);
+        let more_quantifies_num = question
+            .get(n.tok + 1)
+            .map(|t| matches!(t.as_str(), "more" | "another"))
+            .unwrap_or(false)
+            || (n.tok > 0
+                && matches!(question[n.tok - 1].as_str(), "another"));
+        let loss_pattern_q = discount_q || bought_from_q || capacity_q;
+        let gain_q = !loss_pattern_q
+            && (question.iter().any(|t| {
+                WP_GAIN_VERBS.contains(&t.as_str())
+                    || WP_BUY_VERBS.contains(&t.as_str())
+            }) || more_quantifies_num)
+            && !question.iter().any(|t| t == "than");
+        let loss_q = loss_pattern_q
+            || question.iter().any(|t| {
+                WP_LOSS_VERBS.contains(&t.as_str())
+                    || matches!(t.as_str(), "away" | "gives" | "gave" | "hands" | "handed")
+            });
         if n.noun.as_deref() == Some("year")
             && sol.unit.key() == "year"
             && question.iter().any(|t| matches!(t.as_str(), "later" | "ago"))
@@ -5050,7 +5341,7 @@ fn wp_ledger(wp: &Wp, q: &WpQuestion) -> Vec<WpSol> {
                 fmt_num(n.value)
             );
             sol.kind = "age passage";
-        } else if split_q && !n.money && !n.percent && wp_is_int(n.value) && n.value > 0.0 {
+        } else if split_q && !loss_pattern_q && !n.money && !n.percent && wp_is_int(n.value) && n.value > 0.0 {
             sol.value /= n.value;
             sol.expr = format!("({}) / {}", sol.expr, fmt_num(n.value));
             sol.kind = "ledger split";
@@ -5077,7 +5368,8 @@ fn wp_ledger(wp: &Wp, q: &WpQuestion) -> Vec<WpSol> {
 /// Answer a word problem, or abstain. See the section header for the
 /// precision contract.
 pub fn word_problem(original: &str) -> Option<NlAnswer> {
-    let wp = wp_parse(original)?;
+    let stripped = strip_answer_wrapper(original);
+    let wp = wp_parse(&stripped)?;
     let q = wp_question(&wp);
     if q == WpQuestion::Unknown {
         return None;
@@ -5154,6 +5446,8 @@ fn starts_pattern(s: &str, prefixes: &[&str]) -> bool {
 /// that idea", "how many people are there" with no unit amount) is
 /// `false`; recognised patterns and expression-shaped text are `true`.
 pub fn looks_like_math_question(s: &str) -> bool {
+    let stripped = strip_answer_wrapper(s);
+    let s = stripped.as_str();
     // A word problem the extractor can verify is a math question; one it
     // abstains on is not claimed here (the gate then leaves prose alone).
     if word_problem(s).is_some() {
@@ -5944,4 +6238,52 @@ mod tests {
         ));
     }
 
+
+    #[test]
+    fn bench_wrapper_and_precision_guards() {
+        // Wrapper shapes perceive exactly like the bare question.
+        assert_eq!(
+            strip_answer_wrapper("How many?\nGive the final numeric answer."),
+            "How many?"
+        );
+        assert_eq!(
+            strip_answer_wrapper("Question: How many?\nA. A)9\nB. B)15\nAnswer with the letter of the correct choice."),
+            "How many?"
+        );
+        assert_eq!(strip_answer_wrapper("what is 2+2?"), "what is 2+2?");
+        let bench = "Tom has 17 marbles. He loses 5 marbles and then finds 3 marbles. How many marbles does he have now?\nGive the final numeric answer.";
+        assert_eq!(word_problem(bench).and_then(|a| a.value), Some(15.0));
+        assert!(looks_like_math_question(bench));
+
+        // Question-embedded polarity: discount / bought-from /
+        // capacity subtract; difference of parts subtracts.
+        for (q, expected) in [
+            ("Each crate of pens costs 64 dollars. If there is a discount of 19 dollars on each crate, how much do you have to pay to buy each crate?", 45.0),
+            ("Marta baked 90 rolls. If her neighbor bought 35 rolls from her, how many rolls would Marta still have?", 55.0),
+            ("A bus has 8 rows. Each row can hold 5 people. If there are 13 people on the bus right now, how many more people can join the bus?", 27.0),
+            ("A store had 18 bottles of apple juice and 47 bottles of orange juice. How many more bottles of orange juice than apple juice did they have?", 29.0),
+        ] {
+            assert_eq!(
+                word_problem(q).and_then(|a| a.value),
+                Some(expected),
+                "{q}"
+            );
+        }
+
+        // Must-abstain equivalents of the false-positive templates:
+        // coordinates, exponents/equations, fraction parts in a
+        // set-builder sum, unconsumed multiplier, sequence ordinals,
+        // remainder possible-values.
+        for q in [
+            "What is the sum of the coordinates of the midpoint of a segment with endpoints at (2,4) and (6,4)?",
+            "What is the sum of all numbers a for which the graph of y = x^2 + a and the graph of y = a x intersect one time?",
+            "What is the sum of all integer values of x such that 3/x is greater than 1/3 and less than 3/4?",
+            "Leo took his savings of $30 and added an extra $15 to it. He then invested this sum of money, which tripled in a year. How much money did he have after a year?",
+            "The sum of 12 and 8 is written on a board. The total then doubled. What is the sum?",
+            "A sequence starts with the term 1111. Each succeeding term is found by adding 101 to the previous term. What is the sum of the sixth and seventh terms?",
+            "If (x # y) represents the remainder when x is divided by y, what is the sum of all the possible values of y such that (20 # y) = 4?",
+        ] {
+            assert!(word_problem(q).is_none(), "must abstain: {q} -> {:?}", word_problem(q));
+        }
+    }
 }
