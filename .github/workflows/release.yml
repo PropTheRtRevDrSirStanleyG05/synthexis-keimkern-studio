@@ -1,4 +1,7 @@
 # Release workflow for Synthexis KeimKern Studio (seedcore-lab).
+# Artifact naming scheme (all assets, uniform):
+#   Synthexis-KeimKern-Studio_<version>_<platform>-<arch>.<ext>
+#   Synthexis-KeimKern-Studio_<version>_SHA256SUMS.txt (+ .sigstore.json each)
 # The docs/ci/release.yml copy is kept in sync for repository setup guidance.
 name: Release
 
@@ -121,7 +124,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          name="synthexis-keimkern-studio_${VERSION}_linux_x86_64"
+          name="Synthexis-KeimKern-Studio_${VERSION}_linux-x86_64"
           mkdir -p "dist/$name"
           cp target/release/seedcore-lab "dist/$name/seedcore-lab"
           cp README.md "dist/$name/README.md"
@@ -130,13 +133,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tar -C dist -czf "dist/synthexis-keimkern-studio_${VERSION}_linux_x86_64.tar.gz" "synthexis-keimkern-studio_${VERSION}_linux_x86_64"
+          tar -C dist -czf "dist/Synthexis-KeimKern-Studio_${VERSION}_linux-x86_64.tar.gz" "Synthexis-KeimKern-Studio_${VERSION}_linux-x86_64"
       - name: Package Linux .deb
         shell: bash
         run: |
           set -euo pipefail
           DEB_ROOT="$(mktemp -d)"
-          PKGROOT="$DEB_ROOT/synthexis-keimkern-studio_${VERSION}_amd64"
+          PKGROOT="$DEB_ROOT/Synthexis-KeimKern-Studio_${VERSION}_linux-amd64"
           mkdir -p "$PKGROOT/DEBIAN" "$PKGROOT/usr/bin" "$PKGROOT/usr/share/applications" "$PKGROOT/usr/share/icons/hicolor/256x256/apps"
           cp target/release/seedcore-lab "$PKGROOT/usr/bin/seedcore-lab"
           python3 -c "import base64,sys; open(sys.argv[1],'wb').write(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII='))" "$PKGROOT/usr/share/icons/hicolor/256x256/apps/synthexis-keimkern-studio.png"
@@ -160,7 +163,7 @@ jobs:
           Description: Synthexis KeimKern Studio (seedcore-lab)
            Pseudo-AI tiers + symbolic kernel + KeimKern Studio workflow tooling.
           CONTROL
-          dpkg-deb --build --root-owner-group "$PKGROOT" "dist/synthexis-keimkern-studio_${VERSION}_amd64.deb"
+          dpkg-deb --build --root-owner-group "$PKGROOT" "dist/Synthexis-KeimKern-Studio_${VERSION}_linux-amd64.deb"
           cp -r "$PKGROOT/usr/share" dist/deb-share
       - name: Package Linux AppImage
         shell: bash
@@ -177,15 +180,15 @@ jobs:
           chmod +x dist/AppDir/AppRun dist/AppDir/usr/bin/seedcore-lab
           curl -fsSL -o /tmp/appimagetool https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x /tmp/appimagetool
-          ARCH=x86_64 /tmp/appimagetool --appimage-extract-and-run dist/AppDir "dist/synthexis-keimkern-studio_${VERSION}_x86_64.AppImage"
+          ARCH=x86_64 /tmp/appimagetool --appimage-extract-and-run dist/AppDir "dist/Synthexis-KeimKern-Studio_${VERSION}_linux-x86_64.AppImage"
       - name: Verify Linux packages
         shell: bash
         run: |
           set -euo pipefail
-          tar -tzf "dist/synthexis-keimkern-studio_${VERSION}_linux_x86_64.tar.gz" | grep -Fx "synthexis-keimkern-studio_${VERSION}_linux_x86_64/seedcore-lab"
-          dpkg-deb --info "dist/synthexis-keimkern-studio_${VERSION}_amd64.deb"
-          test -s "dist/synthexis-keimkern-studio_${VERSION}_x86_64.AppImage"
-          file "dist/synthexis-keimkern-studio_${VERSION}_x86_64.AppImage" | grep -q 'ELF 64-bit'
+          tar -tzf "dist/Synthexis-KeimKern-Studio_${VERSION}_linux-x86_64.tar.gz" | grep -Fx "Synthexis-KeimKern-Studio_${VERSION}_linux-x86_64/seedcore-lab"
+          dpkg-deb --info "dist/Synthexis-KeimKern-Studio_${VERSION}_linux-amd64.deb"
+          test -s "dist/Synthexis-KeimKern-Studio_${VERSION}_linux-x86_64.AppImage"
+          file "dist/Synthexis-KeimKern-Studio_${VERSION}_linux-x86_64.AppImage" | grep -q 'ELF 64-bit'
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -234,12 +237,12 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $version = $env:VERSION
-          $pkg = "synthexis-keimkern-studio_${version}_windows_x86_64"
+          $pkg = "Synthexis-KeimKern-Studio_${version}_windows-x86_64"
           New-Item -ItemType Directory -Force -Path "dist/$pkg" | Out-Null
           Copy-Item "target/release/seedcore-lab.exe" "dist/$pkg/seedcore-lab.exe"
           Copy-Item README.md "dist/$pkg/README.md"
           Copy-Item LICENSE "dist/$pkg/LICENSE"
-          $standalone = "dist/synthexis-keimkern-studio_${version}_windows_x86_64.exe"
+          $standalone = "dist/Synthexis-KeimKern-Studio_${version}_windows-x86_64.exe"
           Copy-Item "target/release/seedcore-lab.exe" $standalone
           if ((Get-Item $standalone).Length -le 0) { throw "Windows executable is empty." }
           $archive = "dist/$pkg.zip"
@@ -422,7 +425,7 @@ jobs:
             exit 1
           fi
           mkdir -p dist
-          output="dist/Synthexis-KeimKern-Studio-${VERSION}-android-arm64-production-key.apk"
+          output="dist/Synthexis-KeimKern-Studio_${VERSION}_android-arm64.apk"
           cp "$apk" "$output"
           unzip -t "$output" >/dev/null
           signer_sha256="$("$ANDROID_SDK_ROOT/build-tools/34.0.0/apksigner" verify --verbose --print-certs "$output" | awk -F ': ' '/Signer #1 certificate SHA-256 digest:/{print tolower($NF); exit}' | tr -d ':')"
@@ -504,13 +507,13 @@ jobs:
           windows = root / "windows"
           version = os.environ["VERSION"]
           expected_linux = {
-              f"synthexis-keimkern-studio_{version}_linux_x86_64.tar.gz",
-              f"synthexis-keimkern-studio_{version}_amd64.deb",
-              f"synthexis-keimkern-studio_{version}_x86_64.AppImage",
+              f"Synthexis-KeimKern-Studio_{version}_linux-x86_64.tar.gz",
+              f"Synthexis-KeimKern-Studio_{version}_linux-amd64.deb",
+              f"Synthexis-KeimKern-Studio_{version}_linux-x86_64.AppImage",
           }
           expected_windows = {
-              f"synthexis-keimkern-studio_{version}_windows_x86_64.zip",
-              f"synthexis-keimkern-studio_{version}_windows_x86_64.exe",
+              f"Synthexis-KeimKern-Studio_{version}_windows-x86_64.zip",
+              f"Synthexis-KeimKern-Studio_{version}_windows-x86_64.exe",
           }
           tarballs = list(linux.glob("*.tar.gz"))
           debs = list(linux.glob("*.deb"))
@@ -524,11 +527,11 @@ jobs:
               raise SystemExit("Linux package filenames do not match the release tag version")
           if {path.name for path in windows.iterdir() if path.is_file()} != expected_windows:
               raise SystemExit("Windows package filename does not match the release tag version")
-          expected_apk = f"Synthexis-KeimKern-Studio-{version}-android-arm64-production-key.apk"
+          expected_apk = f"Synthexis-KeimKern-Studio_{version}_android-arm64.apk"
           if len(android_apks) != 1 or android_apks[0].name != expected_apk:
               raise SystemExit("Android APK filename does not match the release tag version")
           with tarfile.open(tarballs[0], "r:gz") as archive:
-              expected = f"synthexis-keimkern-studio_{version}_linux_x86_64/seedcore-lab"
+              expected = f"Synthexis-KeimKern-Studio_{version}_linux-x86_64/seedcore-lab"
               if expected not in archive.getnames():
                   raise SystemExit(f"Linux tarball is missing {expected}")
           subprocess.run(["dpkg-deb", "--info", str(debs[0])], check=True, stdout=subprocess.DEVNULL)
@@ -559,7 +562,7 @@ jobs:
           files = sorted(path for path in root.rglob("*") if path.is_file())
           if not files:
               raise SystemExit("No release artifacts were downloaded")
-          checksum_path = root / "SHA256SUMS.txt"
+          checksum_path = root / f"Synthexis-KeimKern-Studio_{version}_SHA256SUMS.txt"
           lines = []
           for path in files:
               digest = hashlib.sha256()
@@ -611,8 +614,8 @@ jobs:
             - Linux: .tar.gz + .deb + AppImage (amd64/x86_64)
             - Windows: .exe + .zip (x86_64); Authenticode is not configured
             - Android: arm64 APK signed with the configured production certificate; current Cargo APK build profile remains debug
-            - Sigstore: detached .sigstore.json bundles for each release asset and SHA256SUMS.txt; verify with Cosign
+            - Sigstore: detached .sigstore.json bundles for each release asset and the SHA256SUMS file; verify with Cosign
             - OTA: signed catalog and curated assets only when listed in ota-assets/assets.json; omitted when the manifest is empty
-            - SHA256SUMS.txt: checksums for the verified release files
+            - Synthexis-KeimKern-Studio_<version>_SHA256SUMS.txt: checksums for the verified release files
 
             Maintainer: Prop. the Rt. Rev. Dr. Sir Stanley Garland, O.S.B., F.R.S.A.
