@@ -262,7 +262,7 @@ jobs:
           if-no-files-found: error
 
   android:
-    name: Android APK (production-key-signed, arm64; debug build profile)
+    name: Android APK (production-key-signed, arm64; release build profile)
     needs: prepare
     runs-on: ubuntu-22.04
     env:
@@ -309,7 +309,7 @@ jobs:
         uses: swatinem/rust-cache@v2
       - name: Install cargo-apk
         run: cargo install cargo-apk --locked
-      - name: Build debug APK
+      - name: Build release APK
         shell: bash
         env:
           CARGO_TERM_COLOR: never
@@ -322,7 +322,7 @@ jobs:
           export AR_aarch64_linux_android="$toolchain_bin/llvm-ar"
           export CFLAGS_aarch64_linux_android="--target=aarch64-linux-android23"
           export CXXFLAGS_aarch64_linux_android="--target=aarch64-linux-android23"
-          cargo apk build --lib --target aarch64-linux-android 2>&1 | tee "$RUNNER_TEMP/keimkern-build.log"
+          cargo apk build --release --lib --target aarch64-linux-android 2>&1 | tee "$RUNNER_TEMP/keimkern-build.log"
       - name: Summarize Rust build failure
         if: failure()
         shell: bash
@@ -345,7 +345,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          apk="target/debug/apk/Synthexis-KeimKern-Studio-${VERSION}.apk"
+          apk="target/release/apk/Synthexis-KeimKern-Studio-${VERSION}.apk"
           android_jar="$ANDROID_SDK_ROOT/platforms/android-34/android.jar"
           build_tools="$ANDROID_SDK_ROOT/build-tools/34.0.0"
           keystore="$RUNNER_TEMP/synthexis-production.keystore"
@@ -419,7 +419,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          apk="target/debug/apk/Synthexis-KeimKern-Studio-${VERSION}.apk"
+          apk="target/release/apk/Synthexis-KeimKern-Studio-${VERSION}.apk"
           if [[ ! -s "$apk" ]]; then
             echo "::error::cargo-apk did not produce the expected APK at $apk."
             exit 1
@@ -436,7 +436,12 @@ jobs:
             exit 1
           fi
           echo "Verified configured production Android certificate SHA-256: $signer_sha256"
-          "$ANDROID_SDK_ROOT/build-tools/34.0.0/aapt" dump badging "$output" | grep -F "package: name='com.synthexis.keimkernstudio'"
+          badging="$("$ANDROID_SDK_ROOT/build-tools/34.0.0/aapt" dump badging "$output")"
+          grep -F "package: name='com.synthexis.keimkernstudio'" <<< "$badging"
+          if grep -Fxq 'application-debuggable' <<< "$badging"; then
+            echo "::error::Release APK must not be debuggable; refusing to upload."
+            exit 1
+          fi
           apk_entries="$(unzip -Z1 "$output")"
           grep -Fxq classes.dex <<< "$apk_entries"
           grep -Fxq lib/arm64-v8a/libkeimkern_studio.so <<< "$apk_entries"
@@ -613,7 +618,7 @@ jobs:
             Downloads:
             - Linux: .tar.gz + .deb + AppImage (amd64/x86_64)
             - Windows: .exe + .zip (x86_64); Authenticode is not configured
-            - Android: arm64 APK signed with the configured production certificate; current Cargo APK build profile remains debug
+            - Android: arm64 APK built with the release profile, required to be non-debuggable, and signed with the configured production certificate
             - Sigstore: detached .sigstore.json bundles for each release asset and the SHA256SUMS file; verify with Cosign
             - OTA: signed catalog and curated assets only when listed in ota-assets/assets.json; omitted when the manifest is empty
             - Synthexis-KeimKern-Studio_<version>_SHA256SUMS.txt: checksums for the verified release files
