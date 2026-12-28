@@ -754,6 +754,13 @@ pub struct AcpConversation {
 }
 
 impl AcpConversation {
+    /// Create an ACP conversation for a genuinely fresh task. Unlike [`Self::new`], this API
+    /// cannot receive a saved session identifier, so its first session request is always
+    /// `session/new`; callers must pass only task-specific input and an isolated working tree.
+    pub fn new_fresh(backend: &str, agent: &str, program: String, args: Vec<String>, cwd: PathBuf, mcp: McpCommand) -> Self {
+        Self::new(backend, agent, program, args, cwd, mcp, None)
+    }
+
     /// Open a session and read its model catalogue without sending a prompt. Waits for metadata
     /// until `timeout`, carrying startup errors back to the caller; dropping this temporary
     /// conversation stops its process. Blocking: call off the UI thread.
@@ -1162,6 +1169,33 @@ mod tests {
     fn core(resume: Option<&str>) -> AcpCore {
         let mcp = McpCommand { command: "/opt/ca/craft-anything-cli".into(), args: vec!["mcp".into()], notes: None };
         AcpCore::new("Gemini", "gemini-cli", "Gemini CLI", PathBuf::from("/w/project"), mcp, resume.map(str::to_string))
+    }
+
+    #[test]
+    fn fresh_conversation_has_no_saved_session_and_starts_new() {
+        let mcp = McpCommand { command: "craft-anything-cli".into(), args: vec!["mcp".into()], notes: None };
+        let conversation = AcpConversation::new_fresh(
+            "Gemini",
+            "gemini-cli",
+            "gemini".into(),
+            vec!["--experimental-acp".into()],
+            PathBuf::from("/isolated/task"),
+            mcp.clone(),
+        );
+        assert!(conversation.resume.is_none());
+
+        let mut fresh = AcpCore::new("Gemini", "gemini-cli", "Gemini CLI", PathBuf::from("/isolated/task"), mcp, conversation.resume.clone());
+        fresh.start();
+        let new = fresh.line(r#"{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"loadSession":true}}}"#);
+        let request = new
+            .into_iter()
+            .find_map(|out| match out {
+                Out::Send(line) => serde_json::from_str::<Value>(&line).ok(),
+                _ => None,
+            })
+            .expect("fresh ACP initialization requests a session");
+        assert_eq!(request["method"], "session/new");
+        assert!(request.pointer("/params/sessionId").is_none());
     }
 
     fn sent(outs: &[Out]) -> Vec<Value> {

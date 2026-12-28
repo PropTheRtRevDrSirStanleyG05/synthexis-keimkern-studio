@@ -1,4 +1,4 @@
-use craft_anything_ai::AiHub;
+use craft_anything_ai::{AiHub, cli_agents::builder_conversation};
 use craft_anything_engine::{Engine, Session};
 use craft_anything_ui_egui::{CraftApp, KeimKernExtension};
 use std::sync::Arc;
@@ -16,10 +16,11 @@ fn engine_and_hub() -> (Arc<Engine>, Arc<AiHub>) {
 
 fn build_app() -> CraftApp {
     let (engine, hub) = engine_and_hub();
+    let session_factory: crate::fresh_dispatch::SessionFactory = Arc::new(builder_conversation);
+    let extension = crate::keimkern_craft_extension::KeimKernCraftExtension::default()
+        .with_runtime(Arc::clone(&engine), Arc::clone(&hub), session_factory);
     let mut app = CraftApp::new(engine, hub);
-    app.set_keimkern_extension(Box::new(
-        crate::keimkern_craft_extension::KeimKernCraftExtension::default(),
-    ));
+    app.set_keimkern_extension(Box::new(extension));
     #[cfg(target_os = "android")]
     app.set_android_file_dialog(Arc::new(crate::android_picker::CraftAnythingFileDialog));
     app

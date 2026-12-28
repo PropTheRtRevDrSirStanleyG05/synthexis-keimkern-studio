@@ -1336,6 +1336,7 @@ dependencies = [
  "craft-sniff",
  "dirs 6.0.0",
  "hex",
+ "keimkern-windows-directory-identity",
  "log",
  "png 0.17.16",
  "regex",
@@ -1344,6 +1345,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.21",
  "toml 0.9.12+spec-1.1.0",
 ]
@@ -4510,6 +4512,7 @@ dependencies = [
  "bytemuck",
  "craft-anything-ai",
  "craft-anything-engine",
+ "craft-anything-platform",
  "craft-anything-setup",
  "craft-anything-ui-egui",
  "ed25519-dalek 2.2.0",
@@ -4517,6 +4520,7 @@ dependencies = [
  "egui",
  "image",
  "jni",
+ "keimkern-windows-directory-identity",
  "llama-cpp-2",
  "llama-cpp-sys-2",
  "naga 24.0.0",
@@ -4529,6 +4533,7 @@ dependencies = [
  "serde",
  "serde_json",
  "syn 2.0.119",
+ "tokio",
  "tree-sitter",
  "tree-sitter-c",
  "tree-sitter-cpp",
@@ -4538,6 +4543,13 @@ dependencies = [
  "tree-sitter-python",
  "tree-sitter-typescript",
  "wgpu 24.0.5",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "keimkern-windows-directory-identity"
+version = "0.1.0"
+dependencies = [
  "windows-sys 0.61.2",
 ]
 
@@ -7114,12 +7126,14 @@ dependencies = [
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tower",
  "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-streams",
  "web-sys",
  "webpki-roots",
 ]
@@ -8453,6 +8467,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-util"
+version = "0.7.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
+dependencies = [
+ "bytes",
+ "futures-core",
+ "futures-sink",
+ "pin-project-lite",
+ "tokio",
+]
+
+[[package]]
 name = "toml"
 version = "0.9.12+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9134,6 +9161,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "wasm-streams"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15053d8d85c7eccdbefef60f06769760a563c7f0a9d6902a13d35c7800b0ad65"
+dependencies = [
+ "futures-util",
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

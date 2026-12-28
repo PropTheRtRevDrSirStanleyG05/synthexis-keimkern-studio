@@ -84,7 +84,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             EVIDENCE_TOOL,
             "Link reverse evidence",
-            "Append provenance for a local static, runtime, or network-capture artifact linked to a hypothesis.",
+            "Append provenance for authenticated Harness evidence linked to a hypothesis; caller-described artifacts are not accepted.",
             schema_of::<Evidence>,
             evidence_add,
             Effects::WRITES_FILESYSTEM,
@@ -92,7 +92,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             CASE_TOOL,
             "Add replay case",
-            "Append bounded JSON input and expected output only after all three evidence families are linked; no code is run.",
+            "Append bounded JSON input and expected output only after all three authenticated evidence families are linked; execution remains unavailable.",
             schema_of::<Case>,
             case_add,
             Effects::WRITES_FILESYSTEM,
@@ -100,7 +100,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             VERIFY_TOOL,
             "Verify replay output",
-            "Structurally compare caller-provided JSON with a saved expected value without persisting actual data.",
+            "Revalidate provenance and structurally compare caller-provided JSON with a saved expected value without persisting actual data; no executor is available.",
             schema_of::<Verify>,
             verify,
             Effects::READ_ONLY,
@@ -239,6 +239,10 @@ fn safe_project_path(root: &Path, given: &Path) -> Result<PathBuf, ToolError> {
     }
     Ok(full)
 }
+fn artifact_matches(p: &Path, expected_sha256: &str, expected_size: u64) -> Result<bool, ToolError> {
+    let (sha256, size) = hash_file(p)?;
+    Ok(sha256 == expected_sha256 && size == expected_size)
+}
 fn hash_file(p: &Path) -> Result<(String, u64), ToolError> {
     let m = fs::symlink_metadata(p).map_err(|e| ToolError::io(p.display(), e))?;
     if !m.file_type().is_file() || m.file_type().is_symlink() || m.len() == 0 || m.len() > ARTIFACT_LIMIT {
@@ -291,7 +295,10 @@ fn evidence_add(ctx: &mut Ctx<'_>, v: Value) -> Result<ToolOutput, ToolError> {
     let hypothesis = read_record(&dir, "hypothesis", &p.hypothesis_id)?;
     let target_sha256 =
         hypothesis["target_binary"]["sha256"].as_str().ok_or_else(|| ToolError::invalid("Hypothesis has no verified target artifact identity."))?;
-    let (hash, size, source) = if let Some(evidence_id) = p.harness_evidence_id.as_deref() {
+    let evidence_id = p.harness_evidence_id.as_deref().ok_or_else(|| {
+        ToolError::invalid("Evidence acquisition requires a saved Harness evidence ID; caller-described artifacts and tool metadata are not authenticated.")
+    })?;
+    let (hash, size, source) = {
         let session_root =
             ctx.session.project_root().ok_or_else(|| ToolError::invalid("Open the same project in the Harness to link a Harness evidence ID."))?;
         let expected = ws.root.canonicalize().map_err(|e| ToolError::io(ws.root.display(), e))?;
@@ -301,8 +308,14 @@ fn evidence_add(ctx: &mut Ctx<'_>, v: Value) -> Result<ToolOutput, ToolError> {
         }
         let ev = ctx.session.resolve_evidence(evidence_id)?;
         let recomputed = ev.compute_id()?;
-        if ev.id != evidence_id || recomputed != evidence_id {
+        if ev.id != evidence_id || recomputed != evidence_id || !ev.verify() {
             return Err(ToolError::invalid("Harness evidence record failed its content identity check."));
+        }
+        if ev.environment.clean_room {
+            return Err(ToolError::invalid("Clean Room evidence is outside this Ghidra Deep-mode workflow."));
+        }
+        if ev.operation.trim().is_empty() || ev.environment.engine_version.as_deref().unwrap_or("").trim().is_empty() {
+            return Err(ToolError::invalid("Harness evidence must identify its producing operation and tool version."));
         }
         if p.family == "ghidra_static" && !verified_ghidra_target(&ev.environment.engine, ev.subject.sha256.as_deref(), target_sha256) {
             return Err(ToolError::invalid(
@@ -312,28 +325,18 @@ fn evidence_add(ctx: &mut Ctx<'_>, v: Value) -> Result<ToolOutput, ToolError> {
         (
             recomputed.clone(),
             0u64,
-            json!({"harness_evidence_id":evidence_id,"operation":ev.operation,"engine":ev.environment.engine,"engine_version":ev.environment.engine_version,"target_sha256":ev.subject.sha256,"record_digest":recomputed}),
+            json!({"harness_evidence_id":evidence_id,"operation":ev.operation,"engine":ev.environment.engine,"engine_version":ev.environment.engine_version,"target_sha256":ev.subject.sha256,"record_digest":recomputed,"links":ev.links,"result_sha256":format!("{:x}",Sha256::digest(canonical(&ev.result)?))}),
         )
-    } else {
-        let path = p.path.as_ref().ok_or_else(|| ToolError::invalid("Provide a project-relative artifact path or a Harness evidence ID."))?;
-        let file = safe_project_path(&ws.root, path)?;
-        let (hash, size) = hash_file(&file)?;
-        (hash, size, json!({"path":path}))
     };
     if p.locator.len() > 2048 || p.tool.len() > 256 || p.version.len() > 128 || p.summary.len() > 4096 {
         return Err(ToolError::invalid("Evidence metadata exceeds its size limit."));
     }
-    if p.family == "ghidra_static" && p.harness_evidence_id.is_none() {
-        return Err(ToolError::invalid(
-            "Ghidra static evidence must be ingested from a content-verified Harness/Ghidra session evidence ID; caller-described files are not accepted as Ghidra outputs.",
-        ));
+    if p.family == "ghidra_static" && source["engine"] != "ghidra" {
+        return Err(ToolError::invalid("Static evidence must originate from the Ghidra Deep engine."));
     }
-    let (tool, version) = if p.family == "ghidra_static" {
-        (source["engine"].as_str().unwrap_or("ghidra"), source["engine_version"].as_str().unwrap_or("unknown"))
-    } else {
-        (p.tool.as_str(), p.version.as_str())
-    };
-    let val = json!({"format_version":1,"id":p.id,"hypothesis_id":p.hypothesis_id,"family":p.family,"target_sha256":target_sha256,"source":source,"sha256":hash,"size":size,"locator":p.locator,"tool":tool,"version":version,"summary":p.summary,"provenance_note":"Ghidra evidence identity, engine and analyzed target hash are verified against the Harness session record; non-Ghidra artifact metadata may remain caller-supplied"});
+    let tool = source["engine"].as_str().unwrap_or("unknown");
+    let version = source["engine_version"].as_str().unwrap_or("unknown");
+    let val = json!({"format_version":1,"id":p.id,"hypothesis_id":p.hypothesis_id,"family":p.family,"target_sha256":target_sha256,"source":source,"sha256":hash,"size":size,"locator":p.locator,"tool":tool,"version":version,"summary":p.summary,"provenance_note":"Tool identity, output identity, target hash, and evidence links are bound to a verified Harness evidence record"});
     write_new(&dir, "evidence", &p.id, &val)?;
     Ok(ToolOutput::Value(json!({"record":val,"created":true})))
 }
@@ -433,6 +436,14 @@ fn verify(ctx: &mut Ctx<'_>, v: Value) -> Result<ToolOutput, ToolError> {
     if case["hypothesis_id"] != p.hypothesis_id {
         return Err(ToolError::invalid("Case does not belong to the requested hypothesis."));
     }
+    let hypothesis = read_record(&dir, "hypothesis", &p.hypothesis_id)?;
+    let target_rel = hypothesis["target_binary"]["path"].as_str().ok_or_else(|| ToolError::invalid("Hypothesis target path is missing."))?;
+    let target_file = safe_project_path(&ws.root, Path::new(target_rel))?;
+    let expected_hash = hypothesis["target_binary"]["sha256"].as_str().ok_or_else(|| ToolError::invalid("Hypothesis target hash is missing."))?;
+    let expected_size = hypothesis["target_binary"]["size"].as_u64().ok_or_else(|| ToolError::invalid("Hypothesis target size is missing."))?;
+    if !artifact_matches(&target_file, expected_hash, expected_size)? {
+        return Err(ToolError::invalid("Original target artifact changed since hypothesis acquisition; replay is refused."));
+    }
     let refs = case["evidence_refs"].as_array().ok_or_else(|| ToolError::invalid("Replay case has no bound evidence identities."))?;
     for reference in refs {
         let evidence_id = reference["id"].as_str().ok_or_else(|| ToolError::invalid("Replay case contains an invalid evidence reference."))?;
@@ -445,11 +456,20 @@ fn verify(ctx: &mut Ctx<'_>, v: Value) -> Result<ToolOutput, ToolError> {
         {
             return Err(ToolError::invalid("Replay evidence identity no longer matches the case snapshot."));
         }
+        let source_id =
+            saved["source"]["harness_evidence_id"].as_str().ok_or_else(|| ToolError::invalid("Replay evidence lacks authenticated Harness provenance."))?;
+        let current = ctx.session.resolve_evidence(source_id)?;
+        if !current.verify()
+            || current.compute_id()? != source_id
+            || saved["source"]["result_sha256"] != format!("{:x}", Sha256::digest(canonical(&current.result)?))
+        {
+            return Err(ToolError::invalid("Harness evidence output changed or is no longer verifiable."));
+        }
     }
     let expected = canonical(&case["expected"])?;
     let actual = canonical(&p.actual)?;
     Ok(ToolOutput::Value(
-        json!({"comparison":"structural_json_only; no program or replay was executed","executed":false,"status":if expected==actual{"match"}else{"mismatch"},"expected_sha256":format!("{:x}",Sha256::digest(expected)),"actual_sha256":format!("{:x}",Sha256::digest(actual)),"pointer":"","actual_persisted":false}),
+        json!({"comparison":"structural_json_only; deterministic execution unavailable","executed":false,"status":if expected==actual{"match"}else{"mismatch"},"expected_sha256":format!("{:x}",Sha256::digest(expected)),"actual_sha256":format!("{:x}",Sha256::digest(actual)),"pointer":"","actual_persisted":false}),
     ))
 }
 fn summary(ctx: &mut Ctx<'_>, v: Value) -> Result<ToolOutput, ToolError> {
@@ -479,7 +499,7 @@ fn summary(ctx: &mut Ctx<'_>, v: Value) -> Result<ToolOutput, ToolError> {
         }
     }
     Ok(ToolOutput::Value(
-        json!({"hypotheses":hs,"evidence":es,"cases":cs,"items":items,"graphs_present":true,"provenance_note":"tool/version/locator metadata is caller-supplied; linked artifact bytes or Harness evidence IDs are fingerprinted"}),
+        json!({"hypotheses":hs,"evidence":es,"cases":cs,"items":items,"graphs_present":true,"provenance_note":"linked evidence is accepted only from content-verified Harness records"}),
     ))
 }
 
@@ -524,6 +544,16 @@ mod tests {
         assert!(!verified_ghidra_target("ghidra", None, &digest));
         assert!(!verified_ghidra_target("caller-label", Some(&digest), &digest));
         assert!(!verified_ghidra_target("ghidra", Some("different-target"), &digest));
+    }
+    #[test]
+    fn original_artifact_tampering_invalidates_bound_provenance() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("target.bin");
+        fs::write(&f, b"original target").unwrap();
+        let (sha256, size) = hash_file(&f).unwrap();
+        assert!(artifact_matches(&f, &sha256, size).unwrap());
+        fs::write(&f, b"tampered target").unwrap();
+        assert!(!artifact_matches(&f, &sha256, size).unwrap());
     }
     #[test]
     fn evidence_fingerprint_has_path_and_hash() {

@@ -1,5 +1,4 @@
-//! Incremental deterministic firmware bus/register rehosting lab.
-//! This is a bus/register interaction model, not a guest-instruction emulator or boot-chain validator.
+//! Deterministic firmware rehosting lab with a narrow ARMv7-A A32 instruction subset.
 use super::project_workflow_tools::open_listed;
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_evidence::ToolError;
@@ -94,11 +93,23 @@ pub struct Inspect {
     pub project: PathBuf,
     pub model_id: String,
 }
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StepInstruction {
+    pub architecture: String,
+    pub pc: u32,
+    pub registers: Vec<u32>,
+    pub instruction: u32,
+    /// Current CPSR value. Only NZCV are modified by supported flag-setting instructions.
+    #[serde(default)]
+    pub cpsr: u32,
+}
 
 pub const CREATE_TOOL: &str = "firmware_rehosting_model_create";
 pub const OPERATE_TOOL: &str = "firmware_rehosting_interaction";
 pub const SUMMARY_TOOL: &str = "firmware_rehosting_summary";
 pub const REPLAY_TOOL: &str = "firmware_rehosting_replay";
+pub const STEP_TOOL: &str = "firmware_instruction_step";
 pub fn specs() -> Vec<ToolSpec> {
     vec![
         spec(
@@ -133,10 +144,86 @@ pub fn specs() -> Vec<ToolSpec> {
             replay,
             Effects::READ_ONLY,
         ),
+        spec(
+            STEP_TOOL,
+            "Step one supported firmware instruction",
+            "Step only the documented ARMv7-A A32 subset (MOV/ADD/SUB immediate and unconditional B), preserving CPSR and returning register/PC state. Unsupported encodings fail closed; this is not a complete CPU emulator.",
+            schema_of::<StepInstruction>,
+            step_instruction,
+            Effects::READ_ONLY,
+        ),
     ]
 }
 fn spec(id: &'static str, title: &'static str, summary: &'static str, input_schema: fn() -> Value, run: crate::tool::ToolFn, effects: Effects) -> ToolSpec {
     ToolSpec { id, title, summary, beginner: summary, toolset: Toolset::Projects, effects, requires: Requires::Ghidra, input_schema, run }
+}
+fn step_instruction(_ctx: &mut Ctx<'_>, v: Value) -> Result<ToolOutput, ToolError> {
+    let p: StepInstruction = parse_params(v)?;
+    let (registers, pc, cpsr) = execute_a32(&p.architecture, p.pc, &p.registers, p.cpsr, p.instruction)?;
+    Ok(ToolOutput::Value(
+        json!({"architecture":"armv7-a-a32-subset","pc":pc,"registers":registers,"cpsr":cpsr,"flags_nzcv":(cpsr >> 28) & 0xf,"instruction":p.instruction,"executed":true,"complete_cpu_emulation":false}),
+    ))
+}
+fn execute_a32(architecture: &str, pc: u32, regs: &[u32], cpsr: u32, insn: u32) -> Result<(Vec<u32>, u32, u32), ToolError> {
+    if architecture != "armv7-a" || regs.len() != 16 || pc & 3 != 0 {
+        return Err(fail("Only ARMv7-A A32 with 16 32-bit registers and aligned PC is supported."));
+    }
+    if insn >> 28 != 0xe {
+        return Err(fail("Only unconditional A32 instructions are supported."));
+    }
+    let mut r = regs.to_vec();
+    let mut next = pc.checked_add(4).ok_or_else(|| fail("PC overflow."))?;
+    let mut next_cpsr = cpsr;
+    if insn & 0x0e00_0000 == 0x0a00_0000 {
+        if insn & (1 << 24) != 0 {
+            return Err(fail("Branch-with-link is unsupported because LR state is not modeled."));
+        }
+        let signed_offset = (((insn & 0x00ff_ffff) << 8) as i32) >> 6;
+        next = pc.wrapping_add(8).wrapping_add(signed_offset as u32);
+    } else if insn & 0x0e00_0000 == 0x0200_0000 {
+        let op = (insn >> 21) & 15;
+        let rn = ((insn >> 16) & 15) as usize;
+        let rd = ((insn >> 12) & 15) as usize;
+        let rotate = ((insn >> 8) & 15) * 2;
+        let immediate = (insn & 255).rotate_right(rotate);
+        if !matches!(op, 13 | 4 | 2) {
+            return Err(fail("Unsupported A32 immediate opcode."));
+        }
+        if (op != 13 && rn == 15) || rd == 15 {
+            return Err(fail("Reads from or writes to PC in data-processing instructions are unsupported."));
+        }
+        let lhs = r[rn];
+        let (value, arithmetic_carry, arithmetic_overflow) = match op {
+            13 => (immediate, false, false),
+            4 => {
+                let wide = u64::from(lhs) + u64::from(immediate);
+                let value = wide as u32;
+                let overflow = (!(lhs ^ immediate) & (lhs ^ value) & 0x8000_0000) != 0;
+                (value, wide > u64::from(u32::MAX), overflow)
+            }
+            2 => {
+                let value = lhs.wrapping_sub(immediate);
+                let overflow = ((lhs ^ immediate) & (lhs ^ value) & 0x8000_0000) != 0;
+                (value, lhs >= immediate, overflow)
+            }
+            _ => unreachable!(),
+        };
+        r[rd] = value;
+        if insn & (1 << 20) != 0 {
+            let n = value >> 31;
+            let z = u32::from(value == 0);
+            let old_v = (cpsr >> 28) & 1;
+            let shifter_carry = if rotate == 0 { (cpsr >> 29) & 1 } else { value >> 31 };
+            let c = if op == 13 { shifter_carry } else { u32::from(arithmetic_carry) };
+            let v = if op == 13 { old_v } else { u32::from(arithmetic_overflow) };
+            let nzcv = (n << 3) | (z << 2) | (c << 1) | v;
+            next_cpsr = (cpsr & 0x0fff_ffff) | (nzcv << 28);
+        }
+    } else {
+        return Err(fail("Unsupported A32 instruction encoding."));
+    }
+    r[15] = next;
+    Ok((r, next, next_cpsr))
 }
 fn fail(s: impl Into<String>) -> ToolError {
     ToolError::invalid(s)
@@ -614,6 +701,34 @@ mod tests {
         assert!(resolve(&m, &p).is_err());
         let p = Operate { address: 8192, ..p };
         assert!(resolve(&m, &p).is_err());
+    }
+    #[test]
+    fn a32_vectors_and_fail_closed_boundaries() {
+        let regs = vec![0u32; 16];
+        let (r, pc, cpsr) = execute_a32("armv7-a", 0x1000, &regs, 0, 0xe3a00001).unwrap();
+        assert_eq!((r[0], pc), (1, 0x1004));
+        assert_eq!(r[15], pc);
+        let (r, pc, cpsr) = execute_a32("armv7-a", pc, &r, cpsr, 0xe2801002).unwrap();
+        assert_eq!((r[1], pc), (3, 0x1008));
+        let (_, branch_pc, _) = execute_a32("armv7-a", pc, &r, cpsr, 0xea000000).unwrap();
+        assert_eq!(branch_pc, 0x1010, "A32 branch uses the architecturally visible PC+8");
+        let (_, back_pc, _) = execute_a32("armv7-a", pc, &r, cpsr, 0xeafffffe).unwrap();
+        assert_eq!(back_pc, 0x1008, "negative branch offsets are sign-extended");
+        assert!(execute_a32("arm64", 0, &regs, 0, 0xe3a00001).is_err());
+        assert!(execute_a32("armv7-a", 0, &regs, 0, 0x13a00001).is_err());
+        assert!(execute_a32("armv7-a", 0, &regs, 0, 0xeb000000).is_err(), "BL requires LR state");
+        assert!(execute_a32("armv7-a", 0, &regs, 0, 0xffffffff).is_err());
+    }
+    #[test]
+    fn a32_flag_setting_updates_carry_and_overflow_and_preserves_other_cpsr_bits() {
+        let mut regs = vec![0u32; 16];
+        regs[0] = 0x7fff_ffff;
+        let (regs, pc, cpsr) = execute_a32("armv7-a", 0x1000, &regs, 0x0000_001f, 0xe2900001).unwrap();
+        assert_eq!((regs[0], pc), (0x8000_0000, 0x1004));
+        assert_eq!(cpsr, 0x9000_001f, "ADDS sets N and V, clears Z and C, and preserves CPSR control bits");
+        let (regs, _, cpsr) = execute_a32("armv7-a", pc, &regs, cpsr, 0xe3b02000).unwrap();
+        assert_eq!(regs[2], 0);
+        assert_eq!(cpsr, 0x5000_001f, "MOVS updates N/Z, preserves V, and preserves carry for an unrotated immediate");
     }
     #[test]
     fn cross_width_memory_accesses_share_little_endian_bytes() {

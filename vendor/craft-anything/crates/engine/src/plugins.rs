@@ -271,6 +271,52 @@ pub struct PluginTestReport {
     pub protocol_version: Option<String>,
     pub server_name: Option<String>,
     pub server_version: Option<String>,
+    /// Package/distribution metadata, independently checked only for the exact built-in profiles.
+    pub package_version: PackageVersionCheck,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PackageVersionCheck {
+    Verified { package: &'static str, expected: &'static str, actual: String },
+    NotApplicable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackageProfile { Python { distribution: &'static str, expected: &'static str }, Npm { package: &'static str, expected: &'static str } }
+
+/// Match the complete curated launch tuple; ids alone and MCP serverInfo are not evidence of package identity.
+fn package_profile(p: &McpPlugin) -> Option<PackageProfile> {
+    if p.url.is_some() || p.cwd.is_some() { return None; }
+    match (p.id.as_str(), p.command.as_str(), p.args.as_slice()) {
+        ("jcodemunch", "uvx", [from, spec, executable]) if p.env.is_empty() && from == "--from" && spec == "jcodemunch-mcp==1.108.572" && executable == "jcodemunch-mcp" => Some(PackageProfile::Python { distribution: "jcodemunch-mcp", expected: "1.108.572" }),
+        ("mcp_git", "uvx", [from, spec, executable, repo, path]) if p.env.is_empty() && from == "--from" && spec == "mcp-server-git==2026.12.25" && executable == "mcp-server-git" && repo == "--repository" && !path.is_empty() => Some(PackageProfile::Python { distribution: "mcp-server-git", expected: "2026.12.25" }),
+        ("server_memory", "npx", [yes, spec]) if p.env.len() == 1 && p.env.contains_key("MEMORY_FILE_PATH") && yes == "-y" && spec == "@modelcontextprotocol/server-memory@2.2.4" => Some(PackageProfile::Npm { package: "@modelcontextprotocol/server-memory", expected: "2.2.4" }),
+        _ => None,
+    }
+}
+
+fn check_package_version(p: &McpPlugin) -> Result<PackageVersionCheck, ToolError> {
+    let Some(profile) = package_profile(p) else { return Ok(PackageVersionCheck::NotApplicable) };
+    let (package, expected, command, args) = match profile {
+        PackageProfile::Python { distribution, expected } => (distribution, expected, "uvx", vec!["--from".to_string(), format!("{distribution}=={expected}"), "python".into(), "-c".into(), format!("import importlib.metadata as m; print(m.version({distribution:?}))")]),
+        // npm exec resolves the pinned package into its isolated cache; Node reads that package's
+        // package.json directly without starting its server executable.
+        PackageProfile::Npm { package, expected } => {
+            let script = format!("const p=require('path'),f=require('fs'),n={package:?};for(const d of process.env.PATH.split(p.delimiter))if(d.endsWith(p.join('node_modules','.bin'))){{const x=p.join(d,'..',n,'package.json');try{{console.log(JSON.parse(f.readFileSync(x,'utf8')).version);process.exit(0)}}catch{{}}}}process.exit(4)");
+            (package, expected, "npm", vec!["exec".into(), "--yes".into(), format!("--package={package}@{expected}"), "--".into(), "node".into(), "-e".into(), script])
+        }
+    };
+    let out = craft_anything_platform::process::Process::new(command).args(&args).timeout(Duration::from_secs(30)).idle_timeout(Duration::from_secs(10)).stdout_cap(1024).stderr_cap(1024).run()
+        .map_err(|e| ToolError::new(ErrorCode::NotSupported, format!("Could not verify package {package}: {}", e.message)))?;
+    validate_package_version(package, expected, out.success, out.stdout_truncated, &out.stdout_text())
+}
+
+fn validate_package_version(package: &'static str, expected: &'static str, success: bool, truncated: bool, stdout: &str) -> Result<PackageVersionCheck, ToolError> {
+    let actual = stdout.trim().trim_matches('"').to_string();
+    if !success || truncated || actual != expected {
+        return Err(ToolError::new(ErrorCode::NotSupported, format!("Package version verification failed for {package}: expected {expected}, received {}.", if actual.is_empty() { "unavailable" } else { &actual })));
+    }
+    Ok(PackageVersionCheck::Verified { package, expected, actual })
 }
 
 fn test_report_inner(p: &McpPlugin, config: &std::path::Path) -> Result<PluginTestReport, ToolError> {
@@ -278,6 +324,7 @@ fn test_report_inner(p: &McpPlugin, config: &std::path::Path) -> Result<PluginTe
         return Err(ToolError::invalid(problem));
     }
     p.program()?;
+    let package_version = check_package_version(p)?;
     let mut client = start(p, config)?;
     let tools = client.list_tools(START_TIMEOUT).map_err(|e| logged(p, config, client.with_output(e)))?;
     let (server_name, server_version) = client.server_info();
@@ -286,6 +333,7 @@ fn test_report_inner(p: &McpPlugin, config: &std::path::Path) -> Result<PluginTe
         protocol_version: client.protocol_version().map(str::to_owned),
         server_name: server_name.map(str::to_owned),
         server_version: server_version.map(str::to_owned),
+        package_version,
     })
 }
 
@@ -443,6 +491,21 @@ mod tests {
     }
 
     #[test]
+    fn package_metadata_is_exact_and_only_applies_to_curated_profiles() {
+        assert_eq!(validate_package_version("jcodemunch-mcp", "1.108.572", true, false, "1.108.572\n").unwrap(), PackageVersionCheck::Verified {
+            package: "jcodemunch-mcp", expected: "1.108.572", actual: "1.108.572".into()
+        });
+        assert!(validate_package_version("jcodemunch-mcp", "1.108.572", true, false, "1.108.573\n").is_err());
+        assert!(validate_package_version("jcodemunch-mcp", "1.108.572", false, false, "").is_err());
+        assert!(validate_package_version("jcodemunch-mcp", "1.108.572", true, true, "1.108.572").is_err());
+        let profile = McpPlugin { id: "jcodemunch".into(), args: vec!["--from".into(), "jcodemunch-mcp==1.108.572".into(), "jcodemunch-mcp".into()], ..plugin("uvx") };
+        assert!(matches!(package_profile(&profile), Some(PackageProfile::Python { expected: "1.108.572", .. })));
+        let custom = McpPlugin { args: vec!["--from".into(), "jcodemunch-mcp==1.108.572".into(), "other-entrypoint".into()], ..profile };
+        assert_eq!(package_profile(&custom), None);
+        assert_eq!(package_profile(&plugin("sh")), None);
+    }
+
+    #[test]
     fn a_plugin_that_exits_at_once_says_what_it_printed_and_leaves_a_log() {
         #[cfg(windows)]
         let (command, args) = ("cmd", vec!["/C".to_string(), "echo bad token in notes.cfg 1>&2 & exit 3".to_string()]);
@@ -527,6 +590,7 @@ mod tests {
         assert_eq!(report.protocol_version.as_deref(), Some("2025-06-18"));
         assert_eq!(report.server_name.as_deref(), Some("test-mcp"));
         assert_eq!(report.server_version.as_deref(), Some("1.2.3"));
+        assert_eq!(report.package_version, PackageVersionCheck::NotApplicable, "serverInfo is not package metadata");
         assert!(!p.cache_path(config.path()).exists(), "nothing is cached");
 
         let missing = test(&plugin("craft-anything-no-such-plugin-server"), config.path()).unwrap_err();

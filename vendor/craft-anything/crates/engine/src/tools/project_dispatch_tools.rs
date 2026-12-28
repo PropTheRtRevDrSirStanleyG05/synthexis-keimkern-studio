@@ -1,5 +1,5 @@
 //! Disposable detached worktrees for bounded fresh-session tasks.
-//! This safely prepares a handoff, but the current engine API has no external-agent session launcher.
+//! This safely prepares a handoff; it does not launch an external-agent session.
 use super::project_workflow_tools::open_listed;
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_evidence::{ErrorCode, ToolError};
@@ -22,6 +22,7 @@ pub struct PrepareParams {
     pub task_id: String,
     pub base_commit: String,
     pub packet: Value,
+    pub project_identity: String,
 }
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -34,7 +35,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "project_dispatch_prepare",
             title: "Prepare isolated fresh-task worktree",
-            summary: "Validate a bounded handoff, require an unchanged clean project at the exact base commit, and create a detached disposable worktree with a private packet. Prepares dispatch but does not launch an agent session or alter the main checkout's branch or commit.",
+            summary: "Validate a bounded handoff, require an unchanged clean project at the exact base commit, and create a detached disposable worktree with a private packet. Returns a prepared handoff only; it does not launch an agent session or alter the main checkout's branch or commit.",
             beginner: "Prepares an isolated worktree and task handoff for a fresh session.",
             toolset: Toolset::Projects,
             effects: Effects::LAUNCHES_PROCESS.union(Effects::WRITES_FILESYSTEM),
@@ -62,16 +63,78 @@ fn git(root: &Path, args: &[&str]) -> Result<String, ToolError> {
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 48 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
-fn roots(ctx: &Ctx<'_>, project: &Path) -> Result<(PathBuf, PathBuf), ToolError> {
+fn roots(
+    ctx: &Ctx<'_>,
+    project: &Path,
+    expected_identity: Option<&str>,
+) -> Result<(PathBuf, PathBuf), ToolError> {
     let ws = open_listed(ctx, project)?;
     let root = ws.root.canonicalize().map_err(|e| ToolError::io(project.display(), e))?;
+    if let Some(expected) = expected_identity {
+        verify_project_identity(&root, expected)?;
+    }
     let common = git(&root, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    if let Some(expected) = expected_identity {
+        verify_project_identity(&root, expected)?;
+    }
     let meta = PathBuf::from(common).join(META_DIR);
     fs::create_dir_all(&meta).map_err(|e| ToolError::io(meta.display(), e))?;
+    if let Some(expected) = expected_identity {
+        verify_project_identity(&root, expected)?;
+    }
     if fs::symlink_metadata(&meta).map_err(|e| ToolError::io(meta.display(), e))?.file_type().is_symlink() {
         return Err(ToolError::invalid("Dispatch metadata directory may not be a symlink."));
     }
     Ok((root, meta))
+}
+
+fn project_identity_token(root: &Path) -> Result<String, ToolError> {
+    let canonical = root.canonicalize().map_err(|error| ToolError::io(root.display(), error))?;
+    let metadata = fs::metadata(&canonical).map_err(|error| ToolError::io(canonical.display(), error))?;
+    if !metadata.is_dir() {
+        return Err(ToolError::invalid("Project-root identity is not a directory."));
+    }
+    #[cfg(unix)]
+    let path = canonical
+        .to_str()
+        .ok_or_else(|| ToolError::invalid("Project root path is not representable as Unicode."))?;
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        json!({"format":1,"path":path,"platform":"unix","device":metadata.dev(),"inode":metadata.ino()})
+    };
+    #[cfg(windows)]
+    let identity = {
+        let pinned = keimkern_windows_directory_identity::open_pinned_directory(&canonical)
+            .map_err(|error| ToolError::io(canonical.display(), error))?;
+        let identity = pinned.identity();
+        let path = canonical
+            .to_str()
+            .ok_or_else(|| ToolError::invalid("Project root path is not representable as Unicode."))?;
+        json!({"format":1,"path":path,"platform":"windows","volume_serial":identity.volume_serial_number,"file_index":identity.file_index})
+    };
+    #[cfg(not(any(unix, windows)))]
+    return Err(ToolError::new(ErrorCode::FeatureMissing, "Project-root identity checks are unsupported on this platform."));
+    #[cfg(any(unix, windows))]
+    serde_json::to_string(&identity).map_err(|error| ToolError::internal(error.to_string()))
+}
+
+fn verify_project_identity(root: &Path, expected: &str) -> Result<(), ToolError> {
+    if expected.is_empty() || expected.len() > 8192 {
+        return Err(ToolError::invalid("Project identity token is missing or exceeds the 8 KiB limit."));
+    }
+    let actual = project_identity_token(root)?;
+    if actual != expected {
+        return Err(ToolError::invalid("Project-root identity changed during dispatch preparation; refusing to continue."));
+    }
+    Ok(())
+}
+
+fn git_pinned(root: &Path, identity: &str, args: &[&str]) -> Result<String, ToolError> {
+    verify_project_identity(root, identity)?;
+    let result = git(root, args);
+    verify_project_identity(root, identity)?;
+    result
 }
 fn validate_packet(v: &Value) -> Result<(), ToolError> {
     let o = v.as_object().ok_or_else(|| ToolError::invalid("Task packet must be a JSON object."))?;
@@ -116,14 +179,14 @@ fn prepare(ctx: &mut Ctx<'_>, value: Value) -> Result<ToolOutput, ToolError> {
     if p.packet.get("base_commit").and_then(Value::as_str) != Some(&p.base_commit) {
         return Err(ToolError::invalid("Packet base_commit must exactly match the requested base_commit."));
     }
-    let (root, meta) = roots(ctx, &p.project)?;
-    if git(&root, &["rev-parse", "HEAD"])? != p.base_commit {
+    let (root, meta) = roots(ctx, &p.project, Some(&p.project_identity))?;
+    if git_pinned(&root, &p.project_identity, &["rev-parse", "HEAD"])? != p.base_commit {
         return Err(ToolError::invalid("Project HEAD differs from requested base; refusing stale dispatch."));
     }
-    if !git(&root, &["status", "--porcelain", "--untracked-files=all"])?.is_empty() {
+    if !git_pinned(&root, &p.project_identity, &["status", "--porcelain", "--untracked-files=all"])?.is_empty() {
         return Err(ToolError::invalid("Project has uncommitted or untracked changes; account for and preserve them before dispatch."));
     }
-    if git(&root, &["rev-parse", "--verify", &format!("{}^{{commit}}", p.base_commit)])? != p.base_commit {
+    if git_pinned(&root, &p.project_identity, &["rev-parse", "--verify", &format!("{}^{{commit}}", p.base_commit)])? != p.base_commit {
         return Err(ToolError::invalid("base_commit is not a fully resolved commit id."));
     }
     let wt = meta.join(&p.task_id);
@@ -132,7 +195,9 @@ fn prepare(ctx: &mut Ctx<'_>, value: Value) -> Result<ToolOutput, ToolError> {
     if wt.exists() || packet_file.exists() || marker.exists() {
         return Err(ToolError::invalid("Task id already exists; refusing to overwrite handoff or worktree."));
     }
+    verify_project_identity(&root, &p.project_identity)?;
     create_new(&packet_file, &packet)?;
+    verify_project_identity(&root, &p.project_identity)?;
     let add = Process::new("git")
         .args(["worktree", "add", "--detach", wt.to_str().ok_or_else(|| ToolError::invalid("Worktree path is not valid Unicode."))?, &p.base_commit])
         .cwd(&root)
@@ -140,11 +205,27 @@ fn prepare(ctx: &mut Ctx<'_>, value: Value) -> Result<ToolOutput, ToolError> {
         .stdout_cap(64 * 1024)
         .stderr_cap(16 * 1024)
         .run_checked();
+    let identity_after_add = verify_project_identity(&root, &p.project_identity);
     if let Err(e) = add {
-        let _ = fs::remove_file(&packet_file);
+        if identity_after_add.is_ok() {
+            let _ = fs::remove_file(&packet_file);
+        }
         return Err(e);
     }
+    if let Err(error) = identity_after_add {
+        return Err(ToolError::invalid(format!(
+            "{error} A worktree may have been created at {}; preserve it and inspect Git worktree state.",
+            wt.display()
+        )));
+    }
+    let worktree_identity = project_identity_token(&wt).map_err(|error| {
+        ToolError::invalid(format!(
+            "Could not bind the prepared worktree identity: {error}. Preserve the worktree at {}.",
+            wt.display()
+        ))
+    })?;
     let marker_data = json!({"format_version":1,"task_id":p.task_id,"base_commit":p.base_commit,"worktree":wt,"main_checkout":root});
+    verify_project_identity(&root, &p.project_identity)?;
     if let Err(e) = create_new(&marker, &serde_json::to_vec_pretty(&marker_data).unwrap_or_default()) {
         return Err(ToolError::internal(format!(
             "Worktree created at {} but registration failed: {}. Preserve it and inspect `git worktree list` before recovery.",
@@ -152,8 +233,14 @@ fn prepare(ctx: &mut Ctx<'_>, value: Value) -> Result<ToolOutput, ToolError> {
             e.message
         )));
     }
+    verify_project_identity(&root, &p.project_identity).map_err(|error| {
+        ToolError::invalid(format!(
+            "{error} The prepared worktree and handoff files are preserved at {}.",
+            wt.display()
+        ))
+    })?;
     Ok(ToolOutput::Value(
-        json!({"prepared":true,"session_started":false,"worktree":wt,"packet":packet_file,"base_commit":p.base_commit,"main_checkout_unchanged":true,"next_step":"Start a genuinely fresh agent session using this worktree and packet; do not resume another task's conversation."}),
+        json!({"status":"prepared_not_launched","prepared":true,"worktree":wt,"worktree_identity":worktree_identity,"packet":packet_file,"base_commit":p.base_commit,"main_checkout_unchanged":true,"detail":"This tool only prepares a handoff. No agent session was started."}),
     ))
 }
 fn cleanup(ctx: &mut Ctx<'_>, value: Value) -> Result<ToolOutput, ToolError> {
@@ -161,7 +248,7 @@ fn cleanup(ctx: &mut Ctx<'_>, value: Value) -> Result<ToolOutput, ToolError> {
     if !valid_id(&p.task_id) {
         return Err(ToolError::invalid("Invalid task_id."));
     }
-    let (root, meta) = roots(ctx, &p.project)?;
+    let (root, meta) = roots(ctx, &p.project, None)?;
     let marker = meta.join(format!("{}.worktree", p.task_id));
     let data: Value = serde_json::from_slice(&fs::read(&marker).map_err(|e| ToolError::io(marker.display(), e))?)
         .map_err(|e| ToolError::invalid(format!("Invalid dispatch marker: {e}")))?;
@@ -205,5 +292,25 @@ mod tests {
         p["preserve_uncommitted_output"] = json!(true);
         p["scope"] = json!([]);
         assert!(validate_packet(&p).is_err());
+    }
+
+    #[test]
+    fn project_identity_rejects_replacement_at_the_same_path() {
+        let root = std::env::temp_dir().join(format!(
+            "keimkern-dispatch-identity-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let moved = root.with_extension("moved");
+        fs::create_dir(&root).unwrap();
+        let identity = project_identity_token(&root).unwrap();
+        fs::rename(&root, &moved).unwrap();
+        fs::create_dir(&root).unwrap();
+        assert!(verify_project_identity(&root, &identity).is_err());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(moved).unwrap();
     }
 }

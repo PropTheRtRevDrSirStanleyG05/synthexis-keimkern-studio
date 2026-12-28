@@ -156,9 +156,24 @@ pub trait FimProvider: Send + Sync {
     ) -> Result<(), String>;
 }
 /// Compatibility adapter for providers that can return a complete result in one operation.
-pub trait FimAdapter {
+pub trait FimAdapter: Sync {
     fn capability(&self) -> &FimCapability;
     fn complete(&self, request: &FimRequest) -> Result<String, String>;
+    fn complete_cancellable(
+        &self,
+        request: &FimRequest,
+        cancelled: &AtomicBool,
+    ) -> Result<String, String> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("FIM request cancelled.".into());
+        }
+        let result = self.complete(request)?;
+        if cancelled.load(Ordering::Acquire) {
+            Err("FIM request cancelled.".into())
+        } else {
+            Ok(result)
+        }
+    }
 }
 struct AdapterStream<'a, A>(&'a A);
 impl<A: FimAdapter + Sync> FimProvider for AdapterStream<'_, A> {
@@ -174,7 +189,7 @@ impl<A: FimAdapter + Sync> FimProvider for AdapterStream<'_, A> {
         if cancelled.load(Ordering::Acquire) {
             return Err("FIM request cancelled.".into());
         }
-        let text = self.0.complete(request)?;
+        let text = self.0.complete_cancellable(request, cancelled)?;
         if !cancelled.load(Ordering::Acquire) && !text.is_empty() {
             emit(&text)?;
         }
@@ -235,6 +250,14 @@ pub fn request(adapter: &impl FimAdapter, request: &FimRequest) -> Result<FimSug
         &AtomicBool::new(false),
         |_| Ok(()),
     )
+}
+
+pub fn request_cancellable(
+    adapter: &impl FimAdapter,
+    request: &FimRequest,
+    cancelled: &AtomicBool,
+) -> Result<FimSuggestion, String> {
+    run_provider(&AdapterStream(adapter), request, cancelled, |_| Ok(()))
 }
 
 /// User-owned, opt-in provider settings; credentials are referenced by environment-variable name only.

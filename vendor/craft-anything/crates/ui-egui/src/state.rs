@@ -709,7 +709,7 @@ impl PluginForm {
         self.is_command() && !self.env.trim().is_empty() && serde_json::from_str::<BTreeMap<String, String>>(&self.env).is_err()
     }
 
-    /// Keep catalog profiles from running with example paths or out-of-project memory files.
+    /// Keep catalog profiles from running with example paths or memory files outside the project.
     pub fn profile_setup_refused(&self) -> bool {
         self.profile_setup_refused_for_project(None)
     }
@@ -723,7 +723,7 @@ impl PluginForm {
             PluginArgs::Words(args) | PluginArgs::List(args) => args,
             PluginArgs::BadList => return false,
         };
-        if args.iter().any(|arg| arg == "/absolute/path/to/repository") {
+        if args.iter().any(|arg| matches!(arg.as_str(), "/absolute/path/to/repository" | "/absolute/path/to/RepoMapper/repomap_server.py")) {
             return true;
         }
         if args.iter().any(|arg| arg.starts_with("@modelcontextprotocol/server-memory@")) {
@@ -920,6 +920,17 @@ mod tests {
         };
         assert!(git.profile_setup_refused());
         assert_eq!(git.params(), None);
+        let repomapper = PluginForm {
+            id: "repomapper".into(),
+            place: "python".into(),
+            args: r#"["/absolute/path/to/RepoMapper/repomap_server.py"]"#.into(),
+            ..Default::default()
+        };
+        assert!(repomapper.profile_setup_refused());
+        assert_eq!(repomapper.params(), None);
+        let selected_checkout = PluginForm { args: r#"["/tmp/RepoMapper/repomap_server.py"]"#.into(), ..repomapper };
+        assert!(!selected_checkout.profile_setup_refused());
+        assert_eq!(selected_checkout.params().unwrap()["args"], serde_json::json!(["/tmp/RepoMapper/repomap_server.py"]));
         let _ = std::fs::remove_dir_all(root);
     }
 

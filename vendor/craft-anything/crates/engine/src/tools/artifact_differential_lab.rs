@@ -1,13 +1,14 @@
 //! Bounded differential replay of two Linux user-mode artifacts under an installed QEMU user emulator.
 //!
-//! This is not an OS sandbox or egress containment: QEMU user-mode can exercise host-visible syscalls.
+//! Bubblewrap namespaces and inherited process limits constrain execution, but QEMU user-mode is not a
+//! virtual machine and cannot expose complete guest CPU/register or memory snapshots.
 use super::{interaction_tools::approve_in, project_workflow_tools::open_listed};
-use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
+use crate::tool::{parse_params, schema_of, Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset};
 use craft_anything_evidence::ToolError;
 use craft_anything_platform::{process::Process, which};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, OpenOptions},
@@ -54,7 +55,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
         id: "artifact_differential_replay",
         title: "Differentially replay Linux artifacts",
-        summary: "Generate deterministic bounded stdin cases and execute identical inputs against two project-local Linux user-mode artifacts through an installed allowlisted QEMU user emulator using fixed argv, approval gating, bounded output/time, and immutable hashed records. QEMU user-mode is not an OS sandbox or egress containment and may exercise host-visible syscalls.",
+        summary: "Generate deterministic bounded stdin cases and execute identical inputs against two project-local Linux user-mode artifacts through allowlisted QEMU under Bubblewrap namespaces and inherited prlimit CPU/address-space limits, with approval gating, bounded output/time, and immutable hashed records. Guest CPU/register and memory snapshots are unavailable in this user-mode lane.",
         beginner: "Compare two Linux artifacts on reproducible generated inputs under QEMU user-mode.",
         toolset: Toolset::Projects,
         effects: Effects::LAUNCHES_PROCESS.union(Effects::WRITES_FILESYSTEM).union(Effects::EXECUTES_FOREIGN_CODE),
@@ -159,7 +160,7 @@ fn load_cases(lab: &Path, id: &str, minimized_only: bool) -> Result<Vec<Vec<u8>>
     load_cases_with_provenance(lab, id, minimized_only).map(|(cases, _)| cases)
 }
 fn provenance_matches(saved: &Value, current: &Value) -> bool {
-    ["project", "original_sha256", "candidate_sha256", "emulator_sha256", "sandbox_runner_sha256", "argv", "evidence"]
+    ["project", "original_sha256", "candidate_sha256", "emulator_sha256", "sandbox_runner_sha256", "resource_limiter_sha256", "argv", "evidence"]
         .iter()
         .all(|key| saved.get(key) == current.get(key))
 }
@@ -247,7 +248,15 @@ fn network(s: &[String]) -> Vec<String> {
         .cloned()
         .collect()
 }
-fn sandbox_arguments(role: &str, original: &Path, candidate: &Path, emulator: &Path, argv: &[String], scratch: &Path) -> Vec<String> {
+fn sandbox_arguments(
+    role: &str,
+    original: &Path,
+    candidate: &Path,
+    emulator: &Path,
+    prlimit: &Path,
+    argv: &[String],
+    scratch: &Path,
+) -> Vec<String> {
     let artifact = if role == "original" { original } else { candidate };
     let fixture = "/tmp/work/artifact";
     let target_args: Vec<String> = argv.iter().map(|a| if a == "{artifact}" { fixture.to_owned() } else { a.clone() }).collect();
@@ -257,29 +266,6 @@ fn sandbox_arguments(role: &str, original: &Path, candidate: &Path, emulator: &P
         "--new-session".to_owned(),
         "--cap-drop".to_owned(),
         "ALL".to_owned(),
-        // Bubblewrap passes these rlimits into the namespace before executing QEMU. If the
-        // installed bwrap does not implement them, its setup fails and the caller refuses to
-        // record a comparison (rather than silently running without the requested ceilings).
-        "--rlimit".to_owned(),
-        "RLIMIT-CPU".to_owned(),
-        "5".to_owned(),
-        "5".to_owned(),
-        "--rlimit".to_owned(),
-        "RLIMIT-AS".to_owned(),
-        "536870912".to_owned(),
-        "536870912".to_owned(),
-        "--rlimit".to_owned(),
-        "RLIMIT-NPROC".to_owned(),
-        "8".to_owned(),
-        "8".to_owned(),
-        "--rlimit".to_owned(),
-        "RLIMIT-NOFILE".to_owned(),
-        "32".to_owned(),
-        "32".to_owned(),
-        "--rlimit".to_owned(),
-        "RLIMIT-FSIZE".to_owned(),
-        "1048576".to_owned(),
-        "1048576".to_owned(),
         "--ro-bind".to_owned(),
         "/".to_owned(),
         "/".to_owned(),
@@ -310,10 +296,26 @@ fn sandbox_arguments(role: &str, original: &Path, candidate: &Path, emulator: &P
         "PATH".to_owned(),
         "/usr/bin:/bin".to_owned(),
         "--".to_owned(),
+        prlimit.display().to_string(),
+        "--nproc=64:64".to_owned(),
+        "--".to_owned(),
         emulator.display().to_string(),
         "-strace".to_owned(),
     ];
     args.extend(target_args);
+    args
+}
+fn resource_limited_arguments(bubblewrap: &Path, sandbox: &[String]) -> Vec<String> {
+    let mut args = vec![
+        "--cpu=5:5".to_owned(),
+        "--as=536870912:536870912".to_owned(),
+        "--nofile=32:32".to_owned(),
+        "--fsize=1048576:1048576".to_owned(),
+        "--core=0:0".to_owned(),
+        "--".to_owned(),
+        bubblewrap.display().to_string(),
+    ];
+    args.extend_from_slice(sandbox);
     args
 }
 fn execute(
@@ -322,15 +324,19 @@ fn execute(
     candidate: &Path,
     emulator: &Path,
     bubblewrap: &Path,
+    prlimit: &Path,
     argv: &[String],
     input: &[u8],
     cancel: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
-) -> Result<Value, String> {
+    ) -> Result<Value, String> {
     let scratch = Scratch::create().map_err(|e| e.message)?;
     fs::File::create_new(scratch.0.join("artifact")).map_err(|e| e.to_string())?;
-    let sandbox_args = sandbox_arguments(role, original, candidate, emulator, argv, &scratch.0);
-    let out = Process::new(bubblewrap)
-        .args(&sandbox_args)
+    let sandbox_args = sandbox_arguments(
+        role, original, candidate, emulator, prlimit, argv, &scratch.0,
+    );
+    let limited_args = resource_limited_arguments(bubblewrap, &sandbox_args);
+    let out = Process::new(prlimit)
+        .args(&limited_args)
         .stdin_bytes(input.to_vec())
         .env_clear()
         .cwd(&scratch.0)
@@ -338,11 +344,11 @@ fn execute(
         .stdout_cap(MAX_OUTPUT)
         .stderr_cap(MAX_OUTPUT)
         .cancel_when(move || cancel())
-        .label("bubblewrap-isolated QEMU user-mode differential replay")
+        .label("prlimit-wrapped bubblewrap-isolated QEMU user-mode differential replay")
         .run()
         .map_err(|e| e.message)?;
     let stderr_text = out.stderr_text();
-    let sandbox_setup_failed = stderr_text.lines().any(|line| line.starts_with("bwrap:"));
+    let sandbox_setup_failed = stderr_text.lines().any(|line| line.starts_with("bwrap:") || line.starts_with("prlimit:"));
     let (target_stderr, trace) = split_stderr(&out.stderr);
     Ok(json!({
         "stdout":out.stdout,
@@ -391,6 +397,14 @@ fn create_record(dir: &Path, name: &str, data: &Value) -> Result<(), ToolError> 
         let _ = fs::remove_file(&p);
         return Err(ToolError::io(p.display(), e));
     }
+    drop(f);
+    let persisted = fs::read(&p).map_err(|e| ToolError::io(p.display(), e))?;
+    if persisted != b || hash(&persisted) != hash(&b) {
+        let _ = fs::remove_file(&p);
+        return Err(ToolError::invalid("Replay record failed durable read-back verification."));
+    }
+    let directory = fs::File::open(dir).map_err(|e| ToolError::io(dir.display(), e))?;
+    directory.sync_all().map_err(|e| ToolError::io(dir.display(), e))?;
     Ok(())
 }
 fn save_replay_records(dir: &Path, provenance: &Value, corpus: &[Value], observations: &[Value], minimized: &[Value]) -> Result<String, ToolError> {
@@ -453,6 +467,11 @@ fn run(ctx: &mut Ctx<'_>, v: Value) -> Result<ToolOutput, ToolError> {
             json!({"status":"inconclusive","executed":false,"reason":"bubblewrap is required to isolate executions with a read-only host filesystem and an unshared network namespace."}),
         ));
     };
+    let Some(prlimit) = which("prlimit") else {
+        return Ok(ToolOutput::Value(
+            json!({"status":"inconclusive","executed":false,"reason":"prlimit is required to enforce inherited CPU, address-space, process, descriptor, file-size, and core-dump limits; no unbounded fallback is used."}),
+        ));
+    };
     let a = safe(&ws.root, &p.original)?;
     let b = safe(&ws.root, &p.candidate)?;
     let ah = file_hash(&a)?;
@@ -464,7 +483,8 @@ fn run(ctx: &mut Ctx<'_>, v: Value) -> Result<ToolOutput, ToolError> {
     }
     let rh = file_hash(&emulator)?;
     let bhash = file_hash(&bubblewrap)?;
-    let approval = json!({"action":"execute bubblewrap-isolated QEMU user-mode differential replay","confirm":p.confirm,"emulator":emulator,"emulator_sha256":rh,"sandbox_runner":bubblewrap,"sandbox_runner_sha256":bhash,"original":p.original,"original_sha256":ah,"candidate":p.candidate,"candidate_sha256":bh,"argv":p.argv,"seed":p.seed,"case_count":p.case_count,"input_size":p.input_size,"replay_record_id":p.replay_record_id,"minimized_only":p.minimized_only,"ghidra_evidence":evidence_links,"isolation":"unshared user, pid, and network namespaces; read-only host root; only a fresh per-execution scratch directory is writable; artifacts are mounted read-only"});
+    let phash = file_hash(&prlimit)?;
+    let approval = json!({"action":"execute resource-limited bubblewrap-isolated QEMU user-mode differential replay","confirm":p.confirm,"emulator":emulator,"emulator_sha256":rh,"sandbox_runner":bubblewrap,"sandbox_runner_sha256":bhash,"resource_limiter":prlimit,"resource_limiter_sha256":phash,"limits":{"cpu_seconds":5,"address_space_bytes":536870912,"processes":64,"open_files":32,"file_size_bytes":1048576,"core_dump_bytes":0},"original":p.original,"original_sha256":ah,"candidate":p.candidate,"candidate_sha256":bh,"argv":p.argv,"seed":p.seed,"case_count":p.case_count,"input_size":p.input_size,"replay_record_id":p.replay_record_id,"minimized_only":p.minimized_only,"ghidra_evidence":evidence_links,"isolation":"unshared user, pid, and network namespaces; read-only host root; only a fresh per-execution scratch directory is writable; artifacts are mounted read-only"});
     if matches!(ctx.caller, crate::Caller::Agent | crate::Caller::Mcp) {
         match approve_in(ctx, "Run differential artifact replay", &approval, &ws.root)? {
             Ok(()) => {}
@@ -481,7 +501,7 @@ fn run(ctx: &mut Ctx<'_>, v: Value) -> Result<ToolOutput, ToolError> {
             Err(e) => return Err(ToolError::io(d.display(), e)),
         }
     }
-    let provenance = json!({"project":root,"original":p.original,"original_sha256":ah,"candidate":p.candidate,"candidate_sha256":bh,"emulator":emulator,"emulator_sha256":rh,"sandbox_runner":bubblewrap,"sandbox_runner_sha256":bhash,"argv":p.argv,"seed":p.seed,"case_count":p.case_count,"input_size":p.input_size,"replay_record_id":p.replay_record_id,"minimized_only":p.minimized_only,"evidence":evidence_links,"state_capture":"QEMU user-mode lane records outputs, exit status, syscall traces, and network-related syscalls; guest CPU/register and memory snapshots are not available.","isolation":"fresh per-execution scratch; read-only host filesystem and artifact mounts; unshared network namespace"});
+    let provenance = json!({"project":root,"original":p.original,"original_sha256":ah,"candidate":p.candidate,"candidate_sha256":bh,"emulator":emulator,"emulator_sha256":rh,"sandbox_runner":bubblewrap,"sandbox_runner_sha256":bhash,"resource_limiter":prlimit,"resource_limiter_sha256":phash,"resource_limits":{"cpu_seconds":5,"address_space_bytes":536870912,"processes":64,"open_files":32,"file_size_bytes":1048576,"core_dump_bytes":0},"argv":p.argv,"seed":p.seed,"case_count":p.case_count,"input_size":p.input_size,"replay_record_id":p.replay_record_id,"minimized_only":p.minimized_only,"evidence":evidence_links,"state_capture":"QEMU user-mode lane records outputs, exit status, syscall traces, and network-related syscalls; guest CPU/register and memory snapshots are not available.","isolation":"fresh per-execution scratch; read-only host filesystem and artifact mounts; unshared network namespace"});
     let cases = if let Some(id) = p.replay_record_id.as_deref() {
         let (cases, saved) = load_cases_with_provenance(&lab, id, p.minimized_only)?;
         if !provenance_matches(&saved, &provenance) {
@@ -507,9 +527,9 @@ fn run(ctx: &mut Ctx<'_>, v: Value) -> Result<ToolOutput, ToolError> {
         if executions + 2 > MAX_EXECUTIONS {
             return Err(ToolError::invalid("Replay execution budget exceeded."));
         }
-        let x = execute("original", &a, &b, &emulator, &bubblewrap, &p.argv, input, canceler.clone()).map_err(ToolError::internal)?;
+        let x = execute("original", &a, &b, &emulator, &bubblewrap, &prlimit, &p.argv, input, canceler.clone()).map_err(ToolError::internal)?;
         executions += 1;
-        let y = execute("candidate", &a, &b, &emulator, &bubblewrap, &p.argv, input, canceler.clone()).map_err(ToolError::internal)?;
+        let y = execute("candidate", &a, &b, &emulator, &bubblewrap, &prlimit, &p.argv, input, canceler.clone()).map_err(ToolError::internal)?;
         executions += 1;
         if x["sandbox_setup_failed"] == true || y["sandbox_setup_failed"] == true {
             return Ok(ToolOutput::Value(
@@ -533,9 +553,9 @@ fn run(ctx: &mut Ctx<'_>, v: Value) -> Result<ToolOutput, ToolError> {
                         break;
                     }
                     tries += 1;
-                    let ox = execute("original", &a, &b, &emulator, &bubblewrap, &p.argv, &test, canceler.clone()).map_err(ToolError::internal)?;
+                    let ox = execute("original", &a, &b, &emulator, &bubblewrap, &prlimit, &p.argv, &test, canceler.clone()).map_err(ToolError::internal)?;
                     executions += 1;
-                    let cy = execute("candidate", &a, &b, &emulator, &bubblewrap, &p.argv, &test, canceler.clone()).map_err(ToolError::internal)?;
+                    let cy = execute("candidate", &a, &b, &emulator, &bubblewrap, &prlimit, &p.argv, &test, canceler.clone()).map_err(ToolError::internal)?;
                     executions += 1;
                     if ox["sandbox_setup_failed"] == true || cy["sandbox_setup_failed"] == true {
                         return Ok(ToolOutput::Value(
@@ -605,15 +625,29 @@ mod tests {
             &original,
             &candidate,
             Path::new("/usr/bin/qemu-x86_64"),
+            Path::new("/usr/bin/prlimit"),
             &["{artifact}".to_owned(), "--version".to_owned()],
             scratch,
         );
         assert!(args.windows(1).any(|w| w == ["--unshare-all"]));
-        assert!(args.windows(4).any(|w| w == ["--rlimit", "RLIMIT-CPU", "5", "5"]));
-        assert!(args.windows(4).any(|w| w == ["--rlimit", "RLIMIT-AS", "536870912", "536870912"]));
-        assert!(args.windows(4).any(|w| w == ["--rlimit", "RLIMIT-NPROC", "8", "8"]));
-        assert!(args.windows(4).any(|w| w == ["--rlimit", "RLIMIT-NOFILE", "32", "32"]));
-        assert!(args.windows(4).any(|w| w == ["--rlimit", "RLIMIT-FSIZE", "1048576", "1048576"]));
+        let limited = resource_limited_arguments(Path::new("/usr/bin/bwrap"), &args);
+        assert!(limited.contains(&"--cpu=5:5".to_owned()));
+        assert!(limited.contains(&"--as=536870912:536870912".to_owned()));
+        assert!(limited
+            .iter()
+            .take_while(|arg| arg.as_str() != "--")
+            .all(|arg| arg.as_str() != "--nproc=64:64"));
+        assert!(limited.contains(&"--nofile=32:32".to_owned()));
+        assert!(limited.contains(&"--fsize=1048576:1048576".to_owned()));
+        assert!(limited.contains(&"--core=0:0".to_owned()));
+        assert_eq!(limited[5..8], ["--", "/usr/bin/bwrap", "--unshare-all"]);
+        assert!(args.windows(4).any(|w| {
+            w[0] == "/usr/bin/prlimit"
+                && w[1] == "--nproc=64:64"
+                && w[2] == "--"
+                && w[3] == "/usr/bin/qemu-x86_64"
+        }));
+        assert!(!args.iter().any(|a| a == "--rlimit"));
         assert!(args.windows(3).any(|w| w == ["--ro-bind", original.to_str().unwrap(), "/tmp/work/artifact"]));
         assert!(args.contains(&"/tmp/work/artifact".to_owned()));
         assert!(!args.iter().any(|a| a == "--share-net"));
@@ -646,8 +680,17 @@ mod tests {
         assert!(load_cases(&dir.0, id, false).is_err());
     }
     #[test]
+    fn record_creation_is_immutable_and_read_back_verified() {
+        let (dir, _, _) = fixture_pair();
+        let record = json!({"status":"compared","provenance":{"fixture":true}});
+        create_record(&dir.0, "record.json", &record).unwrap();
+        let expected = serde_json::to_vec_pretty(&record).unwrap();
+        assert_eq!(fs::read(dir.0.join("record.json")).unwrap(), expected);
+        assert!(create_record(&dir.0, "record.json", &json!({"different":true})).is_err());
+    }
+    #[test]
     fn saved_replay_provenance_must_match_execution_identity() {
-        let saved = json!({"project":"/tmp/project","original_sha256":"a","candidate_sha256":"b","emulator_sha256":"c","sandbox_runner_sha256":"d","argv":["{artifact}"],"evidence":[{"evidence_id":"e1"}]});
+        let saved = json!({"project":"/tmp/project","original_sha256":"a","candidate_sha256":"b","emulator_sha256":"c","sandbox_runner_sha256":"d","resource_limiter_sha256":"p","argv":["{artifact}"],"evidence":[{"evidence_id":"e1"}]});
         assert!(provenance_matches(&saved, &saved));
         let mut changed = saved.clone();
         changed["candidate_sha256"] = json!("changed");
@@ -665,15 +708,33 @@ mod tests {
             eprintln!("skipped: end-to-end fixture test currently requires an x86_64 host");
             return;
         }
-        let (Some(emulator), Some(bubblewrap), Some(compiler)) = (which("qemu-x86_64"), which("bwrap"), which("cc")) else {
-            eprintln!("skipped: qemu-x86_64, bubblewrap, and a C compiler are required for this integration test");
+        let (Some(emulator), Some(bubblewrap), Some(prlimit), Some(compiler)) = (which("qemu-x86_64"), which("bwrap"), which("prlimit"), which("cc")) else {
+            eprintln!("skipped: qemu-x86_64, bubblewrap, prlimit, and a C compiler are required for this integration test");
             return;
         };
         let root = Scratch::create().unwrap();
         let source = root.0.join("fixture.c");
         let original = root.0.join("original");
         let candidate = root.0.join("candidate");
-        fs::write(&source, b"#include <stdio.h>\nint main(void){unsigned char b[4096];size_t n=fread(b,1,sizeof b,stdin);printf(\"%zu:\",n);for(size_t i=0;i<n;i++)printf(\"%02x\",b[i]);putchar('\\n');return ferror(stdin)?2:0;}\n").unwrap();
+        fs::write(
+            &source,
+            br#"
+#include <stdio.h>
+#include <sys/resource.h>
+int main(void) {
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_NPROC, &limit) != 0) return 3;
+    printf("nproc:%llu:%llu%c", (unsigned long long)limit.rlim_cur, (unsigned long long)limit.rlim_max, 10);
+    unsigned char b[4096];
+    size_t n = fread(b, 1, sizeof b, stdin);
+    printf("%zu:", n);
+    for (size_t i = 0; i < n; i++) printf("%02x", b[i]);
+    putchar(10);
+    return ferror(stdin) ? 2 : 0;
+}
+"#,
+        )
+        .unwrap();
         let static_build = std::process::Command::new(&compiler).args(["-static", "-O2", "-o"]).arg(&original).arg(&source).output().unwrap();
         let build = if static_build.status.success() {
             static_build
@@ -688,13 +749,34 @@ mod tests {
         let input = vec![0, 17, 34, 51, 255];
         let argv = vec!["{artifact}".to_owned()];
         let cancel: std::sync::Arc<dyn Fn() -> bool + Send + Sync> = std::sync::Arc::new(|| false);
-        let first_original = execute("original", &original, &candidate, &emulator, &bubblewrap, &argv, &input, cancel.clone()).unwrap();
-        let first_candidate = execute("candidate", &original, &candidate, &emulator, &bubblewrap, &argv, &input, cancel.clone()).unwrap();
+        let first_original = execute("original", &original, &candidate, &emulator, &bubblewrap, &prlimit, &argv, &input, cancel.clone()).unwrap();
+        let first_candidate = execute("candidate", &original, &candidate, &emulator, &bubblewrap, &prlimit, &argv, &input, cancel.clone()).unwrap();
         assert_ne!(first_original["sandbox_setup_failed"], true, "bubblewrap setup failed: {}", first_original["stderr"]);
         assert_ne!(first_candidate["sandbox_setup_failed"], true, "bubblewrap setup failed: {}", first_candidate["stderr"]);
         assert_eq!(first_original["exit_code"], 0);
         assert_eq!(first_candidate["exit_code"], 0);
         assert_eq!(first_original["stdout"], first_candidate["stdout"]);
+        let stdout_text = |observation: &Value| {
+            let bytes = observation["stdout"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|byte| byte.as_u64().unwrap() as u8)
+                .collect::<Vec<_>>();
+            String::from_utf8(bytes).unwrap()
+        };
+        let original_stdout = stdout_text(&first_original);
+        let candidate_stdout = stdout_text(&first_candidate);
+        assert!(
+            original_stdout.starts_with("nproc:64:64\n"),
+            "QEMU target must observe RLIMIT_NPROC=64:64: {}",
+            original_stdout
+        );
+        assert!(
+            candidate_stdout.starts_with("nproc:64:64\n"),
+            "QEMU target must observe RLIMIT_NPROC=64:64: {}",
+            candidate_stdout
+        );
         assert!(!first_original["syscalls"].as_array().unwrap().is_empty(), "QEMU syscall trace should be captured");
         assert!(!differs(&first_original, &first_candidate), "identical fixture pair must not diverge");
 
@@ -702,15 +784,15 @@ mod tests {
         fs::create_dir(&lab).unwrap();
         let inputs = vec![json!({"index":0,"sha256":hash(&input),"bytes":input.clone()})];
         let observations = vec![json!({"index":0,"original":first_original,"candidate":first_candidate,"diverges":false})];
-        let provenance = json!({"test_fixture_only":true,"original_sha256":original_hash,"candidate_sha256":candidate_hash,"emulator_sha256":file_hash(&emulator).unwrap(),"sandbox_runner_sha256":file_hash(&bubblewrap).unwrap(),"fixture_evidence":{"target_sha256":original_hash}});
+        let provenance = json!({"test_fixture_only":true,"original_sha256":original_hash,"candidate_sha256":candidate_hash,"emulator_sha256":file_hash(&emulator).unwrap(),"sandbox_runner_sha256":file_hash(&bubblewrap).unwrap(),"resource_limiter_sha256":file_hash(&prlimit).unwrap(),"fixture_evidence":{"target_sha256":original_hash}});
         let record_id = save_replay_records(&lab, &provenance, &inputs, &observations, &[]).unwrap();
         let loaded = load_cases(&lab, &record_id, false).unwrap();
         assert_eq!(loaded, vec![input.clone()]);
         let saved_observations: Value = serde_json::from_slice(&fs::read(lab.join(format!("{record_id}-observations.json"))).unwrap()).unwrap();
         assert_eq!(saved_observations["provenance"]["original_sha256"], original_hash);
         assert_eq!(saved_observations["provenance"]["candidate_sha256"], candidate_hash);
-        let replay_original = execute("original", &original, &candidate, &emulator, &bubblewrap, &argv, &loaded[0], cancel.clone()).unwrap();
-        let replay_candidate = execute("candidate", &original, &candidate, &emulator, &bubblewrap, &argv, &loaded[0], cancel).unwrap();
+        let replay_original = execute("original", &original, &candidate, &emulator, &bubblewrap, &prlimit, &argv, &loaded[0], cancel.clone()).unwrap();
+        let replay_candidate = execute("candidate", &original, &candidate, &emulator, &bubblewrap, &prlimit, &argv, &loaded[0], cancel).unwrap();
         assert_ne!(replay_original["sandbox_setup_failed"], true);
         assert_ne!(replay_candidate["sandbox_setup_failed"], true);
         assert!(!differs(&replay_original, &replay_candidate), "saved-corpus replay must remain equivalent");

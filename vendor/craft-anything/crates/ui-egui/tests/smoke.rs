@@ -3449,8 +3449,8 @@ fn a_plugins_bad_argument_list_is_refused_until_fixed() {
     }
     assert_eq!(h.state().state.plugin_form.args, r#"["--stdio", "--port",]"#);
     h.get_by_label(PROBLEM);
-    assert!(h.get_by_label("Add").accesskit_node().is_disabled(), "Add is off while the list is bad");
-    h.get_by_label("Add").click();
+    assert!(h.get_by_label("Add & connect").accesskit_node().is_disabled(), "Add & connect is off while the list is bad");
+    h.get_by_label("Add & connect").click();
     h.run_steps(3);
     assert_eq!(h.state().state.plugin_form.id, "ls", "a click on Add leaves the form as it is");
     assert_eq!(h.state().state.plugin_form.params(), None);
@@ -3458,7 +3458,7 @@ fn a_plugins_bad_argument_list_is_refused_until_fixed() {
     h.state_mut().state.plugin_form.args = r#"["--stdio", "--port"]"#.into();
     h.run_steps(3);
     assert!(h.query_by_label(PROBLEM).is_none(), "the message goes once the list is fixed");
-    assert!(!h.get_by_label("Add").accesskit_node().is_disabled(), "Add is on once the list is fixed");
+    assert!(!h.get_by_label("Add & connect").accesskit_node().is_disabled(), "Add & connect is on once the list is fixed");
     assert_eq!(h.state().state.plugin_form.params(), Some(serde_json::json!({"id": "ls", "command": "server", "args": ["--stdio", "--port"]})));
 }
 
@@ -3479,7 +3479,7 @@ fn a_plugin_is_checked_and_tested_before_its_added() {
     h.state_mut().state.plugin_form.id = "docs".into();
     h.state_mut().state.plugin_form.place = "craft-anything-no-such-plugin-server".into();
     h.run_steps(2);
-    h.get_by_label("Add").click();
+    h.get_by_label("Add & connect").click();
     assert!(wait(&mut h, |a| a.state.toasts.iter().any(|(t, err)| *err && t.contains("isn't on this computer"))), "{:?}", h.state().state.toasts);
     assert_eq!(h.state().state.plugin_form.place, "craft-anything-no-such-plugin-server", "kept to be fixed");
     assert!(h.state().settings.plugins.mcp.is_empty());
@@ -3494,7 +3494,68 @@ fn a_plugin_is_checked_and_tested_before_its_added() {
     assert!(h.get_by_label("Test").accesskit_node().is_disabled(), "a .wasm file has no server to start");
 }
 
-/// The form is emptied once its plugin is added, unless it was changed while the add ran: then
+/// Adding a local command immediately initializes MCP and lists its tools without external access.
+#[cfg(unix)]
+#[test]
+fn adding_a_local_mcp_connects_and_reads_its_tools() {
+    let mut h = harness(|| {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.state.settings_open = true;
+        a
+    });
+    h.run_steps(3);
+    h.get_by_label("Plugins").click();
+    h.run_steps(3);
+    h.state_mut().state.plugin_form.id = "local_echo".into();
+    h.state_mut().state.plugin_form.place = "sh".into();
+    let script = r#"while read -r line; do case "$line" in
+        *'"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"test-mcp","version":"1.2.3"}}}';;
+        *'"tools/list"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}';;
+        esac; done"#;
+    h.state_mut().state.plugin_form.args = serde_json::json!(["-c", script]).to_string();
+    h.run_steps(2);
+    h.get_by_label("Add & connect").click();
+    assert!(
+        wait(&mut h, |a| a.state.toasts.iter().any(|(text, error)| !error && text.contains("Connection succeeded for local_echo: found 1 tools"))),
+        "{:?}",
+        h.state().state.toasts
+    );
+    assert!(h.state().settings.plugins.mcp.iter().any(|plugin| plugin.id == "local_echo"));
+    let config = h.state().engine.session().config_dir().join("config.toml");
+    let saved = craft_anything_engine::Settings::load_from(&config);
+    assert!(saved.plugins.mcp.iter().any(|plugin| plugin.id == "local_echo"), "the connected profile survives reloading saved settings");
+}
+
+/// A local process that exits before MCP initialize leaves the added config in place and offers Read its tools as retry.
+#[cfg(unix)]
+#[test]
+fn local_mcp_connection_failure_keeps_config_and_offers_retry() {
+    let mut h = harness(|| {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.state.settings_open = true;
+        a
+    });
+    h.run_steps(3);
+    h.get_by_label("Plugins").click();
+    h.run_steps(3);
+    h.state_mut().state.plugin_form.id = "quick_exit".into();
+    h.state_mut().state.plugin_form.place = "sh".into();
+    h.state_mut().state.plugin_form.args = serde_json::json!(["-c", "exit 23"]).to_string();
+    h.run_steps(2);
+    h.get_by_label("Add & connect").click();
+    assert!(
+        wait(&mut h, |a| a.state.toasts.iter().any(|(text, error)| *error && text.contains("Couldn't connect to quick_exit:"))),
+        "{:?}",
+        h.state().state.toasts
+    );
+    assert!(h.state().settings.plugins.mcp.iter().any(|plugin| plugin.id == "quick_exit"), "failed refresh keeps the saved config");
+    assert!(h.state().state.toasts.iter().any(|(text, error)| *error && text.contains("configuration remains saved; use Read its tools to retry")));
+    let config = h.state().engine.session().config_dir().join("config.toml");
+    let saved = craft_anything_engine::Settings::load_from(&config);
+    assert!(saved.plugins.mcp.iter().any(|plugin| plugin.id == "quick_exit"), "a failed connection leaves a reloadable profile");
+}
+
+/// The form is emptied once the plugin is added, unless it was changed while the add ran: then
 /// the new entry stays.
 #[test]
 fn a_plugin_typed_while_another_is_added_is_kept() {
@@ -3506,10 +3567,10 @@ fn a_plugin_typed_while_another_is_added_is_kept() {
     h.run_steps(3);
     h.get_by_label("Plugins").click();
     h.run_steps(3);
-    let program = std::env::current_exe().unwrap().display().to_string();
+    let remote = "https://example.invalid/mcp".to_string();
     let add = |h: &mut Harness<'_, CraftApp>, id: &str| {
         h.state_mut().state.plugin_form.id = id.into();
-        h.state_mut().state.plugin_form.place = program.clone();
+        h.state_mut().state.plugin_form.place = remote.clone();
         h.run_steps(2);
         h.get_by_label("Add").click();
         h.run_steps(1);

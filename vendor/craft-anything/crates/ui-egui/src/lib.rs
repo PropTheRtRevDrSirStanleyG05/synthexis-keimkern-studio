@@ -1574,17 +1574,30 @@ impl CraftApp {
             }
             ("project_rename" | "project_duplicate" | "project_delete", r) => self.managed(tool, r),
             // The tool changed the session's plugin list; take it, so saving settings keeps it.
-            ("plugins_add" | "plugins_remove", Ok(_)) => {
+            ("plugins_add", Ok(v)) => {
                 if let Some(s) = self.engine.try_session() {
                     self.settings.plugins = s.settings.plugins.clone();
                 }
                 // Only the form that was added: one edited meanwhile keeps the new entry.
-                if tool == "plugins_add"
-                    && self.state.plugin_form.params_for_project(self.workspace.as_ref().map(|workspace| workspace.root.as_path())).as_ref() == Some(params)
-                {
+                if self.state.plugin_form.params_for_project(self.workspace.as_ref().map(|workspace| workspace.root.as_path())).as_ref() == Some(params) {
                     self.state.plugin_form = Default::default();
                 }
-                self.toast(tr(if tool == "plugins_add" { "Plugin added. Read its tools to start using them." } else { "Plugin removed." }), false);
+                let id = v["added"].as_str().or_else(|| params["id"].as_str()).unwrap_or("plugin");
+                let local_command = params.get("command").and_then(Value::as_str).is_some_and(|command| !command.trim().is_empty());
+                let remote_url = params.get("url").and_then(Value::as_str).is_some_and(|url| !url.trim().is_empty());
+                let is_wasm = params.get("wasm").and_then(Value::as_str).is_some();
+                if local_command && !remote_url && !is_wasm {
+                    self.toast(tr("Plugin added. Connecting…"), false);
+                    self.act("plugins_refresh", json!({"id": id}), tr("Connect local MCP"));
+                } else {
+                    self.toast(tr("Plugin added. Use Read its tools to connect."), false);
+                }
+            }
+            ("plugins_remove", Ok(_)) => {
+                if let Some(s) = self.engine.try_session() {
+                    self.settings.plugins = s.settings.plugins.clone();
+                }
+                self.toast(tr("Plugin removed."), false);
             }
             ("plugins_test", Ok(v)) => {
                 let tools: Vec<&str> = v["tools"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -1602,21 +1615,44 @@ impl CraftApp {
                     .as_str()
                     .map(|version| format!("Negotiated MCP protocol: {version}."))
                     .unwrap_or_else(|| "The server did not report a protocol version.".to_string());
-                self.toast(format!("MCP initialize and tools/list succeeded. {words} {identity} {protocol}"), false);
+                let package = match (v["package_version"]["status"].as_str(), v["package_version"]["package"].as_str(), v["package_version"]["actual"].as_str()) {
+                    (Some("verified"), Some(name), Some(version)) => format!("Independently verified distribution: {name} {version}."),
+                    _ => "Distribution package version: not verified (custom or non-profile server).".to_string(),
+                };
+                self.toast(format!("MCP initialize and tools/list succeeded. {words} {identity} {protocol} {package}"), false);
             }
             ("plugins_test", Err(e)) => {
                 let why = tr("The plugin's test failed.");
                 self.toast(format!("{why} {}", e.for_people()), true);
             }
             ("plugins_refresh", Ok(v)) => {
-                let failed: Vec<String> = v["refreshed"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
+                let refreshed = v["refreshed"].as_array().cloned().unwrap_or_default();
+                let failed: Vec<String> = refreshed
+                    .iter()
                     .filter_map(|r| r.get("error").and_then(Value::as_str).map(|e| format!("{}: {e}", r["id"].as_str().unwrap_or("?"))))
                     .collect();
                 if failed.is_empty() {
-                    self.toast(tr("Plugins read. Their new tools are offered from the next start."), false);
+                    if let Some(id) = params.get("id").and_then(Value::as_str) {
+                        let count = refreshed.iter().filter_map(|r| r["tools"].as_array()).map(|tools| tools.len()).sum::<usize>().to_string();
+                        self.toast(
+                            i18n::trf(
+                                "Connection succeeded for {id}: found {count} tools. New tools are offered after the next start.",
+                                &[("id", id), ("count", &count)],
+                            ),
+                            false,
+                        );
+                    } else {
+                        self.toast(tr("Plugins read. Their new tools are offered from the next start."), false);
+                    }
+                } else if let Some(id) = params.get("id").and_then(Value::as_str) {
+                    let reason = failed.join("; ");
+                    self.toast(
+                        i18n::trf(
+                            "Couldn't connect to {id}: {reason}. Its configuration remains saved; use Read its tools to retry.",
+                            &[("id", id), ("reason", &reason)],
+                        ),
+                        true,
+                    );
                 } else {
                     self.toast(format!("{} {}", tr("Some plugins couldn't be read:"), failed.join("; ")), true);
                 }

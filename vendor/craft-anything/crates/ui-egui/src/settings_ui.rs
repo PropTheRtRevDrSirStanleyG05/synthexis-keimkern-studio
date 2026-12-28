@@ -1822,7 +1822,7 @@ fn plugins(app: &mut CraftApp, ui: &mut Ui) {
     ui.add(
         egui::Label::new(
             RichText::new(tr(
-                "Plugins add tools Craft Anything offers as its own: MCP servers (a command or an address; read their tools after adding) or WebAssembly components (a .wasm file, which can't touch your files or the network).",
+                "Plugins add tools Craft Anything can call: local MCP servers connect when added; remote MCP addresses can be connected with Read its tools. WebAssembly components (.wasm files) can't touch your files or the network.",
             ))
             .color(t.text_faint)
             .size(theme::CAPTION),
@@ -1892,16 +1892,17 @@ fn plugins(app: &mut CraftApp, ui: &mut Ui) {
     }
     ui.add_space(theme::space::LG);
     let mut profile_to_apply = None;
+    let mut connect_profile = None;
     egui::CollapsingHeader::new(tr("Optional coding MCPs"))
         .default_open(false)
         .show(ui, |ui| {
-            ui.add(egui::Label::new(RichText::new(tr("Profiles are opt-in. Choosing one only fills the form. Test starts the server and package managers may download the pinned package and dependencies; Add only saves its application-wide config. MCP tool calls still use the app's consent prompts.")).color(t.text_faint).size(theme::CAPTION)).wrap());
+            ui.add(egui::Label::new(RichText::new(tr("Profiles are opt-in. Connect or Add & connect saves the profile, starts the local MCP, and reads its tools. Package managers may download pinned packages and dependencies. On connection failure, the profile stays added and the error explains how to retry with Read its tools. Remote MCP addresses are saved without a live call; use Read its tools to connect. New tools are offered after the next start. Server-memory needs an absolute project-owned file path; mcp-server-git needs a repository path. Local servers run with your account permissions, not an OS sandbox; tool calls still use the app's consent prompts.")).color(t.text_faint).size(theme::CAPTION)).wrap());
             ui.add_space(theme::space::SM);
             for (name, id, command, args, env, detail, url, action) in [
-                ("jcodemunch-mcp 1.108.572", "jcodemunch", "uvx", r#"["--from", "jcodemunch-mcp==1.108.572", "jcodemunch-mcp"]"#, "", "Python >=3.10. Test may download the exact PyPI pin. Select/index a repository explicitly; default telemetry counts usage, while optional remote summaries can send source content. Review the license for commercial use.", "https://github.com/jgravelle/jcodemunch-mcp", Some("Use jcodemunch-mcp")),
+                ("jcodemunch-mcp 1.108.572", "jcodemunch", "uvx", r#"["--from", "jcodemunch-mcp==1.108.572", "jcodemunch-mcp"]"#, "", "Python >=3.10. Add or Test may download the exact PyPI pin. Select/index a repository explicitly; default telemetry counts usage, while optional remote summaries can send source content. Review the license for commercial use.", "https://github.com/jgravelle/jcodemunch-mcp", Some("Use jcodemunch-mcp")),
                 ("Serena 2.1.0", "", "", "", "", "Python >=3.11,<3.15. Pin serena-agent==2.1.0, then use Serena's documented MCP client command and language-server setup; this catalog does not guess client-specific launch flags.", "https://oraios.github.io/serena/02-usage/030_clients.html", None),
-                ("RepoMapper candidates", "", "", "", "", "Two distinct similarly named projects exist (pdavis68/RepoMapper and barrynerd/mcp-repomapper). Pin and review the exact repository commit before using; neither is prefilled as a package.", "https://github.com/pdavis68/RepoMapper", None),
-                ("ast-grep-mcp 0.1.0 (experimental)", "", "", "", "", "Python >=3.13 plus the separate ast-grep CLI. No stable upstream release was verified; pin a reviewed source commit before adding manually.", "https://github.com/ast-grep/ast-grep-mcp", None),
+                ("RepoMapper (manual source checkout)", "repomapper", "python", r#"["/absolute/path/to/RepoMapper/repomap_server.py"]"#, "", "Manual local checkout only: Python >=3.13 and its project dependencies. No reliable package install was verified. Replace the script placeholder with the path in your reviewed checkout; the MCP tool reads the explicit project_root you provide and runs with your account permissions. Reviewed upstream main SHA: 3ef8914b3a2271695ac9e4b07ce1e8bf5a4c9be6.", "https://github.com/pdavis68/RepoMapper", Some("Use RepoMapper manually")),
+                ("ast-grep-mcp 0.1.0 (experimental, source-pinned)", "ast_grep", "uvx", r#"["--from", "git+https://github.com/ast-grep/ast-grep-mcp@db0ab0969b4f7e69f6a6fc4362313008a5811db1", "ast-grep-server"]"#, "", "Python >=3.13 and uv/uvx; also install the separate ast-grep CLI and keep it on PATH, or set AST_GREP_PATH. The server source is pinned to commit db0ab0969b4f7e69f6a6fc4362313008a5811db1. Experimental upstream; connecting downloads that source and its dependencies.", "https://github.com/ast-grep/ast-grep-mcp", Some("Use ast-grep-mcp")),
                 ("@modelcontextprotocol/server-memory 2.2.4", "server_memory", "npx", r#"["-y", "@modelcontextprotocol/server-memory@2.2.4"]"#, r#"{"MEMORY_FILE_PATH":"__SET_ABSOLUTE_PROJECT_FILE__"}"#, "Node.js >=24. Replace the Environment JSON placeholder with MEMORY_FILE_PATH set to an absolute project-owned JSONL file before Add or Test. Stored memory is plaintext.", "https://www.npmjs.com/package/@modelcontextprotocol/server-memory", Some("Use server-memory")),
                 ("mcp-server-git 2026.12.25", "mcp_git", "uvx", r#"["--from", "mcp-server-git==2026.12.25", "mcp-server-git", "--repository", "/absolute/path/to/repository"]"#, "", "Python >=3.11 and Git; early development. Replace the repository path before Add or Test. It exposes mutating Git tools; a repository path is not an OS sandbox, and Git hooks/config may execute with your user privileges.", "https://github.com/modelcontextprotocol/servers/tree/main/src/git", Some("Use mcp-server-git")),
             ] {
@@ -1909,18 +1910,36 @@ fn plugins(app: &mut CraftApp, ui: &mut Ui) {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(name).font(theme::medium(theme::SMALL)));
                         ui.hyperlink_to(tr("Upstream source"), url);
-                        if let Some(button) = action
-                            && ui.add(widgets::Button::new(widgets::ButtonKind::Secondary, button)).clicked()
-                        {
-                            profile_to_apply = Some((id, command, args, env));
+                        if action.is_some() {
+                            let connected = app.settings.plugins.mcp.iter().any(|plugin| plugin.id == id);
+                            if connected {
+                                ui.label(RichText::new(format!("✓ {}", tr("Added"))).color(t.accent));
+                            } else if matches!(id, "jcodemunch" | "ast_grep") {
+                                if ui.add(widgets::Button::new(widgets::ButtonKind::Secondary, &format!("+ {}", tr("Connect")))).clicked() {
+                                    connect_profile = Some((id, command, args, env));
+                                }
+                            } else if ui.add(widgets::Button::new(widgets::ButtonKind::Secondary, &tr(match id {
+                                "server_memory" => "Set up server-memory",
+                                "mcp_git" => "Set up mcp-server-git",
+                                _ => "Set up",
+                            }))).clicked() {
+                                profile_to_apply = Some((id, command, args, env));
+                            }
                         }
                     });
                     ui.add(egui::Label::new(RichText::new(tr(detail)).color(t.text_dim).size(theme::CAPTION)).wrap());
                 });
                 ui.add_space(theme::space::XS);
             }
-            ui.add(egui::Label::new(RichText::new(tr("MAST is a separate alpha security gateway, not a code mapper, and its upstream support excludes Windows. It is not offered here as a RepoMapper substitute. A successful Test means MCP initialize and tools/list completed; it does not prove the server's tools behave safely or correctly.")).color(t.text_faint).size(theme::CAPTION)).wrap());
+            ui.add(egui::Label::new(RichText::new(tr("RepoMapper is the code-map option; MAST is not substituted for it. A successful Test means MCP initialize and tools/list completed; it does not prove the server's tools behave safely or correctly.")).color(t.text_faint).size(theme::CAPTION)).wrap());
         });
+    if let Some((id, command, args, env)) = connect_profile {
+        // Save the complete pinned app-wide profile; the action completion starts local MCPs.
+        let form = crate::state::PluginForm { id: id.into(), place: command.into(), args: args.into(), env: env.into(), ..Default::default() };
+        if let Some(params) = form.params() {
+            app.act("plugins_add", params, tr("Add a plugin"));
+        }
+    }
     ui.add_space(theme::space::LG);
     widgets::caption(ui, "Add a plugin");
     ui.add_space(theme::space::XS);
@@ -1940,9 +1959,11 @@ fn plugins(app: &mut CraftApp, ui: &mut Ui) {
         let args = ui.add(widgets::field(ui, &mut form.args, "arguments (optional)").desired_width(160.0));
         widgets::named(args, "Plugin arguments");
     });
-    let is_command = {
+    let (is_remote, is_wasm, is_command) = {
         let place = app.state.plugin_form.place.trim();
-        !(place.starts_with("https://") || place.starts_with("http://") || place.to_ascii_lowercase().ends_with(".wasm"))
+        let is_remote = place.starts_with("https://") || place.starts_with("http://");
+        let is_wasm = place.to_ascii_lowercase().ends_with(".wasm");
+        (is_remote, is_wasm, !is_remote && !is_wasm)
     };
     if is_command {
         controls(ui, |ui| {
@@ -1966,7 +1987,7 @@ fn plugins(app: &mut CraftApp, ui: &mut Ui) {
                 .size(theme::CAPTION),
             );
         }
-        ui.add(egui::Label::new(RichText::new(tr("MCP configuration is application-wide in config.toml. Working directory only changes the process cwd; it is not project access control or an OS sandbox. Environment values are stored there too.")).color(t.text_faint).size(theme::CAPTION)).wrap());
+        ui.add(egui::Label::new(RichText::new(tr("Adding a local command starts it and reads its tools; package managers may download configured packages and dependencies. Local commands run with your account permissions, not an OS sandbox. MCP configuration is application-wide in config.toml. Working directory only changes the process cwd; it is not project access control. Environment values are stored there too.")).color(t.text_faint).size(theme::CAPTION)).wrap());
     }
     if app.state.plugin_form.args_refused() {
         ui.add_space(theme::space::XS);
@@ -1983,7 +2004,16 @@ fn plugins(app: &mut CraftApp, ui: &mut Ui) {
     let (params, test) = (app.state.plugin_form.params_for_project(project_root), app.state.plugin_form.test_params_for_project(project_root));
     ui.horizontal(|ui| {
         // The form is emptied once the plugin is added, so a refused one can be fixed (#2153).
-        if widgets::primary_icon(ui, Some("plus"), "Add", params.is_some()).clicked()
+        let add_label = if is_command { "Add & connect" } else { "Add" };
+        let add = widgets::primary_icon(ui, Some("plus"), add_label, params.is_some());
+        let add = if is_command {
+            add.on_hover_text(tr("Saves the local MCP, starts it, and reads its tools. Package managers may download configured packages and dependencies."))
+        } else if is_remote {
+            add.on_hover_text(tr("Saves the remote MCP. Choose Read its tools to connect."))
+        } else {
+            add.on_hover_text(tr("Saves the WebAssembly component; it cannot access your files or the network."))
+        };
+        if add.clicked()
             && let Some(params) = params
         {
             app.act("plugins_add", params, tr("Add a plugin"));

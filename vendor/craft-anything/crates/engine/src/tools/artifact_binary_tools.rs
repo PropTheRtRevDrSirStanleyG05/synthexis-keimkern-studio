@@ -368,10 +368,45 @@ fn compare_symbols(ctx: &mut Ctx<'_>, v: Value) -> Result<ToolOutput, ToolError>
     let removed: Vec<_> = sx.keys().filter(|k| !sy.contains_key(*k)).cloned().collect();
     let added: Vec<_> = sy.keys().filter(|k| !sx.contains_key(*k)).cloned().collect();
     let changed: Vec<_> = sx.iter().filter_map(|(k, a)| sy.get(k).filter(|b| *b != a).map(|b| json!({"symbol":k,"before":a,"after":b}))).collect();
-    let abi_tools = ["abidw", "abidiff", "abi-dumper", "abi-compliance-checker"];
-    let full_abi_tool = abi_tools.iter().find_map(|n| which(n).map(|p| json!({"name":n,"path":p})));
+    let mut dedicated_abi = json!({"status":"unavailable","equivalence_proven":false});
+    if let Some(abidiff) = which("abidiff") {
+        let approval = json!({"action":"compare ELF ABI with abidiff","executable":abidiff,"arguments":["--no-added-syms",a,b],"files":[a,b]});
+        let permitted = if matches!(ctx.caller, crate::Caller::Agent | crate::Caller::Mcp) {
+            match approve_in(ctx, "Compare ELF ABI", &approval, &w.app_dir())? {
+                Ok(()) => true,
+                Err(reason) => {
+                    dedicated_abi = json!({"status":"not_run_approval_denied","reason":reason,"equivalence_proven":false});
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        if permitted {
+            let cancel = ctx.cancel.clone();
+            match Process::new(&abidiff)
+                .args(["--no-added-syms", a.to_string_lossy().as_ref(), b.to_string_lossy().as_ref()])
+                .cwd(w.app_dir())
+                .timeout(Duration::from_secs(30))
+                .stdout_cap(MAX_OUTPUT)
+                .stderr_cap(32 * 1024)
+                .cancel_when(move || cancel.is_cancelled())
+                .label("ELF ABI comparison")
+                .run()
+            {
+                Ok(o) if o.success => {
+                    dedicated_abi = json!({"status":"no_incompatibilities_reported","exit_code":o.code,"stdout":o.stdout_text(),"stderr":o.stderr_text(),"equivalence_proven":false,"scope":"abidiff report only; not semantic behavior, cryptographic provenance, or signature verification"})
+                }
+                Ok(o) => {
+                    dedicated_abi = json!({"status":"differences_or_tool_error","exit_code":o.code,"stdout":o.stdout_text(),"stderr":o.stderr_text(),"equivalence_proven":false})
+                }
+                Err(e) => dedicated_abi = json!({"status":"failed_or_cancelled","reason":e.message,"equivalence_proven":false}),
+            }
+        }
+    }
+    let symbols_preserved = removed.is_empty() && changed.is_empty();
     Ok(ToolOutput::Value(
-        json!({"status":"compared","tool":program,"before_count":sx.len(),"after_count":sy.len(),"removed":removed,"added":added,"changed_attributes":changed,"preservation_check":removed.is_empty() && changed.is_empty(),"full_abi_tool_available":full_abi_tool,"interpretation":"Dynamic symbol version and symbol-table attribute comparison only; ELF symbol tables do not encode complete source type/layout or calling convention information. A missing dedicated ABI diff tool is not proof of compatibility."}),
+        json!({"status":"compared","tool":program,"before_count":sx.len(),"after_count":sy.len(),"removed":removed,"added":added,"changed_attributes":changed,"symbol_preservation_check":symbols_preserved,"dedicated_abi_diff":dedicated_abi,"semantic_equivalence_proven":false,"signature_validity_proven":false,"interpretation":"Dynamic symbol version and symbol-table attribute comparison is not full ABI proof. abidiff output, when available, reports ABI surface differences only and does not prove semantic behavior or cryptographic provenance. No signature verification is performed."}),
     ))
 }
 
@@ -386,7 +421,8 @@ mod tests {
     fn symbol_sets_compare() {
         let a = parse_symbols(" 1: 0 0 FUNC GLOBAL DEFAULT 1 _foo@@V1\n 2: 0 0 FUNC GLOBAL DEFAULT 1 bar");
         let b = parse_symbols(" 1: 0 0 FUNC GLOBAL DEFAULT 1 foo\n");
-        assert!(a.contains_key("foo"));
+        assert!(a.contains_key("foo@@V1"), "symbol version remains part of the ABI surface");
+        assert!(!a.contains_key("foo"));
         assert!(!a.keys().all(|k| b.contains_key(k)));
     }
     #[test]

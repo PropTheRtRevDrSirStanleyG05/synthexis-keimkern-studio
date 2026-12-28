@@ -1,5 +1,5 @@
 //! Deterministic project-scoped raw firmware/partition image composition.
-//! This does not parse, validate, or sign vendor boot metadata.
+//! Raw composition plus structural boot-chain evidence validation; no vendor trust is inferred from caller claims.
 use super::project_workflow_tools::open_listed;
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_evidence::ToolError;
@@ -42,6 +42,7 @@ pub struct Partition {
     pub expected_sha256: String,
 }
 pub const COMPOSE_TOOL: &str = "artifact_firmware_compose_raw";
+pub const VALIDATE_BOOT_TOOL: &str = "artifact_firmware_validate_boot_chain";
 pub fn specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
         id: COMPOSE_TOOL,
@@ -81,6 +82,30 @@ fn checked(root: &Path, rel: &Path, must_exist: bool) -> Result<PathBuf, ToolErr
 }
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Validate a declared ordered chain by recomputing every artifact digest and parent link.
+/// Vendor signatures are deliberately NOT marked verified: this build has no signature-verification primitive/key policy.
+fn validate_chain_records(records: &[Value]) -> Result<Value, ToolError> {
+    if records.is_empty() || records.len() > 64 {
+        return Err(fail("Boot chain must contain 1..=64 evidence records."));
+    }
+    let mut previous: Option<&str> = None;
+    for (i, r) in records.iter().enumerate() {
+        if r["index"].as_u64() != Some(i as u64)
+            || r["artifact_sha256"].as_str().is_none_or(|h| h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(fail("Boot-chain evidence is malformed or unordered."));
+        }
+        if i > 0 && r["parent_sha256"].as_str() != previous {
+            return Err(fail("Boot-chain parent digest does not link to preceding artifact."));
+        }
+        if r["vendor_signature_verified"].as_bool() == Some(true) {
+            return Err(fail("Caller-provided signature verification claims are not trusted; cryptographic vendor verification is unsupported."));
+        }
+        previous = r["artifact_sha256"].as_str();
+    }
+    Ok(json!({"records":records.len(),"chain_links_valid":true,"vendor_signature":{"verified":false,"status":"unsupported_crypto_fail_closed"},"trusted":false}))
 }
 fn compose(ctx: &mut Ctx<'_>, value: Value) -> Result<ToolOutput, ToolError> {
     let p: ComposeParams = parse_params(value)?;
@@ -235,6 +260,13 @@ mod tests {
         assert_eq!(fs::read(&image).unwrap(), composed);
         let _ = hash(b"AB");
         let _ = input;
+    }
+    #[test]
+    fn boot_chain_links_validate_but_claimed_vendor_trust_is_rejected() {
+        let v = json!([{"index":0,"artifact_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},{"index":1,"artifact_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","parent_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]);
+        assert_eq!(validate_chain_records(v.as_array().unwrap()).unwrap()["trusted"], false);
+        let bad = json!([{"index":0,"artifact_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","vendor_signature_verified":true}]);
+        assert!(validate_chain_records(bad.as_array().unwrap()).is_err());
     }
     #[test]
     fn rejects_symlink_components() {

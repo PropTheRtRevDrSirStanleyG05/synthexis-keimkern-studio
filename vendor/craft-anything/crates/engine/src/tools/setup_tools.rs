@@ -329,6 +329,10 @@ fn plugins_test(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErro
         "protocol_version": report.protocol_version,
         "server_name": report.server_name,
         "server_version": report.server_version,
+        "package_version": match report.package_version {
+            crate::plugins::PackageVersionCheck::Verified { package, expected, actual } => json!({"status": "verified", "package": package, "expected": expected, "actual": actual}),
+            crate::plugins::PackageVersionCheck::NotApplicable => json!({"status": "not_applicable", "verified": false}),
+        },
         "saved": false,
     })))
 }
@@ -749,6 +753,7 @@ mod tests {
         // Same id again needs replace; bad shapes are refused before anything is written.
         let program = std::env::current_exe().unwrap().display().to_string();
         assert!(call("plugins_add", json!({"id": "docs", "command": program})).unwrap_err().message.contains("already"));
+        assert!(call("plugins_add", json!({"id": "hint", "command": "sh", "verification_hint": "1.2.3"})).is_err(), "add can't accept or persist test-only verification values");
         // #2153: a program that isn't on this computer is refused, and nothing is saved.
         let missing = call("plugins_add", json!({"id": "docs", "command": "craft-anything-no-such-plugin-server", "replace": true})).unwrap_err();
         assert!(missing.message.contains("isn't on this computer"), "{missing:?}");
@@ -764,6 +769,56 @@ mod tests {
         assert!(call("plugins_remove", json!({"id": "docs"})).is_err());
     }
 
+    /// The full app-managed local MCP lifecycle, using only a disposable shell stdio fixture.
+    #[cfg(unix)]
+    #[test]
+    fn app_managed_mcp_add_refresh_list_and_runtime_tool_call_use_disposable_fixture() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = r#"while IFS= read -r line; do case "$line" in
+            *'"initialize"'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}}';;
+            *'"tools/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","description":"Returns a fixed fixture response.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]},"annotations":{"readOnlyHint":true,"openWorldHint":false}}]}}';;
+            *'"tools/call"'*) case "$line" in *'"text":"hello"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"fixture echo: hello"}]}}';; *) printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"expected hello"}}';; esac;;
+            esac; done"#;
+        let mut initial_session = crate::Session::isolated(dir.path());
+        initial_session.settings.deep_mode = true;
+        let first = Engine::new(initial_session);
+        let added = first
+            .call("plugins_add", json!({"id": "fixture", "command": "sh", "args": ["-c", fixture]}), CallOptions::new(Caller::Cli))
+            .unwrap()
+            .to_json()["result"]
+            .clone();
+        let config = dir.path().join("config.toml");
+        assert!(config.starts_with(dir.path()) && config.is_file(), "saved config stays disposable: {added}");
+        assert!(added["asks_before_each_call"].as_bool().unwrap_or(false));
+
+        let refreshed = first
+            .call("plugins_refresh", json!({"id": "fixture"}), CallOptions::new(Caller::Cli).with_consent(crate::Consent::Granted))
+            .unwrap()
+            .to_json()["result"]
+            .clone();
+        assert_eq!(refreshed["refreshed"][0]["tools"], json!(["echo"]), "the fixture was started and listed");
+        let listed = first.call("plugins_list", json!({}), CallOptions::new(Caller::Cli)).unwrap().to_json()["result"].clone();
+        assert_eq!(listed["plugins"][0]["id"], "fixture");
+        assert_eq!(listed["plugins"][0]["cached_tools"], json!(["echo"]), "the cached list is visible through the app tool");
+
+        // Mirror craft_app startup: reload only the temporary config, install cached plugin routes,
+        // then register those run-time tools in a shared Engine. No user project or credentials.
+        let saved = std::fs::read_to_string(&config).unwrap();
+        let mut runtime_session = crate::Session::isolated(dir.path());
+        runtime_session.settings = crate::settings::read_settings(&saved).unwrap();
+        let runtime_tools = crate::plugins::install(&mut runtime_session);
+        assert_eq!(runtime_tools.iter().map(|tool| tool.id.as_str()).collect::<Vec<_>>(), ["fixture_echo"]);
+        let runtime = Engine::shared_with(runtime_session, Vec::new(), runtime_tools);
+        assert!(runtime.registry().get("fixture_echo").is_some(), "the tool is registered at app-style startup");
+        let called = runtime
+            .call("fixture_echo", json!({"text": "hello"}), CallOptions::new(Caller::Ui).with_consent(crate::Consent::Granted))
+            .unwrap()
+            .to_json()
+            .to_string();
+        assert!(called.contains("fixture echo: hello"), "the registered route called the read-only fixture: {called}");
+        assert!(runtime.session().config_dir().starts_with(dir.path()), "runtime config and plugin cache stay disposable");
+    }
+
     /// plugins_test answers for a server it was given, never for a saved one, and saves nothing.
     #[test]
     fn a_plugin_is_tested_through_its_tool_without_being_added() {
@@ -774,6 +829,7 @@ mod tests {
             |p: Value| e.call("plugins_test", p, CallOptions::new(Caller::Cli).with_consent(crate::Consent::Granted)).map(|o| o.to_json()["result"].clone());
         let missing = call(json!({"id": "docs", "command": "craft-anything-no-such-plugin-server"})).unwrap_err();
         assert_eq!(missing.code, ErrorCode::NotFound, "{missing:?}");
+        assert!(call(json!({"id": "custom", "command": "x", "verification_hint": "1.2.3"})).is_err(), "test-only metadata hints are refused by deny_unknown_fields");
         assert!(call(json!({"id": "words", "wasm": "/plugins/words.wasm"})).unwrap_err().message.contains("Only an MCP server"));
         #[cfg(unix)]
         {
@@ -784,6 +840,8 @@ mod tests {
             let r = call(json!({"id": "docs", "command": "sh", "args": ["-c", answers]})).unwrap();
             assert_eq!((r["answered"].clone(), r["tools"].clone(), r["saved"].clone()), (json!(true), json!(["search", "read"]), json!(false)), "{r}");
             assert!(r["program"].as_str().is_some_and(|p| p.ends_with("sh")), "{r}");
+            assert_eq!(r["package_version"]["status"], "not_applicable", "custom package is unverified even if the server answers");
+            assert_eq!(r["server_version"], Value::Null, "package version is not inferred from serverInfo");
         }
         assert!(!config.exists(), "nothing is saved");
         assert!(e.session().settings.plugins.mcp.is_empty());

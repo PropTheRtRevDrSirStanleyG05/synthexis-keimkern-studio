@@ -1510,6 +1510,7 @@ dependencies = [
  "dirs 6.0.0",
  "hex",
  "image",
+ "keimkern-windows-directory-identity",
  "log",
  "png 0.17.16",
  "regex",
@@ -4919,6 +4920,13 @@ checksum = "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
+]
+
+[[package]]
+name = "keimkern-windows-directory-identity"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

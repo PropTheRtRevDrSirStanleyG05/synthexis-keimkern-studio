@@ -186,8 +186,15 @@ fn ensure_real_dir(path: &Path) -> Result<(), ToolError> {
         Ok(m) if m.file_type().is_dir() && !m.file_type().is_symlink() => Ok(()),
         Ok(_) => Err(ToolError::invalid(format!("{} must be a real directory.", path.display()))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir(path).map_err(|e| ToolError::io(path.display(), e))?;
-            Ok(())
+            match std::fs::create_dir(path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match std::fs::symlink_metadata(path) {
+                    Ok(m) if m.file_type().is_dir() && !m.file_type().is_symlink() => Ok(()),
+                    Ok(_) => Err(ToolError::invalid(format!("{} was replaced by a non-directory during creation.", path.display()))),
+                    Err(e) => Err(ToolError::io(path.display(), e)),
+                },
+                Err(e) => Err(ToolError::io(path.display(), e)),
+            }
         }
         Err(e) => Err(ToolError::io(path.display(), e)),
     }

@@ -19955,16 +19955,20 @@ mod tests {
             &outside,
             image::RgbImage::from_pixel(48, 48, image::Rgb([0, 0, 0])),
         );
-        let escaping_link = media_dir.join("escape.png");
-        std::os::unix::fs::symlink(&outside, &escaping_link).unwrap();
-        std::fs::write(
-            &manifest,
-            "{\"media_parts\":[\"media/still.png\",\"media/escape.png\"],\"prompt\":\"\",\"target\":\"a\"}",
-        )
-        .unwrap();
-        assert!(read_paired_media_manifest_entries(&manifest)
-            .unwrap_err()
-            .contains("inside the manifest directory"));
+        #[cfg(unix)]
+        {
+            let escaping_link = media_dir.join("escape.png");
+            std::os::unix::fs::symlink(&outside, &escaping_link).unwrap();
+            std::fs::write(
+                &manifest,
+                "{\"media_parts\":[\"media/still.png\",\"media/escape.png\"],\"prompt\":\"\",\"target\":\"a\"}",
+            )
+            .unwrap();
+            assert!(read_paired_media_manifest_entries(&manifest)
+                .unwrap_err()
+                .contains("inside the manifest directory"));
+            let _ = std::fs::remove_file(escaping_link);
+        }
         let escaped = vec![PairedMediaManifestEntry {
             media_paths: vec![image_path.clone(), outside.clone()],
             prompt: String::new(),
@@ -19973,7 +19977,6 @@ mod tests {
         assert!(save_paired_media_manifest(&manifest, &escaped)
             .unwrap_err()
             .contains("inside the manifest directory"));
-        let _ = std::fs::remove_file(escaping_link);
         let _ = std::fs::remove_file(outside);
         let _ = std::fs::remove_dir_all(root);
     }

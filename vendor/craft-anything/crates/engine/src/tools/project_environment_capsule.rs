@@ -57,6 +57,8 @@ struct Capsule {
     project: String,
     files: Vec<FileRecord>,
     #[serde(default)]
+    required_inputs: Vec<InputRecord>,
+    #[serde(default)]
     nix_runner: Option<RunnerRecord>,
     indicators: Vec<String>,
     unsupported_or_unpinned: Vec<String>,
@@ -67,6 +69,13 @@ struct FileRecord {
     path: String,
     sha256: String,
     bytes: u64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct InputRecord {
+    path: String,
+    sha256: String,
+    bytes: u64,
+    role: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct RunnerRecord {
@@ -107,11 +116,18 @@ fn sha(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 fn file_fingerprint(path: &Path, limit: u64) -> Result<(String, u64), ToolError> {
-    let metadata = fs::metadata(path).map_err(|e| ToolError::io(path.display(), e))?;
+    let metadata = fs::symlink_metadata(path).map_err(|e| ToolError::io(path.display(), e))?;
+    if metadata.file_type().is_symlink() {
+        return Err(ToolError::invalid("Symlink inputs cannot be fingerprinted."));
+    }
     if !metadata.is_file() || metadata.len() > limit {
         return Err(ToolError::new(ErrorCode::OverLimit, "File is not regular or exceeds its fingerprint size limit."));
     }
     let mut file = fs::File::open(path).map_err(|e| ToolError::io(path.display(), e))?;
+    let opened = file.metadata().map_err(|e| ToolError::io(path.display(), e))?;
+    if !opened.is_file() || opened.len() != metadata.len() {
+        return Err(ToolError::invalid("Input changed while it was being opened."));
+    }
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
     let mut size = 0_u64;
@@ -125,6 +141,11 @@ fn file_fingerprint(path: &Path, limit: u64) -> Result<(String, u64), ToolError>
             return Err(ToolError::new(ErrorCode::OverLimit, "File grew beyond its fingerprint size limit."));
         }
         hasher.update(&buffer[..read]);
+    }
+    let after = file.metadata().map_err(|e| ToolError::io(path.display(), e))?;
+    let path_after = fs::symlink_metadata(path).map_err(|e| ToolError::io(path.display(), e))?;
+    if size != opened.len() || after.len() != opened.len() || path_after.file_type().is_symlink() || path_after.len() != opened.len() {
+        return Err(ToolError::invalid("Input changed during fingerprint capture; retry with a stable file."));
     }
     Ok((format!("{:x}", hasher.finalize()), size))
 }
@@ -163,12 +184,57 @@ fn verify_file_records(root: &Path, records: &[FileRecord]) -> Vec<String> {
     changed.dedup();
     changed
 }
+fn capture_required_inputs(candidates: &[Candidate]) -> Vec<InputRecord> {
+    let mut names = vec!["nix".to_owned()];
+    for candidate in candidates {
+        if let Some(command) = candidate.argv.first() {
+            let name = Path::new(command).file_name().and_then(|n| n.to_str()).unwrap_or(command);
+            if !names.iter().any(|n| n == name) {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    let mut inputs = Vec::new();
+    for name in names {
+        let Some(path) = which::which(&name) else { continue };
+        let Ok(path) = path.canonicalize() else { continue };
+        let Ok((sha256, bytes)) = file_fingerprint(&path, NIX_EXECUTABLE_LIMIT) else { continue };
+        inputs.push(InputRecord { path: path.to_string_lossy().into_owned(), sha256, bytes, role: format!("{name} executable") });
+    }
+    if let Ok((sha256, bytes)) = file_fingerprint(Path::new("/etc/os-release"), FILE_LIMIT) {
+        inputs.push(InputRecord { path: "/etc/os-release".into(), sha256, bytes, role: "operating-system identity".into() });
+    }
+    inputs.sort_by(|a, b| a.path.cmp(&b.path));
+    inputs.dedup_by(|a, b| a.path == b.path);
+    inputs
+}
+fn verify_required_inputs(inputs: &[InputRecord]) -> Vec<String> {
+    let mut changed = Vec::new();
+    for input in inputs {
+        let path = Path::new(&input.path);
+        if !path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            changed.push(input.path.clone());
+            continue;
+        }
+        match file_fingerprint(path, NIX_EXECUTABLE_LIMIT) {
+            Ok((digest, size)) if digest == input.sha256 && size == input.bytes => {}
+            _ => changed.push(input.path.clone()),
+        }
+    }
+    changed.sort();
+    changed.dedup();
+    changed
+}
 fn valid_relative_path(path: &str) -> bool {
     let relative = Path::new(path);
     !path.is_empty() && !relative.is_absolute() && relative.components().all(|c| matches!(c, std::path::Component::Normal(_))) && !path.contains('\\')
 }
 fn validate_capsule(c: &Capsule, project: &str) -> bool {
     c.format_version == 1
+        && !c.required_inputs.is_empty()
+        && c.required_inputs
+            .iter()
+            .all(|i| i.path.starts_with('/') && i.sha256.len() == 64 && i.sha256.bytes().all(|b| b.is_ascii_hexdigit()) && i.bytes <= NIX_EXECUTABLE_LIMIT)
         && c.project == project
         && c.files
             .iter()
@@ -397,6 +463,7 @@ fn build_capsule(ws: &Workspace) -> Result<(Capsule, String), ToolError> {
         format_version: 1,
         project: ws.root.to_string_lossy().into_owned(),
         files: records,
+        required_inputs: capture_required_inputs(&candidates),
         nix_runner,
         indicators,
         unsupported_or_unpinned: unknown,
@@ -514,9 +581,13 @@ fn replay(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     }
     let app = ws.app_dir();
     let changed = verify_file_records(&app, &c.files);
-    if !changed.is_empty() {
+    let mut changed_inputs = verify_required_inputs(&c.required_inputs);
+    if !changed.is_empty() || !changed_inputs.is_empty() {
+        changed_inputs.extend(changed);
+        changed_inputs.sort();
+        changed_inputs.dedup();
         return Ok(ToolOutput::Value(
-            json!({"status":"inconclusive","executed":false,"reason":"Captured environment metadata changed since the capsule was created.","changed_files":changed}),
+            json!({"status":"inconclusive","executed":false,"reason":"Captured project files or required host inputs changed since capture.","changed_inputs":changed_inputs,"hermetic":false}),
         ));
     }
     let Some(expected_nix) = c.nix_runner.as_ref() else {
@@ -612,11 +683,33 @@ mod tests {
         assert_eq!(verify_file_records(t.path(), &[record]), vec!["flake.lock"]);
     }
     #[test]
+    fn required_host_inputs_detect_content_tampering() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("tool");
+        fs::write(&path, b"tool-v1").unwrap();
+        let inputs = vec![InputRecord { path: path.to_string_lossy().into_owned(), sha256: sha(b"tool-v1"), bytes: 7, role: "test executable".into() }];
+        assert!(verify_required_inputs(&inputs).is_empty());
+        fs::write(&path, b"tool-v2").unwrap();
+        assert_eq!(verify_required_inputs(&inputs), vec![path.to_string_lossy().into_owned()]);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn fingerprint_rejects_symlink_inputs() {
+        let t = tempfile::tempdir().unwrap();
+        let target = t.path().join("target");
+        let link = t.path().join("link");
+        fs::write(&target, b"content").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(file_fingerprint(&link, FILE_LIMIT).is_err());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
     fn sandbox_uses_network_unshare_and_explicit_project_write_boundary() {
         let t = tempfile::tempdir().unwrap();
         let project = t.path().join("project");
         fs::create_dir(&project).unwrap();
-        let args = sandbox_arguments(&project, Path::new("/usr/bin/nix"), &["cargo".into(), "test".into()]).unwrap();
+        let runtime = which::which("env").expect("Linux env executable is available on PATH");
+        let args = sandbox_arguments(&project, &runtime, &["cargo".into(), "test".into()]).unwrap();
         assert!(args.iter().any(|a| a == "--unshare-all"));
         assert!(args.windows(3).any(|w| w[0] == "--bind" && w[1] == project.display().to_string() && w[2] == project.display().to_string()));
         assert!(args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == "/usr" && w[2] == "/usr"));
@@ -634,6 +727,7 @@ mod tests {
             format_version: 1,
             project: "/tmp/project".into(),
             files: vec![FileRecord { path: "flake.lock".into(), sha256: sha(b"lock"), bytes: 4 }],
+            required_inputs: vec![InputRecord { path: "/usr/bin/nix".into(), sha256: sha(b"nix"), bytes: 3, role: "Nix evaluator".into() }],
             nix_runner: None,
             indicators: vec![],
             unsupported_or_unpinned: vec![],

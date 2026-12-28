@@ -85,7 +85,11 @@ fn screenshot(h: &mut Harness<'_, CraftApp>, name: &str) {
 
 #[test]
 fn optional_mcp_catalog_fits_and_applies_pinned_profile() {
-    for (name, size, zoom) in [("small-2x", egui::vec2(760.0, 520.0), 2.0), ("desktop", egui::vec2(1440.0, 900.0), 1.0)] {
+    for (name, size, zoom) in [
+        ("small-2x", egui::vec2(760.0, 520.0), 2.0),
+        ("tablet", egui::vec2(1024.0, 768.0), 1.0),
+        ("desktop", egui::vec2(1440.0, 900.0), 1.0),
+    ] {
         let mut h = harness(Mode::Beginner, size, zoom, "en");
         h.state_mut().state.settings_tab = SettingsTab::Plugins;
         h.run_steps(4);
@@ -101,13 +105,13 @@ fn optional_mcp_catalog_fits_and_applies_pinned_profile() {
         let details = [
             "jcodemunch-mcp 1.108.572",
             "Serena 2.1.0",
-            "RepoMapper candidates",
-            "ast-grep-mcp 0.1.0 (experimental)",
+            "RepoMapper (manual source checkout)",
+            "ast-grep-mcp 0.1.0 (experimental, source-pinned)",
             "@modelcontextprotocol/server-memory 2.2.4",
             "mcp-server-git 2026.12.25",
-            "Use jcodemunch-mcp",
-            "Use server-memory",
-            "Use mcp-server-git",
+            "Set up",
+            "Set up server-memory",
+            "Set up mcp-server-git",
         ];
         for label in details {
             h.get_by_label(label).scroll_to_me();
@@ -123,33 +127,56 @@ fn optional_mcp_catalog_fits_and_applies_pinned_profile() {
             let rect = h.query_all_by_role(egui::accesskit::Role::Link).nth(index).expect("catalog source link").rect();
             assert!(dialog.contains_rect(rect), "{name}: catalog source link {index} at {rect:?} stays in Settings");
         }
-        h.get_by_label("Use jcodemunch-mcp").scroll_to_me();
-        h.run_steps(3);
-        let use_button = h.get_by_label("Use jcodemunch-mcp");
-        assert!(dialog.contains_rect(use_button.rect()), "{name}: profile action stays inside Settings");
+        let connect_count = h.query_all_by_label("+ Connect").count();
+        assert_eq!(connect_count, 2, "{name}: both one-click profiles expose their action");
+        for index in 0..connect_count {
+            h.query_all_by_label("+ Connect").nth(index).expect("direct-connect action").scroll_to_me();
+            h.run_steps(3);
+            let rect = h.query_all_by_label("+ Connect").nth(index).expect("direct-connect action").rect();
+            assert!(dialog.contains_rect(rect), "{name}: direct-connect action {index} stays inside Settings");
+        }
         screenshot(&mut h, &format!("optional-mcp-{name}"));
-        h.get_by_label("Use jcodemunch-mcp").click();
-        h.run_steps(3);
-        let form = &h.state().state.plugin_form;
-        assert_eq!(form.id, "jcodemunch");
-        assert_eq!(form.place, "uvx");
-        assert!(form.args.contains("jcodemunch-mcp==1.108.572"), "pinned release in {:?}", form.args);
-        assert_eq!(
-            form.params(),
-            Some(serde_json::json!({
-                "id": "jcodemunch",
-                "command": "uvx",
-                "args": ["--from", "jcodemunch-mcp==1.108.572", "jcodemunch-mcp"]
-            }))
-        );
-        h.get_by_label("Plugin working directory").scroll_to_me();
-        h.run_steps(3);
-        assert!(dialog.contains_rect(h.get_by_label("Plugin working directory").rect()));
-        assert!(dialog.contains_rect(h.get_by_label("Plugin environment JSON").rect()));
+        let mut configured = harness(Mode::Beginner, size, zoom, "en");
+        configured.state_mut().settings.plugins = serde_json::from_value(serde_json::json!({
+            "mcp": [
+                {"id": "jcodemunch", "command": "uvx", "args": ["--from", "jcodemunch-mcp==1.108.572", "jcodemunch-mcp"]},
+                {"id": "ast_grep", "command": "uvx", "args": ["--from", "git+https://github.com/ast-grep/ast-grep-mcp@db0ab0969b4f7e69f6a6fc4362313008a5811db1", "ast-grep-server"]},
+                {"id": "repomapper", "command": "python", "args": ["/tmp/RepoMapper/repomap_server.py"]},
+                {"id": "server_memory", "command": "npx", "args": ["-y", "@modelcontextprotocol/server-memory@2.2.4"], "env": {"MEMORY_FILE_PATH": "/samples/project/.craft/memory.jsonl"}},
+                {"id": "mcp_git", "command": "uvx", "args": ["--from", "mcp-server-git==2026.12.25", "mcp-server-git", "--repository", "/samples/project"]}
+            ],
+            "wasm": []
+        })).unwrap();
+        configured.state_mut().state.settings_tab = SettingsTab::Plugins;
+        configured.run_steps(4);
+        configured.get_by_label("Optional coding MCPs").scroll_to_me();
+        configured.run_steps(3);
+        configured.get_by_label("Optional coding MCPs").click();
+        configured.run_steps(3);
+        for (profile, detail, setup_action) in [
+            ("jcodemunch-mcp 1.108.572", "Python >=3.10. Add or Test", "+ Connect"),
+            ("ast-grep-mcp 0.1.0 (experimental, source-pinned)", "Python >=3.13 and uv/uvx", "+ Connect"),
+            ("RepoMapper (manual source checkout)", "Manual local checkout only", "Set up"),
+            ("@modelcontextprotocol/server-memory 2.2.4", "Node.js >=24. Replace the Environment JSON placeholder", "Set up server-memory"),
+            ("mcp-server-git 2026.12.25", "Python >=3.11 and Git; early development.", "Set up mcp-server-git"),
+        ] {
+            configured.get_by_label(profile).scroll_to_me();
+            configured.run_steps(3);
+            let profile_top = configured.get_by_label(profile).rect().top();
+            let detail_top = configured.query_all_by_label_contains(detail).next().expect("profile details").rect().top();
+            assert!(
+                configured.query_all_by_label("✓ Added").any(|added| {
+                    let rect = added.rect();
+                    rect.top() >= profile_top && rect.bottom() <= detail_top
+                }),
+                "{name}: {profile} row shows its added state"
+            );
+            assert!(configured.query_by_label(setup_action).is_none(), "{name}: added {profile} hides its setup action");
+        }
 
-        h.get_by_label("Use server-memory").scroll_to_me();
+        h.get_by_label("Set up server-memory").scroll_to_me();
         h.run_steps(3);
-        h.get_by_label("Use server-memory").click();
+        h.get_by_label("Set up server-memory").click();
         h.run_steps(3);
         assert!(h.state().state.plugin_form.profile_setup_refused());
         assert!(h.state().state.plugin_form.params().is_none());
@@ -159,14 +186,14 @@ fn optional_mcp_catalog_fits_and_applies_pinned_profile() {
             craft_anything_ui_egui::state::PluginForm { env: r#"{"MEMORY_FILE_PATH":"/samples/project/.craft/memory.jsonl"}"#.into(), ..memory };
         assert!(configured_memory.profile_setup_refused_for_project(None));
         assert!(configured_memory.params_for_project(None).is_none());
-        h.get_by_label("Add").scroll_to_me();
+        h.get_by_label("Add & connect").scroll_to_me();
         h.run_steps(3);
-        assert!(h.get_by_label("Add").accesskit_node().is_disabled());
+        assert!(h.get_by_label("Add & connect").accesskit_node().is_disabled());
         assert!(h.get_by_label("Test").accesskit_node().is_disabled());
 
-        h.get_by_label("Use mcp-server-git").scroll_to_me();
+        h.get_by_label("Set up mcp-server-git").scroll_to_me();
         h.run_steps(3);
-        h.get_by_label("Use mcp-server-git").click();
+        h.get_by_label("Set up mcp-server-git").click();
         h.run_steps(3);
         assert!(h.state().state.plugin_form.profile_setup_refused());
         assert!(h.state().state.plugin_form.test_params().is_none());
@@ -181,6 +208,19 @@ fn optional_mcp_catalog_fits_and_applies_pinned_profile() {
                 "args": ["--from", "mcp-server-git==2026.12.25", "mcp-server-git", "--repository", "/samples/project"]
             }))
         );
+
+        h.get_by_label("Set up").scroll_to_me();
+        h.run_steps(3);
+        h.get_by_label("Set up").click();
+        h.run_steps(3);
+        let repo_form = h.state().state.plugin_form.clone();
+        assert_eq!((repo_form.id.as_str(), repo_form.place.as_str()), ("repomapper", "python"));
+        assert!(repo_form.profile_setup_refused(), "example source script path must be replaced first");
+        assert!(repo_form.params().is_none());
+        assert!(h.get_by_label("Add & connect").accesskit_node().is_disabled());
+        assert!(h.get_by_label("Test").accesskit_node().is_disabled());
+        let selected_repo = craft_anything_ui_egui::state::PluginForm { args: r#"["/tmp/RepoMapper/repomap_server.py"]"#.into(), ..repo_form };
+        assert_eq!(selected_repo.params(), Some(serde_json::json!({"id": "repomapper", "command": "python", "args": ["/tmp/RepoMapper/repomap_server.py"]})));
     }
 }
 

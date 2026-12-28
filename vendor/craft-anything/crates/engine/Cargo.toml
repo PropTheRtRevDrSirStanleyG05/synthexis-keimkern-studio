@@ -39,6 +39,10 @@ base64 = "0.22"
 png = "0.17"
 # Screenshot and reference-picture decoding (PNG, JPEG, WebP, a GIF's first frame).
 craft-image-codecs = { workspace = true }
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+keimkern-windows-directory-identity = { path = "../../../../support/windows-directory-identity" }
 
 [features]
 # WASM component plugins (R1.8): compiles wasmtime, so off by default.
@@ -49,4 +53,3 @@ sha1 = "0.10"
 # Encodes the JPEG, WebP and GIF fixtures the picture-decoding tests read back.
 image = { version = "0.25", default-features = false, features = ["jpeg", "webp", "gif"] }
 craft-anything-testkit = { workspace = true }
-tempfile = "3"
