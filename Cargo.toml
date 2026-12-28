@@ -64,6 +64,12 @@ name = "com.synthexis.keimkernstudio.SafActivity"
 orientation = "unspecified"
 config_changes = "orientation|keyboardHidden|screenSize|screenLayout"
 
+# cargo-apk requires this profile to exist. CI overrides both fields with a temporary build-only
+# keystore, then removes its signature and signs the final APK with the configured production key.
+[package.metadata.android.signing.release]
+path = "build-only.keystore"
+keystore_password = "build-only-placeholder"
+
 [profile.release]
 opt-level = 3
 lto = "thin"

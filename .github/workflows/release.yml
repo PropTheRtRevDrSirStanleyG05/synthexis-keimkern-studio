@@ -322,6 +322,20 @@ jobs:
           export AR_aarch64_linux_android="$toolchain_bin/llvm-ar"
           export CFLAGS_aarch64_linux_android="--target=aarch64-linux-android23"
           export CXXFLAGS_aarch64_linux_android="--target=aarch64-linux-android23"
+          # cargo-apk requires a release signing profile. Its temporary signature is stripped
+          # before the separate production-signing step, so the build never receives prod secrets.
+          build_only_keystore="$RUNNER_TEMP/cargo-apk-build-only.jks"
+          build_only_password="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+          trap 'rm -f "$build_only_keystore"; unset CARGO_APK_RELEASE_KEYSTORE CARGO_APK_RELEASE_KEYSTORE_PASSWORD' EXIT
+          keytool -genkeypair -noprompt -storetype JKS \
+            -keystore "$build_only_keystore" \
+            -storepass "$build_only_password" \
+            -keypass "$build_only_password" \
+            -alias build-only -dname "CN=KeimKern build-only" \
+            -keyalg RSA -keysize 2048 -validity 2 >/dev/null 2>&1
+          chmod 600 "$build_only_keystore"
+          export CARGO_APK_RELEASE_KEYSTORE="$build_only_keystore"
+          export CARGO_APK_RELEASE_KEYSTORE_PASSWORD="$build_only_password"
           cargo apk build --release --lib --target aarch64-linux-android 2>&1 | tee "$RUNNER_TEMP/keimkern-build.log"
       - name: Summarize Rust build failure
         if: failure()
