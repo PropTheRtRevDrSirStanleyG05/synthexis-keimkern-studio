@@ -362,11 +362,7 @@ for", 1
             ),
         )
         .unwrap();
-        std::fs::write(
-            d.path().join("CREDITS.md"),
-            "\x20\n",
-        )
-        .unwrap();
+        std::fs::write(d.path().join("CREDITS.md"), "\x20\n").unwrap();
         let (ok, note) = credits(d.path());
         assert!(!ok && !note.contains("README") && note.contains("CREDITS.md"), "an empty CREDITS.md fails: {note}");
         std::fs::write(d.path().join("CREDITS.md"), "- Content/Rock.uasset from Game/Content/Paks").unwrap();

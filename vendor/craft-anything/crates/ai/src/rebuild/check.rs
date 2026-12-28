@@ -354,7 +354,10 @@ fn engine_for(stack: &str, app: &Path) -> Option<game::Builder> {
 /// preview finds it, and no game engine's project beside it. A site's `assets/` folder is no sign
 /// of Unity (file names ignore case on Windows and macOS), so Unity needs its settings folder too.
 fn static_site(app: &Path) -> bool {
-    let engine = app.join("project.godot").is_file() || app.join("project.json").is_file() || uproject(app).is_some() || (app.join("Assets").is_dir() && app.join("ProjectSettings").is_dir());
+    let engine = app.join("project.godot").is_file()
+        || app.join("project.json").is_file()
+        || uproject(app).is_some()
+        || (app.join("Assets").is_dir() && app.join("ProjectSettings").is_dir());
     let page = |site: PathBuf| std::fs::read(site.join("index.html")).is_ok_and(|html| html.iter().any(|b| !b.is_ascii_whitespace()));
     !engine && site_dir(app).is_some_and(page)
 }
@@ -418,12 +421,13 @@ fn spark_manifest(app: &Path) -> Result<(), String> {
     if project.get("format").and_then(serde_json::Value::as_str) != Some("stanbeyond-1") {
         return Err("project.json must declare format \"stanbeyond-1\"".into());
     }
-    let scenes = project.get("scenes").and_then(serde_json::Value::as_array).filter(|scenes| !scenes.is_empty())
+    let scenes = project
+        .get("scenes")
+        .and_then(serde_json::Value::as_array)
+        .filter(|scenes| !scenes.is_empty())
         .ok_or_else(|| "project.json must contain a non-empty scenes array".to_string())?;
     for (index, scene) in scenes.iter().enumerate() {
-        if !scene.is_object()
-            || !scene.get("objects").is_some_and(serde_json::Value::is_array)
-            || !scene.get("events").is_some_and(serde_json::Value::is_array)
+        if !scene.is_object() || !scene.get("objects").is_some_and(serde_json::Value::is_array) || !scene.get("events").is_some_and(serde_json::Value::is_array)
         {
             return Err(format!("scene {} must contain objects and events arrays", index + 1));
         }

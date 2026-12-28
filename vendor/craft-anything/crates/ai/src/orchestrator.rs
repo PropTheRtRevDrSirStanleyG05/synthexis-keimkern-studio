@@ -2,6 +2,9 @@
 //!
 //! This module deliberately contains no model, tool, UI, CLI, or MCP execution. Callers provide
 //! bounded evidence summaries and decide when to invoke external work.
+pub mod qa;
+pub mod worker;
+
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -172,6 +175,10 @@ pub struct Task {
     pub tokens_used: u64,
     #[serde(default)]
     pub token_usage_unknown: bool,
+    #[serde(default)]
+    pub reserved_model_turns: u32,
+    #[serde(default)]
+    pub reserved_tokens: u64,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mission {
@@ -234,6 +241,8 @@ impl Mission {
             task.model_turns_used = 0;
             task.tokens_used = 0;
             task.token_usage_unknown = false;
+            task.reserved_model_turns = 0;
+            task.reserved_tokens = 0;
         }
         self.plan_approved = !self.policy.supervised;
         self.phase = Phase::Plan;
@@ -279,8 +288,20 @@ impl Mission {
         if self.model_turns_used >= self.policy.max_total_turns || self.tokens_used >= self.policy.max_total_tokens || self.token_usage_unknown {
             return Err(OrchestratorError::BudgetExceeded);
         }
-        self.remaining_budget(id)?;
+        let slots = self.policy.max_parallel as u32 - running as u32;
+        let reserved_turns = self.tasks.iter().map(|t| t.reserved_model_turns).sum::<u32>();
+        let reserved_tokens = self.tasks.iter().map(|t| t.reserved_tokens).sum::<u64>();
+        let task = self.tasks.iter().find(|t| t.id == id).ok_or_else(|| OrchestratorError::NotFound(id.to_string()))?;
+        let turns = (self.policy.max_total_turns.saturating_sub(self.model_turns_used).saturating_sub(reserved_turns) / slots)
+            .min((self.policy.max_task_turns as u32).saturating_sub(task.model_turns_used));
+        let tokens = (self.policy.max_total_tokens.saturating_sub(self.tokens_used).saturating_sub(reserved_tokens) / slots as u64)
+            .min(self.policy.max_task_tokens.saturating_sub(task.tokens_used));
+        if turns == 0 || tokens == 0 {
+            return Err(OrchestratorError::BudgetExceeded);
+        }
         let task = task_mut(&mut self.tasks, id)?;
+        task.reserved_model_turns = turns;
+        task.reserved_tokens = tokens;
         task.status = TaskStatus::Running;
         task.attempts = task.attempts.saturating_add(1);
         self.turns_used = self.turns_used.saturating_add(1);
@@ -294,9 +315,24 @@ impl Mission {
         if self.token_usage_unknown || task.token_usage_unknown {
             return Err(OrchestratorError::BudgetExceeded);
         }
-        let turns =
-            self.policy.max_total_turns.saturating_sub(self.model_turns_used).min((self.policy.max_task_turns as u32).saturating_sub(task.model_turns_used));
-        let tokens = self.policy.max_total_tokens.saturating_sub(self.tokens_used).min(self.policy.max_task_tokens.saturating_sub(task.tokens_used));
+        let turns = if task.status == TaskStatus::Running {
+            task.reserved_model_turns
+        } else {
+            self.policy
+                .max_total_turns
+                .saturating_sub(self.model_turns_used)
+                .saturating_sub(self.tasks.iter().map(|t| t.reserved_model_turns).sum::<u32>())
+                .min((self.policy.max_task_turns as u32).saturating_sub(task.model_turns_used))
+        };
+        let tokens = if task.status == TaskStatus::Running {
+            task.reserved_tokens
+        } else {
+            self.policy
+                .max_total_tokens
+                .saturating_sub(self.tokens_used)
+                .saturating_sub(self.tasks.iter().map(|t| t.reserved_tokens).sum::<u64>())
+                .min(self.policy.max_task_tokens.saturating_sub(task.tokens_used))
+        };
         if turns == 0 || tokens == 0 {
             return Err(OrchestratorError::BudgetExceeded);
         }
@@ -309,14 +345,17 @@ impl Mission {
         if task.status != TaskStatus::Running {
             return Err(OrchestratorError::InvalidTransition("model requests require a running task".into()));
         }
+        if task.reserved_model_turns == 0 {
+            self.status = Status::Blocked;
+            return Err(OrchestratorError::BudgetExceeded);
+        }
+        task.reserved_model_turns -= 1;
         task.model_turns_used = task.model_turns_used.saturating_add(1);
         self.model_turns_used = self.model_turns_used.saturating_add(1);
         Ok(())
     }
     /// Account reported input/output tokens. Unknown usage blocks further mission execution.
     pub fn record_token_usage(&mut self, id: &str, input: u64, output: u64, unknown: bool) -> Result<(), OrchestratorError> {
-        let max_task_tokens = self.policy.max_task_tokens;
-        let max_total_tokens = self.policy.max_total_tokens;
         let task = task_mut(&mut self.tasks, id)?;
         if task.status != TaskStatus::Running {
             return Err(OrchestratorError::InvalidTransition("token usage requires a running task".into()));
@@ -328,9 +367,11 @@ impl Mission {
             return Ok(());
         }
         let used = input.saturating_add(output);
+        let over_reserved = used > task.reserved_tokens;
+        task.reserved_tokens = task.reserved_tokens.saturating_sub(used);
         task.tokens_used = task.tokens_used.saturating_add(used);
         self.tokens_used = self.tokens_used.saturating_add(used);
-        let over_budget = task.tokens_used > max_task_tokens || self.tokens_used > max_total_tokens;
+        let over_budget = over_reserved || task.tokens_used > self.policy.max_task_tokens || self.tokens_used > self.policy.max_total_tokens;
         if over_budget {
             self.status = Status::Blocked;
         }
@@ -338,17 +379,21 @@ impl Mission {
     }
     pub fn complete_task(&mut self, id: &str, success: bool, check_failure: Option<&str>) -> Result<(), OrchestratorError> {
         let max_retries = self.policy.max_retries;
+        if !success {
+            check_text(check_failure.unwrap_or("unspecified check failure"), "check failure")?;
+        }
         let task = task_mut(&mut self.tasks, id)?;
         if task.status != TaskStatus::Running {
             return Err(OrchestratorError::InvalidTransition("only running tasks may complete".into()));
         }
+        task.reserved_model_turns = 0;
+        task.reserved_tokens = 0;
         if success {
             task.status = TaskStatus::Succeeded;
             task.last_check_failure = None;
             task.identical_check_failures = 0;
         } else {
             let failure = check_failure.unwrap_or("unspecified check failure");
-            check_text(failure, "check failure")?;
             if task.last_check_failure.as_deref() == Some(failure) {
                 task.identical_check_failures = task.identical_check_failures.saturating_add(1);
             } else {
@@ -421,6 +466,10 @@ pub fn validate_target_path(value: &str) -> Result<(), OrchestratorError> {
     if path.components().any(|c| !matches!(c, Component::Normal(_))) {
         return Err(OrchestratorError::Invalid(format!("unsafe target path: {value}")));
     }
+    let first = path.components().next().and_then(|component| component.as_os_str().to_str()).unwrap_or_default();
+    if matches!(first, ".craft" | "orchestrator") {
+        return Err(OrchestratorError::Invalid(format!("reserved orchestration state path: {value}")));
+    }
     Ok(())
 }
 pub fn validate_dag(tasks: &[Task]) -> Result<Vec<String>, OrchestratorError> {
@@ -439,14 +488,19 @@ pub fn validate_dag(tasks: &[Task]) -> Result<Vec<String>, OrchestratorError> {
             validate_target_path(path)?;
         }
     }
-    let mut writes: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut writes: Vec<(&str, &str)> = Vec::new();
     for task in tasks {
         for path in &task.target_paths {
-            if let Some(other) = writes.insert(path, &task.id) {
-                if other != task.id && !depends_transitively(task, other, &by_id) && !depends_transitively(by_id[other], &task.id, &by_id) {
-                    return Err(OrchestratorError::Invalid(format!("parallel tasks conflict on target path: {path}")));
+            for (other_path, other_id) in &writes {
+                if other_id != &task.id
+                    && path_scopes_overlap(path, other_path)
+                    && !depends_transitively(task, other_id, &by_id)
+                    && !depends_transitively(by_id[other_id], &task.id, &by_id)
+                {
+                    return Err(OrchestratorError::Invalid(format!("parallel tasks conflict on overlapping target paths: {path} and {other_path}")));
                 }
             }
+            writes.push((path, &task.id));
         }
         for dep in &task.depends_on {
             if !by_id.contains_key(dep.as_str()) {
@@ -496,6 +550,11 @@ fn depends_transitively(task: &Task, target: &str, tasks: &BTreeMap<&str, &Task>
         }
     }
     false
+}
+fn path_scopes_overlap(left: &str, right: &str) -> bool {
+    let left = Path::new(left);
+    let right = Path::new(right);
+    left.starts_with(right) || right.starts_with(left)
 }
 
 /// Role prompt template supplied by the embedding product; this builder never sees conversation history.
@@ -556,9 +615,57 @@ pub fn build_task_context(input: ContextInput<'_>) -> Result<String, Orchestrato
     Ok(out)
 }
 
-pub fn save_mission(project: &Path, mission: &Mission) -> Result<(), OrchestratorError> {
-    validate_dag(&mission.tasks)?;
+fn validate_mission_state(mission: &Mission) -> Result<(), OrchestratorError> {
     mission.policy.validate()?;
+    validate_dag(&mission.tasks)?;
+    let running = mission.tasks.iter().filter(|task| task.status == TaskStatus::Running).count();
+    if running > mission.policy.max_parallel as usize {
+        return Err(OrchestratorError::Invalid("running task count exceeds configured max_parallel".into()));
+    }
+    if mission.model_turns_used > mission.policy.max_total_turns {
+        return Err(OrchestratorError::Invalid("recorded model turns exceed the mission budget".into()));
+    }
+    if mission.token_usage_unknown && mission.status != Status::Blocked {
+        return Err(OrchestratorError::Invalid("unknown token usage must block the mission".into()));
+    }
+    let mut reserved_turns = 0u32;
+    let mut reserved_tokens = 0u64;
+    for task in &mission.tasks {
+        if task.status != TaskStatus::Running {
+            if task.reserved_model_turns != 0 || task.reserved_tokens != 0 {
+                return Err(OrchestratorError::Invalid(format!("non-running task {} retains a reservation", task.id)));
+            }
+            continue;
+        }
+        if task.attempts == 0 {
+            return Err(OrchestratorError::Invalid(format!("running task {} has no recorded attempt", task.id)));
+        }
+        if task.model_turns_used.saturating_add(task.reserved_model_turns) > mission.policy.max_task_turns as u32 {
+            return Err(OrchestratorError::Invalid(format!("task {} exceeds its model-turn reservation", task.id)));
+        }
+        if mission.status != Status::Blocked && task.tokens_used.saturating_add(task.reserved_tokens) > mission.policy.max_task_tokens {
+            return Err(OrchestratorError::Invalid(format!("task {} exceeds its token reservation without blocking the mission", task.id)));
+        }
+        if task.token_usage_unknown && !mission.token_usage_unknown {
+            return Err(OrchestratorError::Invalid(format!("task {} has unknown usage but the mission does not", task.id)));
+        }
+        reserved_turns = reserved_turns.saturating_add(task.reserved_model_turns);
+        reserved_tokens = reserved_tokens.saturating_add(task.reserved_tokens);
+    }
+    if mission.model_turns_used.saturating_add(reserved_turns) > mission.policy.max_total_turns {
+        return Err(OrchestratorError::Invalid("reserved model turns exceed the remaining mission budget".into()));
+    }
+    if mission.status != Status::Blocked && mission.tokens_used.saturating_add(reserved_tokens) > mission.policy.max_total_tokens {
+        return Err(OrchestratorError::Invalid("reserved tokens exceed the remaining mission budget without blocking the mission".into()));
+    }
+    if mission.tokens_used > mission.policy.max_total_tokens && mission.status != Status::Blocked {
+        return Err(OrchestratorError::Invalid("recorded token usage exceeds the mission budget without blocking the mission".into()));
+    }
+    Ok(())
+}
+
+pub fn save_mission(project: &Path, mission: &Mission) -> Result<(), OrchestratorError> {
+    validate_mission_state(mission)?;
     let bytes = serde_json::to_vec_pretty(mission).map_err(|e| OrchestratorError::Json(e.to_string()))?;
     if bytes.len() > MAX_MISSION_BYTES {
         return Err(OrchestratorError::Invalid("mission persistence exceeds size limit".into()));
@@ -595,9 +702,37 @@ pub fn load_mission(project: &Path) -> Result<Mission, OrchestratorError> {
     if mission.schema_version != SCHEMA_VERSION {
         return Err(OrchestratorError::Invalid("unsupported mission schema version".into()));
     }
-    mission.policy.validate()?;
-    validate_dag(&mission.tasks)?;
+    validate_mission_state(&mission)?;
     Ok(mission)
+}
+
+/// Held across a complete mission read-modify-write operation.
+pub struct MissionLock {
+    _file: fs::File,
+}
+
+pub fn lock_mission(project: &Path) -> Result<MissionLock, OrchestratorError> {
+    let dir = project.join("orchestrator");
+    fs::create_dir_all(&dir)?;
+    let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("mission.lock"))?;
+    file.try_lock().map_err(|error| OrchestratorError::Invalid(format!("mission is being updated by another client: {error}")))?;
+    Ok(MissionLock { _file: file })
+}
+
+pub fn create_mission(project: &Path, mission: &Mission) -> Result<(), OrchestratorError> {
+    let _lock = lock_mission(project)?;
+    if project.join("orchestrator").join("mission.json").exists() {
+        return Err(OrchestratorError::Invalid("a mission already exists in this project".into()));
+    }
+    save_mission(project, mission)
+}
+
+pub fn update_mission<T>(project: &Path, update: impl FnOnce(&mut Mission) -> Result<T, OrchestratorError>) -> Result<(Mission, T), OrchestratorError> {
+    let _lock = lock_mission(project)?;
+    let mut mission = load_mission(project)?;
+    let result = update(&mut mission)?;
+    save_mission(project, &mission)?;
+    Ok((mission, result))
 }
 
 #[cfg(test)]
@@ -619,6 +754,8 @@ mod tests {
             model_turns_used: 0,
             tokens_used: 0,
             token_usage_unknown: false,
+            reserved_model_turns: 0,
+            reserved_tokens: 0,
         }
     }
     #[test]
@@ -679,6 +816,92 @@ mod tests {
         assert_eq!(mission.tasks[0].tokens_used, 21);
         assert_eq!(mission.status, Status::Blocked, "reported overage blocks the mission immediately");
         assert!(matches!(mission.remaining_budget("a"), Err(OrchestratorError::BudgetExceeded)), "token cap is enforced after usage arrives");
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_tasks_split_mission_reservations() -> Result<(), OrchestratorError> {
+        let mut policy = Policy::default();
+        policy.supervised = false;
+        policy.max_parallel = 2;
+        policy.max_total_turns = 4;
+        policy.max_total_tokens = 100;
+        let mut mission = Mission::new("split".into(), "bounded work".into(), policy)?;
+        mission.install_plan(Plan { tasks: vec![task("a", &[], "a"), task("b", &[], "b")] })?;
+        mission.start_task("a")?;
+        mission.start_task("b")?;
+        assert_eq!(mission.remaining_budget("a")?, (2, 50));
+        assert_eq!(mission.remaining_budget("b")?, (2, 50));
+        assert_eq!(mission.tasks.iter().map(|t| t.reserved_model_turns).sum::<u32>(), 4);
+        assert_eq!(mission.tasks.iter().map(|t| t.reserved_tokens).sum::<u64>(), 100);
+        Ok(())
+    }
+
+    #[test]
+    fn completing_task_releases_unused_reservation() -> Result<(), OrchestratorError> {
+        let mut policy = Policy::default();
+        policy.supervised = false;
+        policy.max_parallel = 2;
+        policy.max_total_turns = 2;
+        policy.max_total_tokens = 20;
+        let mut mission = Mission::new("release".into(), "bounded work".into(), policy)?;
+        mission.install_plan(Plan { tasks: vec![task("a", &[], "a"), task("b", &[], "b"), task("c", &[], "c")] })?;
+        mission.start_task("a")?;
+        mission.start_task("b")?;
+        mission.complete_task("a", true, None)?;
+        assert_eq!(mission.tasks[0].reserved_model_turns, 0);
+        assert_eq!(mission.tasks[0].reserved_tokens, 0);
+        mission.start_task("c")?;
+        assert_eq!(mission.remaining_budget("c")?, (1, 10));
+        Ok(())
+    }
+
+    #[test]
+    fn persisted_reservation_invariants_are_checked() -> Result<(), OrchestratorError> {
+        let mut policy = Policy::default();
+        policy.supervised = false;
+        let mut mission = Mission::new("persisted-reservations".into(), "bounded work".into(), policy)?;
+        mission.install_plan(Plan { tasks: vec![task("a", &[], "a.rs")] })?;
+        mission.start_task("a")?;
+        validate_mission_state(&mission)?;
+
+        let mut orphaned = mission.clone();
+        orphaned.tasks[0].status = TaskStatus::Pending;
+        assert!(validate_mission_state(&orphaned).is_err(), "a non-running task cannot retain a reservation");
+
+        let mut over_reserved = mission.clone();
+        over_reserved.tasks[0].reserved_model_turns = over_reserved.tasks[0].reserved_model_turns.saturating_add(1);
+        assert!(validate_mission_state(&over_reserved).is_err(), "task reservations must fit its remaining cap");
+
+        let mut over_parallel = mission;
+        let mut second = task("b", &[], "b.rs");
+        second.status = TaskStatus::Running;
+        second.attempts = 1;
+        second.reserved_model_turns = 1;
+        second.reserved_tokens = 1;
+        over_parallel.tasks.push(second);
+        assert!(validate_mission_state(&over_parallel).is_err(), "persisted workers cannot exceed max_parallel");
+        Ok(())
+    }
+
+    #[test]
+    fn exhausted_reservations_deny_another_task() -> Result<(), OrchestratorError> {
+        let mut policy = Policy::default();
+        policy.supervised = false;
+        policy.max_parallel = 2;
+        policy.max_total_turns = 2;
+        policy.max_total_tokens = 2;
+        let mut mission = Mission::new("exhausted".into(), "bounded work".into(), policy)?;
+        mission.install_plan(Plan { tasks: vec![task("a", &[], "a"), task("b", &[], "b"), task("c", &[], "c")] })?;
+        mission.start_task("a")?;
+        mission.record_model_request("a")?;
+        mission.record_token_usage("a", 1, 0, false)?;
+        mission.start_task("b")?;
+        mission.record_model_request("b")?;
+        mission.record_token_usage("b", 1, 0, false)?;
+        mission.complete_task("a", true, None)?;
+        mission.complete_task("b", true, None)?;
+        assert!(matches!(mission.start_task("c"), Err(OrchestratorError::BudgetExceeded)));
         Ok(())
     }
 

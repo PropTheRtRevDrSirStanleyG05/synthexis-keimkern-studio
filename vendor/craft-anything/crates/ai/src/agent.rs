@@ -335,6 +335,10 @@ pub struct LoopConfig {
     pub spend_gate: Option<Arc<crate::rebuild::ledger::SpendGate>>,
     /// Present only for isolated task workers; ordinary chats keep their existing limits.
     pub execution_budget: Option<ExecutionBudget>,
+    /// Persist a task's model-turn reservation consumption before its provider request is sent.
+    pub model_request_hook: Option<Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>>,
+    /// Persist provider-reported usage before the worker continues or saves its transcript.
+    pub model_usage_hook: Option<Arc<dyn Fn(u64, u64, bool) -> Result<(), String> + Send + Sync>>,
 }
 
 impl Default for LoopConfig {
@@ -354,6 +358,8 @@ impl Default for LoopConfig {
             project: None,
             spend_gate: None,
             execution_budget: None,
+            model_request_hook: None,
+            model_usage_hook: None,
         }
     }
 }
@@ -628,6 +634,17 @@ impl AgentLoop {
             let usage_unknown = request_input == 0 || result.usage.output_tokens == 0;
             if self.cfg.execution_budget.is_some() {
                 let request_tokens = request_input.saturating_add(result.usage.output_tokens);
+                if let Some(hook) = &self.cfg.model_usage_hook
+                    && let Err(message) = hook(request_input, result.usage.output_tokens, usage_unknown)
+                {
+                    self.history.push(result.message);
+                    self.emit(AgentEvent::Error {
+                        message: format!("Could not durably record worker token usage: {message}"),
+                        remediation: Some("Inspect the task's saved mission and worker transcript before resuming.".into()),
+                        log: None,
+                    });
+                    break;
+                }
                 self.emit(AgentEvent::ModelUsage { input_tokens: request_input, output_tokens: result.usage.output_tokens, tokens_unknown: usage_unknown });
                 if usage_unknown {
                     self.execution_tokens_unknown = true;
@@ -1005,6 +1022,16 @@ impl AgentLoop {
             let local = slot.local;
             *self.asked.lock().unwrap_or_else(PoisonError::into_inner) = Asked { backend: slot.name.clone(), got_429: false };
             if self.cfg.execution_budget.is_some() {
+                if let Some(hook) = &self.cfg.model_request_hook
+                    && let Err(message) = hook(&slot.name)
+                {
+                    let _ = events.send(AgentEvent::Error {
+                        message: format!("Could not durably reserve the worker model request: {message}"),
+                        remediation: Some("Inspect the mission lock and task budget, then retry if the task is still ready.".into()),
+                        log: None,
+                    });
+                    return None;
+                }
                 self.execution_turns = self.execution_turns.saturating_add(1);
                 let _ = events.send(AgentEvent::ModelRequestStarted { backend: slot.name.clone() });
             }
@@ -1036,6 +1063,16 @@ impl AgentLoop {
                 Ok(r) => return Some(r),
                 Err(e) if !crate::http::never_answered(&e) => {
                     let name = slot.name.clone();
+                    if let Some(hook) = &self.cfg.model_usage_hook {
+                        if let Err(message) = hook(0, 0, true) {
+                            self.emit(AgentEvent::Error {
+                                message: format!("The provider request failed and its unknown usage could not be durably recorded: {message}"),
+                                remediation: Some("Treat this task budget as blocked and inspect provider usage before resuming.".into()),
+                                log: None,
+                            });
+                            return None;
+                        }
+                    }
                     self.emit(AgentEvent::ModelUsage { input_tokens: 0, output_tokens: 0, tokens_unknown: true });
                     self.host.journal("error", json!({"backend": name, "code": e.code, "message": e.message}));
                     *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(TurnFailure::from_api(&e));
@@ -1285,9 +1322,6 @@ impl ApiConversation {
         }
         if cfg.execution_budget.is_some_and(|budget| budget.max_model_turns == 0 || budget.max_tokens == 0 || budget.max_identical_tool_calls == 0) {
             return Err(ToolError::invalid("An isolated worker needs non-zero turn, token, and repeated-call limits."));
-        }
-        if cfg.execution_budget.is_some() && cfg.transcript.is_some() {
-            return Err(ToolError::invalid("Isolated task workers cannot resume or share a conversation transcript."));
         }
         let (etx, erx) = std::sync::mpsc::channel();
         let (wtx, wrx) = std::sync::mpsc::channel::<(Option<String>, Duration)>();

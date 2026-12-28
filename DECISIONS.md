@@ -23,3 +23,25 @@
 - **Verification boundary:** Workers cannot run shell commands, builds or tests, so taskboard completion is not automatic QA. Validate changes through the recorded checks/manual review. Live small-model behavior (up to 9B) remains unverified.
 - **Scope:** CLI work is out of scope. `orchestrate_plan`, `orchestrate_step`, and `orchestrate_status` remain planning/status interfaces and do not directly launch the GUI worker.
 - **Storage after verification:** At 2026-12-28 10:25 -08:00, free space returned to **19 GB** after removing only task-created root/vendor Rust build outputs and temporary test logs; older outputs, source and Git metadata were preserved.
+
+## Final Orchestrator worker decisions — 2026-12-28
+
+- **Parallelism and isolation:** Enforce the configured `max_parallel` cap in the runtime; keep the default at one. Give each task a fresh engine/session and task-scoped context rather than sharing another worker's transcript.
+- **Persistence and recovery:** Persist per-attempt worker metadata, transcript and result under the project-local `.craft/orchestrator/workers/` tree. Resume only after explicit request and identity/mode/target validation; keep an OS lock around an attempt.
+- **App and MCP controls:** The native taskboard exposes worker status and controls. MCP start/stop/resume/write-consent/completion actions operate on the shared runtime; status polls live workers. CLI remains out of scope.
+- **QA boundary:** Keep worker access to scoped file tools only. Automatic builds/tests are not available without a safely confined execution surface; do not add unrestricted shell access. Completion therefore is not an automatic QA result.
+- **Unpublished state:** Leave the HEAD-to-working-tree patch local, uncommitted and unpublished. The patch is an exact full working-tree diff, including all 87 tracked changes and the new worker file, rather than a filtered Orchestrator-only patch.
+
+- Correction to the file count above: the final patch covers 89 tracked changed files (the 87 existing workspace changes plus the two project-note files updated here) and one untracked worker runtime. The earlier count preceded these note updates.
+
+- Final scope correction: restored 79 unrelated root Rust files whose contents exactly matched rustfmt applied to HEAD. The patch now covers 10 tracked Orchestrator-related files plus the new worker runtime; earlier 87/89-file counts are superseded. Changed-file formatting checks use Rust 2021 for the app and Rust 2024 for the vendored AI workspace.
+
+- Patch validation passed from clean HEAD, with changed-file content comparison, reverse-apply and `git diff --check`; see the manifest for the final digest.
+
+## Verifier QA execution decision — 2026-12-28
+
+- **Fixed and scoped recipe:** Give only Verifier workers `orchestrator_qa_run`, require a distinct one-run approval, and expose no model-supplied command. The sole recipe is `cargo test --workspace --locked --offline`, run from a read-only snapshot of declared project paths with the declared Cargo manifest and adjacent Cargo.lock. Refuse symlinks/sensitive inputs; use an unshared network namespace, isolated temporary home/storage, bounded process/time/output resources, and no unsandboxed fallback. Missing isolation prerequisites produce an inconclusive result.
+- **Verified execution:** Bubblewrap accepted the explicit user namespace flags; the zero-dependency fixture compiled and passed inside the sandbox. The Orchestrator suite passed **21/21** and the app-facing `keimkern-studio --tests` check passed. Targeted Rust 2021/2024 formatting and `git diff --check` passed. The full app board test failed at final `rust-lld` link with a Bus error under low disk space and did not execute; its `--tests` check passed. Only 12.3 GiB of task-created partial root target outputs were removed after the failure; earlier outputs were preserved.
+- **Evidence integrity:** Project-local QA reports and worker manifests are not tamper-resistant. A person with direct write access to those files could forge a matching report; the Bubblewrap project code cannot access those parent-project records. Do not represent this metadata as cryptographic proof.
+- **Resource boundary:** CPU and address-space rlimits apply per process rather than as aggregate CPU/memory budgets. The 10-minute process timeout and process-count cap provide stronger whole-run bounds; do not claim a strict aggregate memory/CPU cap.
+- **Scope:** Non-Linux QA remains fail-closed/inconclusive. No unrestricted shell, CLI orchestration, live-model tests or performance benchmarks were added. Keep all changes local and unpublished.

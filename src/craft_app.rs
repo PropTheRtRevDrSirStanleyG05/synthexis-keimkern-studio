@@ -1,4 +1,6 @@
-use craft_anything_ai::{AiHub, cli_agents::builder_conversation};
+use craft_anything_ai::{
+    cli_agents::builder_conversation, orchestrator::worker::OrchestratorRuntime, AiHub,
+};
 use craft_anything_engine::{Engine, Session};
 use craft_anything_ui_egui::{CraftApp, KeimKernExtension};
 use std::sync::Arc;
@@ -11,6 +13,7 @@ fn engine_and_hub() -> (Arc<Engine>, Arc<AiHub>) {
     tools.extend(craft_anything_setup::tools::specs());
     let engine = Engine::shared_with(session, tools, runtime_tools);
     let hub = Arc::new(AiHub::new(Arc::clone(&engine)));
+    OrchestratorRuntime::install(&engine, &hub);
     (engine, hub)
 }
 

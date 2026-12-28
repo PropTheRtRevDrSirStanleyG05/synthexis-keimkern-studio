@@ -1536,15 +1536,33 @@ impl AiHub {
         let budget = cfg.execution_budget.ok_or_else(|| ToolError::invalid("An Orchestrator worker must have a task execution budget."))?;
         let mut slot = self.build_model(entry)?;
         slot.max_turns = budget.max_model_turns;
+        let transcript = cfg.transcript.clone();
         let cfg = LoopConfig {
             prices: self.config().prices.clone(),
             logs: self.failure_logs(),
             fresh: true,
-            transcript: None,
+            transcript,
             lean_for_local: true,
             detach_workspace_investigation: true,
             ..cfg
         };
+        ApiConversation::start_with(host, vec![slot], cfg, std::collections::BTreeSet::from([Toolset::Build]))
+    }
+
+    /// Resume one isolated worker attempt from its own validated transcript and remaining budget.
+    pub fn resume_orchestrator_worker(&self, entry: &BackendEntry, host: Arc<dyn agent::ToolHost>, cfg: LoopConfig) -> Result<ApiConversation, ToolError> {
+        use craft_anything_engine::Toolset;
+        if entry.config.kind == BackendKind::AgentCli {
+            return Err(ToolError::invalid("Orchestrator workers require a native API backend, not a CLI agent."));
+        }
+        let budget = cfg.execution_budget.ok_or_else(|| ToolError::invalid("An Orchestrator worker must have a task execution budget."))?;
+        if cfg.transcript.is_none() || cfg.fresh {
+            return Err(ToolError::invalid("Resuming an Orchestrator worker requires its existing attempt transcript and fresh=false."));
+        }
+        let mut slot = self.build_model(entry)?;
+        slot.max_turns = budget.max_model_turns;
+        let cfg =
+            LoopConfig { prices: self.config().prices.clone(), logs: self.failure_logs(), lean_for_local: true, detach_workspace_investigation: true, ..cfg };
         ApiConversation::start_with(host, vec![slot], cfg, std::collections::BTreeSet::from([Toolset::Build]))
     }
 
