@@ -77,6 +77,7 @@ pub mod multimodal;
 pub mod multimodal_tiny;
 pub mod native_lowbit;
 pub mod natural_intent;
+mod orchestrator_board;
 pub mod paradigms_dynamics;
 pub mod paradigms_memory;
 pub mod paradigms_planning;

@@ -23,6 +23,7 @@ pub mod model;
 pub mod model_options;
 pub mod model_tools;
 pub mod openai;
+pub mod orchestrator;
 mod pace;
 pub mod price;
 pub mod prompt;

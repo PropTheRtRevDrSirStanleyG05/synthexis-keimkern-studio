@@ -83,6 +83,10 @@ pub const TOOLS: &[&str] = &[
     "rebuild_questions_list",
     "rebuild_stop",
     "rebuild_conversation_restart",
+    // Project-local orchestration state; worker policy is inherited and no target is read here.
+    "orchestrate_plan",
+    "orchestrate_step",
+    "orchestrate_status",
     // The builder's own project.
     "build_files_list",
     "build_files_search",
@@ -189,7 +193,7 @@ mod tests {
     #[test]
     fn every_engine_tool_in_the_table_exists_and_none_is_listed_twice() {
         let r = crate::Registry::with_all_tools();
-        let higher_layers = ["rebuild_", "assets_key_", "ai_", "setup_", "project_builder_"];
+        let higher_layers = ["rebuild_", "orchestrate_", "assets_key_", "ai_", "setup_", "project_builder_"];
         for id in TOOLS {
             assert!(r.get(id).is_some() || higher_layers.iter().any(|p| id.starts_with(p)), "{id} isn't a tool");
             assert_eq!(TOOLS.iter().filter(|t| *t == id).count(), 1, "{id} is listed twice");

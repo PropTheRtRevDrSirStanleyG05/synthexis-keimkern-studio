@@ -3,6 +3,7 @@ use crate::{
     fim::{FimRequest, FimSuggestion},
     fim_http::JsonFimAdapter,
     fresh_dispatch::{self, DispatchEvent, DispatchHandle, DispatchRequest},
+    orchestrator_board::OrchestratorBoard,
     pseudo_ai,
 };
 use craft_anything_ai::AiHub;
@@ -79,6 +80,7 @@ enum Page {
     Spark,
     Fim,
     Dispatch,
+    Orchestrator,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,6 +194,7 @@ pub struct KeimKernCraftExtension {
     dispatch_handoff_persisted: Option<bool>,
     dispatch_handoff_error: Option<String>,
     dispatch_approval: Option<PendingDispatchApproval>,
+    orchestrator: OrchestratorBoard,
 }
 
 impl Default for KeimKernCraftExtension {
@@ -286,6 +289,7 @@ impl Default for KeimKernCraftExtension {
             dispatch_handoff_persisted: None,
             dispatch_handoff_error: None,
             dispatch_approval: None,
+            orchestrator: OrchestratorBoard::default(),
         }
     }
 }
@@ -836,6 +840,12 @@ impl KeimKernCraftExtension {
         }
     }
 
+    fn orchestrator(&mut self, ui: &mut Ui) {
+        let engine = self.dispatch_engine.as_ref();
+        let hub = self.dispatch_hub.as_ref();
+        self.orchestrator.show(ui, engine, hub);
+    }
+
     fn nav(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
             for (page, label) in [
@@ -846,6 +856,7 @@ impl KeimKernCraftExtension {
                 (Page::Spark, "Spark Engine"),
                 (Page::Fim, "FIM Editor"),
                 (Page::Dispatch, "Fresh Dispatch"),
+                (Page::Orchestrator, "Orchestrator"),
             ] {
                 ui.selectable_value(&mut self.page, page, label);
             }
@@ -1884,6 +1895,7 @@ impl CraftExtension for KeimKernCraftExtension {
             Page::Spark => self.spark(ui),
             Page::Fim => self.fim(ui),
             Page::Dispatch => self.dispatch(ui),
+            Page::Orchestrator => self.orchestrator(ui),
         }
         if self.pseudo_rx.is_some()
             || self.api_start_rx.is_some()

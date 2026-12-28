@@ -135,6 +135,39 @@ pub fn specs() -> Vec<ToolSpec> {
             input_schema: schema_of::<CheckParams>,
             run: rebuild_check,
         },
+        ToolSpec {
+            id: "orchestrate_plan",
+            title: "Create an orchestration plan",
+            summary: "Validate and persist a bounded task DAG in this Craft project. Tasks include role, configured model snapshot, allowed target paths, and dependencies; Clean Room/Deep policy is inherited from the active session. The planner returns a task graph; it does not spawn workers itself.",
+            beginner: "Creates a saved plan of smaller tasks.",
+            toolset: Toolset::Projects,
+            effects: Effects::WRITES_FILESYSTEM,
+            requires: Requires::Nothing,
+            input_schema: schema_of::<OrchestratePlanParams>,
+            run: orchestrate_plan,
+        },
+        ToolSpec {
+            id: "orchestrate_step",
+            title: "Advance an orchestration mission",
+            summary: "Approve a supervised plan, claim one dependency-ready task and return a fresh bounded context packet, record a task result, or synthesize a finished mission. Pass evidence_ids to attach verified compact Evidence summaries; use core_evidence_browse for paged details. A host harness executes the returned packet in an isolated worker context.",
+            beginner: "Moves a saved multi-step plan forward.",
+            toolset: Toolset::Projects,
+            effects: Effects::WRITES_FILESYSTEM.union(Effects::CHANGES_UI_STATE),
+            requires: Requires::Nothing,
+            input_schema: schema_of::<OrchestrateStepParams>,
+            run: orchestrate_step,
+        },
+        ToolSpec {
+            id: "orchestrate_status",
+            title: "Show orchestration status",
+            summary: "Read the saved orchestration mission and taskboard data for a Craft project.",
+            beginner: "Shows the saved taskboard.",
+            toolset: Toolset::Projects,
+            effects: Effects::READ_ONLY.union(Effects::CARRIES_TARGET_CONTENT),
+            requires: Requires::Nothing,
+            input_schema: schema_of::<ProjectParams>,
+            run: orchestrate_status,
+        },
     ]
 }
 
@@ -654,6 +687,265 @@ fn unanswered(taken: bool, minutes: u64) -> ToolError {
     }
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct OrchestrateTaskInput {
+    id: String,
+    title: String,
+    spec: String,
+    /// One of architect, analyst, builder, verifier.
+    role: String,
+    #[serde(default)]
+    assigned_model: Option<String>,
+    #[serde(default)]
+    target_paths: Vec<String>,
+    #[serde(default)]
+    depends_on: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct OrchestratePolicyInput {
+    #[serde(default)]
+    supervised: Option<bool>,
+    #[serde(default)]
+    max_parallel: Option<u8>,
+    #[serde(default)]
+    max_retries: Option<u8>,
+    #[serde(default)]
+    max_total_turns: Option<u32>,
+    #[serde(default)]
+    max_task_turns: Option<u16>,
+    #[serde(default)]
+    max_evidence_items: Option<u8>,
+    #[serde(default)]
+    max_evidence_bytes: Option<u16>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct OrchestratePlanParams {
+    project: PathBuf,
+    mission_id: String,
+    goal: String,
+    tasks: Vec<OrchestrateTaskInput>,
+    #[serde(default)]
+    policy: Option<OrchestratePolicyInput>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct OrchestrateStepParams {
+    project: PathBuf,
+    /// approve, claim, complete, replan, or synthesize.
+    action: String,
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    success: Option<bool>,
+    #[serde(default)]
+    check_failure: Option<String>,
+    /// A concise untrusted worker/verifier outcome, compacted for later task packets.
+    #[serde(default)]
+    task_summary: Option<String>,
+    /// Saved Evidence IDs to resolve as compact citations; the full records are not embedded.
+    #[serde(default)]
+    evidence_ids: Vec<String>,
+    #[serde(default)]
+    evidence_summaries: Vec<String>,
+    #[serde(default)]
+    tasks: Vec<OrchestrateTaskInput>,
+}
+
+fn orchestrator_tool_error(error: crate::orchestrator::OrchestratorError) -> ToolError {
+    ToolError::invalid(error.to_string())
+}
+
+fn orchestrator_evidence_summaries(
+    ctx: &Ctx<'_>,
+    evidence_ids: &[String],
+    supplied: Vec<String>,
+    policy: &crate::orchestrator::Policy,
+) -> Result<Vec<String>, ToolError> {
+    let limit = policy.max_evidence_items as usize;
+    if evidence_ids.len() > limit {
+        return Err(ToolError::invalid(format!("evidence_ids exceeds the mission limit of {limit}")));
+    }
+    let mut summaries = Vec::with_capacity(limit);
+    for id in evidence_ids {
+        let record = ctx.session.resolve_evidence(id)?;
+        if !record.verify() {
+            return Err(ToolError::invalid(format!("saved Evidence record {id} failed its content check")));
+        }
+        let view = serde_json::to_string(&record.summary_view()).map_err(|error| ToolError::internal(format!("encoding Evidence summary: {error}")))?;
+        summaries.push(format!("CITATION {id}: {view} (page more detail with core_evidence_browse)"));
+    }
+    summaries.extend(supplied.into_iter().take(limit.saturating_sub(summaries.len())));
+    Ok(summaries)
+}
+
+fn orchestrator_excerpt(value: &str, max_bytes: usize) -> &str {
+    let mut end = value.len().min(max_bytes);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+fn orchestrator_role(value: &str) -> Result<crate::orchestrator::Role, ToolError> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "architect" | "planner" => Ok(crate::orchestrator::Role::Architect),
+        "analyst" | "reverse_engineer" => Ok(crate::orchestrator::Role::Analyst),
+        "builder" | "coder" => Ok(crate::orchestrator::Role::Builder),
+        "verifier" | "qa" => Ok(crate::orchestrator::Role::Verifier),
+        _ => Err(ToolError::invalid("role must be architect, analyst, builder, or verifier")),
+    }
+}
+
+fn configured_orchestrator_model(ctx: &Ctx<'_>, role: crate::orchestrator::Role) -> Option<String> {
+    let config = crate::AiConfig::from_settings(&ctx.session.settings);
+    let (key, ai_role) = match role {
+        crate::orchestrator::Role::Architect => ("lead", crate::Role::Lead),
+        crate::orchestrator::Role::Analyst => ("worker", crate::Role::Worker),
+        crate::orchestrator::Role::Builder => ("builder", crate::Role::Builder),
+        crate::orchestrator::Role::Verifier => ("reviewer", crate::Role::Reviewer),
+    };
+    let explicit = config.roles.get(key).and_then(|name| config.get(name)).filter(|entry| entry.config.enabled);
+    let local = config.enabled().find(|entry| entry.config.kind == crate::BackendKind::OpenaiCompatible);
+    explicit.or(local).or_else(|| config.backend_for(ai_role)).map(|entry| format!("{} / {}", entry.config.name, entry.config.model))
+}
+
+fn task_inputs(ctx: &Ctx<'_>, inputs: Vec<OrchestrateTaskInput>) -> Result<Vec<crate::orchestrator::Task>, ToolError> {
+    inputs
+        .into_iter()
+        .map(|input| {
+            let role = orchestrator_role(&input.role)?;
+            let assigned_model = input.assigned_model.or_else(|| configured_orchestrator_model(ctx, role));
+            Ok(crate::orchestrator::Task {
+                id: input.id,
+                title: input.title,
+                spec: input.spec,
+                role,
+                assigned_model,
+                target_paths: input.target_paths,
+                depends_on: input.depends_on,
+                status: crate::orchestrator::TaskStatus::Pending,
+                attempts: 0,
+                last_check_failure: None,
+                identical_check_failures: 0,
+            })
+        })
+        .collect()
+}
+
+fn orchestrate_plan(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: OrchestratePlanParams = parse_params(params)?;
+    let ws = open(&p.project)?;
+    let mission_path = ws.root.join("orchestrator").join("mission.json");
+    if mission_path.exists() {
+        return Err(ToolError::invalid("This project already has an orchestration mission.")
+            .with_remediation("Continue it with orchestrate_step, or create a separate mission in another Craft project."));
+    }
+    let mut policy = crate::orchestrator::Policy::default();
+    policy.clean_room = ctx.session.clean_room();
+    policy.deep_mode = !policy.clean_room && ctx.session.settings.deep_mode;
+    policy.routing = crate::orchestrator::Routing::Inherit;
+    if let Some(input) = p.policy {
+        if let Some(value) = input.supervised {
+            policy.supervised = value;
+        }
+        if let Some(value) = input.max_parallel {
+            policy.max_parallel = value;
+        }
+        if let Some(value) = input.max_retries {
+            policy.max_retries = value;
+        }
+        if let Some(value) = input.max_total_turns {
+            policy.max_total_turns = value;
+        }
+        if let Some(value) = input.max_task_turns {
+            policy.max_task_turns = value;
+        }
+        if let Some(value) = input.max_evidence_items {
+            policy.max_evidence_items = value;
+        }
+        if let Some(value) = input.max_evidence_bytes {
+            policy.max_evidence_bytes = value;
+        }
+    }
+    policy.validate().map_err(orchestrator_tool_error)?;
+    let tasks = task_inputs(ctx, p.tasks)?;
+    let mut mission = crate::orchestrator::Mission::new(p.mission_id, p.goal, policy).map_err(orchestrator_tool_error)?;
+    mission.install_plan(crate::orchestrator::Plan { tasks }).map_err(orchestrator_tool_error)?;
+    crate::orchestrator::save_mission(&ws.root, &mission).map_err(orchestrator_tool_error)?;
+    Ok(ToolOutput::Value(json!({"project": ws.root, "mission": mission})))
+}
+
+fn orchestrate_step(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: OrchestrateStepParams = parse_params(params)?;
+    let ws = open(&p.project)?;
+    let mut mission = crate::orchestrator::load_mission(&ws.root).map_err(orchestrator_tool_error)?;
+    let mut packet = None;
+    match p.action.as_str() {
+        "approve" => mission.approve_plan().map_err(orchestrator_tool_error)?,
+        "claim" => {
+            let id = p.task_id.as_deref().ok_or_else(|| ToolError::invalid("claim requires task_id"))?;
+            let task = mission.tasks.iter().find(|task| task.id == id).cloned().ok_or_else(|| ToolError::invalid("task_id was not found"))?;
+            let role_prompt = match task.role {
+                crate::orchestrator::Role::Architect => {
+                    "Planner: break the assigned bounded task into a safe, testable result; request replan rather than broaden scope."
+                }
+                crate::orchestrator::Role::Analyst => "Analyst: inspect only allowed inputs and return concise, source-cited findings; do not implement code.",
+                crate::orchestrator::Role::Builder => "Builder: make only the assigned change within target paths and return changed files plus checks.",
+                crate::orchestrator::Role::Verifier => "Verifier: independently check the assigned result against its acceptance criteria and report evidence.",
+            };
+            let instructions = format!("{role_prompt}\nMission goal: {}", mission.goal);
+            let evidence = orchestrator_evidence_summaries(ctx, &p.evidence_ids, p.evidence_summaries, &mission.policy)?;
+            let context = crate::orchestrator::build_task_context(crate::orchestrator::ContextInput {
+                role_instructions: &instructions,
+                task: &task,
+                policy: &mission.policy,
+                mission_summary: &mission.rolling_summary,
+                evidence_summaries: &evidence,
+            })
+            .map_err(orchestrator_tool_error)?;
+            mission.start_task(id).map_err(orchestrator_tool_error)?;
+            packet = Some(context);
+        }
+        "complete" => {
+            let id = p.task_id.as_deref().ok_or_else(|| ToolError::invalid("complete requires task_id"))?;
+            let success = p.success.ok_or_else(|| ToolError::invalid("complete requires success"))?;
+            mission.complete_task(id, success, p.check_failure.as_deref()).map_err(orchestrator_tool_error)?;
+            let summary = serde_json::to_string(&json!({
+                "task_id": orchestrator_excerpt(id, 64),
+                "status": if success { "succeeded" } else { "failed" },
+                "worker_summary": p.task_summary.as_deref().map(|text| orchestrator_excerpt(text, 400)),
+                "verification_note": p.check_failure.as_deref().map(|text| orchestrator_excerpt(text, 160)),
+            }))
+            .map_err(|error| ToolError::internal(format!("encoding mission summary: {error}")))?;
+            mission.update_summary(&summary).map_err(orchestrator_tool_error)?;
+        }
+        "replan" => {
+            if mission.status != crate::orchestrator::Status::NeedsReplan {
+                return Err(ToolError::invalid("replan is available only after the mission escalates to NeedsReplan"));
+            }
+            let tasks = task_inputs(ctx, p.tasks)?;
+            mission.install_plan(crate::orchestrator::Plan { tasks }).map_err(orchestrator_tool_error)?;
+        }
+        "synthesize" => mission.begin_synthesis().map_err(orchestrator_tool_error)?,
+        _ => return Err(ToolError::invalid("action must be approve, claim, complete, replan, or synthesize")),
+    }
+    crate::orchestrator::save_mission(&ws.root, &mission).map_err(orchestrator_tool_error)?;
+    Ok(ToolOutput::Value(json!({"project": ws.root, "mission": mission, "task_context": packet})))
+}
+
+fn orchestrate_status(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: ProjectParams = parse_params(params)?;
+    let ws = open(&p.project)?;
+    let mission = crate::orchestrator::load_mission(&ws.root).map_err(orchestrator_tool_error)?;
+    Ok(ToolOutput::Value(json!({"project": ws.root, "mission": mission})))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1137,5 +1429,87 @@ mod tests {
         let none = unanswered(false, 35);
         assert_eq!(none.code, ErrorCode::NotFound);
         assert!(none.message.contains("No build is running") && none.message.contains("35 minutes"), "{}", none.message);
+    }
+
+    #[test]
+    fn orchestration_tools_persist_and_advance_a_clean_room_mission() {
+        let d = tempfile::tempdir().unwrap();
+        let mut session = craft_anything_engine::testing::session();
+        session.settings.deep_mode = false;
+        assert!(session.clean_room());
+        let e = Engine::shared(session, specs());
+        let ws = Workspace::create(d.path(), "Orchestration", "A test mission", TargetRef::None).unwrap();
+        let evidence = craft_anything_engine::evidence::EvidenceBuilder::new(
+            "orchestrator_test",
+            Default::default(),
+            craft_anything_engine::evidence::Environment::builtin(true),
+        )
+        .result(json!({"contract": "the feature stays bounded"}))
+        .summary("A compact source citation for the mission.")
+        .build()
+        .unwrap();
+        let evidence_id = evidence.id.clone();
+        e.session().record(evidence).unwrap();
+        let call = |name, params| e.call(name, params, CallOptions::new(Caller::Mcp)).map(|out| out.to_json()["result"].clone());
+
+        let created = call(
+            "orchestrate_plan",
+            json!({
+                "project": ws.root,
+                "mission_id": "mission-1",
+                "goal": "Implement and verify a small feature",
+                "tasks": [{
+                    "id": "build",
+                    "title": "Build the feature",
+                    "spec": "Implement the assigned behavior and report checks",
+                    "role": "builder",
+                    "target_paths": ["src/main.rs"],
+                    "depends_on": []
+                }, {
+                    "id": "verify",
+                    "title": "Verify the feature",
+                    "spec": "Independently verify the implementation and checks",
+                    "role": "verifier",
+                    "target_paths": ["src/main.rs"],
+                    "depends_on": ["build"]
+                }]
+            }),
+        )
+        .unwrap();
+        assert_eq!(created["mission"]["policy"]["clean_room"], true);
+        assert_eq!(created["mission"]["policy"]["deep_mode"], false);
+        assert_eq!(created["mission"]["status"], "awaiting_approval");
+
+        call("orchestrate_step", json!({"project": ws.root, "action": "approve"})).unwrap();
+        let claimed = call(
+            "orchestrate_step",
+            json!({
+                "project": ws.root,
+                "action": "claim",
+                "task_id": "build",
+                "evidence_ids": [evidence_id]
+            }),
+        )
+        .unwrap();
+        assert!(claimed["task_context"].as_str().unwrap().contains("clean_room=true"));
+        assert!(claimed["task_context"].as_str().unwrap().contains(&evidence_id));
+        assert!(claimed["task_context"].as_str().unwrap().contains("A compact source citation"));
+        call(
+            "orchestrate_step",
+            json!({"project": ws.root, "action": "complete", "task_id": "build", "success": true, "task_summary": "Parser changed; focused tests passed."}),
+        )
+        .unwrap();
+        let verify = call("orchestrate_step", json!({"project": ws.root, "action": "claim", "task_id": "verify"})).unwrap();
+        assert!(verify["task_context"].as_str().unwrap().contains("Parser changed; focused tests passed."));
+        assert!(verify["task_context"].as_str().unwrap().contains("untrusted compacted outcomes"));
+        call(
+            "orchestrate_step",
+            json!({"project": ws.root, "action": "complete", "task_id": "verify", "success": true, "task_summary": "Independent checks passed."}),
+        )
+        .unwrap();
+        let finished = call("orchestrate_step", json!({"project": ws.root, "action": "synthesize"})).unwrap();
+        assert_eq!(finished["mission"]["phase"], "synthesize");
+        let status = call("orchestrate_status", json!({"project": ws.root})).unwrap();
+        assert_eq!(status["mission"]["status"], "succeeded");
     }
 }
