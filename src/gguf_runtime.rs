@@ -899,6 +899,99 @@ impl LlamaRuntime {
         )
     }
 
+    #[cfg(feature = "gguf-llama-mtmd")]
+    fn generate_vision(
+        &self,
+        prompt: &str,
+        image_buffers: &[Vec<u8>],
+        mmproj_path: &str,
+        max_tokens: usize,
+    ) -> Result<String, String> {
+        use llama_cpp_2::context::params::LlamaContextParams;
+        use llama_cpp_2::llama_batch::LlamaBatch;
+        use llama_cpp_2::model::LlamaChatMessage;
+        use llama_cpp_2::mtmd::{
+            mtmd_default_marker, MtmdBitmap, MtmdContext, MtmdContextParams, MtmdInputText,
+        };
+        use llama_cpp_2::sampling::LlamaSampler;
+        use std::ffi::CString;
+        use std::num::NonZeroU32;
+
+        if image_buffers.is_empty() || image_buffers.len() > 8 {
+            return Err("local vision accepts 1..=8 images per request".into());
+        }
+        if mmproj_path.trim().is_empty() {
+            return Err("local GGUF vision requires the matching mmproj file".into());
+        }
+        let backend = llama_backend()?;
+        let mut mtmd_params = MtmdContextParams::default();
+        mtmd_params.use_gpu = self.using_gpu;
+        mtmd_params.print_timings = false;
+        mtmd_params.n_threads = 4;
+        mtmd_params.media_marker = CString::new(mtmd_default_marker())
+            .map_err(|error| format!("invalid MTMD image marker: {error}"))?;
+        let mut mtmd = MtmdContext::init_from_file(mmproj_path, &self.model, &mtmd_params)
+            .map_err(|error| format!("could not load selected mmproj: {error}"))?;
+        if !mtmd.support_vision() {
+            return Err("selected mmproj does not support vision".into());
+        }
+        let bitmaps = image_buffers
+            .iter()
+            .map(|bytes| MtmdBitmap::from_buffer(&mtmd, bytes, false)
+                .map_err(|error| format!("could not decode image for MTMD: {error}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        let image_refs: Vec<_> = bitmaps.iter().collect();
+        let marker = mtmd_default_marker();
+        let mut user_text = prompt.to_string();
+        for _ in 0..image_refs.len() {
+            user_text.push('\n');
+            user_text.push_str(marker);
+        }
+        let chat = vec![LlamaChatMessage::new("user".to_string(), user_text)
+            .map_err(|error| format!("invalid vision chat message: {error}"))?];
+        let template = self.model.chat_template(None)
+            .map_err(|error| format!("GGUF has no usable chat template: {error}"))?;
+        let rendered = self.model.apply_chat_template(&template, &chat, true)
+            .map_err(|error| format!("could not render GGUF vision prompt: {error}"))?;
+        let chunks = mtmd.tokenize(MtmdInputText {
+            text: rendered,
+            add_special: true,
+            parse_special: true,
+        }, &image_refs).map_err(|error| format!("MTMD image tokenization failed: {error}"))?;
+        let context_size = self.context_size.clamp(512, 8192);
+        let context_params = LlamaContextParams::default()
+            .with_n_ctx(NonZeroU32::new(context_size as u32))
+            .with_n_batch(512)
+            .with_n_ubatch(256);
+        let mut context = self.model.new_context(backend, context_params)
+            .map_err(|error| format!("could not create local vision context: {error}"))?;
+        let mut position = chunks.eval_chunks(&mut mtmd, &mut context, 0, 0, 512, true)
+            .map_err(|error| format!("MTMD image evaluation failed: {error}"))?;
+        let vocab = self.model.vocab();
+        let mut sampler = LlamaSampler::chain_simple(vec![
+            LlamaSampler::top_p(0.9, 1),
+            LlamaSampler::temp(0.2),
+            LlamaSampler::dist(1234),
+        ]);
+        let mut output = Vec::new();
+        for _ in 0..max_tokens.clamp(1, 1024) {
+            let mut candidates = context.token_data_array();
+            sampler.apply(&mut candidates);
+            let token = candidates.selected_token().ok_or("MTMD vision sampler selected no token")?;
+            sampler.accept(token);
+            if vocab.is_eog(token) { break; }
+            output.extend_from_slice(&vocab.token_to_piece(token, false, None));
+            let mut batch = LlamaBatch::new(1, 1);
+            batch.add(token, position, &[0], true)
+                .map_err(|error| format!("could not queue local vision token: {error}"))?;
+            context.decode(&mut batch)
+                .map_err(|error| format!("local vision decode failed: {error}"))?;
+            position = position.saturating_add(1);
+        }
+        let answer = String::from_utf8_lossy(&output).trim().to_string();
+        if answer.is_empty() { Err("local vision model returned an empty answer".into()) } else { Ok(answer) }
+    }
+
     fn generate_inner(
         &self,
         messages: &[ChatMessage],
@@ -1772,6 +1865,30 @@ impl GgufRuntime {
                 "llama.cpp CPU inference is not compiled in; enable the gguf-llama-cpu feature"
                     .into(),
             ),
+        }
+    }
+
+    pub fn generate_vision(
+        &self,
+        prompt: &str,
+        image_buffers: &[Vec<u8>],
+        mmproj_path: &str,
+        max_tokens: usize,
+    ) -> Result<String, String> {
+        #[cfg(feature = "gguf-llama-mtmd")]
+        {
+            let engine = self.engine.lock().map_err(|_| "GGUF runtime lock poisoned".to_string())?;
+            match &*engine {
+                #[cfg(feature = "gguf-llama-cpu")]
+                InferenceEngine::Llama(runtime) => runtime.generate_vision(prompt, image_buffers, mmproj_path, max_tokens),
+                #[cfg(not(feature = "gguf-llama-cpu"))]
+                InferenceEngine::Unavailable => Err("llama.cpp CPU inference is not compiled in".into()),
+            }
+        }
+        #[cfg(not(feature = "gguf-llama-mtmd"))]
+        {
+            let _ = (prompt, image_buffers, mmproj_path, max_tokens);
+            Err("local GGUF vision is unavailable in this build; enable gguf-llama-mtmd".into())
         }
     }
 

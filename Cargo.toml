@@ -86,7 +86,7 @@ codegen-units = 1
 strip = true
 
 [features]
-default = ["gpu", "tree-sitter-symbols", "gguf-llama-cpu"]
+default = ["gpu", "tree-sitter-symbols", "gguf-llama-cpu", "gguf-llama-mtmd"]
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
 # Real symbol parsing for non-Rust languages (Rust uses syn, already a dep).
 # Grammars are C: desktop-only, heuristic fallback on Android/feature-off.
@@ -97,6 +97,7 @@ tree-sitter-symbols = ["dep:tree-sitter", "dep:tree-sitter-python",
 # llama.cpp CPU inference is enabled by default; GPU backends remain opt-in.
 # The CUDA path is inference-only and never enables GPU training.
 gguf-llama-cpu = ["dep:llama-cpp-2", "dep:llama-cpp-sys-2", "llama-cpp-2/sampler", "llama-cpp-2/jinja"]
+gguf-llama-mtmd = ["gguf-llama-cpu", "llama-cpp-2/mtmd"]
 gguf-llama-cuda = ["gguf-llama-cpu", "llama-cpp-2/cuda"]
 gguf-llama-vulkan = ["gguf-llama-cpu", "llama-cpp-2/vulkan"]
 gguf-llama-metal = ["gguf-llama-cpu", "llama-cpp-2/metal"]

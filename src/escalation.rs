@@ -3,13 +3,14 @@
 //! Tier order, exactly:
 //!   Tier 1  Pseudo-AI + Chimera + calculator grounding
 //!           (+ reasoning core) — answers first, locally.
-//!   Tier 2  No-Auth APIs + BYOK APIs — SAME tier. Outbound,
+//!   Tier 2  No-Auth APIs. Outbound,
 //!           OFF by default, explicit opt-in, disclosure of what
 //!           leaves the machine, no shared/master keys (BYOK keys
 //!           are the user's own, read from a named environment
 //!           variable and never persisted by this module), private
 //!           context/memory never sent by default.
-//!   Tier 3  Local GGUF — FINAL tier, offline last resort, lazy load.
+//!   Tier 3  BYOK APIs — optional planner/actor/vision roles.
+//!   Tier 4  Local GGUF — FINAL tier, offline last resort, lazy load.
 //!
 //! Verified answers from Tier 2 or Tier 3 distill back into Tier 1
 //! (teacher records / Titans traces) so repeats answer locally.
@@ -22,16 +23,53 @@ use std::time::Duration;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EscalationTier {
     OnePseudo,
-    TwoApi,
-    ThreeGguf,
+    TwoNoAuth,
+    ThreeByok,
+    FourGguf,
 }
 impl EscalationTier {
     pub fn label(self) -> &'static str {
         match self {
             EscalationTier::OnePseudo => "tier1-pseudo",
-            EscalationTier::TwoApi => "tier2-noauth-byok-api",
-            EscalationTier::ThreeGguf => "tier3-local-gguf-final",
+            EscalationTier::TwoNoAuth => "tier2-noauth-api",
+            EscalationTier::ThreeByok => "tier3-byok-api",
+            EscalationTier::FourGguf => "tier4-local-gguf-final",
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlanActMode {
+    #[default]
+    Shared,
+    Separate,
+}
+
+/// BYOK-only model-role selection. Missing role ids fall back to the
+/// provider's legacy `model` in shared mode, preserving old settings.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ByokTaskModels {
+    pub mode: PlanActMode,
+    pub planning_model: Option<String>,
+    pub acting_model: Option<String>,
+    pub vision_model: Option<String>,
+}
+
+impl ByokTaskModels {
+    pub fn planning<'a>(&'a self, fallback: &'a str) -> &'a str {
+        if self.mode == PlanActMode::Separate {
+            self.planning_model.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(fallback)
+        } else { fallback }
+    }
+    pub fn acting<'a>(&'a self, fallback: &'a str) -> &'a str {
+        if self.mode == PlanActMode::Separate {
+            self.acting_model.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(fallback)
+        } else { fallback }
+    }
+    pub fn vision<'a>(&'a self) -> Option<&'a str> {
+        self.vision_model.as_deref().map(str::trim).filter(|s| !s.is_empty())
     }
 }
 
@@ -55,6 +93,9 @@ pub struct ProviderConfig {
     pub api_key_env: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Role-specific models are supported only on BYOK providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_models: Option<ByokTaskModels>,
 }
 fn default_true() -> bool {
     true
@@ -71,6 +112,10 @@ pub struct EscalationConfig {
     /// current prompt leaves the machine.
     #[serde(default)]
     pub send_context: bool,
+    /// Separate consent: attached images may be sent only to the selected
+    /// BYOK vision model, never to No-Auth providers.
+    #[serde(default)]
+    pub send_images_to_byok: bool,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
     #[serde(default = "default_max_tokens")]
@@ -88,6 +133,7 @@ impl Default for EscalationConfig {
             enabled: false,
             providers: vec![Self::pollinations_preset()],
             send_context: false,
+            send_images_to_byok: false,
             timeout_secs: default_timeout_secs(),
             max_tokens: default_max_tokens(),
         }
@@ -105,6 +151,7 @@ impl EscalationConfig {
             model: "openai".into(),
             api_key_env: None,
             enabled: true,
+            task_models: None,
         }
     }
     pub fn byok_preset(name: &str, base_url: &str, model: &str, key_env: &str) -> ProviderConfig {
@@ -115,6 +162,7 @@ impl EscalationConfig {
             model: model.into(),
             api_key_env: Some(key_env.into()),
             enabled: true,
+            task_models: None,
         }
     }
     /// From environment (headless/API): KEIMKERN_ESCALATION=1 enables;
@@ -137,6 +185,7 @@ impl EscalationConfig {
                         .unwrap_or_else(|_| "openai".into()),
                     api_key_env: key_env,
                     enabled: true,
+                    task_models: None,
                 }];
             }
         }
@@ -144,10 +193,10 @@ impl EscalationConfig {
     }
     pub fn disclosure(&self) -> String {
         format!(
-            "Tier 2 API escalation is {}. When enabled, {} is sent to the configured provider(s) ({}). \
-             The provider may recall Tier 1 Pseudo-AI mid-answer (pseudo_recall, at most {} per answer): those recall requests and their Tier 1 results are also sent to the provider. \
+            "Escalation order is Pseudo-AI → No-Auth → BYOK → local GGUF. No-Auth/BYOK outbound is {}. When enabled, {} is sent to {} configured provider(s). {} \
+             A provider may recall Tier 1 Pseudo-AI mid-answer (pseudo_recall, at most {} per answer): those recall requests and their Tier 1 results are also sent to that provider. \
              Private context/memory is {} sent, and private-memory recalls are refused unless context sharing is enabled. BYOK keys are your own, read from the named environment variable, never stored or shared. \
-             Tier 3 local GGUF remains the final offline tier.",
+             Planner/actor/vision roles apply only to BYOK and local GGUF; No-Auth remains a single-model text stage.",
             if self.enabled { "ON" } else { "OFF (default)" },
             if self.send_context {
                 "the prompt plus session context"
@@ -157,9 +206,12 @@ impl EscalationConfig {
             self.providers
                 .iter()
                 .filter(|p| p.enabled)
-                .map(|p| p.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", "),
+                .count(),
+            if self.send_images_to_byok {
+                "Attached image data is sent to the selected BYOK vision model after the separate image-sharing opt-in."
+            } else {
+                "Attached images are not sent externally unless image sharing is explicitly enabled for BYOK vision."
+            },
             crate::pseudo_recall::MAX_RECALLS,
             if self.send_context { "" } else { "never" },
         )
@@ -184,6 +236,33 @@ impl EscalationConfig {
                     p.name
                 ));
             }
+            if p.kind == ProviderKind::NoAuth && p.task_models.is_some() {
+                return Err("planner, actor, and vision model roles are BYOK-only; remove task_models from No-Auth providers".into());
+            }
+            if let Some(roles) = &p.task_models {
+                for (role, value) in [
+                    ("planning", roles.planning_model.as_deref()),
+                    ("acting", roles.acting_model.as_deref()),
+                    ("vision", roles.vision_model.as_deref()),
+                ] {
+                    if let Some(value) = value {
+                        if value.trim().is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
+                            return Err(format!("BYOK {role} model id must be 1..=256 printable bytes"));
+                        }
+                    }
+                }
+                if roles.mode == PlanActMode::Separate
+                    && (roles.planning_model.as_deref().unwrap_or("").trim().is_empty()
+                        || roles.acting_model.as_deref().unwrap_or("").trim().is_empty())
+                {
+                    return Err("separate BYOK planning and acting mode requires both model ids".into());
+                }
+            }
+        }
+        if self.send_images_to_byok && !self.providers.iter().any(|p| p.enabled
+            && p.kind == ProviderKind::Byok
+            && p.task_models.as_ref().and_then(ByokTaskModels::vision).is_some()) {
+            return Err("BYOK image sharing requires an enabled BYOK provider with a selected vision model".into());
         }
         Ok(())
     }
@@ -265,6 +344,7 @@ pub struct ProviderToolCall {
 
 pub trait EscalationProvider {
     fn name(&self) -> &str;
+    fn kind(&self) -> ProviderKind { ProviderKind::NoAuth }
     fn complete(&self, req: &EscalationRequest) -> Result<String, String>;
     /// Multi-turn completion for the pseudo_recall loop. Default:
     /// single-shot providers see system context + the latest user
@@ -339,6 +419,7 @@ impl EscalationProvider for HttpProvider {
     fn name(&self) -> &str {
         &self.config.name
     }
+    fn kind(&self) -> ProviderKind { self.config.kind }
     fn health_check(&self) -> Result<(), String> {
         validate_endpoint(&self.config.base_url)?;
         let url = format!("{}/models", self.config.base_url.trim_end_matches('/'));
@@ -406,6 +487,28 @@ impl EscalationProvider for HttpProvider {
 }
 
 impl HttpProvider {
+    pub fn with_model(&self, model: &str) -> Result<Self, String> {
+        if model.trim().is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
+            return Err("model id must be 1..=256 printable bytes".into());
+        }
+        let mut config = self.config.clone();
+        config.model = model.trim().to_string();
+        Ok(Self { config, timeout_secs: self.timeout_secs, max_tokens: self.max_tokens })
+    }
+
+    /// Send an OpenAI-compatible multimodal messages array to this model.
+    /// The caller is responsible for the explicit image-sharing opt-in and
+    /// bounded, data-URL-only image extraction.
+    pub fn complete_multimodal(&self, messages: &[serde_json::Value]) -> Result<String, String> {
+        if self.config.kind != ProviderKind::Byok {
+            return Err("image requests are never sent to No-Auth providers".into());
+        }
+        let response = self.post_chat(messages, false)?;
+        response["choices"][0]["message"]["content"]
+            .as_str().map(str::to_owned).filter(|text| !text.trim().is_empty())
+            .ok_or_else(|| "vision model returned no message content".into())
+    }
+
     fn post_chat(
         &self,
         messages: &[serde_json::Value],
@@ -587,9 +690,9 @@ where
 }
 
 /// Route one request through the tiers. `tier1` is the already-tried
-/// Pseudo-AI answer (None or empty/whitespace = declined). Tier 2
-/// providers are tried in order only when outbound is enabled.
-/// Tier 3 (local GGUF) is the final closure. `distill` is called
+/// Pseudo-AI answer (None or empty/whitespace = declined). No-Auth
+/// providers are tried before BYOK when outbound is enabled.
+/// Tier 4 (local GGUF) is the final closure. `distill` is called
 /// ONLY when `verify(prompt, answer, tier)` returns true — an
 /// unverified Tier 2/3 answer is returned to the caller but never
 /// distilled into Tier 1 (bug hunt 2026-12-26: previously every
@@ -625,15 +728,24 @@ where
                 None
             },
         };
-        for provider in providers {
+        let mut ordered: Vec<&P> = providers.iter().collect();
+        ordered.sort_by_key(|provider| match provider.kind() {
+            ProviderKind::NoAuth => 0,
+            ProviderKind::Byok => 1,
+        });
+        for provider in ordered {
             match provider.complete(&outbound) {
                 Ok(text) if !text.trim().is_empty() => {
-                    if verify(&req.prompt, &text, EscalationTier::TwoApi) {
-                        distill(&req.prompt, &text, EscalationTier::TwoApi);
+                    let tier = match provider.kind() {
+                        ProviderKind::NoAuth => EscalationTier::TwoNoAuth,
+                        ProviderKind::Byok => EscalationTier::ThreeByok,
+                    };
+                    if verify(&req.prompt, &text, tier) {
+                        distill(&req.prompt, &text, tier);
                     }
                     return Ok(EscalationAnswer {
                         text,
-                        tier: EscalationTier::TwoApi,
+                        tier,
                         provider: provider.name().to_string(),
                     });
                 }
@@ -644,21 +756,21 @@ where
     }
     match tier3_gguf(req) {
         Ok(text) if !text.trim().is_empty() => {
-            if verify(&req.prompt, &text, EscalationTier::ThreeGguf) {
-                distill(&req.prompt, &text, EscalationTier::ThreeGguf);
+            if verify(&req.prompt, &text, EscalationTier::FourGguf) {
+                distill(&req.prompt, &text, EscalationTier::FourGguf);
             }
             Ok(EscalationAnswer {
                 text,
-                tier: EscalationTier::ThreeGguf,
+                tier: EscalationTier::FourGguf,
                 provider: "local-gguf".into(),
             })
         }
         Ok(_) => Err("all tiers declined (empty GGUF answer)".into()),
         Err(e) => Err(if errors.is_empty() {
-            format!("Tier 2 API escalation off/unavailable; Tier 3 GGUF: {e}")
+            format!("Tier 2 No-Auth / Tier 3 BYOK escalation off or unavailable; Tier 4 GGUF: {e}")
         } else {
             format!(
-                "Tier 2 providers failed ({}); Tier 3 GGUF: {e}",
+                "Tier 2 No-Auth / Tier 3 BYOK providers failed ({}); Tier 4 GGUF: {e}",
                 errors.join("; ")
             )
         }),
@@ -667,7 +779,7 @@ where
 
 /// Build HTTP providers from config (enabled providers only).
 pub fn http_providers(config: &EscalationConfig) -> Vec<HttpProvider> {
-    config
+    let mut providers: Vec<_> = config
         .providers
         .iter()
         .filter(|p| p.enabled)
@@ -676,7 +788,12 @@ pub fn http_providers(config: &EscalationConfig) -> Vec<HttpProvider> {
             timeout_secs: config.timeout_secs,
             max_tokens: config.max_tokens,
         })
-        .collect()
+        .collect();
+    providers.sort_by_key(|provider| match provider.config.kind {
+        ProviderKind::NoAuth => 0,
+        ProviderKind::Byok => 1,
+    });
+    providers
 }
 
 #[cfg(test)]
@@ -699,7 +816,7 @@ mod tests {
         let d = cfg.disclosure();
         assert!(d.contains("OFF (default)"), "{d}");
         assert!(d.contains("only the current prompt"), "{d}");
-        assert!(d.contains("Tier 3 local GGUF"), "{d}");
+        assert!(d.contains("BYOK → local GGUF"), "{d}");
         cfg.validate().unwrap();
     }
 
@@ -738,10 +855,10 @@ mod tests {
             |q, a, t| distilled.borrow_mut().push((q.to_string(), a.to_string(), t)),
         )
         .unwrap();
-        assert_eq!(ans.tier, EscalationTier::TwoApi);
+        assert_eq!(ans.tier, EscalationTier::TwoNoAuth);
         assert_eq!(distilled.borrow().len(), 1);
-        assert_eq!(distilled.borrow()[0].2, EscalationTier::TwoApi);
-        // Tier 2 off: straight to Tier 3 GGUF final.
+        assert_eq!(distilled.borrow()[0].2, EscalationTier::TwoNoAuth);
+        // No-Auth off: straight to the final Tier 4 GGUF.
         let off = EscalationConfig::default();
         let ans = route(
             &off,
@@ -753,8 +870,8 @@ mod tests {
             |q, a, t| distilled.borrow_mut().push((q.to_string(), a.to_string(), t)),
         )
         .unwrap();
-        assert_eq!(ans.tier, EscalationTier::ThreeGguf);
-        // Tier 2 failure falls through to Tier 3.
+        assert_eq!(ans.tier, EscalationTier::FourGguf);
+        // No-Auth failure falls through to the final GGUF tier.
         let failing = vec![MockProvider {
             name: "down".into(),
             reply: Err("connection refused".into()),
@@ -769,12 +886,55 @@ mod tests {
             |_, _, _| {},
         )
         .unwrap();
-        assert_eq!(ans.tier, EscalationTier::ThreeGguf);
+        assert_eq!(ans.tier, EscalationTier::FourGguf);
         // All fail: honest combined error.
         let err = route(&cfg, None, &failing, &req(), |_| Err("no gguf".into()), |_, _, _| true, |_, _, _| {})
             .unwrap_err();
-        assert!(err.contains("Tier 2 providers failed"), "{err}");
-        assert!(err.contains("Tier 3 GGUF"), "{err}");
+        assert!(err.contains("Tier 2 No-Auth / Tier 3 BYOK providers failed"), "{err}");
+        assert!(err.contains("Tier 4 GGUF"), "{err}");
+    }
+
+    #[test]
+    fn noauth_precedes_byok_and_byok_has_its_own_tier() {
+        struct TypedMock { name: &'static str, kind: ProviderKind, reply: &'static str }
+        impl EscalationProvider for TypedMock {
+            fn name(&self) -> &str { self.name }
+            fn kind(&self) -> ProviderKind { self.kind }
+            fn complete(&self, _req: &EscalationRequest) -> Result<String, String> { Ok(self.reply.into()) }
+        }
+        let cfg = EscalationConfig { enabled: true, ..Default::default() };
+        let providers = [
+            TypedMock { name: "byok", kind: ProviderKind::Byok, reply: "byok answer" },
+            TypedMock { name: "noauth", kind: ProviderKind::NoAuth, reply: "no-auth answer" },
+        ];
+        let noauth = route(&cfg, None, &providers, &req(), |_| Ok("gguf".into()), |_, _, _| true, |_, _, _| {}).unwrap();
+        assert_eq!(noauth.tier, EscalationTier::TwoNoAuth);
+        assert_eq!(noauth.provider, "noauth");
+        let byok_only = [TypedMock { name: "byok", kind: ProviderKind::Byok, reply: "byok answer" }];
+        let byok = route(&cfg, None, &byok_only, &req(), |_| Ok("gguf".into()), |_, _, _| true, |_, _, _| {}).unwrap();
+        assert_eq!(byok.tier, EscalationTier::ThreeByok);
+    }
+
+    #[test]
+    fn byok_roles_and_image_consent_are_validated() {
+        let mut cfg = EscalationConfig::default();
+        let mut provider = EscalationConfig::byok_preset(
+            "test-byok", "https://api.example.com/v1", "acting-model", "TEST_API_KEY",
+        );
+        provider.task_models = Some(ByokTaskModels {
+            mode: PlanActMode::Separate,
+            planning_model: Some("planning-model".into()),
+            acting_model: Some("acting-model".into()),
+            vision_model: None,
+        });
+        cfg.providers.push(provider);
+        cfg.send_images_to_byok = true;
+        assert!(cfg.validate().unwrap_err().contains("selected vision model"));
+        cfg.providers[1].task_models.as_mut().unwrap().vision_model = Some("vision-model".into());
+        cfg.validate().unwrap();
+
+        cfg.providers[0].task_models = Some(ByokTaskModels::default());
+        assert!(cfg.validate().unwrap_err().contains("roles are BYOK-only"));
     }
 
     #[test]
@@ -854,7 +1014,7 @@ mod tests {
             |q, a, t| distilled.borrow_mut().push((q.to_string(), a.to_string(), t)),
         )
         .unwrap();
-        assert_eq!(ans.tier, EscalationTier::TwoApi);
+        assert_eq!(ans.tier, EscalationTier::TwoNoAuth);
         assert!(distilled.borrow().is_empty(), "unverified distilled");
         // BYOK missing api_key_env errors instead of unauthenticated.
         let p = HttpProvider {
@@ -865,6 +1025,7 @@ mod tests {
                 model: "m".into(),
                 api_key_env: None,
                 enabled: true,
+                task_models: None,
             },
             timeout_secs: 5,
             max_tokens: 16,

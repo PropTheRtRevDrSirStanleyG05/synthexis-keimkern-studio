@@ -111,12 +111,26 @@ pub struct KeimKernCraftExtension {
     api_addr: String,
     api_token: String,
     api_escalation_enabled: bool,
-    api_provider: usize,
+    api_noauth_enabled: bool,
+    api_byok_enabled: bool,
     api_chimera_enabled: bool,
+    api_gguf_enabled: bool,
     api_checkpoint: String,
-    api_endpoint: String,
-    api_model: String,
-    api_key_env: String,
+    api_noauth_endpoint: String,
+    api_noauth_model: String,
+    api_byok_endpoint: String,
+    api_byok_model: String,
+    api_byok_key_env: String,
+    api_byok_separate_models: bool,
+    api_byok_planning_model: String,
+    api_byok_acting_model: String,
+    api_byok_vision_model: String,
+    api_send_images_to_byok: bool,
+    api_gguf_model_path: String,
+    api_gguf_planning_path: String,
+    api_gguf_vision_path: String,
+    api_gguf_mmproj_path: String,
+    api_gguf_separate_models: bool,
     api_server: Option<api::ApiServer>,
     api_start_rx: Option<Receiver<Result<api::ApiServer, String>>>,
     api_status: String,
@@ -187,12 +201,26 @@ impl Default for KeimKernCraftExtension {
             api_addr: "127.0.0.1:8765".into(),
             api_token: String::new(),
             api_escalation_enabled: false,
-            api_provider: 0,
+            api_noauth_enabled: true,
+            api_byok_enabled: false,
             api_chimera_enabled: false,
+            api_gguf_enabled: false,
             api_checkpoint: "keimkern-scaled.ckpt".into(),
-            api_endpoint: "https://text.pollinations.ai/openai".into(),
-            api_model: "openai".into(),
-            api_key_env: "OPENAI_API_KEY".into(),
+            api_noauth_endpoint: "https://text.pollinations.ai/openai".into(),
+            api_noauth_model: "openai".into(),
+            api_byok_endpoint: "https://api.openai.com/v1".into(),
+            api_byok_model: String::new(),
+            api_byok_key_env: "OPENAI_API_KEY".into(),
+            api_byok_separate_models: false,
+            api_byok_planning_model: String::new(),
+            api_byok_acting_model: String::new(),
+            api_byok_vision_model: String::new(),
+            api_send_images_to_byok: false,
+            api_gguf_model_path: String::new(),
+            api_gguf_planning_path: String::new(),
+            api_gguf_vision_path: String::new(),
+            api_gguf_mmproj_path: String::new(),
+            api_gguf_separate_models: false,
             api_server: None,
             api_start_rx: None,
             api_status: "Stopped".into(),
@@ -1137,14 +1165,17 @@ impl KeimKernCraftExtension {
         let backend_editable = self.api_server.is_none() && self.api_start_rx.is_none();
         ui.add_enabled_ui(backend_editable, |ui| {
             ComboBox::from_label("KeimKern backend")
-                .selected_text(if self.api_chimera_enabled {
-                    "Chimera checkpoint"
-                } else {
-                    "Pseudo-AI"
-                })
+                .selected_text(if self.api_gguf_enabled { "GGUF + Chimera" } else if self.api_chimera_enabled { "Chimera checkpoint" } else { "Pseudo-AI" })
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.api_chimera_enabled, false, "Pseudo-AI");
-                    ui.selectable_value(&mut self.api_chimera_enabled, true, "Chimera checkpoint");
+                    if ui.selectable_label(!self.api_chimera_enabled && !self.api_gguf_enabled, "Pseudo-AI").clicked() {
+                        self.api_chimera_enabled = false; self.api_gguf_enabled = false;
+                    }
+                    if ui.selectable_label(self.api_chimera_enabled && !self.api_gguf_enabled, "Chimera checkpoint").clicked() {
+                        self.api_chimera_enabled = true; self.api_gguf_enabled = false;
+                    }
+                    if ui.selectable_label(self.api_gguf_enabled, "GGUF + Chimera (final tier)").clicked() {
+                        self.api_chimera_enabled = true; self.api_gguf_enabled = true;
+                    }
                 });
             if self.api_chimera_enabled {
                 ui.horizontal(|ui| {
@@ -1153,36 +1184,87 @@ impl KeimKernCraftExtension {
                 });
                 ui.label("Use a saved checkpoint with a BPE tokenizer and trained JEPA predictor.");
             }
+            if self.api_gguf_enabled {
+                ui.label("GGUF is the final offline escalation tier. Choose a text model; vision also needs its compatible mmproj file.");
+                ui.horizontal(|ui| {
+                    ui.label("Acting GGUF model");
+                    ui.text_edit_singleline(&mut self.api_gguf_model_path);
+                    #[cfg(not(target_os = "android"))]
+                    if ui.button("Browse…").clicked() {
+                        if let Some(path) = rfd_17::FileDialog::new().add_filter("GGUF model", &["gguf"]).pick_file() {
+                            self.api_gguf_model_path = path.to_string_lossy().into_owned();
+                        }
+                    }
+                });
+                ui.checkbox(&mut self.api_gguf_separate_models, "Use a different GGUF model for planning");
+                if self.api_gguf_separate_models {
+                    ui.horizontal(|ui| {
+                        ui.label("Planning GGUF model");
+                        ui.text_edit_singleline(&mut self.api_gguf_planning_path);
+                        #[cfg(not(target_os = "android"))]
+                        if ui.button("Browse…").clicked() {
+                            if let Some(path) = rfd_17::FileDialog::new().add_filter("GGUF model", &["gguf"]).pick_file() {
+                                self.api_gguf_planning_path = path.to_string_lossy().into_owned();
+                            }
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Vision GGUF model (optional; defaults to acting model)");
+                    ui.text_edit_singleline(&mut self.api_gguf_vision_path);
+                    #[cfg(not(target_os = "android"))]
+                    if ui.button("Browse…").clicked() {
+                        if let Some(path) = rfd_17::FileDialog::new().add_filter("GGUF model", &["gguf"]).pick_file() {
+                            self.api_gguf_vision_path = path.to_string_lossy().into_owned();
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Vision mmproj GGUF");
+                    ui.text_edit_singleline(&mut self.api_gguf_mmproj_path);
+                    #[cfg(not(target_os = "android"))]
+                    if ui.button("Browse…").clicked() {
+                        if let Some(path) = rfd_17::FileDialog::new().add_filter("GGUF mmproj", &["gguf"]).pick_file() {
+                            self.api_gguf_mmproj_path = path.to_string_lossy().into_owned();
+                        }
+                    }
+                });
+            }
         });
         ui.checkbox(
             &mut self.api_escalation_enabled,
             "Allow explicitly configured outbound No-Auth/BYOK provider escalation",
         );
         if self.api_escalation_enabled {
-            ui.label("Disclosure: when enabled, a prompt may be sent to the selected endpoint. Session context remains off by default; BYOK secrets are read only from the named environment variable and are not saved here.");
-            ComboBox::from_label("Provider type")
-                .selected_text(if self.api_provider == 0 {
-                    "No-Auth"
-                } else {
-                    "BYOK"
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.api_provider, 0, "No-Auth");
-                    ui.selectable_value(&mut self.api_provider, 1, "BYOK");
+            ui.label("Order: Pseudo-AI → No-Auth text → BYOK planner/actor/vision → local GGUF. Session context stays off; No-Auth never receives images.");
+            ui.checkbox(&mut self.api_noauth_enabled, "Use No-Auth text provider before BYOK");
+            if self.api_noauth_enabled {
+                ui.horizontal(|ui| { ui.label("No-Auth endpoint"); ui.text_edit_singleline(&mut self.api_noauth_endpoint); });
+                ui.horizontal(|ui| { ui.label("No-Auth model"); ui.text_edit_singleline(&mut self.api_noauth_model); });
+            }
+            ui.checkbox(&mut self.api_byok_enabled, "Enable BYOK escalation after No-Auth");
+            if self.api_byok_enabled {
+                ui.horizontal(|ui| { ui.label("BYOK endpoint"); ui.text_edit_singleline(&mut self.api_byok_endpoint); });
+                ui.add_enabled_ui(!self.api_byok_separate_models, |ui| {
+                    ui.horizontal(|ui| { ui.label("BYOK model (shared planning + acting mode)"); ui.text_edit_singleline(&mut self.api_byok_model); });
                 });
-            ui.horizontal(|ui| {
-                ui.label("OpenAI-compatible endpoint");
-                ui.text_edit_singleline(&mut self.api_endpoint);
-            });
-            ui.horizontal(|ui| {
-                ui.label("Model");
-                ui.text_edit_singleline(&mut self.api_model);
-            });
-            if self.api_provider == 1 {
                 ui.horizontal(|ui| {
                     ui.label("API-key environment variable name");
-                    ui.text_edit_singleline(&mut self.api_key_env);
+                    ui.text_edit_singleline(&mut self.api_byok_key_env);
                 });
+                ui.checkbox(&mut self.api_byok_separate_models, "Use different BYOK models for planning and acting");
+                if self.api_byok_separate_models {
+                    ui.horizontal(|ui| { ui.label("Planning model ID"); ui.text_edit_singleline(&mut self.api_byok_planning_model); });
+                    ui.horizontal(|ui| { ui.label("Acting model ID"); ui.text_edit_singleline(&mut self.api_byok_acting_model); });
+                }
+                ui.horizontal(|ui| { ui.label("Vision Sub-Agent model ID (optional)"); ui.text_edit_singleline(&mut self.api_byok_vision_model); });
+                if self.api_byok_vision_model.trim().is_empty() {
+                    self.api_send_images_to_byok = false;
+                }
+                ui.add_enabled_ui(!self.api_byok_vision_model.trim().is_empty(), |ui| {
+                    ui.checkbox(&mut self.api_send_images_to_byok, "Allow attached image data to be sent to this BYOK Vision Sub-Agent");
+                });
+                ui.label("Image sharing is a separate opt-in. Only inline images on the latest user message are forwarded; no remote URLs or prior-turn images.");
             }
         }
         ui.horizontal(|ui| {
@@ -1192,36 +1274,59 @@ impl KeimKernCraftExtension {
                     config.addr = self.api_addr.trim().to_string();
                     config.token =
                         (!self.api_token.trim().is_empty()).then(|| self.api_token.clone());
-                    if self.api_chimera_enabled {
+                    if self.api_gguf_enabled {
+                        config.backend = api::BackendMode::Gguf;
+                        config.checkpoint = self.api_checkpoint.trim().to_string();
+                        config.gguf_model_path = (!self.api_gguf_model_path.trim().is_empty()).then(|| self.api_gguf_model_path.trim().to_string());
+                        config.gguf_task_models = api::GgufTaskModels {
+                            separate_planning_acting: self.api_gguf_separate_models,
+                            planning_model_path: (!self.api_gguf_planning_path.trim().is_empty()).then(|| self.api_gguf_planning_path.trim().to_string()),
+                            acting_model_path: (!self.api_gguf_model_path.trim().is_empty()).then(|| self.api_gguf_model_path.trim().to_string()),
+                            vision_model_path: (!self.api_gguf_vision_path.trim().is_empty()).then(|| self.api_gguf_vision_path.trim().to_string()),
+                            vision_mmproj_path: (!self.api_gguf_mmproj_path.trim().is_empty()).then(|| self.api_gguf_mmproj_path.trim().to_string()),
+                        };
+                    } else if self.api_chimera_enabled {
                         config.backend = api::BackendMode::Chimera;
                         config.checkpoint = self.api_checkpoint.trim().to_string();
                     } else {
                         config.backend = api::BackendMode::PseudoOnly;
                     }
-                    config.escalation.enabled = self.api_escalation_enabled;
+                    config.escalation.enabled = self.api_escalation_enabled && (self.api_noauth_enabled || self.api_byok_enabled);
                     config.escalation.send_context = false;
+                    config.escalation.send_images_to_byok = self.api_escalation_enabled && self.api_byok_enabled && self.api_send_images_to_byok;
                     if self.api_escalation_enabled {
-                        let kind = if self.api_provider == 0 {
-                            escalation::ProviderKind::NoAuth
-                        } else {
-                            escalation::ProviderKind::Byok
-                        };
-                        config.escalation.providers = vec![escalation::ProviderConfig {
-                            name: if self.api_provider == 0 {
-                                "ui-noauth"
-                            } else {
-                                "ui-byok"
-                            }
-                            .into(),
-                            kind,
-                            base_url: self.api_endpoint.trim().to_string(),
-                            model: self.api_model.trim().to_string(),
-                            api_key_env: (kind == escalation::ProviderKind::Byok)
-                                .then(|| self.api_key_env.trim().to_string()),
-                            enabled: true,
-                        }];
-                    } else {
-                        config.escalation.enabled = false;
+                        config.escalation.providers.clear();
+                        if self.api_noauth_enabled {
+                            config.escalation.providers.push(escalation::ProviderConfig {
+                                name: "ui-noauth".into(),
+                                kind: escalation::ProviderKind::NoAuth,
+                                base_url: self.api_noauth_endpoint.trim().to_string(),
+                                model: self.api_noauth_model.trim().to_string(),
+                                api_key_env: None,
+                                enabled: true,
+                                task_models: None,
+                            });
+                        }
+                        if self.api_byok_enabled {
+                            config.escalation.providers.push(escalation::ProviderConfig {
+                                name: "ui-byok".into(),
+                                kind: escalation::ProviderKind::Byok,
+                                base_url: self.api_byok_endpoint.trim().to_string(),
+                                model: if self.api_byok_separate_models {
+                                    self.api_byok_acting_model.trim().to_string()
+                                } else {
+                                    self.api_byok_model.trim().to_string()
+                                },
+                                api_key_env: Some(self.api_byok_key_env.trim().to_string()),
+                                enabled: true,
+                                task_models: Some(escalation::ByokTaskModels {
+                                    mode: if self.api_byok_separate_models { escalation::PlanActMode::Separate } else { escalation::PlanActMode::Shared },
+                                    planning_model: self.api_byok_separate_models.then(|| self.api_byok_planning_model.trim().to_string()),
+                                    acting_model: self.api_byok_separate_models.then(|| self.api_byok_acting_model.trim().to_string()),
+                                    vision_model: (!self.api_byok_vision_model.trim().is_empty()).then(|| self.api_byok_vision_model.trim().to_string()),
+                                }),
+                            });
+                        }
                     }
                     let (tx, rx) = mpsc::channel();
                     self.api_start_rx = Some(rx);
@@ -1382,6 +1487,7 @@ impl KeimKernCraftExtension {
                             api_key_env: (kind == escalation::ProviderKind::Byok)
                                 .then_some(key_env),
                             enabled: true,
+                            task_models: None,
                         };
                         Box::new(code3d::HttpSceneProvider {
                             inner: escalation::HttpProvider {
