@@ -147,6 +147,7 @@ pub struct KeimKernCraftExtension {
     fim_model: String,
     fim_endpoint: String,
     fim_key_env: String,
+    fim_open_rx: Option<Receiver<Result<(PathBuf, String), String>>>,
     fim_rx: Option<Receiver<Result<FimSuggestion, String>>>,
     fim_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     fim_suggestion: Option<FimSuggestion>,
@@ -222,6 +223,7 @@ impl Default for KeimKernCraftExtension {
             fim_model: "local-fim-model".into(),
             fim_endpoint: "http://127.0.0.1:8766/v1/fim".into(),
             fim_key_env: "KEIMKERN_FIM_API_KEY".into(),
+            fim_open_rx: None,
             fim_rx: None,
             fim_cancel: None,
             fim_suggestion: None,
@@ -381,6 +383,36 @@ impl KeimKernCraftExtension {
                     self.scene_status =
                         "Android document-provider request stopped unexpectedly.".into();
                     self.android_save_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.fim_open_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.fim_open_rx = None;
+                    match result {
+                        Ok((path, text)) => {
+                            if let Some(cancel) = &self.fim_cancel {
+                                cancel.store(true, std::sync::atomic::Ordering::Release);
+                            }
+                            self.fim_path = Some(path);
+                            self.fim_text = text;
+                            let end = self.fim_text.len();
+                            self.fim_selection = end..end;
+                            self.fim_version = self.fim_version.wrapping_add(1);
+                            self.fim_suggestion = None;
+                            self.fim_dirty = false;
+                            self.fim_status = "File opened".into();
+                        }
+                        Err(error) => self.fim_status = error,
+                    }
+                    ui.ctx().request_repaint();
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.fim_open_rx = None;
+                    self.fim_status = "Android file-open worker stopped unexpectedly.".into();
+                    ui.ctx().request_repaint();
                 }
                 Err(TryRecvError::Empty) => {}
             }
@@ -758,7 +790,14 @@ impl KeimKernCraftExtension {
             self.fim_suggestion = None;
             self.fim_status = "FIM disabled; in-flight result will be discarded".into();
         }
-        if ui.button("Open local source file…").clicked() {
+        if ui
+            .add_enabled(
+                self.fim_open_rx.is_none(),
+                egui_37::Button::new("Open local source file…"),
+            )
+            .clicked()
+        {
+            #[cfg(not(target_os = "android"))]
             if let Some(path) = rfd_17::FileDialog::new().pick_file() {
                 match std::fs::read_to_string(&path) {
                     Ok(text) => {
@@ -775,6 +814,45 @@ impl KeimKernCraftExtension {
                         self.fim_status = "File opened".into();
                     }
                     Err(e) => self.fim_status = format!("Could not open file: {e}"),
+                }
+            }
+            #[cfg(target_os = "android")]
+            {
+                let request = crate::android_picker::PickerRequest {
+                    mode: crate::android_picker::MODE_FILE,
+                    mime_types: "*/*".into(),
+                    allow_multiple: false,
+                    title: "Open source file for FIM".into(),
+                    suggested_name: String::new(),
+                    destination_directory: String::new(),
+                    save_payload: String::new(),
+                    backup_path: String::new(),
+                };
+                match crate::android_picker::start_picker(request) {
+                    Ok(picker_rx) => {
+                        let (tx, rx) = mpsc::channel();
+                        std::thread::spawn(move || {
+                            let result = picker_rx
+                                .recv()
+                                .map_err(|_| {
+                                    "Android document picker stopped before returning a file."
+                                        .to_owned()
+                                })
+                                .and_then(|selection| selection)
+                                .and_then(|paths| {
+                                    let path = paths.into_iter().next().ok_or_else(|| {
+                                        "No source file was selected for FIM.".to_owned()
+                                    })?;
+                                    let text = std::fs::read_to_string(&path)
+                                        .map_err(|error| format!("Could not open file: {error}"))?;
+                                    Ok((path, text))
+                                });
+                            let _ = tx.send(result);
+                        });
+                        self.fim_open_rx = Some(rx);
+                        self.fim_status = "Waiting for Android document selection…".into();
+                    }
+                    Err(error) => self.fim_status = format!("Could not open file: {error}"),
                 }
             }
         }
@@ -1620,6 +1698,7 @@ impl CraftExtension for KeimKernCraftExtension {
             || self.api_start_rx.is_some()
             || self.scene_busy
             || self.spark_busy
+            || self.fim_open_rx.is_some()
             || self.fim_rx.is_some()
             || self.dispatch_handle.is_some()
         {
