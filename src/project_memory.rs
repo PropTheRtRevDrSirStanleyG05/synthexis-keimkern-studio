@@ -7,6 +7,7 @@ use std::{
 const VERSION: u32 = 1;
 const MAX_BYTES: u64 = 256 * 1024;
 const MAX_ITEMS: usize = 128;
+const MAX_HANDOFF_CONSTRAINTS: usize = 256;
 const MAX_TEXT: usize = 4096;
 const STORE: &str = "memory.json";
 
@@ -53,6 +54,23 @@ pub struct FileContract {
 pub struct CheckEvidence {
     pub command: String,
     pub result: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HandoffCheckEvidence {
+    pub command: String,
+    pub result: String,
+    pub evidence_id: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TypedHandoff {
+    pub task_id: String,
+    pub base_commit: String,
+    pub goal: String,
+    pub constraints: Vec<String>,
+    pub changed_files: Vec<String>,
+    pub verified_checks: Vec<HandoffCheckEvidence>,
+    pub open_blocker: Option<String>,
+    pub next_action: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PlanStep {
@@ -107,6 +125,8 @@ struct StoreData {
     version: u32,
     patterns: Vec<AcceptedPattern>,
     checkpoints: Vec<Checkpoint>,
+    #[serde(default)]
+    handoffs: Vec<TypedHandoff>,
 }
 impl Default for StoreData {
     fn default() -> Self {
@@ -114,6 +134,7 @@ impl Default for StoreData {
             version: VERSION,
             patterns: vec![],
             checkpoints: vec![],
+            handoffs: vec![],
         }
     }
 }
@@ -167,7 +188,10 @@ impl ProjectMemory {
         if s.version != VERSION {
             return Err(Error::Invalid("unsupported schema version"));
         }
-        if s.patterns.len() > MAX_ITEMS || s.checkpoints.len() > MAX_ITEMS {
+        if s.patterns.len() > MAX_ITEMS
+            || s.checkpoints.len() > MAX_ITEMS
+            || s.handoffs.len() > MAX_ITEMS
+        {
             return Err(Error::Invalid("item count exceeds limit"));
         }
         for p in &s.patterns {
@@ -180,6 +204,73 @@ impl ProjectMemory {
                 &p.content_fingerprint,
             ] {
                 text(x)?;
+            }
+        }
+        let mut handoff_ids = std::collections::HashSet::new();
+        for handoff in &s.handoffs {
+            for x in [
+                &handoff.task_id,
+                &handoff.base_commit,
+                &handoff.goal,
+                &handoff.next_action,
+            ] {
+                text(x)?;
+                if x.trim().is_empty() {
+                    return Err(Error::Invalid("handoff required text is empty"));
+                }
+            }
+            if !handoff_ids.insert(&handoff.task_id) {
+                return Err(Error::Invalid("duplicate handoff task id"));
+            }
+            if handoff.constraints.len() > MAX_HANDOFF_CONSTRAINTS
+                || handoff.changed_files.len() > MAX_ITEMS
+                || handoff.verified_checks.len() > MAX_ITEMS
+            {
+                return Err(Error::Invalid("handoff item count exceeds limit"));
+            }
+            for constraint in &handoff.constraints {
+                text(constraint)?;
+                if constraint.trim().is_empty() {
+                    return Err(Error::Invalid("handoff constraint is empty"));
+                }
+            }
+            let mut changed_files = std::collections::HashSet::new();
+            for path in &handoff.changed_files {
+                valid_relative(path)?;
+                let mut current = self.root.clone();
+                for component in Path::new(path).components() {
+                    if let Component::Normal(name) = component {
+                        current.push(name);
+                        if let Ok(metadata) = fs::symlink_metadata(&current) {
+                            if metadata.file_type().is_symlink() {
+                                return Err(Error::Invalid("handoff path crosses symlink"));
+                            }
+                        }
+                    }
+                }
+                if path.contains('\\')
+                    || path.contains(':')
+                    || path.chars().any(char::is_control)
+                    || !changed_files.insert(path)
+                {
+                    return Err(Error::Invalid(
+                        "handoff changed-file path is invalid or duplicated",
+                    ));
+                }
+            }
+            for check in &handoff.verified_checks {
+                for x in [&check.command, &check.result, &check.evidence_id] {
+                    text(x)?;
+                    if x.trim().is_empty() {
+                        return Err(Error::Invalid("handoff check evidence is incomplete"));
+                    }
+                }
+            }
+            if let Some(blocker) = &handoff.open_blocker {
+                text(blocker)?;
+                if blocker.trim().is_empty() {
+                    return Err(Error::Invalid("handoff blocker is empty"));
+                }
             }
         }
         for c in &s.checkpoints {
@@ -344,11 +435,57 @@ impl ProjectMemory {
         s.checkpoints.push(c);
         self.save(&s)
     }
+    pub fn save_handoff(&self, handoff: TypedHandoff) -> Result<(), Error> {
+        self.validate_handoff(&handoff)?;
+        let mut s = self.load()?;
+        if !s
+            .handoffs
+            .iter()
+            .any(|saved| saved.task_id == handoff.task_id)
+            && s.handoffs.len() >= MAX_ITEMS
+        {
+            return Err(Error::Invalid("handoff limit reached"));
+        }
+        s.handoffs.retain(|saved| saved.task_id != handoff.task_id);
+        s.handoffs.push(handoff);
+        self.save(&s)
+    }
+    pub fn load_handoffs(&self) -> Result<Vec<TypedHandoff>, Error> {
+        Ok(self.load()?.handoffs)
+    }
+    fn validate_handoff(&self, handoff: &TypedHandoff) -> Result<(), Error> {
+        self.validate(&StoreData {
+            version: VERSION,
+            patterns: vec![],
+            checkpoints: vec![],
+            handoffs: vec![handoff.clone()],
+        })?;
+        for path in &handoff.changed_files {
+            let relative = Path::new(path);
+            let full = self.root.join(relative);
+            let mut current = self.root.clone();
+            for component in relative.components() {
+                if let Component::Normal(name) = component {
+                    current.push(name);
+                    if let Ok(metadata) = fs::symlink_metadata(&current) {
+                        if metadata.file_type().is_symlink() {
+                            return Err(Error::Invalid("handoff path crosses symlink"));
+                        }
+                    }
+                }
+            }
+            if !full.starts_with(&self.root) {
+                return Err(Error::Invalid("handoff path escapes root"));
+            }
+        }
+        Ok(())
+    }
     fn validate_checkpoint(&self, c: &Checkpoint) -> Result<(), Error> {
         self.validate(&StoreData {
             version: VERSION,
             patterns: vec![],
             checkpoints: vec![c.clone()],
+            handoffs: vec![],
         })?;
         for f in &c.files {
             let p = Path::new(&f.path);
@@ -582,6 +719,57 @@ mod tests {
         )
         .unwrap();
         assert!(m.inspect_patterns("", " ").is_err());
+        fs::remove_dir_all(p).unwrap();
+    }
+
+    #[test]
+    fn typed_handoff_roundtrip_and_v1_backward_compatibility() {
+        let p = root();
+        let m = ProjectMemory::open(&p).unwrap();
+        fs::write(
+            m.store_path(),
+            br#"{"version":1,"patterns":[],"checkpoints":[]}"#,
+        )
+        .unwrap();
+        assert!(m.load_handoffs().unwrap().is_empty());
+
+        let handoff = TypedHandoff {
+            task_id: "dispatch-1".into(),
+            base_commit: "abc".into(),
+            goal: "Add a parser check".into(),
+            constraints: vec!["Scope: src/parser.rs".into()],
+            changed_files: vec!["src/parser.rs".into()],
+            verified_checks: vec![HandoffCheckEvidence {
+                command: "cargo test parser".into(),
+                result: "ACP completed; test result: ok".into(),
+                evidence_id: "call-1".into(),
+            }],
+            open_blocker: None,
+            next_action: "Review the diff".into(),
+        };
+        m.save_handoff(handoff.clone()).unwrap();
+        assert_eq!(m.load_handoffs().unwrap(), vec![handoff]);
+        fs::remove_dir_all(p).unwrap();
+    }
+
+    #[test]
+    fn typed_handoff_rejects_unsafe_or_unsupported_claim_paths() {
+        let p = root();
+        let m = ProjectMemory::open(&p).unwrap();
+        let mut handoff = TypedHandoff {
+            task_id: "dispatch-2".into(),
+            base_commit: "abc".into(),
+            goal: "Inspect result".into(),
+            constraints: vec![],
+            changed_files: vec!["../outside.rs".into()],
+            verified_checks: vec![],
+            open_blocker: Some("No explicit successful check output was observed".into()),
+            next_action: "Run focused checks".into(),
+        };
+        assert!(m.save_handoff(handoff.clone()).is_err());
+        handoff.changed_files = vec!["src\\escape.rs".into()];
+        assert!(m.save_handoff(handoff).is_err());
+        assert!(m.load_handoffs().unwrap().is_empty());
         fs::remove_dir_all(p).unwrap();
     }
 }

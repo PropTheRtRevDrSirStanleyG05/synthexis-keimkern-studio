@@ -116,6 +116,10 @@ pub struct EscalationConfig {
     /// BYOK vision model, never to No-Auth providers.
     #[serde(default)]
     pub send_images_to_byok: bool,
+    /// Separate consent to include locally generated image observations in
+    /// No-Auth text prompts. Raw image data is never sent to No-Auth.
+    #[serde(default)]
+    pub send_local_vision_summary_to_noauth: bool,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
     #[serde(default = "default_max_tokens")]
@@ -134,6 +138,7 @@ impl Default for EscalationConfig {
             providers: vec![Self::pollinations_preset()],
             send_context: false,
             send_images_to_byok: false,
+            send_local_vision_summary_to_noauth: false,
             timeout_secs: default_timeout_secs(),
             max_tokens: default_max_tokens(),
         }
@@ -193,24 +198,22 @@ impl EscalationConfig {
     }
     pub fn disclosure(&self) -> String {
         format!(
-            "Escalation order is Pseudo-AI → No-Auth → BYOK → local GGUF. No-Auth/BYOK outbound is {}. When enabled, {} is sent to {} configured provider(s). {} \
+            "Escalation order is Pseudo-AI → No-Auth → BYOK → local GGUF. No-Auth/BYOK outbound is {}. When enabled, {} is sent to {} configured provider(s). {} {} Raw image bytes and URLs are never sent to No-Auth. \
              A provider may recall Tier 1 Pseudo-AI mid-answer (pseudo_recall, at most {} per answer): those recall requests and their Tier 1 results are also sent to that provider. \
              Private context/memory is {} sent, and private-memory recalls are refused unless context sharing is enabled. BYOK keys are your own, read from the named environment variable, never stored or shared. \
-             Planner/actor/vision roles apply only to BYOK and local GGUF; No-Auth remains a single-model text stage.",
+             Planner/actor roles apply only to BYOK and local GGUF. No-Auth remains a single-model text stage; local image preprocessing is performed on-device by the Vision Sub-Agent.",
             if self.enabled { "ON" } else { "OFF (default)" },
-            if self.send_context {
-                "the prompt plus session context"
-            } else {
-                "only the current prompt"
-            },
-            self.providers
-                .iter()
-                .filter(|p| p.enabled)
-                .count(),
+            if self.send_context { "the prompt plus session context" } else { "only the current prompt" },
+            self.providers.iter().filter(|p| p.enabled).count(),
             if self.send_images_to_byok {
-                "Attached image data is sent to the selected BYOK vision model after the separate image-sharing opt-in."
+                "Attached image data may be sent only to the selected BYOK Vision Sub-Agent after separate image-sharing consent."
             } else {
-                "Attached images are not sent externally unless image sharing is explicitly enabled for BYOK vision."
+                "Attached images are not sent externally unless BYOK image sharing is explicitly enabled."
+            },
+            if self.send_local_vision_summary_to_noauth {
+                "With separate consent, local Vision Sub-Agent text observations are included in No-Auth prompts."
+            } else {
+                "Local image observations stay on-device for Pseudo-AI composition unless their separate No-Auth sharing consent is enabled."
             },
             crate::pseudo_recall::MAX_RECALLS,
             if self.send_context { "" } else { "never" },
@@ -263,6 +266,10 @@ impl EscalationConfig {
             && p.kind == ProviderKind::Byok
             && p.task_models.as_ref().and_then(ByokTaskModels::vision).is_some()) {
             return Err("BYOK image sharing requires an enabled BYOK provider with a selected vision model".into());
+        }
+        if self.send_local_vision_summary_to_noauth
+            && (!self.enabled || !self.providers.iter().any(|provider| provider.enabled && provider.kind == ProviderKind::NoAuth)) {
+            return Err("No-Auth vision-summary sharing requires outbound escalation and an enabled No-Auth provider".into());
         }
         Ok(())
     }
@@ -813,11 +820,26 @@ mod tests {
         let cfg = EscalationConfig::default();
         assert!(!cfg.enabled, "Tier 2 outbound must default OFF");
         assert!(!cfg.send_context);
+        assert!(!cfg.send_images_to_byok);
+        assert!(!cfg.send_local_vision_summary_to_noauth);
         let d = cfg.disclosure();
         assert!(d.contains("OFF (default)"), "{d}");
         assert!(d.contains("only the current prompt"), "{d}");
         assert!(d.contains("BYOK → local GGUF"), "{d}");
+        assert!(d.contains("Raw image bytes and URLs are never sent to No-Auth"), "{d}");
+        assert!(d.contains("stay on-device"), "{d}");
         cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn noauth_vision_summary_sharing_requires_an_enabled_noauth_tier() {
+        let mut cfg = EscalationConfig::default();
+        cfg.send_local_vision_summary_to_noauth = true;
+        assert!(cfg.validate().unwrap_err().contains("enabled No-Auth provider"));
+        cfg.enabled = true;
+        cfg.validate().unwrap();
+        cfg.providers[0].enabled = false;
+        assert!(cfg.validate().unwrap_err().contains("enabled No-Auth provider"));
     }
 
     #[test]
@@ -913,6 +935,20 @@ mod tests {
         let byok_only = [TypedMock { name: "byok", kind: ProviderKind::Byok, reply: "byok answer" }];
         let byok = route(&cfg, None, &byok_only, &req(), |_| Ok("gguf".into()), |_, _, _| true, |_, _, _| {}).unwrap();
         assert_eq!(byok.tier, EscalationTier::ThreeByok);
+    }
+
+    #[test]
+    fn configured_http_providers_are_sorted_noauth_before_byok() {
+        let mut cfg = EscalationConfig::default();
+        cfg.enabled = true;
+        cfg.providers = vec![
+            EscalationConfig::byok_preset("byok", "https://api.example.com/v1", "actor", "TEST_KEY"),
+            EscalationConfig::pollinations_preset(),
+        ];
+        let providers = http_providers(&cfg);
+        assert_eq!(providers.len(), 2);
+        assert_eq!(providers[0].config.kind, ProviderKind::NoAuth);
+        assert_eq!(providers[1].config.kind, ProviderKind::Byok);
     }
 
     #[test]

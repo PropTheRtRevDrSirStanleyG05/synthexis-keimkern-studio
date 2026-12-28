@@ -320,6 +320,7 @@ pub struct CheckEvidence {
     pub outcome: String,
     pub exit_code: Option<i32>,
     pub passed: bool,
+    pub evidence_id: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct EvidenceLedger {
@@ -379,7 +380,90 @@ impl EvidenceLedger {
             outcome: outcome.into(),
             exit_code: record.exit_code,
             passed: record.passed,
+            evidence_id: None,
         });
+    }
+    /// Records an ACP check only when the command is a recognized verification command and its
+    /// completed tool output contains an explicit success marker. Assistant prose is not input.
+    pub fn record_acp_check(
+        &mut self,
+        argv: &[String],
+        evidence_id: &str,
+        tool_completed: bool,
+        output: &str,
+    ) -> bool {
+        if !tool_completed || evidence_id.trim().is_empty() || argv.is_empty() {
+            return false;
+        }
+        let command = argv.join(" ");
+        let lower_command = command.to_ascii_lowercase();
+        let lower_output = output.to_ascii_lowercase();
+        let recognized = [
+            "cargo test",
+            "cargo nextest",
+            "cargo check",
+            "cargo clippy",
+            "cargo fmt",
+            "rustfmt --check",
+            "pytest",
+            "python -m pytest",
+            "npm test",
+            "pnpm test",
+            "yarn test",
+            "go test",
+            "make test",
+            "git diff --check",
+        ]
+        .iter()
+        .any(|needle| lower_command.contains(needle));
+        let failed = [
+            "test result: failed",
+            "tests failed",
+            "error:",
+            "error[e",
+            "non-zero exit",
+            "exit code: 1",
+            "exit status: 1",
+        ]
+        .iter()
+        .any(|needle| lower_output.contains(needle));
+        let success_marker = if lower_output.contains("test result: ok") {
+            Some("test result: ok")
+        } else if lower_output.contains("all tests passed") || lower_output.contains("tests passed")
+        {
+            Some("tests passed")
+        } else if lower_output.contains("finished `dev` profile")
+            || lower_output.contains("finished `release` profile")
+        {
+            Some("cargo finished profile")
+        } else if [
+            "exit code: 0",
+            "exit status: 0",
+            "exited with code 0",
+            "process exited successfully",
+            "command succeeded",
+        ]
+        .iter()
+        .any(|needle| lower_output.contains(needle))
+        {
+            Some("explicit zero-exit result")
+        } else {
+            None
+        };
+        if !recognized || failed || success_marker.is_none() {
+            return false;
+        }
+        self.checks.push(CheckEvidence {
+            argv: argv.to_vec(),
+            outcome: format!(
+                "ACP tool output explicitly reported {}",
+                success_marker.unwrap()
+            ),
+            exit_code: Some(0),
+            passed: true,
+            evidence_id: Some(evidence_id.to_owned()),
+        });
+        true
     }
 }
 #[derive(Clone, Debug)]
@@ -1774,6 +1858,17 @@ mod tests {
         ledger.record_check(&argv, &r);
         assert_eq!(ledger.checks[0].argv, argv);
         assert_eq!(ledger.checks[0].outcome, "passed");
+        let acp_test = vec!["cargo".into(), "test".into(), "parser".into()];
+        assert!(!ledger.record_acp_check(&acp_test, "call-1", true, "completed"));
+        assert!(!ledger.record_acp_check(&acp_test, "call-2", false, "test result: ok. 1 passed"));
+        assert!(ledger.record_acp_check(
+            &acp_test,
+            "call-3",
+            true,
+            "test result: ok. 1 passed; 0 failed"
+        ));
+        assert_eq!(ledger.checks[1].evidence_id.as_deref(), Some("call-3"));
+        assert!(!ledger.checks[1].outcome.is_empty());
         assert!(ledger.lsp.contains("not used"));
     }
 

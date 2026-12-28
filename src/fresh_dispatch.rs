@@ -10,6 +10,7 @@ use craft_anything_engine::{
 };
 use craft_anything_platform::process::Process;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]
 use std::fs::File;
 use std::{
@@ -27,6 +28,8 @@ const MAX_PACKET_BYTES: usize = 64 * 1024;
 const MAX_TEXT_BYTES: usize = 128 * 1024;
 const MAX_STATUS_BYTES: usize = 2048;
 const MAX_UI_EVENTS: usize = 512;
+const MAX_PENDING_TOOLS: usize = 128;
+const MAX_CHANGED_FILES: usize = 128;
 const APPROVAL_POLL: Duration = Duration::from_millis(100);
 
 pub type SessionFactory = Arc<dyn Fn(CliSpec, Approver) -> Box<dyn Conversation> + Send + Sync>;
@@ -47,6 +50,11 @@ pub enum DispatchEvent {
         packet: PathBuf,
     },
     AssistantText(String),
+    HandoffReady {
+        handoff: crate::project_memory::TypedHandoff,
+        persisted: bool,
+        persistence_error: Option<String>,
+    },
     ApprovalNeeded {
         tool: String,
         input: Value,
@@ -60,6 +68,11 @@ pub enum DispatchEvent {
         answer: String,
         detail: Option<String>,
     },
+}
+
+struct PendingToolCall {
+    tool: String,
+    command: String,
 }
 
 pub struct DispatchHandle {
@@ -289,6 +302,10 @@ fn run(
         "integration_owner": "The user reviews and integrates results. This launcher does not commit, push, merge, tag, or release.",
         "scope": scope_text.clone(),
         "acceptance_criteria": request.acceptance_criteria.clone(),
+        "completion_handoff": {
+            "fields": ["goal", "constraints", "changed_files", "verified_checks", "open_blocker", "next_action"],
+            "evidence_policy": "The host derives changed_files from git. verified_checks require completed ACP check-tool evidence with an explicit success marker; assistant prose is never verification evidence."
+        },
         "allowed_tools": [
             "Direct ACP Read/Write requests are allowed only for declared scope paths inside the worktree.",
             "ACP shell, network, and other requests require one-time user approval with the exact request shown.",
@@ -488,7 +505,7 @@ fn run(
         }
     };
     let preamble = format!(
-        "You are a fresh coding session working in the detached task worktree. No earlier agent conversation may be resumed. Use only the task packet's declared scope. Direct ACP file reads/writes outside that scope are denied. Shell, network, and other ACP requests are shown to the user for one-time approval; a Git worktree is not an OS sandbox. Do not commit, push, merge, tag, or release.\n\nTask packet:\n{}",
+        "You are a fresh coding session working in the detached task worktree. No earlier agent conversation may be resumed. Use only the task packet's declared scope. Direct ACP file reads/writes outside that scope are denied. Shell, network, and other ACP requests are shown to the user for one-time approval; a Git worktree is not an OS sandbox. Do not commit, push, merge, tag, or release. The host will create the final typed handoff from repository state and tool evidence; do not claim a check passed unless its completed tool output explicitly demonstrates success.\n\nTask packet:\n{}",
         serde_json::to_string_pretty(&packet).unwrap_or_else(|_| "{}".into())
     );
     let approver = scoped_approver(worktree.clone(), scope_paths, cancel.clone(), tx.clone());
@@ -530,6 +547,8 @@ fn run(
     let mut last_text_emit = Instant::now();
     let mut last_status_emit = Instant::now() - Duration::from_secs(1);
     let mut output_truncated = false;
+    let mut pending_tool_calls = BTreeMap::<String, PendingToolCall>::new();
+    let mut evidence_ledger = crate::repo_agent::EvidenceLedger::for_repo(&worktree);
     loop {
         if cancel.is_cancelled() {
             cancelled = true;
@@ -543,6 +562,8 @@ fn run(
                     &mut conversation,
                     &worktree,
                     &scope_text,
+                    &mut pending_tool_calls,
+                    &mut evidence_ledger,
                     &cancel,
                     &tx,
                     &mut answer,
@@ -564,6 +585,8 @@ fn run(
             &mut conversation,
             &worktree,
             &scope_text,
+            &mut pending_tool_calls,
+            &mut evidence_ledger,
             &cancel,
             &tx,
             &mut answer,
@@ -589,6 +612,32 @@ fn run(
     } else if !cancelled && !turn_done && detail.is_none() {
         detail = Some("ACP session ended without a final result.".into());
     }
+    let handoff = build_handoff(
+        &worktree,
+        &task_id,
+        &base_commit,
+        request.objective.trim(),
+        &scope_text,
+        &request.acceptance_criteria,
+        success,
+        cancelled,
+        detail.as_deref(),
+        &mut evidence_ledger,
+    );
+    let (persisted, persistence_error) = match crate::project_memory::ProjectMemory::open(&project)
+        .and_then(|memory| memory.save_handoff(handoff.clone()))
+    {
+        Ok(()) => (true, None),
+        Err(error) => (
+            false,
+            Some(format!("Project-memory save failed: {error:?}")),
+        ),
+    };
+    let _ = tx.send(DispatchEvent::HandoffReady {
+        handoff,
+        persisted,
+        persistence_error,
+    });
     send_finished(
         &tx,
         &task_id,
@@ -755,11 +804,159 @@ fn ensure_project_identity(root: &Path, expected: &str, stage: &str) -> Result<(
     Ok(())
 }
 
+fn is_shell_tool(tool: &str) -> bool {
+    let tool = tool.to_ascii_lowercase();
+    ["bash", "shell", "terminal", "command"]
+        .iter()
+        .any(|needle| tool.contains(needle))
+}
+
+fn command_from_input(input: &Value) -> Option<String> {
+    let command = input.get("command")?.as_str()?.trim();
+    if command.is_empty() || command.len() > 4096 || command.contains('\0') {
+        return None;
+    }
+    Some(command.to_owned())
+}
+
+fn build_handoff(
+    worktree: &Path,
+    task_id: &str,
+    base_commit: &str,
+    goal: &str,
+    scope: &[String],
+    acceptance_criteria: &[String],
+    success: bool,
+    cancelled: bool,
+    detail: Option<&str>,
+    evidence_ledger: &mut crate::repo_agent::EvidenceLedger,
+) -> crate::project_memory::TypedHandoff {
+    let (changed_files, changed_error) = match git_changed_files(worktree, base_commit) {
+        Ok(files) => (files, None),
+        Err(error) => (
+            Vec::new(),
+            Some(format!("Changed-file evidence unavailable: {error}")),
+        ),
+    };
+    for path in &changed_files {
+        evidence_ledger.record_file(
+            worktree,
+            path,
+            None,
+            crate::repo_agent::EvidenceStatus::Verified,
+        );
+    }
+    let verified_checks: Vec<crate::project_memory::HandoffCheckEvidence> = evidence_ledger
+        .checks
+        .iter()
+        .filter(|check| check.passed)
+        .filter_map(|check| {
+            let evidence_id = check.evidence_id.as_ref()?;
+            let command = check.argv.join(" ");
+            if command.trim().is_empty() {
+                return None;
+            }
+            Some(crate::project_memory::HandoffCheckEvidence {
+                command,
+                result: check.outcome.clone(),
+                evidence_id: evidence_id.clone(),
+            })
+        })
+        .take(MAX_CHANGED_FILES)
+        .collect();
+    let mut constraints = scope.to_vec();
+    constraints.extend(acceptance_criteria.iter().cloned());
+    let mut blockers = Vec::new();
+    if let Some(detail) = detail.filter(|_| !success || cancelled) {
+        blockers.push(detail.to_owned());
+    } else if cancelled {
+        blockers.push("Dispatch was cancelled; the worktree is preserved.".into());
+    } else if !success {
+        blockers.push("Dispatch ended without a successful final turn.".into());
+    }
+    if let Some(error) = changed_error {
+        blockers.push(error);
+    }
+    if success && verified_checks.is_empty() {
+        blockers.push("No completed ACP check call produced an explicit success marker.".into());
+    }
+    let open_blocker = if blockers.is_empty() {
+        None
+    } else {
+        Some(bound_text(&blockers.join("; "), 4096))
+    };
+    let next_action = if cancelled {
+        "Review the preserved worktree and decide whether to resume or discard it."
+    } else if open_blocker.is_some() {
+        "Resolve the recorded blocker and rerun focused checks before integration."
+    } else {
+        "Review changed files and verified check evidence before integrating."
+    };
+    crate::project_memory::TypedHandoff {
+        task_id: task_id.to_owned(),
+        base_commit: base_commit.to_owned(),
+        goal: goal.to_owned(),
+        constraints,
+        changed_files,
+        verified_checks,
+        open_blocker,
+        next_action: next_action.to_owned(),
+    }
+}
+
+fn git_changed_files(worktree: &Path, base_commit: &str) -> Result<Vec<String>, String> {
+    fn names(root: &Path, args: &[&str]) -> Result<Vec<String>, String> {
+        let output = Process::new("git")
+            .args(args)
+            .cwd(root)
+            .timeout(Duration::from_secs(30))
+            .stdout_cap(128 * 1024)
+            .stderr_cap(8 * 1024)
+            .run_checked()
+            .map_err(|error| error.message)?;
+        let text = output.stdout_text();
+        let mut paths = Vec::new();
+        for path in text.split('\0').filter(|path| !path.is_empty()) {
+            let relative = Path::new(path);
+            if relative.is_absolute()
+                || path.contains('\\')
+                || path.contains(':')
+                || path.chars().any(char::is_control)
+                || relative
+                    .components()
+                    .any(|component| !matches!(component, Component::Normal(_)))
+            {
+                return Err("Git returned a non-relative or unsupported path".into());
+            }
+            if paths.len() >= MAX_CHANGED_FILES {
+                return Err("Changed-file list exceeds the handoff limit".into());
+            }
+            paths.push(path.to_owned());
+        }
+        Ok(paths)
+    }
+    let tracked = names(worktree, &["diff", "--name-only", "-z", base_commit, "--"])?;
+    let untracked = names(
+        worktree,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )?;
+    let mut paths = tracked;
+    paths.extend(untracked);
+    paths.sort();
+    paths.dedup();
+    if paths.len() > MAX_CHANGED_FILES {
+        return Err("Changed-file list exceeds the handoff limit".into());
+    }
+    Ok(paths)
+}
+
 fn consume_events(
     events: Vec<AgentEvent>,
     conversation: &mut Box<dyn Conversation>,
     worktree: &Path,
     scope_text: &[String],
+    pending_tool_calls: &mut BTreeMap<String, PendingToolCall>,
+    evidence_ledger: &mut crate::repo_agent::EvidenceLedger,
     cancel: &CancelToken,
     tx: &mpsc::Sender<DispatchEvent>,
     answer: &mut String,
@@ -797,7 +994,22 @@ fn consume_events(
                     *emitted_events += 1;
                 }
             }
-            AgentEvent::ToolStarted { tool, .. } => {
+            AgentEvent::ToolStarted {
+                call_id,
+                tool,
+                input,
+            } => {
+                if pending_tool_calls.len() < MAX_PENDING_TOOLS && is_shell_tool(&tool) {
+                    if let Some(command) = command_from_input(&input) {
+                        pending_tool_calls.insert(
+                            call_id,
+                            PendingToolCall {
+                                tool: tool.clone(),
+                                command,
+                            },
+                        );
+                    }
+                }
                 if *emitted_events < MAX_UI_EVENTS {
                     let _ = tx.send(DispatchEvent::Status(bound_text(
                         &format!("ACP requested {tool}"),
@@ -806,7 +1018,19 @@ fn consume_events(
                     *emitted_events += 1;
                 }
             }
-            AgentEvent::ToolFinished { tool, ok, .. } => {
+            AgentEvent::ToolFinished {
+                call_id,
+                tool,
+                ok,
+                summary,
+                ..
+            } => {
+                if let Some(started) = pending_tool_calls.remove(&call_id) {
+                    if is_shell_tool(&started.tool) {
+                        let argv = vec![started.command];
+                        evidence_ledger.record_acp_check(&argv, &call_id, ok, &summary);
+                    }
+                }
                 if *emitted_events < MAX_UI_EVENTS {
                     let word = if ok { "completed" } else { "failed" };
                     let _ = tx.send(DispatchEvent::Status(format!("ACP {tool} request {word}")));
@@ -1163,6 +1387,73 @@ mod tests {
             lines(" src/lib.rs \n\n tests \n"),
             vec!["src/lib.rs".to_owned(), "tests".to_owned()]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changed_file_inventory_comes_from_git_not_assistant_text() {
+        fn git(root: &Path, args: &[&str]) -> String {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        }
+        let root = test_root();
+        git(&root, &["init", "-q"]);
+        fs::write(root.join("tracked.txt"), "base\n").unwrap();
+        git(&root, &["add", "tracked.txt"]);
+        git(
+            &root,
+            &[
+                "-c",
+                "user.name=Fresh Dispatch Test",
+                "-c",
+                "user.email=fresh-dispatch@example.test",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        );
+        let base = git(&root, &["rev-parse", "HEAD"]);
+        fs::write(root.join("tracked.txt"), "changed\n").unwrap();
+        fs::write(root.join("new.txt"), "new\n").unwrap();
+        assert_eq!(
+            git_changed_files(&root, &base).unwrap(),
+            vec!["new.txt".to_owned(), "tracked.txt".to_owned()]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn handoff_keeps_check_claims_empty_without_tool_evidence() {
+        let root = test_root();
+        let mut ledger = crate::repo_agent::EvidenceLedger::for_repo(&root);
+        let handoff = build_handoff(
+            &root,
+            "dispatch-test",
+            "base",
+            "Test the change",
+            &["src/lib.rs".into()],
+            &["the focused test passes".into()],
+            true,
+            false,
+            None,
+            &mut ledger,
+        );
+        assert!(handoff.verified_checks.is_empty());
+        assert!(handoff
+            .open_blocker
+            .as_deref()
+            .unwrap()
+            .contains("No completed ACP check call"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -126,6 +126,7 @@ pub struct KeimKernCraftExtension {
     api_byok_acting_model: String,
     api_byok_vision_model: String,
     api_send_images_to_byok: bool,
+    api_send_local_vision_summary_to_noauth: bool,
     api_gguf_model_path: String,
     api_gguf_planning_path: String,
     api_gguf_vision_path: String,
@@ -187,6 +188,9 @@ pub struct KeimKernCraftExtension {
     dispatch_detail: Option<String>,
     dispatch_success: Option<bool>,
     dispatch_cancelled: bool,
+    dispatch_handoff: Option<crate::project_memory::TypedHandoff>,
+    dispatch_handoff_persisted: Option<bool>,
+    dispatch_handoff_error: Option<String>,
     dispatch_approval: Option<PendingDispatchApproval>,
 }
 
@@ -216,6 +220,7 @@ impl Default for KeimKernCraftExtension {
             api_byok_acting_model: String::new(),
             api_byok_vision_model: String::new(),
             api_send_images_to_byok: false,
+            api_send_local_vision_summary_to_noauth: false,
             api_gguf_model_path: String::new(),
             api_gguf_planning_path: String::new(),
             api_gguf_vision_path: String::new(),
@@ -277,6 +282,9 @@ impl Default for KeimKernCraftExtension {
             dispatch_detail: None,
             dispatch_success: None,
             dispatch_cancelled: false,
+            dispatch_handoff: None,
+            dispatch_handoff_persisted: None,
+            dispatch_handoff_error: None,
             dispatch_approval: None,
         }
     }
@@ -540,6 +548,15 @@ impl KeimKernCraftExtension {
                         "Detached worktree prepared; starting a fresh ACP session.".into();
                 }
                 Ok(DispatchEvent::AssistantText(text)) => self.dispatch_answer.push_str(&text),
+                Ok(DispatchEvent::HandoffReady {
+                    handoff,
+                    persisted,
+                    persistence_error,
+                }) => {
+                    self.dispatch_handoff = Some(handoff);
+                    self.dispatch_handoff_persisted = Some(persisted);
+                    self.dispatch_handoff_error = persistence_error;
+                }
                 Ok(DispatchEvent::ApprovalNeeded { tool, input, reply }) => {
                     if let Some(previous) = self
                         .dispatch_approval
@@ -639,6 +656,9 @@ impl KeimKernCraftExtension {
                 self.dispatch_detail = None;
                 self.dispatch_success = None;
                 self.dispatch_cancelled = false;
+                self.dispatch_handoff = None;
+                self.dispatch_handoff_persisted = None;
+                self.dispatch_handoff_error = None;
                 self.dispatch_approval = None;
             }
             Err(error) => self.dispatch_status = error,
@@ -736,6 +756,42 @@ impl KeimKernCraftExtension {
                 "Result: completed"
             } else {
                 "Result: unsuccessful"
+            });
+        }
+        if let Some(handoff) = &self.dispatch_handoff {
+            ui.group(|ui| {
+                ui.strong("Evidence-backed typed handoff");
+                ui.label(format!("Goal: {}", handoff.goal));
+                ui.label("Constraints / acceptance:");
+                for constraint in handoff.constraints.iter().take(8) {
+                    ui.label(format!("• {constraint}"));
+                }
+                if handoff.constraints.len() > 8 {
+                    ui.label(format!("…and {} more", handoff.constraints.len() - 8));
+                }
+                ui.label(format!(
+                    "{} changed file(s); {} verified check(s)",
+                    handoff.changed_files.len(),
+                    handoff.verified_checks.len()
+                ));
+                for path in handoff.changed_files.iter().take(8) {
+                    ui.monospace(path);
+                }
+                if handoff.changed_files.len() > 8 {
+                    ui.label(format!("…and {} more", handoff.changed_files.len() - 8));
+                }
+                for check in &handoff.verified_checks {
+                    ui.label(format!("Verified: {} — {}", check.command, check.result));
+                }
+                if let Some(blocker) = &handoff.open_blocker {
+                    ui.label(format!("Open blocker: {blocker}"));
+                }
+                ui.label(format!("Next action: {}", handoff.next_action));
+                if self.dispatch_handoff_persisted == Some(true) {
+                    ui.label("Saved to project memory.");
+                } else if let Some(error) = &self.dispatch_handoff_error {
+                    ui.label(format!("Project-memory handoff was not saved: {error}"));
+                }
             });
         }
 
@@ -1209,8 +1265,16 @@ impl KeimKernCraftExtension {
                         }
                     });
                 }
+            }
+            if self.api_gguf_enabled || (self.api_escalation_enabled && self.api_noauth_enabled) {
+                ui.separator();
+                if self.api_gguf_enabled {
+                    ui.label("Local Vision Sub-Agent for GGUF and No-Auth image preprocessing; the final GGUF tier defaults to its acting model when no separate vision model is selected.");
+                } else {
+                    ui.label("No-Auth image turns use this on-device Vision Sub-Agent before the text provider. Select a GGUF vision model and compatible mmproj; this does not enable GGUF as the final tier.");
+                }
                 ui.horizontal(|ui| {
-                    ui.label("Vision GGUF model (optional; defaults to acting model)");
+                    ui.label("Local Vision Sub-Agent GGUF model (optional)");
                     ui.text_edit_singleline(&mut self.api_gguf_vision_path);
                     #[cfg(not(target_os = "android"))]
                     if ui.button("Browse…").clicked() {
@@ -1220,7 +1284,7 @@ impl KeimKernCraftExtension {
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Vision mmproj GGUF");
+                    ui.label("Local vision mmproj GGUF");
                     ui.text_edit_singleline(&mut self.api_gguf_mmproj_path);
                     #[cfg(not(target_os = "android"))]
                     if ui.button("Browse…").clicked() {
@@ -1236,11 +1300,25 @@ impl KeimKernCraftExtension {
             "Allow explicitly configured outbound No-Auth/BYOK provider escalation",
         );
         if self.api_escalation_enabled {
-            ui.label("Order: Pseudo-AI → No-Auth text → BYOK planner/actor/vision → local GGUF. Session context stays off; No-Auth never receives images.");
+            ui.label("Order: Pseudo-AI → No-Auth → BYOK → local GGUF. No-Auth stays a text model; images are analyzed locally first. Raw images never go to No-Auth, and sending local image observations requires separate consent.");
             ui.checkbox(&mut self.api_noauth_enabled, "Use No-Auth text provider before BYOK");
             if self.api_noauth_enabled {
                 ui.horizontal(|ui| { ui.label("No-Auth endpoint"); ui.text_edit_singleline(&mut self.api_noauth_endpoint); });
                 ui.horizontal(|ui| { ui.label("No-Auth model"); ui.text_edit_singleline(&mut self.api_noauth_model); });
+                let has_local_vision_model = !self.api_gguf_vision_path.trim().is_empty()
+                    || (self.api_gguf_enabled && !self.api_gguf_model_path.trim().is_empty());
+                let has_local_vision_pair = has_local_vision_model
+                    && !self.api_gguf_mmproj_path.trim().is_empty();
+                if !has_local_vision_pair {
+                    self.api_send_local_vision_summary_to_noauth = false;
+                }
+                ui.add_enabled_ui(has_local_vision_pair, |ui| {
+                    ui.checkbox(
+                        &mut self.api_send_local_vision_summary_to_noauth,
+                        "Allow local vision observations to be included in No-Auth prompts",
+                    );
+                });
+                ui.label("Off by default: local observations stay on-device for Pseudo-AI's final composition. On sends only the local text summary; raw image bytes/URLs remain local.");
             }
             ui.checkbox(&mut self.api_byok_enabled, "Enable BYOK escalation after No-Auth");
             if self.api_byok_enabled {
@@ -1274,17 +1352,21 @@ impl KeimKernCraftExtension {
                     config.addr = self.api_addr.trim().to_string();
                     config.token =
                         (!self.api_token.trim().is_empty()).then(|| self.api_token.clone());
+                    config.gguf_task_models = api::GgufTaskModels {
+                        separate_planning_acting: self.api_gguf_enabled && self.api_gguf_separate_models,
+                        planning_model_path: (self.api_gguf_enabled && self.api_gguf_separate_models && !self.api_gguf_planning_path.trim().is_empty())
+                            .then(|| self.api_gguf_planning_path.trim().to_string()),
+                        acting_model_path: (self.api_gguf_enabled && !self.api_gguf_model_path.trim().is_empty())
+                            .then(|| self.api_gguf_model_path.trim().to_string()),
+                        vision_model_path: (!self.api_gguf_vision_path.trim().is_empty())
+                            .then(|| self.api_gguf_vision_path.trim().to_string()),
+                        vision_mmproj_path: (!self.api_gguf_mmproj_path.trim().is_empty())
+                            .then(|| self.api_gguf_mmproj_path.trim().to_string()),
+                    };
                     if self.api_gguf_enabled {
                         config.backend = api::BackendMode::Gguf;
                         config.checkpoint = self.api_checkpoint.trim().to_string();
                         config.gguf_model_path = (!self.api_gguf_model_path.trim().is_empty()).then(|| self.api_gguf_model_path.trim().to_string());
-                        config.gguf_task_models = api::GgufTaskModels {
-                            separate_planning_acting: self.api_gguf_separate_models,
-                            planning_model_path: (!self.api_gguf_planning_path.trim().is_empty()).then(|| self.api_gguf_planning_path.trim().to_string()),
-                            acting_model_path: (!self.api_gguf_model_path.trim().is_empty()).then(|| self.api_gguf_model_path.trim().to_string()),
-                            vision_model_path: (!self.api_gguf_vision_path.trim().is_empty()).then(|| self.api_gguf_vision_path.trim().to_string()),
-                            vision_mmproj_path: (!self.api_gguf_mmproj_path.trim().is_empty()).then(|| self.api_gguf_mmproj_path.trim().to_string()),
-                        };
                     } else if self.api_chimera_enabled {
                         config.backend = api::BackendMode::Chimera;
                         config.checkpoint = self.api_checkpoint.trim().to_string();
@@ -1294,6 +1376,9 @@ impl KeimKernCraftExtension {
                     config.escalation.enabled = self.api_escalation_enabled && (self.api_noauth_enabled || self.api_byok_enabled);
                     config.escalation.send_context = false;
                     config.escalation.send_images_to_byok = self.api_escalation_enabled && self.api_byok_enabled && self.api_send_images_to_byok;
+                    config.escalation.send_local_vision_summary_to_noauth = self.api_escalation_enabled
+                        && self.api_noauth_enabled
+                        && self.api_send_local_vision_summary_to_noauth;
                     if self.api_escalation_enabled {
                         config.escalation.providers.clear();
                         if self.api_noauth_enabled {
