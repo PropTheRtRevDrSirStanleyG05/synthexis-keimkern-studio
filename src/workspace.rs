@@ -26,6 +26,9 @@ const MAX_CODE_SYMBOL_MAP_BYTES: usize = 4 * 1024;
 const MAX_CODE_REFERENCES: usize = 8_000;
 const MAX_MATCHED_SYMBOLS: usize = 12;
 const MAX_MATCHED_SYMBOL_BYTES: usize = 1_800;
+const MAX_INVENTORY_ENTRIES: usize = 24;
+const MAX_INVENTORY_BYTES: usize = 2 * 1024;
+const MAX_SYMBOL_SLICE_BYTES: usize = 512;
 
 const IGNORED_DIRS: &[&str] = &[
     ".git",
@@ -1266,6 +1269,143 @@ fn matched_code_symbol_context(index: &CodeSymbolIndex, task: &str, max_bytes: u
     }
 }
 
+fn format_project_inventory(snapshot: &ProjectSnapshot) -> String {
+    let mut output = String::new();
+    let mut total = 0usize;
+    let mut append_group = |label: &str, paths: Vec<&String>| {
+        if paths.is_empty() || total >= MAX_INVENTORY_ENTRIES {
+            return;
+        }
+        let header = format!("\n### {label}\n");
+        if output.len().saturating_add(header.len()) > MAX_INVENTORY_BYTES {
+            return;
+        }
+        output.push_str(&header);
+        for path in paths.into_iter().take(MAX_INVENTORY_ENTRIES - total) {
+            let entry = format!("- `{path}`\n");
+            if output.len().saturating_add(entry.len()) > MAX_INVENTORY_BYTES {
+                break;
+            }
+            output.push_str(&entry);
+            total += 1;
+        }
+    };
+    let tests = snapshot
+        .files
+        .iter()
+        .filter(|path| {
+            let lower = path.to_ascii_lowercase();
+            lower
+                .split('/')
+                .any(|part| matches!(part, "tests" | "test" | "__tests__"))
+                || lower.ends_with("_test.rs")
+                || lower.ends_with("_test.go")
+                || lower.ends_with(".test.js")
+                || lower.ends_with(".test.ts")
+                || lower.ends_with(".spec.js")
+                || lower.ends_with(".spec.ts")
+        })
+        .collect();
+    append_group("Likely test files (path/name heuristic)", tests);
+    let builds = snapshot
+        .files
+        .iter()
+        .filter(|path| {
+            let base = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+            matches!(
+                base.as_str(),
+                "cargo.toml"
+                    | "package.json"
+                    | "pyproject.toml"
+                    | "go.mod"
+                    | "makefile"
+                    | "cmakelists.txt"
+                    | "dockerfile"
+                    | "build.gradle"
+                    | "build.gradle.kts"
+                    | "pom.xml"
+                    | "justfile"
+            )
+        })
+        .collect();
+    append_group("Build and package files (filename heuristic)", builds);
+    let imports = snapshot
+        .files
+        .iter()
+        .filter(|path| {
+            Path::new(path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| {
+                    matches!(
+                        e.to_ascii_lowercase().as_str(),
+                        "rs" | "py"
+                            | "pyi"
+                            | "js"
+                            | "jsx"
+                            | "mjs"
+                            | "cjs"
+                            | "ts"
+                            | "tsx"
+                            | "mts"
+                            | "cts"
+                            | "go"
+                            | "java"
+                            | "kt"
+                            | "cs"
+                    )
+                })
+        })
+        .collect();
+    append_group(
+        "Import-bearing source candidates (extension heuristic)",
+        imports,
+    );
+    let canary_paths = snapshot
+        .files
+        .iter()
+        .filter(|path| {
+            let base = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+            matches!(
+                base.as_str(),
+                "rust-toolchain"
+                    | "rust-toolchain.toml"
+                    | ".nvmrc"
+                    | ".node-version"
+                    | ".python-version"
+                    | "go.mod"
+                    | "cargo.toml"
+                    | "package.json"
+                    | "pyproject.toml"
+                    | "makefile"
+                    | "justfile"
+            ) || path
+                .to_ascii_lowercase()
+                .split('/')
+                .any(|part| matches!(part, "tests" | "test" | "__tests__"))
+                || base.ends_with("_test.rs")
+                || base.ends_with("_test.go")
+                || base.ends_with(".test.ts")
+                || base.ends_with(".test.js")
+        })
+        .collect();
+    append_group("Compatibility-canary inputs (candidate toolchain/version and test entry points; inspect locally)", canary_paths);
+    output
+}
+
+fn symbol_context_slice(snapshot: &ProjectSnapshot, symbol: &SourceSymbol) -> Option<String> {
+    let content = read_project_file(&snapshot.root, &symbol.path).ok()?;
+    let lines = content.lines().collect::<Vec<_>>();
+    let start = symbol.line.saturating_sub(1);
+    if start >= lines.len() {
+        return None;
+    }
+    Some(truncate_utf8(
+        &lines[start..lines.len().min(start + 4)].join("\n"),
+        MAX_SYMBOL_SLICE_BYTES,
+    ))
+}
+
 pub fn refresh_project_context(root: &Path) -> Result<(ProjectSnapshot, String), String> {
     let snapshot = scan_project(root)?;
     let mut context = String::from(
@@ -1295,6 +1435,29 @@ pub fn refresh_project_context(root: &Path) -> Result<(ProjectSnapshot, String),
         context.push_str("No supported definitions were recognized.\n");
     } else {
         context.push_str(&symbol_map);
+    }
+    context.push_str("\n## Repository inventory (heuristics; not semantic dependency analysis; canary inputs are candidate clues, not validated commands)\n");
+    context.push_str(&format_project_inventory(&snapshot));
+    context.push_str("\n## Symbol context slices (nearby source lines; not complete bodies)\n");
+    let mut slice_bytes = 0usize;
+    for symbol in symbol_index.symbols.iter().take(8) {
+        let Some(slice) = symbol_context_slice(&snapshot, symbol) else {
+            continue;
+        };
+        let evidence = if symbol.ast_backed {
+            "Rust AST location"
+        } else {
+            "heuristic location"
+        };
+        let entry = format!(
+            "- `{}` `{}` ({}:{}; {})\n```text\n{}\n```\n",
+            symbol.qualified_name, symbol.path, symbol.line, symbol.column, evidence, slice
+        );
+        if slice_bytes.saturating_add(entry.len()) > 2 * 1024 {
+            break;
+        }
+        context.push_str(&entry);
+        slice_bytes += entry.len();
     }
     context.push_str("## File map\n");
     let file_map_start = context.len();
@@ -1598,6 +1761,28 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn repository_inventory_is_bounded_deterministic_and_labels_heuristics() {
+        let project = TempProject::new();
+        fs::create_dir_all(project.0.join("tests")).unwrap();
+        fs::write(project.0.join("Cargo.toml"), "[package]").unwrap();
+        fs::write(project.0.join("tests/check.rs"), "").unwrap();
+        fs::write(project.0.join("src.rs"), "use std::fmt;\nfn sample() {}\n").unwrap();
+        let snapshot = scan_project(&project.0).unwrap();
+        let inventory = format_project_inventory(&snapshot);
+        assert!(inventory.contains("Likely test files (path/name heuristic)"));
+        assert!(inventory.contains("Build and package files (filename heuristic)"));
+        assert!(inventory.contains("Import-bearing source candidates (extension heuristic)"));
+        assert!(inventory.contains("tests/check.rs"));
+        assert!(inventory.len() <= MAX_INVENTORY_BYTES);
+        assert_eq!(inventory, format_project_inventory(&snapshot));
+        let index = build_code_symbol_index(&snapshot);
+        let symbol = index.symbols.iter().find(|s| s.name == "sample").unwrap();
+        let excerpt = symbol_context_slice(&snapshot, symbol).unwrap();
+        assert!(excerpt.contains("fn sample()"));
+        assert!(excerpt.len() <= MAX_SYMBOL_SLICE_BYTES);
     }
 
     #[test]

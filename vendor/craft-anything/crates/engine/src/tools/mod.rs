@@ -77,7 +77,22 @@ pub mod window_tools;
 // Asking the person a question, and approving a coding agent's actions, through the inbox.
 pub mod asset_tools;
 pub mod interaction_tools;
+pub mod project_dispatch_tools;
 pub mod project_tools;
+pub mod project_workflow_tools;
+pub mod remote_scaffolding;
+// Project-scoped coding workflow, environment, service virtualization, and artifact lanes.
+pub mod artifact_binary_tools;
+pub mod artifact_differential_lab;
+pub mod artifact_firmware_tools;
+pub mod artifact_matrix_tools;
+pub mod artifact_rebuild_feasibility;
+pub mod artifact_rebuild_tools;
+pub mod firmware_rehosting_lab;
+pub mod project_environment_capsule;
+pub mod project_executable_spec;
+pub mod project_service_lab;
+pub mod reverse_evidence_graph;
 // Pinned builds: kept copies of a project's build, and what they started.
 pub mod pin_tools;
 pub mod setup_tools;
@@ -119,6 +134,12 @@ pub mod java_decompile_tools;
 pub mod radio_tools;
 pub mod rizin_session_tools;
 
+#[cfg(test)]
+pub(crate) fn live_browser_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Every tool, in registration order.
 pub fn all() -> Vec<crate::ToolSpec> {
     let mut v = Vec::new();
@@ -133,6 +154,20 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(standin_tools::specs());
     v.extend(interaction_tools::specs());
     v.extend(project_tools::specs());
+    v.extend(project_workflow_tools::specs());
+    v.extend(remote_scaffolding::specs());
+    v.extend(project_dispatch_tools::specs());
+    v.extend(project_environment_capsule::specs());
+    v.extend(project_executable_spec::specs());
+    v.extend(project_service_lab::specs());
+    v.extend(reverse_evidence_graph::specs());
+    v.extend(artifact_rebuild_tools::specs());
+    v.extend(artifact_binary_tools::specs());
+    v.extend(artifact_firmware_tools::specs());
+    v.extend(artifact_matrix_tools::specs());
+    v.extend(artifact_differential_lab::specs());
+    v.extend(artifact_rebuild_feasibility::specs());
+    v.extend(firmware_rehosting_lab::specs());
     v.extend(pin_tools::specs());
     v.extend(setup_tools::specs());
     v.extend(build_tools::specs());

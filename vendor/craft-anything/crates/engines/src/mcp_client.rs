@@ -89,6 +89,17 @@ pub struct McpClient {
     name: String,
     transport: Box<dyn Transport>,
     next_id: u64,
+    protocol_version: Option<String>,
+    server_name: Option<String>,
+    server_version: Option<String>,
+}
+
+/// Keep only short, printable single-line metadata from an untrusted initialize response.
+fn bounded_identity(value: Option<&Value>) -> Option<String> {
+    let raw = value?.as_str()?;
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).take(128).collect();
+    let cleaned = cleaned.trim();
+    (!cleaned.is_empty()).then(|| cleaned.to_string())
 }
 
 impl McpClient {
@@ -108,7 +119,7 @@ impl McpClient {
 
     /// Complete the handshake over any transport.
     pub fn with_transport(name: &str, transport: Box<dyn Transport>, timeout: Duration) -> Result<McpClient, ToolError> {
-        let mut client = McpClient { name: name.to_string(), transport, next_id: 1 };
+        let mut client = McpClient { name: name.to_string(), transport, next_id: 1, protocol_version: None, server_name: None, server_version: None };
         let started = client
             .request(
                 "initialize",
@@ -116,7 +127,14 @@ impl McpClient {
                 timeout,
                 &|| false,
             )
-            .and_then(|_| client.notify("notifications/initialized", json!({})));
+            .and_then(|result| {
+                client.protocol_version = bounded_identity(result.get("protocolVersion"));
+                if let Some(info) = result.get("serverInfo") {
+                    client.server_name = bounded_identity(info.get("name"));
+                    client.server_version = bounded_identity(info.get("version"));
+                }
+                client.notify("notifications/initialized", json!({}))
+            });
         match started {
             Ok(()) => Ok(client),
             Err(e) => Err(client.with_output(e)),
@@ -133,6 +151,16 @@ impl McpClient {
         let Some(printed) = self.transport.stop_for_output().filter(|p| !p.trim().is_empty()) else { return e };
         let said = e.remediation.clone().map(|r| format!("{r}\n\n")).unwrap_or_default();
         e.with_remediation(format!("{said}What it printed last:\n{printed}")).with_details(json!({"output_tail": printed}))
+    }
+
+    /// Negotiated protocol version, when the initialize response provided a safe value.
+    pub fn protocol_version(&self) -> Option<&str> {
+        self.protocol_version.as_deref()
+    }
+
+    /// Sanitized server identity fields; extra serverInfo fields are never retained.
+    pub fn server_info(&self) -> (Option<&str>, Option<&str>) {
+        (self.server_name.as_deref(), self.server_version.as_deref())
     }
 
     /// Every tool the server offers (following pagination, at most 50 pages).
@@ -1140,7 +1168,14 @@ mod tests {
             call.write_all(format!("data: {answer}\n\n").as_bytes()).unwrap();
             replies
         });
-        let mut c = McpClient { name: "remote".into(), transport: Box::new(http_to(&url)), next_id: 1 };
+        let mut c = McpClient {
+            name: "remote".into(),
+            transport: Box::new(http_to(&url)),
+            next_id: 1,
+            protocol_version: None,
+            server_name: None,
+            server_version: None,
+        };
         let r = c.call_tool("wait", json!({}), Duration::from_secs(5), &|| false).unwrap();
         assert_eq!(content_text(&r), "done");
         assert_eq!(server.join().unwrap(), server_requests().map(|(_, reply)| reply));
@@ -1618,7 +1653,8 @@ mod tests {
             let _ = stopped.recv_timeout(Duration::from_secs(40));
             bodies
         });
-        let mut client = McpClient { name: "local".into(), transport: Box::new(http_to(&url)), next_id: 1 };
+        let mut client =
+            McpClient { name: "local".into(), transport: Box::new(http_to(&url)), next_id: 1, protocol_version: None, server_name: None, server_version: None };
         let started = Instant::now();
         let err = client.call_tool("echo", json!({}), Duration::from_secs(10), &|| got_call.load(Ordering::SeqCst)).err().unwrap();
         let took = started.elapsed();
@@ -1639,7 +1675,8 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-        let mut client = McpClient { name: "local".into(), transport: Box::new(http_to(&url)), next_id: 1 };
+        let mut client =
+            McpClient { name: "local".into(), transport: Box::new(http_to(&url)), next_id: 1, protocol_version: None, server_name: None, server_version: None };
         let err = client.call_tool("echo", json!({}), Duration::from_secs(10), &|| true).err().unwrap();
         assert_eq!(err.code, ErrorCode::Cancelled, "{err:?}");
         assert!(listener.accept().is_err(), "nothing should have connected");
@@ -1734,7 +1771,8 @@ mod tests {
             (got.len(), listener.accept().is_ok())
         });
         let size = 64 * 1024 * 1024;
-        let mut client = McpClient { name: "local".into(), transport: Box::new(http_to(&url)), next_id: 1 };
+        let mut client =
+            McpClient { name: "local".into(), transport: Box::new(http_to(&url)), next_id: 1, protocol_version: None, server_name: None, server_version: None };
         let cancelled = || connected.get().is_some_and(|at: &Instant| at.elapsed() > Duration::from_millis(500));
         let err = client.call_tool("echo", json!({"text": "a".repeat(size)}), Duration::from_secs(30), &cancelled).err().unwrap();
         resume.send(()).unwrap();

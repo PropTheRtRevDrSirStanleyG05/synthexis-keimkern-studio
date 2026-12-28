@@ -285,6 +285,12 @@ impl Engine {
     }
 
     pub fn availability(&self, spec: &ToolSpec, session: &Session) -> Availability {
+        if matches!(spec.requires, Requires::DeepEngine(_) | Requires::DeepOs(_)) && session.clean_room() {
+            return Availability::no(
+                "This optional reverse-engineering tool needs Deep mode and is not available in Clean room mode.",
+                "Turn on Deep mode in the title bar or Settings.",
+            );
+        }
         if let Some(no) = clean_room::availability(spec.id, self.registry.is_plugins(spec.id), session.clean_room()) {
             return no;
         }
@@ -318,7 +324,31 @@ impl Engine {
                     Availability::no(reason, remediation)
                 }
             },
+            Requires::DeepEngine(id) => match session.settings.engine_path(id) {
+                Some(_) => Availability::ok(),
+                None => {
+                    let (reason, remediation) = session.settings.engine_not_found(id);
+                    Availability::no(reason, remediation)
+                }
+            },
             Requires::Os(hosts) => {
+                if hosts.contains(&std::env::consts::OS) {
+                    Availability::ok()
+                } else {
+                    let names = hosts.iter().map(|h| match *h {
+                        "macos" => "macOS",
+                        "windows" => "Windows",
+                        "linux" => "Linux",
+                        other => other,
+                    });
+                    let names = names.collect::<Vec<_>>().join(" or ");
+                    Availability::no(
+                        format!("This needs {names} and is not available on this host ({}).", craft_anything_evidence::host_triple()),
+                        format!("Run it on {names}."),
+                    )
+                }
+            }
+            Requires::DeepOs(hosts) => {
                 if hosts.contains(&std::env::consts::OS) {
                     Availability::ok()
                 } else {
@@ -411,12 +441,12 @@ impl Engine {
                 // A missing external engine (adb, frida, Ghidra…) is a provider problem, not a
                 // capability the build lacks; agents branch on this to offer an install. The
                 // handler says the same for Ghidra (`NotUsed::error_code`).
-                Requires::Engine(_) | Requires::Ghidra => ErrorCode::EngineMissing,
+                Requires::Engine(_) | Requires::DeepEngine(_) | Requires::Ghidra => ErrorCode::EngineMissing,
                 _ => ErrorCode::FeatureMissing,
             };
             let mut err = ToolError::new(code, avail.reason.unwrap_or_default());
             err.remediation = avail.remediation;
-            if matches!(spec.requires, Requires::Os(_)) {
+            if matches!(spec.requires, Requires::Os(_) | Requires::DeepOs(_)) {
                 err = err.with_details(serde_json::json!({"reason": "wrong_os", "tool": spec.id}));
             }
             return Err(err);
@@ -854,10 +884,101 @@ mod tests {
     fn every_engine_a_tool_needs_is_in_the_engine_table() {
         let e = Engine::new(crate::testing::session());
         for spec in e.registry().all() {
-            if let Requires::Engine(id) = spec.requires {
+            if let Requires::Engine(id) | Requires::DeepEngine(id) = spec.requires {
                 assert!(craft_anything_engines::engine(id).is_some(), "{} needs unknown engine {id:?}", spec.id);
             }
         }
+    }
+
+    #[test]
+    fn deep_only_engine_requirements_refuse_clean_room_and_allow_deep_when_installed() {
+        let e = Engine::new(crate::testing::session());
+        let executable = std::env::current_exe().unwrap();
+        let configured = || {
+            let mut session = crate::testing::session();
+            session.settings.engines.only_configured = true;
+            session.settings.engines.tools.frida = Some(executable.clone());
+            session.settings.engines.tools.ilspy = Some(executable.clone());
+            session.settings.engines.tools.objdump = Some(executable.clone());
+            session.settings.engines.tools.rizin = Some(executable.clone());
+            session
+        };
+        let mut clean_room = configured();
+        clean_room.settings.deep_mode = false;
+        let mut deep = configured();
+        deep.settings.deep_mode = true;
+
+        for id in [
+            "frida_devices_find",
+            "managed_ilspy_decompile",
+            "native_objdump_run",
+            "native_rizin_command_run",
+            "native_rizin_session_begin",
+            "native_rizin_session_command_run",
+        ] {
+            let spec = e.registry().get(id).unwrap();
+            assert!(matches!(spec.requires, Requires::DeepEngine(_)), "{id} must identify its Deep-only companion");
+            let refused = e.availability(spec, &clean_room);
+            assert!(!refused.available, "{id}: {refused:?}");
+            assert!(refused.reason.as_deref().is_some_and(|s| s.contains("Deep mode") && s.contains("Clean room")), "{id}: {refused:?}");
+            assert!(e.availability(spec, &deep).available, "{id}");
+        }
+    }
+
+    #[test]
+    fn deep_os_requirements_are_mode_gated_and_host_gated() {
+        static CURRENT_HOST: [&str; 1] = [std::env::consts::OS];
+        let e = Engine::new(crate::testing::session());
+        let mut apple = *e.registry().get("apple_calls_observe").unwrap();
+        let mut clean_room = crate::testing::session();
+        clean_room.settings.deep_mode = false;
+        let refused = e.availability(&apple, &clean_room);
+        assert!(!refused.available);
+        assert!(refused.reason.as_deref().is_some_and(|s| s.contains("Deep mode") && s.contains("Clean room")));
+
+        let mut deep = crate::testing::session();
+        deep.settings.deep_mode = true;
+        let host_gated = e.availability(&apple, &deep);
+        assert_eq!(host_gated.available, cfg!(target_os = "macos"));
+        if !cfg!(target_os = "macos") {
+            assert!(host_gated.reason.as_deref().is_some_and(|s| s.contains("macOS")));
+        }
+
+        apple.requires = Requires::DeepOs(&CURRENT_HOST);
+        assert!(e.availability(&apple, &deep).available, "a Deep-only companion on this host should be available");
+    }
+
+    #[test]
+    fn ghidra_required_availability_refuses_clean_room_and_accepts_a_ready_install() {
+        use craft_anything_engines::ghidra::get::GhidraState;
+        let e = Engine::new(crate::testing::session());
+        // engines_list is a Clean Room-safe id, letting this exercise the Ghidra-specific branch
+        // rather than the broader policy that normally refuses target-reading tools first.
+        let mut spec = *e.registry().get("engines_list").unwrap();
+        spec.requires = Requires::Ghidra;
+        let mut clean_room = crate::testing::session();
+        clean_room.settings.deep_mode = false;
+        let refused = e.availability(&spec, &clean_room);
+        assert!(!refused.available);
+        assert!(refused.reason.as_deref().is_some_and(|s| s.contains("Deep mode") && s.contains("Ghidra")));
+
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path().join("picked").join("ghidra_12.2_PUBLIC");
+        let launcher = if cfg!(windows) { "analyzeHeadless.bat" } else { "analyzeHeadless" };
+        std::fs::create_dir_all(install.join("support")).unwrap();
+        std::fs::write(install.join("support").join(launcher), "").unwrap();
+        let java = dir.path().join("jdk-25");
+        std::fs::create_dir_all(java.join("bin")).unwrap();
+        std::fs::write(java.join("bin").join(if cfg!(windows) { "java.exe" } else { "java" }), "").unwrap();
+        std::fs::write(java.join("release"), "JAVA_VERSION=\"25.0.1\"\n").unwrap();
+        let mut deep = crate::testing::session();
+        deep.settings.deep_mode = true;
+        deep.settings.engines.only_configured = true;
+        deep.settings.engines.store_dir = Some(dir.path().join("engines"));
+        deep.settings.engines.ghidra.install_dir = Some(dir.path().join("picked"));
+        deep.settings.engines.ghidra.java_home = Some(java);
+        assert_eq!(deep.settings.ghidra_status().state, GhidraState::Ready);
+        assert!(e.availability(&spec, &deep).available);
     }
 
     #[test]

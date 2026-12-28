@@ -1,10 +1,12 @@
 //! Finding Ghidra and the Java it runs on, and getting both for the person once they agree:
-//! pinned releases, each checked against its publisher's SHA-256 before anything is unpacked.
+//! the latest stable official release is resolved dynamically, and its publisher's SHA-256 is
+//! checked before anything is unpacked.
 
 use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::process::Cancel;
 use std::path::{Path, PathBuf};
 
+use super::latest::{self, LatestRelease};
 use super::{Config, GhidraError};
 use crate::java::{self, JavaVerdict};
 use crate::version::{Version, parse as version_parse, version_order};
@@ -14,13 +16,13 @@ pub const ID: &str = "ghidra";
 /// The engine store folder the Java for Ghidra is unpacked into; the Java runtime engine is found
 /// there too (the engine table's `Install::Guided::folder`).
 pub const JAVA_FOLDER: &str = "jdk";
-/// The Ghidra release Craft Anything installs (it needs Java 25).
+/// The minimum supported Ghidra baseline; guided installs resolve the latest stable release.
 pub const VERSION: &str = "12.2";
 /// What the person downloads, for the question we ask first (Ghidra 543 MB + Java 120–140 MB,
 /// rounded up to the next 10 MB).
 pub const DOWNLOAD_MB: u32 = 700;
-/// Ghidra 12.2 runs on Java 25; a Java below that is refused before Ghidra starts, not hours
-/// into an analysis.
+/// The minimum JDK supported by the current verified Ghidra baseline. A newer release requiring
+/// a higher JDK is refused until its platform JDK path is explicitly supported.
 pub const JAVA_MAJOR: u32 = 25;
 /// What a kept legacy install (12.1.4) needs at least, while it may still be used.
 pub const LEGACY_JAVA_MAJOR: u32 = 21;
@@ -435,8 +437,22 @@ pub fn install(
     cancel: Option<Cancel>,
     progress: &dyn Fn(&str, u64, Option<u64>),
 ) -> Result<PathBuf, ToolError> {
+    let latest = latest::fetch_latest()?;
+    if latest.version < min_current() {
+        return Err(ToolError::new(
+            ErrorCode::GarbledOutput,
+            "The official Ghidra latest-release endpoint returned an older release than the supported baseline.",
+        ));
+    }
+    if !(LEGACY_JAVA_MAJOR..=JAVA_MAJOR).contains(&latest.java_major) {
+        return Err(ToolError::new(
+            ErrorCode::NotSupported,
+            format!("The latest Ghidra release requires Java {}, outside the supported guided-install range.", latest.java_major),
+        )
+        .with_remediation(format!("Install a compatible JDK {JAVA_MAJOR} or newer and use a later Craft Anything update that supports this release.")));
+    }
     let inherited = std::env::var_os("JAVA_HOME").map(PathBuf::from);
-    if let Some(found) = install_to_reuse(install_dir, store, explicit_java, inherited.as_deref(), true) {
+    if let Some(found) = install_to_reuse_latest(install_dir, store, explicit_java, inherited.as_deref(), true, &latest) {
         return Ok(found.launcher);
     }
     let (Some(_), Some(_)) = (pin(ID), pin("java")) else {
@@ -444,7 +460,7 @@ pub fn install(
             .with_remediation(format!("Install Ghidra {VERSION} from {PAGE}, then choose its folder in Settings → Engines.")));
     };
     let java = ensure_java(store, cancel.clone(), progress)?;
-    let exe = ensure_ghidra(store, cancel, progress)?;
+    let exe = ensure_ghidra(store, &latest, cancel, progress)?;
     if let Some(support) = exe.parent() {
         point_at_java(&support.join("launch.properties"), &java)?;
     }
@@ -468,6 +484,27 @@ fn install_to_reuse(
     look_around: bool,
 ) -> Option<GhidraInstall> {
     let reusable = |found: Option<GhidraInstall>| found.filter(|i| reusable_outside(i, store, explicit_java, inherited));
+    reusable(install_dir.and_then(|dir| locate_install_limited(Some(dir), store, look_around)))
+        .or_else(|| reusable(locate_install_limited(None, store, look_around)))
+}
+
+/// Prefer the configured copy, then any existing install, but reuse it only when it is at least
+/// the exact release just resolved from GitHub and its selected Java passes the normal checks.
+fn install_to_reuse_latest(
+    install_dir: Option<&Path>,
+    store: &Path,
+    explicit_java: Option<&Path>,
+    inherited: Option<&Path>,
+    look_around: bool,
+    latest: &LatestRelease,
+) -> Option<GhidraInstall> {
+    let reusable = |found: Option<GhidraInstall>| {
+        found.filter(|i| {
+            !i.launcher.starts_with(store)
+                && i.version_hint.as_ref().is_some_and(|v| v >= &latest.version)
+                && reusable_outside(i, store, explicit_java, inherited)
+        })
+    };
     reusable(install_dir.and_then(|dir| locate_install_limited(Some(dir), store, look_around)))
         .or_else(|| reusable(locate_install_limited(None, store, look_around)))
 }
@@ -511,28 +548,49 @@ fn ensure_java(store: &Path, cancel: Option<Cancel>, progress: &dyn Fn(&str, u64
 /// freshly downloaded one. An older managed install is kept as it is and left untouched; this
 /// release lands beside it, and the Java that runs it is the one [`ensure_java`] made sure of. A
 /// folder that names no version can't be told from an older one, so it isn't kept either.
-fn ensure_ghidra(store: &Path, cancel: Option<Cancel>, progress: &dyn Fn(&str, u64, Option<u64>)) -> Result<PathBuf, ToolError> {
+fn ensure_ghidra(store: &Path, latest: &LatestRelease, cancel: Option<Cancel>, progress: &dyn Fn(&str, u64, Option<u64>)) -> Result<PathBuf, ToolError> {
     // The version check goes to the candidates, not to whichever launcher a plain lookup returns
     // first: a copy kept directly in the folder names no version, so it is neither kept as this
-    // release nor allowed to hide a versioned one beside it.
-    let kept = || in_child(&store.join(ID), |d| crate::in_managed(d, host_exes())).filter(|l| is_at_least_current(version_hint_of(l).as_ref()));
+    // release nor allowed to hide a versioned one beside it. An older managed install stays beside
+    // the newly unpacked release until the rest of the application has verified it.
+    let kept =
+        || in_child(&store.join(ID), |d| crate::in_managed(d, host_exes())).filter(|l| version_hint_of(l).as_ref().is_some_and(|v| v >= &latest.version));
     if let Some(found) = kept() {
         return Ok(found);
     }
-    let Some(ghidra) = pin(ID) else {
+    if pin(ID).is_none() {
         return Err(ToolError::new(ErrorCode::NotSupported, "Ghidra can't be installed for you on this computer.")
             .with_remediation(format!("Install Ghidra {VERSION} from {PAGE}, then choose its folder in Settings → Engines.")));
-    };
-    fetch(ghidra, store, ID, "Ghidra", cancel, progress)?;
+    }
+    fetch_release(latest, store, cancel, progress)?;
     kept().ok_or_else(|| ToolError::new(ErrorCode::GarbledOutput, "Ghidra was unpacked, but its launcher wasn't where we expected."))
 }
 
-/// One pinned archive: download beside the store (hashed as it streams; a mismatch deletes it),
-/// unpack into a temporary folder and only then swap it in as `<store>/<folder>`.
+/// Download beside the store (hashed as it streams; a mismatch deletes it), unpack into a
+/// temporary folder and only then swap it in as `<store>/<folder>`.
 fn fetch(pin: &crate::Pin, store: &Path, folder: &str, what: &str, cancel: Option<Cancel>, progress: &dyn Fn(&str, u64, Option<u64>)) -> Result<(), ToolError> {
+    fetch_archive(pin.url, pin.sha256, pin.format, pin.strip_prefix, store, folder, what, cancel, progress)
+}
+
+fn fetch_release(release: &LatestRelease, store: &Path, cancel: Option<Cancel>, progress: &dyn Fn(&str, u64, Option<u64>)) -> Result<(), ToolError> {
+    let what = format!("Ghidra {}", release.tag);
+    fetch_archive(&release.url, &release.sha256, crate::install::ArchiveFormat::Zip, None, store, ID, &what, cancel, progress)
+}
+
+fn fetch_archive(
+    url: &str,
+    sha256: &str,
+    format: crate::install::ArchiveFormat,
+    strip_prefix: Option<&str>,
+    store: &Path,
+    folder: &str,
+    what: &str,
+    cancel: Option<Cancel>,
+    progress: &dyn Fn(&str, u64, Option<u64>),
+) -> Result<(), ToolError> {
     std::fs::create_dir_all(store).map_err(|e| ToolError::io(store.display(), e))?;
     let archive = store.join(format!(".{folder}.archive"));
-    crate::install::download_verified(pin.url, &archive, pin.sha256, 1 << 30, cancel.as_ref(), &|got, total| progress(what, got, total))?;
+    crate::install::download_verified(url, &archive, sha256, 1 << 30, cancel.as_ref(), &|got, total| progress(what, got, total))?;
     progress(&format!("Setting up {what}"), 0, None);
     let data = std::fs::read(&archive).map_err(|e| ToolError::io(archive.display(), e));
     let _ = std::fs::remove_file(&archive);
@@ -540,7 +598,7 @@ fn fetch(pin: &crate::Pin, store: &Path, folder: &str, what: &str, cancel: Optio
     let incoming = store.join(format!(".{folder}.incoming"));
     let _ = std::fs::remove_dir_all(&incoming);
     let dest = store.join(folder);
-    let swapped = crate::install::unpack(&data, pin.format, &incoming, pin.strip_prefix, cancel.as_ref(), &|_| {}).and_then(|_| swap_in(&incoming, &dest));
+    let swapped = crate::install::unpack(&data, format, &incoming, strip_prefix, cancel.as_ref(), &|_| {}).and_then(|_| swap_in(&incoming, &dest));
     if swapped.is_err() {
         let _ = std::fs::remove_dir_all(&incoming);
     }

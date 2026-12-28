@@ -264,6 +264,36 @@ pub fn install(session: &mut Session) -> Vec<RuntimeTool> {
     tools
 }
 
+/// Result of a non-persistent plugin verification or refresh.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginTestReport {
+    pub tools: Vec<RemoteTool>,
+    pub protocol_version: Option<String>,
+    pub server_name: Option<String>,
+    pub server_version: Option<String>,
+}
+
+fn test_report_inner(p: &McpPlugin, config: &std::path::Path) -> Result<PluginTestReport, ToolError> {
+    if let Some(problem) = p.problem() {
+        return Err(ToolError::invalid(problem));
+    }
+    p.program()?;
+    let mut client = start(p, config)?;
+    let tools = client.list_tools(START_TIMEOUT).map_err(|e| logged(p, config, client.with_output(e)))?;
+    let (server_name, server_version) = client.server_info();
+    Ok(PluginTestReport {
+        tools,
+        protocol_version: client.protocol_version().map(str::to_owned),
+        server_name: server_name.map(str::to_owned),
+        server_version: server_version.map(str::to_owned),
+    })
+}
+
+/// Start a server, list its tools, and report bounded initialize metadata without caching anything.
+pub fn test_report(p: &McpPlugin, config: &std::path::Path) -> Result<PluginTestReport, ToolError> {
+    test_report_inner(p, config)
+}
+
 /// Start a server, list its tools and cache them. New tools are offered from the next start.
 pub fn refresh(p: &McpPlugin, config: &std::path::Path) -> Result<Vec<RemoteTool>, ToolError> {
     if let Some(problem) = p.problem() {
@@ -283,12 +313,7 @@ pub fn refresh(p: &McpPlugin, config: &std::path::Path) -> Result<Vec<RemoteTool
 /// Start a server and list its tools, saving and caching nothing: whether it answers, before
 /// it's added (#2153). Its program is looked for first, so a missing one says so plainly.
 pub fn test(p: &McpPlugin, config: &std::path::Path) -> Result<Vec<RemoteTool>, ToolError> {
-    if let Some(problem) = p.problem() {
-        return Err(ToolError::invalid(problem));
-    }
-    p.program()?;
-    let mut client = start(p, config)?;
-    client.list_tools(START_TIMEOUT).map_err(|e| logged(p, config, client.with_output(e)))
+    test_report_inner(p, config).map(|report| report.tools)
 }
 
 /// Start a plugin's server and complete the handshake, keeping a failure log when it fails.
@@ -492,13 +517,16 @@ mod tests {
     #[test]
     fn a_plugin_is_tested_without_saving_its_tools() {
         let answers = r#"while read -r line; do case "$line" in
-            *'"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{}}}';;
+            *'"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"test-mcp","version":"1.2.3","ignored":"extra"}}}';;
             *'"tools/list"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}';;
             esac; done"#;
         let config = tempfile::tempdir().unwrap();
         let p = McpPlugin { args: vec!["-c".into(), answers.into()], ..plugin("sh") };
-        let tools = test(&p, config.path()).unwrap();
-        assert_eq!(tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["echo"]);
+        let report = test_report(&p, config.path()).unwrap();
+        assert_eq!(report.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["echo"]);
+        assert_eq!(report.protocol_version.as_deref(), Some("2025-06-18"));
+        assert_eq!(report.server_name.as_deref(), Some("test-mcp"));
+        assert_eq!(report.server_version.as_deref(), Some("1.2.3"));
         assert!(!p.cache_path(config.path()).exists(), "nothing is cached");
 
         let missing = test(&plugin("craft-anything-no-such-plugin-server"), config.path()).unwrap_err();

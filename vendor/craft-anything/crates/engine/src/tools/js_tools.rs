@@ -711,14 +711,28 @@ mod tests {
         assert!(call(&e, "js_app_map", json!({"input_path": junk, "format": "asar"})).is_err());
     }
 
-    /// Smoke test against a real app: `CRAFT_SMOKE_PATH=/path/app.asar cargo test -- --ignored smoke --nocapture`.
+    /// Smoke test against a disposable Notes fixture by default, or a supplied app via `CRAFT_SMOKE_PATH`.
     #[test]
-    #[ignore]
     fn smoke_real_app() {
-        let Ok(path) = std::env::var("CRAFT_SMOKE_PATH") else { return };
+        let explicit_path = std::env::var_os("CRAFT_SMOKE_PATH").map(std::path::PathBuf::from);
+        let fixture = tempfile::tempdir().unwrap();
+        let path = explicit_path.clone().unwrap_or_else(|| {
+            let path = fixture.path().join("notes.asar");
+            std::fs::write(&path, fx::notes_app_asar()).unwrap();
+            path
+        });
         let e = Engine::new(crate::testing::session());
         let t = std::time::Instant::now();
-        let a = call(&e, "js_app_map", json!({"input_path": path, "if_tampered": "continue", "limit": 5})).unwrap();
+        let a = call(&e, "js_app_map", json!({"input_path": path.display().to_string(), "if_tampered": "continue", "limit": 5})).unwrap();
+        assert!(!a["id"].as_str().unwrap_or_default().is_empty(), "the app map is saved as evidence: {a}");
+        if explicit_path.is_none() {
+            assert_eq!(a["result"]["app_kind"], "electron", "{a}");
+            assert!(
+                a["result"]["ipc"].as_array().unwrap().iter().any(|channel| channel["channel"] == "export-notes" && channel["paired"] == true),
+                "the synthetic Notes archive's paired export channel is present: {}",
+                a["result"]["ipc"]
+            );
+        }
         println!("{} in {:?}", a["summary"], t.elapsed());
         println!("stats {}", a["result"]["stats"]);
         println!("bundlers {} limitations {}", a["result"]["bundlers"], a["limitations"]);

@@ -632,6 +632,12 @@ pub struct PluginForm {
     /// Arguments for a command, separated by spaces, or a JSON array of strings as other
     /// clients' configuration files write them (the only way to give an argument with a space).
     pub args: String,
+    /// Optional process working directory. This is not an OS sandbox or project access boundary.
+    #[serde(default)]
+    pub cwd: String,
+    /// Optional JSON object of environment variable names to values. Never enter secrets here.
+    #[serde(default)]
+    pub env: String,
 }
 
 /// What a plugin's arguments field holds.
@@ -660,6 +666,31 @@ pub fn plugin_args(text: &str) -> PluginArgs {
     }
 }
 
+fn memory_path_is_project_owned(path: &str, project_root: &std::path::Path) -> bool {
+    let path = std::path::Path::new(path);
+    if !path.is_absolute() || path.components().any(|component| matches!(component, std::path::Component::ParentDir)) {
+        return false;
+    }
+    let Ok(root) = project_root.canonicalize() else { return false };
+    let Some(parent) = path.parent() else { return false };
+    let Ok(parent) = parent.canonicalize() else { return false };
+    if !parent.starts_with(&root) {
+        return false;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {
+            let Ok(resolved) = path.canonicalize() else { return false };
+            if !resolved.starts_with(&root) {
+                return false;
+            }
+            let Ok(metadata) = path.metadata() else { return false };
+            !metadata.is_dir()
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
 impl PluginForm {
     /// Whether the place is a command, the only kind that takes arguments.
     fn is_command(&self) -> bool {
@@ -673,16 +704,57 @@ impl PluginForm {
         self.is_command() && plugin_args(&self.args) == PluginArgs::BadList
     }
 
+    /// Whether a non-empty environment field is not a JSON object containing only string values.
+    pub fn env_refused(&self) -> bool {
+        self.is_command() && !self.env.trim().is_empty() && serde_json::from_str::<BTreeMap<String, String>>(&self.env).is_err()
+    }
+
+    /// Keep catalog profiles from running with example paths or out-of-project memory files.
+    pub fn profile_setup_refused(&self) -> bool {
+        self.profile_setup_refused_for_project(None)
+    }
+
+    /// Check project-scoped profile paths against the active project's canonical root.
+    pub fn profile_setup_refused_for_project(&self, project_root: Option<&std::path::Path>) -> bool {
+        if !self.is_command() {
+            return false;
+        }
+        let args = match plugin_args(&self.args) {
+            PluginArgs::Words(args) | PluginArgs::List(args) => args,
+            PluginArgs::BadList => return false,
+        };
+        if args.iter().any(|arg| arg == "/absolute/path/to/repository") {
+            return true;
+        }
+        if args.iter().any(|arg| arg.starts_with("@modelcontextprotocol/server-memory@")) {
+            let Ok(env) = serde_json::from_str::<BTreeMap<String, String>>(&self.env) else { return true };
+            let Some(path) = env.get("MEMORY_FILE_PATH") else { return true };
+            let Some(project_root) = project_root else { return true };
+            return !memory_path_is_project_owned(path, project_root);
+        }
+        false
+    }
+
     /// The plugins_test params: those of plugins_add for an MCP server (a .wasm file has no
     /// server to start).
     pub fn test_params(&self) -> Option<serde_json::Value> {
-        self.params().filter(|p| p.get("wasm").is_none())
+        self.test_params_for_project(None)
+    }
+
+    /// The plugins_test params after validating any project-scoped profile against this root.
+    pub fn test_params_for_project(&self, project_root: Option<&std::path::Path>) -> Option<serde_json::Value> {
+        self.params_for_project(project_root).filter(|p| p.get("wasm").is_none())
     }
 
     /// The plugins_add params, or None while it's incomplete or its arguments are refused.
     pub fn params(&self) -> Option<serde_json::Value> {
+        self.params_for_project(None)
+    }
+
+    /// The plugins_add params, refusing project-scoped profiles without an authorized project root.
+    pub fn params_for_project(&self, project_root: Option<&std::path::Path>) -> Option<serde_json::Value> {
         let (id, place) = (self.id.trim(), self.place.trim());
-        if id.is_empty() || place.is_empty() {
+        if id.is_empty() || place.is_empty() || self.args_refused() || self.env_refused() || self.profile_setup_refused_for_project(project_root) {
             return None;
         }
         if !self.is_command() {
@@ -698,7 +770,15 @@ impl PluginForm {
             PluginArgs::Words(args) | PluginArgs::List(args) => args,
             PluginArgs::BadList => return None,
         };
-        Some(serde_json::json!({"id": id, "command": place, "args": args}))
+        let mut params = serde_json::json!({"id": id, "command": place, "args": args});
+        if !self.cwd.trim().is_empty() {
+            params["cwd"] = serde_json::Value::String(self.cwd.trim().to_string());
+        }
+        if !self.env.trim().is_empty() {
+            let env = serde_json::from_str::<BTreeMap<String, String>>(&self.env).ok()?;
+            params["env"] = serde_json::json!(env);
+        }
+        Some(params)
     }
 }
 
@@ -772,9 +852,16 @@ pub fn purposes() -> [(Purpose, &'static str, &'static str); 5] {
 mod tests {
     use super::*;
 
+    fn temporary_project() -> PathBuf {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("craft-anything-memory-scope-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(root.join(".craft")).unwrap();
+        root
+    }
+
     #[test]
     fn the_plugin_form_turns_into_plugins_add_params() {
-        let f = |id: &str, place: &str, args: &str| PluginForm { id: id.into(), place: place.into(), args: args.into() }.params();
+        let f = |id: &str, place: &str, args: &str| PluginForm { id: id.into(), place: place.into(), args: args.into(), ..Default::default() }.params();
         assert_eq!(f("docs", " https://mcp.example.com/mcp ", "ignored"), Some(serde_json::json!({"id": "docs", "url": "https://mcp.example.com/mcp"})));
         assert_eq!(f("fs", "npx", "-y  @scope/server  /tmp"), Some(serde_json::json!({"id": "fs", "command": "npx", "args": ["-y", "@scope/server", "/tmp"]})));
         assert_eq!(f("words", r"C:\plugins\Words.WASM", "ignored"), Some(serde_json::json!({"id": "words", "wasm": r"C:\plugins\Words.WASM"})));
@@ -791,8 +878,85 @@ mod tests {
     }
 
     #[test]
+    fn plugin_form_serializes_optional_process_scope_without_claiming_isolation() {
+        let root = temporary_project();
+        let root_text = root.to_string_lossy().into_owned();
+        let memory_path_text = root.join(".craft/memory.jsonl").to_string_lossy().into_owned();
+        let form = PluginForm {
+            id: "memory".into(),
+            place: "npx".into(),
+            args: r#"["-y", "@modelcontextprotocol/server-memory@2.2.4"]"#.into(),
+            cwd: root_text.clone(),
+            env: serde_json::json!({"MEMORY_FILE_PATH": memory_path_text.clone()}).to_string(),
+        };
+        assert_eq!(
+            form.params_for_project(Some(&root)),
+            Some(serde_json::json!({
+                "id": "memory",
+                "command": "npx",
+                "args": ["-y", "@modelcontextprotocol/server-memory@2.2.4"],
+                "cwd": root_text,
+                "env": {"MEMORY_FILE_PATH": memory_path_text}
+            }))
+        );
+        assert!(form.profile_setup_refused());
+        assert_eq!(form.params(), None);
+        let old_form: PluginForm = serde_json::from_value(serde_json::json!({"id": "old", "place": "npx", "args": ""})).unwrap();
+        assert_eq!(old_form.cwd, "");
+        assert_eq!(old_form.env, "");
+        for env in ["not-json", "[]", r#"{"KEY": 3}"#] {
+            let form = PluginForm { env: env.into(), ..form.clone() };
+            assert!(form.env_refused(), "{env}");
+            assert_eq!(form.params_for_project(Some(&root)), None, "{env}");
+        }
+        let memory = PluginForm { env: r#"{"MEMORY_FILE_PATH":"__SET_ABSOLUTE_PROJECT_FILE__"}"#.into(), ..form.clone() };
+        assert!(memory.profile_setup_refused_for_project(Some(&root)));
+        assert_eq!(memory.params_for_project(Some(&root)), None);
+        let git = PluginForm {
+            id: "mcp_git".into(),
+            place: "uvx".into(),
+            args: r#"["--from", "mcp-server-git==2026.12.25", "mcp-server-git", "--repository", "/absolute/path/to/repository"]"#.into(),
+            ..Default::default()
+        };
+        assert!(git.profile_setup_refused());
+        assert_eq!(git.params(), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn server_memory_path_must_resolve_inside_the_active_project() {
+        let root = temporary_project();
+        let outside = root.with_file_name(format!("{}-outside", root.file_name().unwrap().to_string_lossy()));
+        std::fs::create_dir_all(outside.join(".craft")).unwrap();
+        let profile = |path: &std::path::Path| PluginForm {
+            id: "memory".into(),
+            place: "npx".into(),
+            args: r#"["-y", "@modelcontextprotocol/server-memory@2.2.4"]"#.into(),
+            env: serde_json::json!({"MEMORY_FILE_PATH": path.to_string_lossy().into_owned()}).to_string(),
+            ..Default::default()
+        };
+        let inside = profile(&root.join(".craft/memory.jsonl"));
+        assert!(inside.params_for_project(Some(&root)).is_some());
+        assert!(inside.profile_setup_refused_for_project(None));
+
+        let outside_profile = profile(&outside.join(".craft/memory.jsonl"));
+        assert!(outside_profile.profile_setup_refused_for_project(Some(&root)));
+        assert!(profile(&root.join("../").join(outside.file_name().unwrap()).join(".craft/memory.jsonl")).profile_setup_refused_for_project(Some(&root)));
+
+        #[cfg(unix)]
+        {
+            let link = root.join("outside-link");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(profile(&link.join(".craft/memory.jsonl")).profile_setup_refused_for_project(Some(&root)));
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(outside);
+    }
+
+    #[test]
     fn only_a_plugin_server_is_tested() {
-        let form = |place: &str| PluginForm { id: "docs".into(), place: place.into(), args: String::new() };
+        let form = |place: &str| PluginForm { id: "docs".into(), place: place.into(), args: String::new(), ..Default::default() };
         assert_eq!(form("npx").test_params(), form("npx").params());
         assert!(form("https://mcp.example.com/mcp").test_params().is_some());
         assert_eq!(form("/plugins/words.wasm").test_params(), None);
@@ -801,7 +965,7 @@ mod tests {
 
     #[test]
     fn bracketed_plugin_arguments_that_arent_a_list_of_quoted_words_are_refused() {
-        let form = |place: &str, args: &str| PluginForm { id: "ls".into(), place: place.into(), args: args.into() };
+        let form = |place: &str, args: &str| PluginForm { id: "ls".into(), place: place.into(), args: args.into(), ..Default::default() };
         let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(plugin_args(r#" ["--port", "8080"] "#), PluginArgs::List(words(&["--port", "8080"])));
         assert_eq!(plugin_args("[]"), PluginArgs::List(Vec::new()));

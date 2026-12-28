@@ -861,6 +861,15 @@ struct InsnRow {
 /// Java source of one class from JADX, or a reason it is missing. Never an error.
 fn jadx_source(ctx: &Ctx<'_>, input: &Path, class_java: &str) -> (Value, Option<Limitation>) {
     let settings = &ctx.session.settings;
+    if ctx.session.clean_room() {
+        return (
+            json!({"status": "unavailable", "reason": "deep_mode_only"}),
+            Some(Limitation::new(
+                "jadx_deep_mode_only",
+                "JADX is an optional Deep-mode companion; the built-in bytecode listing above remains available in Clean room mode.",
+            )),
+        );
+    }
     let Some(jadx) = settings.engine_path("jadx") else {
         let why = super::external_disasm_tools::set_path_problem(ctx, "jadx")
             .unwrap_or_else(|| "JADX is not installed (Settings → Engines, the engine store, or PATH).".into());
@@ -1574,6 +1583,41 @@ mod tests {
         if status == "unavailable" {
             assert!(m["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "jadx_not_installed"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_room_keeps_builtin_bytecode_and_never_runs_jadx() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("jadx-ran");
+        let jadx = dir.path().join("jadx");
+        std::fs::write(&jadx, format!("#!/bin/sh\nprintf called > '{}'\n", marker.display())).unwrap();
+        std::fs::set_permissions(&jadx, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut session = crate::testing::session();
+        session.settings.deep_mode = false;
+        session.settings.engines.only_configured = true;
+        session.settings.engines.tools.jadx = Some(jadx);
+        session.settings.engines.store_dir = Some(dir.path().join("store"));
+        let progress = |_: crate::tool::Progress| {};
+        let mut ctx = crate::Ctx {
+            tool: "android_method_show",
+            session: &mut session,
+            cancel: crate::CancelToken::default(),
+            progress: &progress,
+            caller: crate::Caller::Cli,
+        };
+        // Call the implementation directly so this focused test isolates the optional companion's
+        // fallback; Engine::call separately refuses the entire APK-reading tool in Clean Room.
+        let m = super::android_method_show(&mut ctx, json!({"path": apk(), "class_name": "com.example.notes.Util", "method_name": "log", "java_source": true}))
+            .unwrap()
+            .to_json();
+        assert_eq!(m["result"]["java_source"]["status"], "unavailable");
+        assert_eq!(m["result"]["java_source"]["reason"], "deep_mode_only");
+        assert!(!m["result"]["listing"].as_str().unwrap().is_empty());
+        assert!(!marker.exists(), "JADX must not run in Clean Room");
+        assert!(m["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "jadx_deep_mode_only"));
     }
 
     #[cfg(unix)]

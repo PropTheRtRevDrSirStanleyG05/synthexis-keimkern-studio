@@ -110,7 +110,11 @@ fn under_app(app: &Path, dir: PathBuf) -> PathBuf {
 /// `cargo metadata` for `app`, run from it: Cargo reads its configuration from the working
 /// directory, so this sees the same settings a `cargo build` there does.
 fn cargo_metadata(app: &Path) -> craft_anything_platform::process::Process {
-    craft_anything_platform::process::Process::new("cargo")
+    cargo_metadata_with("cargo", app)
+}
+
+fn cargo_metadata_with(program: impl AsRef<std::ffi::OsStr>, app: &Path) -> craft_anything_platform::process::Process {
+    craft_anything_platform::process::Process::new(program)
         .args(["metadata", "--format-version", "1", "--no-deps", "--offline"])
         .cwd(crate::workspace::absolute(app))
         .timeout(std::time::Duration::from_secs(30))
@@ -1186,7 +1190,10 @@ mod target_dir_tests {
     fn asked(app: &Path, set: &[(&str, &Path)]) -> Option<PathBuf> {
         let empty_home = app.parent().unwrap().join("empty-cargo-home");
         std::fs::create_dir_all(&empty_home).unwrap();
-        let mut run = cargo_metadata(app).env_remove("CARGO_TARGET_DIR").env_remove("CARGO_BUILD_TARGET_DIR").env("CARGO_HOME", &empty_home);
+        // Cargo supplies its resolved executable as CARGO; use it to bypass the sandbox PATH
+        // wrapper, which replaces CARGO_HOME and masks the global-config behavior under test.
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let mut run = cargo_metadata_with(cargo, app).env_remove("CARGO_TARGET_DIR").env_remove("CARGO_BUILD_TARGET_DIR").env("CARGO_HOME", &empty_home);
         for (key, value) in set {
             run = run.env(key, value);
         }

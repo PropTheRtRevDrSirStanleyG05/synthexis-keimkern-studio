@@ -397,13 +397,13 @@ const APKTOOL_PINS: &[Pin] = &[Pin {
     strip_prefix: None,
 }];
 
-/// JADX 1.5.6 (runs on Java; one zip for every OS). SHA-256 as published in the GitHub release's
+/// JADX 1.5.7 (runs on Java; one zip for every OS). SHA-256 as published in the GitHub release's
 /// asset digest.
 const JADX_PINS: &[Pin] = &[Pin {
     os: None,
     arch: None,
-    url: "https://github.com/skylot/jadx/releases/download/v1.5.6/jadx-1.5.6.zip",
-    sha256: "545ea2be9c242511bc145755cf4bda2485ade42966e096f8b4d3da2a230e8974",
+    url: "https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip",
+    sha256: "1755e4242ade71a077438723689f404079592ec7764a3a0572f98fef94ebcbf3",
     format: ArchiveFormat::Zip,
     strip_prefix: None,
 }];
@@ -526,7 +526,7 @@ pub const ENGINES: &[ExternalEngine] = &[
     ExternalEngine {
         id: "jadx",
         name: "JADX",
-        needed_for: "Decompiling Android apps to Java (needs Java)",
+        needed_for: "Deep mode only: decompiling Android apps to Java (needs Java)",
         exes: &["jadx"],
         exes_windows: &["jadx.bat"],
         known_paths: NO_PATHS,
@@ -575,13 +575,13 @@ pub const ENGINES: &[ExternalEngine] = &[
         path_setting: true,
         install: Install::Manual,
     },
-    manual("frida", "Frida", "Tracing apps while they run", &["frida"], &["frida.exe"]),
+    manual("frida", "Frida", "Deep mode only: tracing apps while they run", &["frida"], &["frida.exe"]),
     manual("gdb", "GDB", "Debugging native programs", &["gdb"], &["gdb.exe"]),
-    manual("lldb", "LLDB", "Debugging Apple apps", &["lldb"], &["lldb.exe"]),
-    manual("mitmdump", "mitmproxy (mitmdump)", "Recording an app's network traffic", &["mitmdump"], &["mitmdump.exe"]),
+    manual("lldb", "LLDB", "Deep mode only: debugging Apple apps", &["lldb"], &["lldb.exe"]),
+    manual("mitmdump", "mitmproxy (mitmdump)", "Deep mode only: recording an app's network traffic", &["mitmdump"], &["mitmdump.exe"]),
     manual("binwalk", "Binwalk", "Firmware carving (a second opinion)", &["binwalk"], &["binwalk.exe"]),
     manual("unblob", "Unblob", "Firmware unpacking (a second opinion)", &["unblob"], &[]),
-    manual("ilspy", "ILSpy command line (ilspycmd)", ".NET decompiling (a second opinion)", &["ilspycmd"], &["ilspycmd.exe"]),
+    manual("ilspy", "ILSpy command line (ilspycmd)", "Deep mode only: .NET decompiling (a second opinion)", &["ilspycmd"], &["ilspycmd.exe"]),
     ExternalEngine {
         id: "java",
         name: "Java runtime",
@@ -595,12 +595,18 @@ pub const ENGINES: &[ExternalEngine] = &[
         path_setting: true,
         install: Install::Guided { pins: JAVA_PINS, how: GHIDRA_SETUP, folder: crate::ghidra::get::JAVA_FOLDER },
     },
-    manual("tshark", "Wireshark (tshark)", "Reading packet captures (a second opinion)", &["tshark"], &["tshark.exe"]),
-    manual("objdump", "objdump (GNU binutils or LLVM)", "Disassembly (a second opinion)", &["objdump", "llvm-objdump"], &["objdump.exe", "llvm-objdump.exe"]),
+    manual("tshark", "Wireshark (tshark)", "Deep mode only: reading packet captures (a second opinion)", &["tshark"], &["tshark.exe"]),
+    manual(
+        "objdump",
+        "objdump (GNU binutils or LLVM)",
+        "Deep mode only: disassembly (a second opinion)",
+        &["objdump", "llvm-objdump"],
+        &["objdump.exe", "llvm-objdump.exe"],
+    ),
     ExternalEngine {
         id: "rizin",
         name: "Rizin",
-        needed_for: "Disassembly (a second opinion)",
+        needed_for: "Deep mode only: disassembly (a second opinion)",
         exes: &["rizin"],
         exes_windows: &["rizin.exe"],
         known_paths: NO_PATHS,

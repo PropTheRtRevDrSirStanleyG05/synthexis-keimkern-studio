@@ -4525,6 +4525,7 @@ dependencies = [
  "reqwest",
  "rfd 0.15.4",
  "rfd 0.17.2",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "syn 2.0.119",
@@ -4537,6 +4538,7 @@ dependencies = [
  "tree-sitter-python",
  "tree-sitter-typescript",
  "wgpu 24.0.5",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

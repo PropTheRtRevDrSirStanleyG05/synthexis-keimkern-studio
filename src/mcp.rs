@@ -1,7 +1,10 @@
-use crate::workspace;
+use crate::{toolchain_broker, workflow_contracts, workflow_docs, workspace};
 use serde_json::{json, Map, Value};
 use std::error::Error;
 use std::io::{self, BufRead, BufWriter, Write};
+
+#[path = "mcp_lifecycle.rs"]
+mod lifecycle;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const LEGACY_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -100,15 +103,15 @@ pub fn serve() -> Result<(), Box<dyn Error + Send + Sync>> {
                     PROTOCOL_VERSION
                 };
                 json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "protocolVersion": protocol_version,
-                        "capabilities": {"tools": {}},
-                        "serverInfo": {"name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION")},
-                        "instructions": "Local stdio-only project context tools. Reads are bounded and confined to the explicitly supplied project folder. refresh_project_context writes only .localloop/project_state.md; write_project_notes writes only .localloop/assistant_notes.md after an explicit tool call. No model files, project source files, shell commands, or network requests are used by MCP tools. Register only a trusted local client."
-                    }
-                })
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": protocol_version,
+                                "capabilities": {"tools": {}},
+                                "serverInfo": {"name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION")},
+                "instructions": "Local stdio-only project context and language-aware toolchain broker. Project scans are bounded and confined to the explicitly supplied project folder. Optional external MCP servers may be explicitly configured and started on demand per project; review commands before enabling them. No downloads or installs are performed."
+                            }
+                        })
             }
             "ping" => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
             "tools/list" if ready => json!({
@@ -233,7 +236,27 @@ fn tool_definitions(protocol_version: &str) -> Vec<Value> {
             "description": "Explicitly create or replace only .localloop/assistant_notes.md with user-maintained Markdown context (maximum 16384 UTF-8 bytes). Does not modify source files or the generated project_state.md file.",
             "inputSchema": {"type": "object", "properties": {"root": {"type": "string"}, "notes": {"type": "string", "maxLength": 16384, "description": "Markdown notes, limited to 16384 UTF-8 bytes."}}, "required": ["root", "notes"], "additionalProperties": false}
         }),
+        json!({
+            "name": "initialize_living_docs",
+            "description": "Explicitly create root PROGRESS.md and DECISIONS.md templates only when neither path exists. Refuses overwrite and does not infer or fill current repository facts.",
+            "inputSchema": {"type": "object", "properties": {"root": {"type": "string", "maxLength": 4096}}, "required": ["root"], "additionalProperties": false}
+        }),
     ];
+    tools.extend([
+        json!({"name":"detect_project_languages","description":"Detect languages using the bounded, symlink/credential/build-folder-excluding project scan. Local-only and read-only.","inputSchema":{"type":"object","properties":{"root":{"type":"string","maxLength":4096}},"required":["root"],"additionalProperties":false}}),
+        json!({"name":"toolchain_status","description":"Report detected languages, safely observed installed allowlisted tool binaries from PATH (presence only, no version commands), parser availability, and approximate format/type-check/test capability. Does not execute tools.","inputSchema":{"type":"object","properties":{"root":{"type":"string","maxLength":4096}},"required":["root"],"additionalProperties":false}}),
+        json!({"name":"project_check_plan","description":"Provide a non-executing plan for existing formatter/check/test/lint adapters. Does not accept commands or arguments and never modifies project files.","inputSchema":{"type":"object","properties":{"root":{"type":"string","maxLength":4096}},"required":["root"],"additionalProperties":false}}),
+        json!({"name":"toolchain_install_options","description":"Show non-executing, project-specific setup guidance. No downloads or installs; separate user action is required.","inputSchema":{"type":"object","properties":{"root":{"type":"string","maxLength":4096}},"required":["root"],"additionalProperties":false}}),
+        json!({"name":"optional_mcp_integrations","description":"List curated optional MCP choices and PATH-presence-only prerequisites. Does not install, launch, index, configure, or query tool versions.","inputSchema":{"type":"object","properties":{"root":{"type":"string","maxLength":4096}},"required":["root"],"additionalProperties":false}}),
+        json!({"name":"mcp_servers_list","description":"List project-scoped MCP server configurations and process status.","inputSchema":{"type":"object","properties":{"root":{"type":"string","maxLength":4096}},"required":["root"],"additionalProperties":false}}),
+        json!({"name":"mcp_server_configure","description":"Explicitly configure or update one project-scoped optional MCP server. Does not start it. Command execution is permitted only after explicit start.","inputSchema":{"type":"object","properties":{"root":{"type":"string","maxLength":4096},"id":{"type":"string","maxLength":64},"command":{"type":"string","maxLength":4096},"args":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":64},"enabled":{"type":"boolean"}},"required":["root","id","command"],"additionalProperties":false}}),
+        json!({"name":"mcp_server_start","description":"Start an enabled configured project MCP server on demand; output and errors are captured to a bounded project log.","inputSchema":{"type":"object","properties":{"root":{"type":"string","maxLength":4096},"id":{"type":"string","maxLength":64}},"required":["root","id"],"additionalProperties":false}}),
+        json!({"name":"mcp_server_stop","description":"Stop a configured server started by this host process.","inputSchema":{"type":"object","properties":{"root":{"type":"string","maxLength":4096},"id":{"type":"string","maxLength":64}},"required":["root","id"],"additionalProperties":false}}),
+        json!({"name":"mcp_server_restart","description":"Restart an enabled configured project MCP server.","inputSchema":{"type":"object","properties":{"root":{"type":"string","maxLength":4096},"id":{"type":"string","maxLength":64}},"required":["root","id"],"additionalProperties":false}}),
+        json!({"name":"mcp_server_logs","description":"Read the bounded captured stdout/stderr tail for a configured server.","inputSchema":{"type":"object","properties":{"root":{"type":"string","maxLength":4096},"id":{"type":"string","maxLength":64}},"required":["root","id"],"additionalProperties":false}}),
+        json!({"name":"mcp_server_cleanup","description":"Stop a project server and remove its configuration and log.","inputSchema":{"type":"object","properties":{"root":{"type":"string","maxLength":4096},"id":{"type":"string","maxLength":64}},"required":["root","id"],"additionalProperties":false}}),
+        json!({"name":"validate_workflow_contract","description":"Validate a bounded Interface-First Stubs contract or fresh-subtask handoff packet. Validation does not implement code, run checks, create worktrees, or dispatch a session.","inputSchema":{"type":"object","properties":{"root":{"type":"string","maxLength":4096},"kind":{"type":"string","enum":["interface_contract","subtask_packet"]},"contract":{"type":"object"}},"required":["root","kind","contract"],"additionalProperties":false}}),
+    ]);
     if protocol_version == PROTOCOL_VERSION {
         for tool in &mut tools {
             tool["outputSchema"] = json!({"type": "object", "additionalProperties": true});
@@ -268,6 +291,108 @@ fn call_tool(params: &Value) -> Value {
     };
 
     let result = match name {
+        "detect_project_languages"
+        | "toolchain_status"
+        | "project_check_plan"
+        | "toolchain_install_options"
+        | "optional_mcp_integrations"
+        | "mcp_servers_list"
+        | "initialize_living_docs" => {
+            if let Some(unknown) = arguments.keys().find(|key| key.as_str() != "root") {
+                return tool_error(format!("Unsupported {name} argument `{unknown}`."));
+            }
+            match name {
+                "detect_project_languages" => toolchain_broker::detect(&root),
+                "toolchain_status" => toolchain_broker::status(&root),
+                "project_check_plan" => toolchain_broker::check_plan(&root),
+                "toolchain_install_options" => toolchain_broker::install_options(&root),
+                "optional_mcp_integrations" => toolchain_broker::optional_mcp_integrations(&root),
+                "mcp_servers_list" => lifecycle::list(&root),
+                _ => workflow_docs::initialize(&root),
+            }
+        }
+        "mcp_server_configure" => {
+            if let Some(unknown) = arguments
+                .keys()
+                .find(|key| !["root", "id", "command", "args", "enabled"].contains(&key.as_str()))
+            {
+                return tool_error(format!("Unsupported MCP configure argument `{unknown}`."));
+            }
+            let (Some(id), Some(command)) = (
+                arguments.get("id").and_then(Value::as_str),
+                arguments.get("command").and_then(Value::as_str),
+            ) else {
+                return tool_error("mcp_server_configure requires string `id` and `command`.");
+            };
+            let args = match arguments.get("args") {
+                None => Vec::new(),
+                Some(Value::Array(items)) => {
+                    let mut out = Vec::new();
+                    for v in items {
+                        let Some(s) = v.as_str() else {
+                            return tool_error("MCP args must be strings.");
+                        };
+                        out.push(s.to_owned());
+                    }
+                    out
+                }
+                _ => return tool_error("MCP args must be an array of strings."),
+            };
+            let enabled = match arguments.get("enabled") {
+                None => true,
+                Some(Value::Bool(b)) => *b,
+                _ => return tool_error("MCP enabled must be boolean."),
+            };
+            lifecycle::configure(&root, id, command, args, enabled)
+        }
+        "mcp_server_start" | "mcp_server_stop" | "mcp_server_restart" | "mcp_server_logs"
+        | "mcp_server_cleanup" => {
+            if let Some(unknown) = arguments
+                .keys()
+                .find(|key| !["root", "id"].contains(&key.as_str()))
+            {
+                return tool_error(format!("Unsupported MCP lifecycle argument `{unknown}`."));
+            }
+            let Some(id) = arguments.get("id").and_then(Value::as_str) else {
+                return tool_error("MCP lifecycle operation requires string `id`.");
+            };
+            match name {
+                "mcp_server_start" => lifecycle::start(&root, id),
+                "mcp_server_stop" => lifecycle::stop(&root, id),
+                "mcp_server_restart" => lifecycle::restart(&root, id),
+                "mcp_server_logs" => lifecycle::logs(&root, id),
+                _ => lifecycle::cleanup(&root, id),
+            }
+        }
+        "validate_workflow_contract" => {
+            if let Some(unknown) = arguments
+                .keys()
+                .find(|key| !["root", "kind", "contract"].contains(&key.as_str()))
+            {
+                return tool_error(format!(
+                    "Unsupported validate_workflow_contract argument `{unknown}`."
+                ));
+            }
+            let Some(kind) = arguments.get("kind").and_then(Value::as_str) else {
+                return tool_error("validate_workflow_contract requires `kind`.");
+            };
+            let Some(contract) = arguments.get("contract") else {
+                return tool_error("validate_workflow_contract requires a `contract` object.");
+            };
+            if !contract.is_object()
+                || serde_json::to_vec(contract)
+                    .map_or(true, |bytes| bytes.len() > MAX_MESSAGE_BYTES)
+            {
+                return tool_error(
+                    "`contract` must be an object no larger than the MCP message limit.",
+                );
+            }
+            match kind {
+                "interface_contract" => workflow_contracts::validate_interface_contract(contract),
+                "subtask_packet" => workflow_contracts::validate_subtask_packet(contract),
+                _ => return tool_error("`kind` must be `interface_contract` or `subtask_packet`."),
+            }
+        }
         "inspect_project" => {
             if let Some(unknown) = arguments.keys().find(|key| key.as_str() != "root") {
                 return tool_error(format!("Unsupported inspect_project argument `{unknown}`."));
@@ -411,8 +536,27 @@ mod tests {
     #[test]
     fn tool_schema_exposes_bounded_project_actions() {
         let tools = tool_definitions(PROTOCOL_VERSION);
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 20);
         assert_eq!(tools[0]["name"], "inspect_project");
+        assert!(tools
+            .iter()
+            .any(|tool| tool["name"] == "detect_project_languages"));
+        assert!(tools.iter().any(|tool| tool["name"] == "toolchain_status"));
+        assert!(tools
+            .iter()
+            .any(|tool| tool["name"] == "project_check_plan"));
+        assert!(tools
+            .iter()
+            .any(|tool| tool["name"] == "toolchain_install_options"));
+        assert!(tools
+            .iter()
+            .any(|tool| tool["name"] == "optional_mcp_integrations"));
+        assert!(tools
+            .iter()
+            .any(|tool| tool["name"] == "validate_workflow_contract"));
+        assert!(tools
+            .iter()
+            .any(|tool| tool["name"] == "initialize_living_docs"));
         assert_eq!(tools[1]["name"], "search_project");
         assert_eq!(tools[2]["name"], "read_project_file");
         assert_eq!(tools[3]["name"], "refresh_project_context");
@@ -425,6 +569,84 @@ mod tests {
         );
     }
 
+    #[test]
+    fn broker_tools_are_dispatched_and_reject_arbitrary_arguments() {
+        let root = std::env::temp_dir().join(format!(
+            "keimkern-broker-mcp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("main.rs"), "").unwrap();
+        let root = root.to_string_lossy().into_owned();
+        let result = call_tool(
+            &json!({"name":"detect_project_languages","arguments":{"root":root.clone()}}),
+        );
+        assert_eq!(result["isError"], false);
+        assert_eq!(result["structuredContent"]["languages"][0], "rust");
+        let options = call_tool(
+            &json!({"name":"toolchain_install_options","arguments":{"root":root.clone()}}),
+        );
+        assert_eq!(options["structuredContent"]["side_effects"], false);
+        let integrations = call_tool(
+            &json!({"name":"optional_mcp_integrations","arguments":{"root":root.clone()}}),
+        );
+        assert_eq!(
+            integrations["structuredContent"]["launches_or_installs"],
+            false
+        );
+        assert_eq!(
+            integrations["structuredContent"]["integrations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
+        let contract = call_tool(&json!({
+            "name":"validate_workflow_contract",
+            "arguments":{"root":root.clone(),"kind":"interface_contract","contract":{
+                "title":"API slice",
+                "requirements":[{"id":"R-1","observable_behavior":"reject malformed input","interface":"parse(Bytes) -> Result<Record, Error>","affected_files":["src/api.rs"],"proofs":["test:rejects-malformed"]}]
+            }}
+        }));
+        assert_eq!(contract["isError"], false);
+        assert_eq!(
+            contract["structuredContent"]["behavior_implemented_or_tested"],
+            false
+        );
+        let rejected = call_tool(
+            &json!({"name":"project_check_plan","arguments":{"root":root,"program":"arbitrary"}}),
+        );
+        assert_eq!(rejected["isError"], true);
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&root));
+    }
+
+    #[test]
+    fn living_docs_tool_creates_templates_once_and_preserves_existing_content() {
+        let root = crate::test_support::unique_temp_path("mcp-living-docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let root_arg = root.to_string_lossy().into_owned();
+        let created = call_tool(
+            &json!({"name":"initialize_living_docs","arguments":{"root":root_arg.clone()}}),
+        );
+        assert_eq!(created["isError"], false);
+        assert_eq!(
+            std::fs::read_to_string(root.join("PROGRESS.md")).unwrap(),
+            workflow_docs::PROGRESS_TEMPLATE
+        );
+        std::fs::write(root.join("PROGRESS.md"), "owner edit\n").unwrap();
+        let second =
+            call_tool(&json!({"name":"initialize_living_docs","arguments":{"root":root_arg}}));
+        assert_eq!(second["isError"], true);
+        assert_eq!(
+            std::fs::read_to_string(root.join("PROGRESS.md")).unwrap(),
+            "owner edit\n"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
     #[test]
     fn malformed_request_ids_are_not_misclassified_as_notifications() {
         let valid = json!({"id": 7, "jsonrpc": "2.0", "method": "ping"});

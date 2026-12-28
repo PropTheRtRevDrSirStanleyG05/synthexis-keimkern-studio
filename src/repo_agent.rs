@@ -54,6 +54,17 @@ pub enum EditKind {
     Patch(String),
     /// Delete the file in the sandbox copy.
     Delete,
+    /// Replace one parser-backed identifier span, refusing heuristic anchors.
+    SymbolReplace(SymbolReplace),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SymbolReplace {
+    pub base_hash: u64,
+    pub qualified_symbol: String,
+    pub expected_start_byte: usize,
+    pub expected_end_byte: usize,
+    pub replacement: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -81,9 +92,16 @@ impl FileEdit {
             kind: EditKind::Delete,
         }
     }
+    pub fn replace_symbol(path: impl Into<String>, anchor: SymbolReplace) -> Self {
+        FileEdit {
+            path: path.into(),
+            kind: EditKind::SymbolReplace(anchor),
+        }
+    }
     fn payload_bytes(&self) -> usize {
         match &self.kind {
             EditKind::Replace(s) | EditKind::Patch(s) => s.len(),
+            EditKind::SymbolReplace(s) => s.replacement.len(),
             EditKind::Delete => 0,
         }
     }
@@ -284,6 +302,159 @@ pub struct RepairContext {
     pub repo_files: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum EvidenceStatus {
+    Verified,
+    Inferred,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct EvidenceFile {
+    pub path: String,
+    pub symbol: Option<String>,
+    pub content_hash: Option<String>,
+    pub status: EvidenceStatus,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckEvidence {
+    pub argv: Vec<String>,
+    pub outcome: String,
+    pub exit_code: Option<i32>,
+    pub passed: bool,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct EvidenceLedger {
+    pub commit_sha: Option<String>,
+    pub files: Vec<EvidenceFile>,
+    pub checks: Vec<CheckEvidence>,
+    pub lsp: String,
+}
+impl EvidenceLedger {
+    pub fn for_repo(repo: &Path) -> Self {
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(repo)
+            .output()
+            .ok();
+        let commit_sha = out
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        Self {
+            commit_sha,
+            files: Vec::new(),
+            checks: Vec::new(),
+            lsp: "optional LSP not used; no claim of LSP-backed edits".into(),
+        }
+    }
+    pub fn record_file(
+        &mut self,
+        repo: &Path,
+        path: &str,
+        symbol: Option<String>,
+        status: EvidenceStatus,
+    ) {
+        let content_hash = std::fs::read(repo.join(path))
+            .ok()
+            .map(|b| format!("fnv1a:{:016x}", crate::lowram_coding::hash64(&b)));
+        self.files.push(EvidenceFile {
+            path: path.into(),
+            symbol,
+            content_hash,
+            status,
+        });
+    }
+    pub fn record_check(&mut self, argv: &[String], record: &IterationRecord) {
+        let outcome = if record.timed_out {
+            "timed out"
+        } else if record.isolation == "none(rejected)" {
+            "rejected"
+        } else if record.passed {
+            "passed"
+        } else {
+            "failed"
+        };
+        self.checks.push(CheckEvidence {
+            argv: argv.to_vec(),
+            outcome: outcome.into(),
+            exit_code: record.exit_code,
+            passed: record.passed,
+        });
+    }
+}
+#[derive(Clone, Debug)]
+pub struct ReproductionPlan {
+    pub baseline_argv: Vec<String>,
+    pub expected_failure_marker: String,
+    pub minimal_repro_argv: Vec<String>,
+    pub affected_test_argv: Vec<Vec<String>>,
+    pub broader_argv: Vec<String>,
+}
+#[derive(Clone, Debug)]
+pub struct ReproductionReport {
+    pub verified: bool,
+    pub reason: String,
+    pub ledger: EvidenceLedger,
+    pub stages: Vec<(String, RepoAgentReport)>,
+}
+
+/// First require a baseline failure containing the explicit marker; then run the
+/// minimal repro, caller-selected affected tests, and broader checks in that order.
+pub fn verify_reproduction_first(
+    repo: &Path,
+    candidate: Candidate,
+    plan: &ReproductionPlan,
+    config: &RepoAgentConfig,
+) -> ReproductionReport {
+    let mut ledger = EvidenceLedger::for_repo(repo);
+    let mut stages = Vec::new();
+    let baseline = verify_candidate(repo, Candidate::default(), &plan.baseline_argv, config);
+    let rec = baseline.iterations.first();
+    let matches = rec
+        .map(|r| {
+            !r.passed
+                && (r.stdout_tail.contains(&plan.expected_failure_marker)
+                    || r.stderr_tail.contains(&plan.expected_failure_marker))
+        })
+        .unwrap_or(false);
+    if let Some(r) = rec {
+        ledger.record_check(&plan.baseline_argv, r);
+    }
+    if plan.expected_failure_marker.is_empty() || !matches {
+        return ReproductionReport {
+            verified: false,
+            reason: "baseline did not fail with the explicit expected marker".into(),
+            ledger,
+            stages,
+        };
+    }
+    for (name, argv) in std::iter::once(("minimal-repro", &plan.minimal_repro_argv))
+        .chain(plan.affected_test_argv.iter().map(|a| ("affected-test", a)))
+        .chain(std::iter::once(("broader", &plan.broader_argv)))
+    {
+        let report = verify_candidate(repo, candidate.clone(), argv, config);
+        if let Some(r) = report.iterations.first() {
+            ledger.record_check(argv, r);
+        }
+        let ok = report.verified;
+        stages.push((name.into(), report));
+        if !ok {
+            return ReproductionReport {
+                verified: false,
+                reason: format!("{name} check failed; later stages were not run"),
+                ledger,
+                stages,
+            };
+        }
+    }
+    ReproductionReport {
+        verified: true,
+        reason: "baseline marker reproduced; minimal, selected and broader checks passed".into(),
+        ledger,
+        stages,
+    }
+}
+
 // ------------------------------------------------------------ main loop
 
 /// Verify a candidate with no repair attempts.
@@ -332,7 +503,9 @@ pub fn run_repo_agent<F: FnMut(&RepairContext) -> Option<Candidate>>(
     let mut final_diff = String::new();
     let mut sandbox_path: Option<PathBuf> = None;
 
-    if let Err(e) = validate_test_program(test_argv).and_then(|()| validate_candidate(&current, config, test_argv)) {
+    if let Err(e) = validate_test_program(test_argv)
+        .and_then(|()| validate_candidate(&current, config, test_argv))
+    {
         iterations.push(rejected_record(1, Some(current.description.clone()), e));
         return finish(
             false,
@@ -386,7 +559,9 @@ pub fn run_repo_agent<F: FnMut(&RepairContext) -> Option<Candidate>>(
             && !baseline.as_ref().map(|b| !b.passed).unwrap_or(false)
         {
             record.passed = false;
-            record.error = "empty/no-op candidate (no diff) on a repo with no failing baseline; not verified".into();
+            record.error =
+                "empty/no-op candidate (no diff) on a repo with no failing baseline; not verified"
+                    .into();
         }
         let passed = record.passed;
         let rejected = record.isolation == "none(rejected)" && !record.error.is_empty();
@@ -654,7 +829,11 @@ fn validate_test_program(test_argv: &[String]) -> Result<(), String> {
     let Some(program) = test_argv.first() else {
         return Err("empty test command".into());
     };
-    if program.is_empty() || program.contains('/') || program.contains('\\') || program.contains('\0') {
+    if program.is_empty()
+        || program.contains('/')
+        || program.contains('\\')
+        || program.contains('\0')
+    {
         return Err(format!(
             "test program must be a bare name, not a path: {program:?}"
         ));
@@ -665,7 +844,17 @@ fn validate_test_program(test_argv: &[String]) -> Result<(), String> {
         .unwrap_or(program)
         .to_ascii_lowercase();
     const SHELLS: &[&str] = &[
-        "sh", "bash", "dash", "zsh", "fish", "ksh", "csh", "tcsh", "cmd", "powershell", "pwsh",
+        "sh",
+        "bash",
+        "dash",
+        "zsh",
+        "fish",
+        "ksh",
+        "csh",
+        "tcsh",
+        "cmd",
+        "powershell",
+        "pwsh",
     ];
     if SHELLS.contains(&stem.as_str()) {
         return Err(format!(
@@ -835,10 +1024,7 @@ fn make_sandbox_dir() -> Result<PathBuf, String> {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt as _;
-                    let _ = std::fs::set_permissions(
-                        &dir,
-                        std::fs::Permissions::from_mode(0o700),
-                    );
+                    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
                 }
                 return Ok(dir);
             }
@@ -1019,7 +1205,96 @@ fn apply_edit(
                 Err(outcome.stderr)
             }
         }
+        EditKind::SymbolReplace(anchor) => {
+            let path = sandbox.resolve_in_jail(&edit.path)?;
+            let original = std::fs::read_to_string(&path)
+                .map_err(|e| format!("symbol anchor target unreadable: {e}"))?;
+            let updated = apply_symbol_replace(&edit.path, &original, anchor)?;
+            let outcome = sandbox.write_file(&edit.path, &updated);
+            if outcome.status == ActionStatus::Verified {
+                Ok(())
+            } else {
+                Err(outcome.stderr)
+            }
+        }
     }
+}
+
+/// Apply an identifier-only edit with an exact parser-produced span.
+/// Heuristic fallback, stale hashes, ambiguous symbols and malformed syntax fail closed.
+pub fn apply_symbol_replace(
+    path: &str,
+    source: &str,
+    edit: &SymbolReplace,
+) -> Result<String, String> {
+    use crate::lowram_coding::{extract_symbol_defs, hash64};
+    if hash64(source.as_bytes()) != edit.base_hash {
+        return Err("stale base-file hash".into());
+    }
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    let lang = match ext {
+        "rs" => "rust",
+        "py" => "python",
+        "ts" | "tsx" => "typescript",
+        "js" | "jsx" => "javascript",
+        "go" => "go",
+        "c" | "h" => "c",
+        "cpp" | "hpp" | "cc" | "hh" => "cpp",
+        "java" => "java",
+        _ => "text",
+    };
+    let (defs, parser) = extract_symbol_defs(source, lang, ext);
+    if parser == "heuristic" {
+        return Err("symbol anchor requires a real AST parser; heuristic fallback refused".into());
+    }
+    let matches: Vec<_> = defs
+        .iter()
+        .filter(|d| {
+            d.qualified() == edit.qualified_symbol
+                && d.start_byte == edit.expected_start_byte
+                && d.end_byte == edit.expected_end_byte
+        })
+        .collect();
+    if matches.len() != 1 {
+        return Err(format!(
+            "symbol anchor is stale or ambiguous ({} exact matches)",
+            matches.len()
+        ));
+    }
+    let d = matches[0];
+    if d.end_byte <= d.start_byte
+        || d.end_byte > source.len()
+        || !source.is_char_boundary(d.start_byte)
+        || !source.is_char_boundary(d.end_byte)
+        || source.get(d.start_byte..d.end_byte) != Some(d.name.as_str())
+    {
+        return Err("parser span is not an exact identifier span".into());
+    }
+    if edit.replacement.is_empty()
+        || !edit.replacement.chars().enumerate().all(|(i, c)| {
+            if i == 0 {
+                c == '_' || c.is_alphabetic()
+            } else {
+                c == '_' || c.is_alphanumeric()
+            }
+        })
+    {
+        return Err("replacement must be a plain identifier".into());
+    }
+    let mut result = source.to_owned();
+    result.replace_range(d.start_byte..d.end_byte, &edit.replacement);
+    let (reparsed, parser_after) = extract_symbol_defs(&result, lang, ext);
+    if parser_after == "heuristic"
+        || !reparsed
+            .iter()
+            .any(|x| x.start_byte == d.start_byte && x.name == edit.replacement)
+    {
+        return Err("replacement did not yield the expected AST-backed symbol".into());
+    }
+    Ok(result)
 }
 
 // ------------------------------------------------------------ diff/patch
@@ -1446,6 +1721,63 @@ mod tests {
     }
 
     #[test]
+    fn symbol_anchor_rejects_stale_and_heuristic_spans() {
+        use crate::lowram_coding::{extract_symbol_defs, hash64};
+        let text = "pub fn alpha() {}\n";
+        let (defs, parser) = extract_symbol_defs(text, "rust", "rs");
+        assert_eq!(parser, "syn");
+        let d = defs.iter().find(|d| d.name == "alpha").unwrap();
+        let edit = SymbolReplace {
+            base_hash: hash64(text.as_bytes()),
+            qualified_symbol: d.qualified(),
+            expected_start_byte: d.start_byte,
+            expected_end_byte: d.end_byte,
+            replacement: "beta".into(),
+        };
+        assert!(apply_symbol_replace("src/lib.rs", text, &edit)
+            .unwrap()
+            .contains("fn beta"));
+        let mut stale = edit.clone();
+        stale.base_hash ^= 1;
+        assert!(apply_symbol_replace("src/lib.rs", text, &stale)
+            .unwrap_err()
+            .contains("stale"));
+        let ambiguous = SymbolReplace {
+            expected_start_byte: edit.expected_start_byte + 1,
+            ..edit
+        };
+        assert!(apply_symbol_replace("src/lib.rs", text, &ambiguous)
+            .unwrap_err()
+            .contains("stale or ambiguous"));
+    }
+
+    #[test]
+    fn evidence_records_commit_file_hash_and_exact_argv() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut ledger = EvidenceLedger::for_repo(repo);
+        assert_eq!(ledger.commit_sha.as_deref().map(str::len), Some(40));
+        ledger.record_file(
+            repo,
+            "src/repo_agent.rs",
+            Some("apply_symbol_replace".into()),
+            EvidenceStatus::Verified,
+        );
+        assert!(ledger.files[0]
+            .content_hash
+            .as_deref()
+            .unwrap()
+            .starts_with("fnv1a:"));
+        let mut r = rejected_record(1, None, "test".into());
+        r.passed = true;
+        r.exit_code = Some(0);
+        let argv = vec!["cargo".into(), "test".into(), "--lib".into()];
+        ledger.record_check(&argv, &r);
+        assert_eq!(ledger.checks[0].argv, argv);
+        assert_eq!(ledger.checks[0].outcome, "passed");
+        assert!(ledger.lsp.contains("not used"));
+    }
+
+    #[test]
     fn failing_tests_repaired_to_pass_real_repo_untouched() {
         if !python_available() {
             eprintln!("repo_agent: python3 unavailable, skipping");
@@ -1803,9 +2135,7 @@ mod tests {
     #[test]
     fn path_or_shell_test_program_refused() {
         let fixture = Fixture::new("argv-repo", &[("a.py", "x = 1\n")]);
-        let cand = || {
-            Candidate::new("edit", vec![FileEdit::replace("a.py", "x = 2\n")])
-        };
+        let cand = || Candidate::new("edit", vec![FileEdit::replace("a.py", "x = 2\n")]);
         for argv in [
             vec!["./python3".to_string(), "a.py".to_string()],
             vec!["/usr/bin/python3".to_string(), "a.py".to_string()],
@@ -1836,7 +2166,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&a);
         let _ = std::fs::remove_dir_all(&b);
     }
-
 
     #[test]
     fn setsid_grandchild_spawned_by_candidate_is_swept() {

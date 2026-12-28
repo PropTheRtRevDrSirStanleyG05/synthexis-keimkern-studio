@@ -1891,9 +1891,47 @@ fn plugins(app: &mut CraftApp, ui: &mut Ui) {
         ui.label(RichText::new(tr("Turning a plugin on or off takes effect from the next start.")).color(t.text_faint).size(theme::CAPTION));
     }
     ui.add_space(theme::space::LG);
+    let mut profile_to_apply = None;
+    egui::CollapsingHeader::new(tr("Optional coding MCPs"))
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(tr("Profiles are opt-in. Choosing one only fills the form. Test starts the server and package managers may download the pinned package and dependencies; Add only saves its application-wide config. MCP tool calls still use the app's consent prompts.")).color(t.text_faint).size(theme::CAPTION)).wrap());
+            ui.add_space(theme::space::SM);
+            for (name, id, command, args, env, detail, url, action) in [
+                ("jcodemunch-mcp 1.108.572", "jcodemunch", "uvx", r#"["--from", "jcodemunch-mcp==1.108.572", "jcodemunch-mcp"]"#, "", "Python >=3.10. Test may download the exact PyPI pin. Select/index a repository explicitly; default telemetry counts usage, while optional remote summaries can send source content. Review the license for commercial use.", "https://github.com/jgravelle/jcodemunch-mcp", Some("Use jcodemunch-mcp")),
+                ("Serena 2.1.0", "", "", "", "", "Python >=3.11,<3.15. Pin serena-agent==2.1.0, then use Serena's documented MCP client command and language-server setup; this catalog does not guess client-specific launch flags.", "https://oraios.github.io/serena/02-usage/030_clients.html", None),
+                ("RepoMapper candidates", "", "", "", "", "Two distinct similarly named projects exist (pdavis68/RepoMapper and barrynerd/mcp-repomapper). Pin and review the exact repository commit before using; neither is prefilled as a package.", "https://github.com/pdavis68/RepoMapper", None),
+                ("ast-grep-mcp 0.1.0 (experimental)", "", "", "", "", "Python >=3.13 plus the separate ast-grep CLI. No stable upstream release was verified; pin a reviewed source commit before adding manually.", "https://github.com/ast-grep/ast-grep-mcp", None),
+                ("@modelcontextprotocol/server-memory 2.2.4", "server_memory", "npx", r#"["-y", "@modelcontextprotocol/server-memory@2.2.4"]"#, r#"{"MEMORY_FILE_PATH":"__SET_ABSOLUTE_PROJECT_FILE__"}"#, "Node.js >=24. Replace the Environment JSON placeholder with MEMORY_FILE_PATH set to an absolute project-owned JSONL file before Add or Test. Stored memory is plaintext.", "https://www.npmjs.com/package/@modelcontextprotocol/server-memory", Some("Use server-memory")),
+                ("mcp-server-git 2026.12.25", "mcp_git", "uvx", r#"["--from", "mcp-server-git==2026.12.25", "mcp-server-git", "--repository", "/absolute/path/to/repository"]"#, "", "Python >=3.11 and Git; early development. Replace the repository path before Add or Test. It exposes mutating Git tools; a repository path is not an OS sandbox, and Git hooks/config may execute with your user privileges.", "https://github.com/modelcontextprotocol/servers/tree/main/src/git", Some("Use mcp-server-git")),
+            ] {
+                widgets::panel(&t).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(name).font(theme::medium(theme::SMALL)));
+                        ui.hyperlink_to(tr("Upstream source"), url);
+                        if let Some(button) = action
+                            && ui.add(widgets::Button::new(widgets::ButtonKind::Secondary, button)).clicked()
+                        {
+                            profile_to_apply = Some((id, command, args, env));
+                        }
+                    });
+                    ui.add(egui::Label::new(RichText::new(tr(detail)).color(t.text_dim).size(theme::CAPTION)).wrap());
+                });
+                ui.add_space(theme::space::XS);
+            }
+            ui.add(egui::Label::new(RichText::new(tr("MAST is a separate alpha security gateway, not a code mapper, and its upstream support excludes Windows. It is not offered here as a RepoMapper substitute. A successful Test means MCP initialize and tools/list completed; it does not prove the server's tools behave safely or correctly.")).color(t.text_faint).size(theme::CAPTION)).wrap());
+        });
+    ui.add_space(theme::space::LG);
     widgets::caption(ui, "Add a plugin");
     ui.add_space(theme::space::XS);
     let form = &mut app.state.plugin_form;
+    if let Some((id, command, args, env)) = profile_to_apply {
+        form.id = id.to_string();
+        form.place = command.to_string();
+        form.args = args.to_string();
+        form.cwd.clear();
+        form.env = env.to_string();
+    }
     controls(ui, |ui| {
         let id = ui.add(widgets::field(ui, &mut form.id, "id, e.g. docs").desired_width(120.0));
         widgets::named(id, "Plugin id");
@@ -1902,6 +1940,34 @@ fn plugins(app: &mut CraftApp, ui: &mut Ui) {
         let args = ui.add(widgets::field(ui, &mut form.args, "arguments (optional)").desired_width(160.0));
         widgets::named(args, "Plugin arguments");
     });
+    let is_command = {
+        let place = app.state.plugin_form.place.trim();
+        !(place.starts_with("https://") || place.starts_with("http://") || place.to_ascii_lowercase().ends_with(".wasm"))
+    };
+    if is_command {
+        controls(ui, |ui| {
+            let cwd = ui.add(widgets::field(ui, &mut app.state.plugin_form.cwd, "working directory (optional)").desired_width(220.0));
+            widgets::named(cwd, "Plugin working directory");
+            let env = ui.add(widgets::field(ui, &mut app.state.plugin_form.env, "environment as JSON (optional)").desired_width(240.0));
+            widgets::named(env, "Plugin environment JSON");
+        });
+        if app.state.plugin_form.env_refused() {
+            ui.add_space(theme::space::XS);
+            ui.label(RichText::new(tr(r#"Environment must be a JSON object with string values, e.g. {"MEMORY_FILE_PATH": "/path/to/project/memory.jsonl"}. Do not put secrets here; values are saved in the app-wide config."#)).color(t.warning).size(theme::CAPTION));
+        }
+        let project_root = app.workspace.as_ref().map(|workspace| workspace.root.as_path());
+        if app.state.plugin_form.profile_setup_refused_for_project(project_root) {
+            ui.add_space(theme::space::XS);
+            ui.label(
+                RichText::new(tr(
+                    "Replace any example path. For server-memory, open the owning project and choose an absolute MEMORY_FILE_PATH inside it; its parent directory must exist.",
+                ))
+                .color(t.warning)
+                .size(theme::CAPTION),
+            );
+        }
+        ui.add(egui::Label::new(RichText::new(tr("MCP configuration is application-wide in config.toml. Working directory only changes the process cwd; it is not project access control or an OS sandbox. Environment values are stored there too.")).color(t.text_faint).size(theme::CAPTION)).wrap());
+    }
     if app.state.plugin_form.args_refused() {
         ui.add_space(theme::space::XS);
         ui.label(
@@ -1913,7 +1979,8 @@ fn plugins(app: &mut CraftApp, ui: &mut Ui) {
         );
     }
     ui.add_space(theme::space::SM);
-    let (params, test) = (app.state.plugin_form.params(), app.state.plugin_form.test_params());
+    let project_root = app.workspace.as_ref().map(|workspace| workspace.root.as_path());
+    let (params, test) = (app.state.plugin_form.params_for_project(project_root), app.state.plugin_form.test_params_for_project(project_root));
     ui.horizontal(|ui| {
         // The form is emptied once the plugin is added, so a refused one can be fixed (#2153).
         if widgets::primary_icon(ui, Some("plus"), "Add", params.is_some()).clicked()
@@ -1922,7 +1989,11 @@ fn plugins(app: &mut CraftApp, ui: &mut Ui) {
             app.act("plugins_add", params, tr("Add a plugin"));
         }
         let tested = ui.add(widgets::Button::new(widgets::ButtonKind::Secondary, "Test").icon(Some("cable")).enabled(test.is_some()));
-        if tested.on_hover_text(tr("Starts it and reads its tools, without adding it.")).clicked()
+        if tested
+            .on_hover_text(tr(
+                "Starts it and reads its tools, without adding it. Package managers may download the configured pinned package and dependencies.",
+            ))
+            .clicked()
             && let Some(test) = test
         {
             app.act("plugins_test", test, tr("Test a plugin"));

@@ -502,6 +502,9 @@ fn build_file_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     }
     write_checked(ctx, &path, &p.content)?;
     let mut out = json!({"written": shown(&ws, &path), "bytes": p.content.len()});
+    if let Some(checks) = super::project_workflow_tools::after_edit(ctx, &ws, &path) {
+        out["post_edit_check"] = checks;
+    }
     // A model that leaves out `app/` would otherwise build beside the app, where no check looks.
     if !inside(&ws.app_dir(), &path) {
         out["note"] = json!("This file is outside app/: the app's own files go in app/ (paths like app/package.json).");
@@ -534,7 +537,11 @@ fn build_file_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
         }
     };
     write_checked(ctx, &path, &new)?;
-    Ok(ToolOutput::Value(json!({"edited": shown(&ws, &path), "replaced": if p.replace_all { count } else { 1 }})))
+    let mut out = json!({"edited": shown(&ws, &path), "replaced": if p.replace_all { count } else { 1 }});
+    if let Some(checks) = super::project_workflow_tools::after_edit(ctx, &ws, &path) {
+        out["post_edit_check"] = checks;
+    }
+    Ok(ToolOutput::Value(out))
 }
 
 fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -652,6 +659,43 @@ mod tests {
 
     fn call(e: &Engine, id: &str, p: Value) -> Result<Value, ToolError> {
         e.call(id, p, CallOptions::new(Caller::Mcp).with_consent(Consent::Granted)).map(|o| o.to_json()["result"].clone())
+    }
+
+    fn call_ui(e: &Engine, id: &str, p: Value) -> Result<Value, ToolError> {
+        e.call(id, p, CallOptions::new(Caller::Ui).with_consent(Consent::Granted)).map(|o| o.to_json()["result"].clone())
+    }
+
+    #[test]
+    fn post_edit_checks_run_only_after_opt_in_and_follow_successful_harness_writes_and_edits() {
+        let (_d, ws, e) = building();
+        let app = ws.app_dir();
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"workflow-hook-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        std::fs::write(app.join("src/lib.rs"), "pub fn answer() -> u8 { 1 }\n").unwrap();
+        let mut settings = e.session().settings.clone();
+        settings.remember_project(&ws.root);
+        e.session().settings.clone_from(&settings);
+
+        let before = call_ui(&e, "build_file_write", json!({"path":"app/src/lib.rs","content":"pub fn answer() -> u8 { 1 }\n"})).unwrap();
+        assert!(before.get("post_edit_check").is_none(), "checks are opt-in: {before}");
+
+        let enabled = call_ui(&e, crate::tools::project_workflow_tools::HOOK_TOOL, json!({"project":ws.root,"runner":"cargo_test","enabled":true})).unwrap();
+        assert_eq!(enabled["enabled"], true, "the user-selected runner should be saved: {enabled}");
+
+        let edited = call_ui(&e, "build_file_edit", json!({"path":"app/src/lib.rs","old_text":"{ 1 }","new_text":"{ 2 }"})).unwrap();
+        assert_eq!(edited["post_edit_check"]["checks"][0]["status"], "pass", "the saved hook should run after edits: {edited}");
+        assert_eq!(edited["post_edit_check"]["checks"][0]["executed"], true);
+
+        let written = call_ui(&e, "build_file_write", json!({"path":"app/src/lib.rs","content":"pub fn answer() -> u8 { 3 }\n"})).unwrap();
+        assert_eq!(written["post_edit_check"]["checks"][0]["status"], "pass", "the saved hook should run after writes: {written}");
+
+        let hook_path = ws.inbox_dir().join("workflow-hooks/cargo-test.json");
+        let mut saved: Value = serde_json::from_slice(&std::fs::read(&hook_path).unwrap()).unwrap();
+        saved["executable_sha256"] = json!("0".repeat(64));
+        std::fs::write(&hook_path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let stale = call_ui(&e, "build_file_edit", json!({"path":"app/src/lib.rs","old_text":"{ 3 }","new_text":"{ 4 }"})).unwrap();
+        assert_eq!(stale["post_edit_check"]["checks"][0]["status"], "inconclusive", "changed fingerprints must block execution: {stale}");
+        assert_eq!(stale["post_edit_check"]["checks"][0]["executed"], false);
     }
 
     /// A search's folder reads stop at its entry budget, failed reads included.

@@ -48,7 +48,7 @@ pub fn specs() -> Vec<ToolSpec> {
             beginner: "Watch which functions a Mac app calls as it runs.",
             toolset: runtime,
             effects: effects.union(Effects::ACCESSES_NETWORK),
-            requires: Requires::Os(&["macos"]),
+            requires: Requires::DeepOs(&["macos"]),
             input_schema: schema_of::<ObserveCallsParams>,
             run: apple_calls_observe,
         },

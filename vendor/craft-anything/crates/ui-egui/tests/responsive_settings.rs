@@ -20,6 +20,24 @@ const TABS: [(SettingsTab, &str, &str); 7] = [
     (SettingsTab::About, "About", "Craft Anything"),
 ];
 
+fn install_test_symbol_fallback(ctx: &egui::Context) {
+    let path = std::env::var_os("KEIMKERN_TEST_SYMBOL_FONT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf".into());
+    let Ok(bytes) = std::fs::read(path) else { return };
+    // Keep the app's exact themed faces and append this host font only as a
+    // missing-glyph fallback.
+    let mut definitions = ctx.fonts(|fonts| fonts.definitions().clone());
+    let name = "keimkern-test-noto-symbols";
+    definitions.font_data.insert(name.into(), egui::FontData::from_owned(bytes).into());
+    for family in definitions.families.values_mut() {
+        if !family.iter().any(|font| font == name) {
+            family.push(name.into());
+        }
+    }
+    ctx.set_fonts(definitions);
+}
+
 fn harness(mode: Mode, size: egui::Vec2, zoom: f32, lang: &str) -> Harness<'static, CraftApp> {
     let mut app = demo::app(demo::engine(mode, true));
     app.settings.language = lang.into();
@@ -28,14 +46,20 @@ fn harness(mode: Mode, size: egui::Vec2, zoom: f32, lang: &str) -> Harness<'stat
     app.detected = Some(demo::detected());
     i18n::set_language(lang);
     let mut first = true;
+    let mut install_fallback = false;
     let mut h = Harness::builder().with_size(size).with_max_steps(64).build_ui_state(
         move |ui, app| {
             if first {
                 CraftApp::setup_context(ui.ctx());
                 ui.ctx().set_zoom_factor(zoom);
                 first = false;
+                install_fallback = true;
                 // Font definitions bind at the start of the next pass.
                 return;
+            }
+            if install_fallback {
+                install_test_symbol_fallback(ui.ctx());
+                install_fallback = false;
             }
             theme::apply(ui.ctx(), app.theme_kind());
             settings_ui::show(app, ui.ctx());
@@ -56,6 +80,107 @@ fn screenshot(h: &mut Harness<'_, CraftApp>, name: &str) {
         std::fs::create_dir_all(&dir).unwrap();
         let image = h.render().expect("render Settings");
         image.save(dir.join(format!("{:?}-{name}.png", h.state().settings.mode))).unwrap();
+    }
+}
+
+#[test]
+fn optional_mcp_catalog_fits_and_applies_pinned_profile() {
+    for (name, size, zoom) in [("small-2x", egui::vec2(760.0, 520.0), 2.0), ("desktop", egui::vec2(1440.0, 900.0), 1.0)] {
+        let mut h = harness(Mode::Beginner, size, zoom, "en");
+        h.state_mut().state.settings_tab = SettingsTab::Plugins;
+        h.run_steps(4);
+        let viewport = h.ctx.content_rect();
+        assert_eq!(viewport.size(), size / zoom);
+        let dialog = modal(&h);
+        assert!(viewport.contains_rect(dialog), "{name}: Settings modal is in view");
+
+        h.get_by_label("Optional coding MCPs").scroll_to_me();
+        h.run_steps(3);
+        h.get_by_label("Optional coding MCPs").click();
+        h.run_steps(4);
+        let details = [
+            "jcodemunch-mcp 1.108.572",
+            "Serena 2.1.0",
+            "RepoMapper candidates",
+            "ast-grep-mcp 0.1.0 (experimental)",
+            "@modelcontextprotocol/server-memory 2.2.4",
+            "mcp-server-git 2026.12.25",
+            "Use jcodemunch-mcp",
+            "Use server-memory",
+            "Use mcp-server-git",
+        ];
+        for label in details {
+            h.get_by_label(label).scroll_to_me();
+            h.run_steps(3);
+            let rect = h.get_by_label(label).rect();
+            assert!(dialog.contains_rect(rect), "{name}: catalog detail {label:?} at {rect:?} stays in Settings");
+        }
+        let source_link_count = h.query_all_by_role(egui::accesskit::Role::Link).count();
+        assert_eq!(source_link_count, 6, "{name}: each optional MCP exposes its upstream source");
+        for index in 0..source_link_count {
+            h.query_all_by_role(egui::accesskit::Role::Link).nth(index).expect("catalog source link").scroll_to_me();
+            h.run_steps(3);
+            let rect = h.query_all_by_role(egui::accesskit::Role::Link).nth(index).expect("catalog source link").rect();
+            assert!(dialog.contains_rect(rect), "{name}: catalog source link {index} at {rect:?} stays in Settings");
+        }
+        h.get_by_label("Use jcodemunch-mcp").scroll_to_me();
+        h.run_steps(3);
+        let use_button = h.get_by_label("Use jcodemunch-mcp");
+        assert!(dialog.contains_rect(use_button.rect()), "{name}: profile action stays inside Settings");
+        screenshot(&mut h, &format!("optional-mcp-{name}"));
+        h.get_by_label("Use jcodemunch-mcp").click();
+        h.run_steps(3);
+        let form = &h.state().state.plugin_form;
+        assert_eq!(form.id, "jcodemunch");
+        assert_eq!(form.place, "uvx");
+        assert!(form.args.contains("jcodemunch-mcp==1.108.572"), "pinned release in {:?}", form.args);
+        assert_eq!(
+            form.params(),
+            Some(serde_json::json!({
+                "id": "jcodemunch",
+                "command": "uvx",
+                "args": ["--from", "jcodemunch-mcp==1.108.572", "jcodemunch-mcp"]
+            }))
+        );
+        h.get_by_label("Plugin working directory").scroll_to_me();
+        h.run_steps(3);
+        assert!(dialog.contains_rect(h.get_by_label("Plugin working directory").rect()));
+        assert!(dialog.contains_rect(h.get_by_label("Plugin environment JSON").rect()));
+
+        h.get_by_label("Use server-memory").scroll_to_me();
+        h.run_steps(3);
+        h.get_by_label("Use server-memory").click();
+        h.run_steps(3);
+        assert!(h.state().state.plugin_form.profile_setup_refused());
+        assert!(h.state().state.plugin_form.params().is_none());
+        let memory = h.state().state.plugin_form.clone();
+        assert_eq!(memory.env, r#"{"MEMORY_FILE_PATH":"__SET_ABSOLUTE_PROJECT_FILE__"}"#);
+        let configured_memory =
+            craft_anything_ui_egui::state::PluginForm { env: r#"{"MEMORY_FILE_PATH":"/samples/project/.craft/memory.jsonl"}"#.into(), ..memory };
+        assert!(configured_memory.profile_setup_refused_for_project(None));
+        assert!(configured_memory.params_for_project(None).is_none());
+        h.get_by_label("Add").scroll_to_me();
+        h.run_steps(3);
+        assert!(h.get_by_label("Add").accesskit_node().is_disabled());
+        assert!(h.get_by_label("Test").accesskit_node().is_disabled());
+
+        h.get_by_label("Use mcp-server-git").scroll_to_me();
+        h.run_steps(3);
+        h.get_by_label("Use mcp-server-git").click();
+        h.run_steps(3);
+        assert!(h.state().state.plugin_form.profile_setup_refused());
+        assert!(h.state().state.plugin_form.test_params().is_none());
+        let git = h.state().state.plugin_form.clone();
+        assert!(git.args.contains("/absolute/path/to/repository"));
+        let configured_git = craft_anything_ui_egui::state::PluginForm { args: git.args.replace("/absolute/path/to/repository", "/samples/project"), ..git };
+        assert_eq!(
+            configured_git.params(),
+            Some(serde_json::json!({
+                "id": "mcp_git",
+                "command": "uvx",
+                "args": ["--from", "mcp-server-git==2026.12.25", "mcp-server-git", "--repository", "/samples/project"]
+            }))
+        );
     }
 }
 

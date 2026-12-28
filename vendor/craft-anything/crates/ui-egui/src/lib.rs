@@ -78,13 +78,7 @@ pub trait KeimKernExtension {
 pub trait AndroidFileDialog: Send + Sync {
     fn pick(&self, pick: Pick) -> Result<Vec<PathBuf>, String>;
 
-    fn save_text(
-        &self,
-        title: &str,
-        file_name: &str,
-        mime_type: &str,
-        content: &str,
-    ) -> Result<Option<PathBuf>, String>;
+    fn save_text(&self, title: &str, file_name: &str, mime_type: &str, content: &str) -> Result<Option<PathBuf>, String>;
 }
 
 /// Every icon name the UI uses (checked against the embedded set by a test).
@@ -1527,6 +1521,57 @@ impl CraftApp {
             ("project_pins_list" | "project_pin_create" | "project_pin_open" | "project_pin_stop" | "project_pin_rename" | "project_pin_delete", r) => {
                 self.pin_done(tool, r)
             }
+            (craft_anything_engine::tools::project_workflow_tools::DISCOVER_TOOL, Ok(v)) => {
+                let runners = v["runners"]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|items| items.iter())
+                    .filter(|(_, item)| item["available"].as_bool() == Some(true))
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>();
+                let frameworks = v["frameworks"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();
+                let runners = if runners.is_empty() { "none on PATH".to_string() } else { runners.join(", ") };
+                let frameworks = if frameworks.is_empty() { "no property/snapshot markers found".to_string() } else { frameworks.join(", ") };
+                self.toast(
+                    i18n::trf(
+                        "Available project test runners: {runners}. Detected framework markers: {frameworks}.",
+                        &[("runners", &runners), ("frameworks", &frameworks)],
+                    ),
+                    false,
+                );
+            }
+            (craft_anything_engine::tools::project_workflow_tools::RUN_TOOL, Ok(v)) => {
+                let runner = match v["runner"].as_str() {
+                    Some("cargo_test") => "Rust tests",
+                    Some("pytest") => "Python tests",
+                    _ => "Project tests",
+                };
+                let status = v["status"].as_str().unwrap_or("inconclusive");
+                let code = v["exit_code"].as_i64().map_or_else(String::new, |code| format!(" (exit {code})"));
+                let tail = if status == "fail" {
+                    v["stderr_tail"].as_str().filter(|s| !s.trim().is_empty()).or_else(|| v["stdout_tail"].as_str()).unwrap_or_default()
+                } else {
+                    v["reason"].as_str().unwrap_or_default()
+                };
+                let excerpt = tail.chars().rev().take(280).collect::<Vec<_>>().into_iter().rev().collect::<String>();
+                let detail = if excerpt.is_empty() { String::new() } else { format!(" — {excerpt}") };
+                self.toast(format!("{runner}: {status}{code}{detail}"), status != "pass");
+            }
+            (craft_anything_engine::tools::project_workflow_tools::HOOK_TOOL, Ok(v)) => {
+                let runner = match v["runner"].as_str() {
+                    Some("cargo_test") => "Rust",
+                    Some("pytest") => "Python",
+                    _ => "Project",
+                };
+                let message = if let Some(reason) = v["reason"].as_str() {
+                    format!("The {runner} post-edit check was not enabled: {reason}")
+                } else if v["enabled"].as_bool() == Some(true) {
+                    format!("Enabled the {runner} post-edit check. Executable: {} (SHA-256 recorded).", v["executable"].as_str().unwrap_or("unknown"))
+                } else {
+                    format!("Disabled the {runner} post-edit check.")
+                };
+                self.toast(message, v["enabled"].as_bool() != Some(true) && v["reason"].is_string());
+            }
             ("project_rename" | "project_duplicate" | "project_delete", r) => self.managed(tool, r),
             // The tool changed the session's plugin list; take it, so saving settings keeps it.
             ("plugins_add" | "plugins_remove", Ok(_)) => {
@@ -1534,7 +1579,9 @@ impl CraftApp {
                     self.settings.plugins = s.settings.plugins.clone();
                 }
                 // Only the form that was added: one edited meanwhile keeps the new entry.
-                if tool == "plugins_add" && self.state.plugin_form.params().as_ref() == Some(params) {
+                if tool == "plugins_add"
+                    && self.state.plugin_form.params_for_project(self.workspace.as_ref().map(|workspace| workspace.root.as_path())).as_ref() == Some(params)
+                {
                     self.state.plugin_form = Default::default();
                 }
                 self.toast(tr(if tool == "plugins_add" { "Plugin added. Read its tools to start using them." } else { "Plugin removed." }), false);
@@ -1545,7 +1592,17 @@ impl CraftApp {
                     [] => tr("It answered, with no tools."),
                     _ => i18n::trf("It answered with {n} tools: {names}.", &[("n", &tools.len().to_string()), ("names", &tools.join(", "))]),
                 };
-                self.toast(words, false);
+                let identity = match (v["server_name"].as_str(), v["server_version"].as_str()) {
+                    (Some(name), Some(version)) => format!("Server-reported identity: {name}, version {version}."),
+                    (Some(name), None) => format!("Server-reported name: {name}; it did not report a version."),
+                    (None, Some(version)) => format!("Server-reported version: {version}; it did not report a name."),
+                    (None, None) => "The server did not report its name or version.".to_string(),
+                };
+                let protocol = v["protocol_version"]
+                    .as_str()
+                    .map(|version| format!("Negotiated MCP protocol: {version}."))
+                    .unwrap_or_else(|| "The server did not report a protocol version.".to_string());
+                self.toast(format!("MCP initialize and tools/list succeeded. {words} {identity} {protocol}"), false);
             }
             ("plugins_test", Err(e)) => {
                 let why = tr("The plugin's test failed.");

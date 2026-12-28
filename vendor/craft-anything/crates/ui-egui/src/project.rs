@@ -15,6 +15,7 @@ use craft_anything_ai::rebuild::{self, AppKind, KindRegistry, KindWords, Note, R
 use craft_anything_engine::inbox::{Answer, Inbox, Request, RequestKind};
 use craft_anything_engine::outputs::CargoEnv;
 use craft_anything_engine::tools::project_tools::{BUILD_BUDGET_TOOL, COMMAND_LIMIT_TOOL, USAGE_RESET_TOOL};
+use craft_anything_engine::tools::project_workflow_tools::{DISCOVER_TOOL, HOOK_TOOL, RUN_TOOL, TestRunner};
 use craft_anything_engine::workspace::{CheckResult, Status, TargetRef, Workspace, suggest_name};
 use egui::{Color32, RichText, Ui, Vec2};
 use std::path::{Path, PathBuf};
@@ -1560,7 +1561,45 @@ fn limits_card(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     }
 }
 
-/// A game project's generated-assets switch, and "7 · $2.10 of $5.00" once it's on or assets were made.
+/// Project-scoped test controls. They are shown only in Deep mode, where the project files can be
+/// inspected; execution and deferred checks are explicit, and no runner or dependency is installed.
+fn project_workflow_card(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
+    widgets::caption(ui, "Project tests and checks");
+    ui.add_space(theme::space::SM);
+    if !app.settings.deep_mode {
+        ui.label(tr("Turn on Deep mode to inspect this project's test setup."));
+        return;
+    }
+    ui.label(tr("Test commands execute project code, can write build or cache files, and may access the network. Nothing is installed."));
+    if widgets::action_row(ui, "search", "Discover test frameworks", false).clicked() {
+        app.act(DISCOVER_TOOL, serde_json::json!({"project": ws.root}), tr("Discover test frameworks"));
+    }
+    ui.add_space(theme::space::XS);
+    let app_dir = ws.app_dir();
+    if app_dir.join("Cargo.toml").is_file() && widgets::action_row(ui, "play", "Run Rust tests", false).clicked() {
+        app.act(RUN_TOOL, serde_json::json!({"project": ws.root, "runner": "cargo_test"}), tr("Run Rust tests"));
+    }
+    let has_python_tests =
+        ["pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini", "requirements.txt", "requirements-dev.txt"].iter().any(|name| app_dir.join(name).is_file())
+            || app_dir.join("tests").is_dir();
+    if has_python_tests && widgets::action_row(ui, "play", "Run Python tests", false).clicked() {
+        app.act(RUN_TOOL, serde_json::json!({"project": ws.root, "runner": "pytest"}), tr("Run Python tests"));
+    }
+    ui.add_space(theme::space::SM);
+    ui.label(tr("Post-edit checks run after Harness code or test-configuration edits in this project."));
+    for (runner, words, enabled) in [
+        (TestRunner::CargoTest, "Rust", craft_anything_engine::tools::project_workflow_tools::post_edit_enabled(&ws.root, TestRunner::CargoTest)),
+        (TestRunner::Pytest, "Python", craft_anything_engine::tools::project_workflow_tools::post_edit_enabled(&ws.root, TestRunner::Pytest)),
+    ] {
+        let label = if enabled { format!("Disable post-edit {words} checks") } else { format!("Enable post-edit {words} checks") };
+        let params = serde_json::json!({"project": ws.root, "runner": runner, "enabled": !enabled});
+        if widgets::action_row(ui, "check-circle", &label, false).clicked() {
+            app.act(HOOK_TOOL, params, tr(&label));
+        }
+    }
+}
+
+/// A game's generated-assets switch, and "7 · $2.10 of $5.00" once it's on or assets were made.
 fn asset_line(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     let t = Tokens::get(ui.ctx());
     if craft_anything_engines::game::Builder::from_stack(&ws.manifest.stack).is_none() {
@@ -1811,6 +1850,11 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     widgets::card(&t).inner_margin(theme::pad::ROW).show(ui, |ui| {
         ui.set_width(ui.available_width());
         limits_card(app, ui, ws);
+    });
+    ui.add_space(theme::space::LG);
+    widgets::card(&t).inner_margin(theme::pad::ROW).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        project_workflow_card(app, ui, ws);
     });
     ui.add_space(theme::space::LG);
 }
@@ -3412,7 +3456,8 @@ mod tests {
         use egui_kittest::kittest::Queryable;
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
-        let app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.settings.deep_mode = true;
         let mut initialized = false;
         let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(SIDE_W, 600.0)).build_ui_state(
             move |ui, app: &mut CraftApp| {
@@ -3426,6 +3471,10 @@ mod tests {
                     widgets::card(&t).inner_margin(theme::pad::ROW).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         limits_card(app, ui, &ws);
+                    });
+                    widgets::card(&t).inner_margin(theme::pad::ROW).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        project_workflow_card(app, ui, &ws);
                     });
                     // An action longer than the panel, as some languages make them.
                     widgets::card(&t).inner_margin(theme::pad::TIGHT).show(ui, |ui| {
@@ -3444,6 +3493,8 @@ mod tests {
         );
         h.run();
         h.get_by_label("Command time limit");
+        h.get_by_label("Discover test frameworks");
+        h.get_by_label("Enable post-edit Rust checks");
     }
 
     /// Two quick choices could be saved in either order, so a limit's control can't be opened

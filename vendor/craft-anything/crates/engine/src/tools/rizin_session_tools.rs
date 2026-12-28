@@ -18,7 +18,7 @@ use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 pub fn specs() -> Vec<ToolSpec> {
-    let eng = Requires::Engine("rizin");
+    let eng = Requires::DeepEngine("rizin");
     let runs = Effects::MUTATES_SESSION | Effects::LAUNCHES_PROCESS | Effects::EXECUTES_FOREIGN_CODE | Effects::MUTATES_TARGET;
     vec![
         spec(

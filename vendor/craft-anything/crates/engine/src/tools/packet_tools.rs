@@ -531,7 +531,11 @@ fn packets_inventory_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     let p: InventoryParams = parse_params(params)?;
     let input = load(ctx, p.path.as_deref())?;
     let limit = p.limit.clamp(1, pcap::MAX_INVENTORY);
-    let tshark = if p.engine == CaptureEngine::BuiltIn { None } else { find_tshark(ctx) };
+    if p.engine == CaptureEngine::Tshark && ctx.session.clean_room() {
+        return Err(ToolError::new(ErrorCode::FeatureMissing, "Wireshark's tshark companion is available only in Deep mode.")
+            .with_remediation("Use engine=built_in in Clean room mode, or turn on Deep mode to use tshark."));
+    }
+    let tshark = if p.engine == CaptureEngine::BuiltIn || ctx.session.clean_room() { None } else { find_tshark(ctx) };
     if p.engine == CaptureEngine::Tshark && tshark.is_none() {
         let (reason, fix) = ctx.session.settings.engine_not_found("tshark");
         return Err(ToolError::new(ErrorCode::EngineMissing, reason).with_remediation(format!("{fix} Or use engine=built_in.")));
@@ -665,6 +669,41 @@ mod tests {
         assert_eq!(r["http_requests"][0]["value"], "GET example.com http://example.com/a?b=1");
         let v = call(&e, "engines_tshark_check", json!({}));
         assert!(v["result"]["available"].is_boolean());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_room_uses_builtin_automatically_and_refuses_explicit_tshark() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("tshark-ran");
+        let tshark = dir.path().join("tshark");
+        std::fs::write(&tshark, format!("#!/bin/sh\nprintf called > '{}'\n", marker.display())).unwrap();
+        std::fs::set_permissions(&tshark, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let capture = temp_file("clean-room.pcap", &fx::pcap(&fx::sample_frames()));
+
+        let mut session = crate::testing::session();
+        session.settings.deep_mode = false;
+        session.settings.engines.only_configured = true;
+        session.settings.engines.tools.tshark = Some(tshark);
+        let progress = |_: crate::tool::Progress| {};
+        let mut ctx = crate::Ctx {
+            tool: "packets_inventory_show",
+            session: &mut session,
+            cancel: crate::CancelToken::default(),
+            progress: &progress,
+            caller: crate::Caller::Cli,
+        };
+
+        let refused = super::packets_inventory_show(&mut ctx, json!({"path": capture, "engine": "tshark"})).unwrap_err();
+        assert_eq!(refused.code, craft_anything_evidence::ErrorCode::FeatureMissing);
+        assert!(refused.message.contains("only in Deep mode"));
+        assert!(!marker.exists(), "explicit tshark must not run in Clean Room");
+
+        let automatic = super::packets_inventory_show(&mut ctx, json!({"path": capture, "engine": "auto"})).unwrap().to_json();
+        assert_eq!(automatic["result"]["engine"], "built-in");
+        assert_eq!(automatic["result"]["packets"], 7);
+        assert!(!marker.exists(), "automatic selection must not run tshark in Clean Room");
     }
 
     #[test]

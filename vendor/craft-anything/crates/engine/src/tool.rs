@@ -196,8 +196,12 @@ pub enum Requires {
     Ghidra,
     /// An external tool, by engine id (`adb`, `jadx`, `chromium`, `frida`, …).
     Engine(&'static str),
+    /// An external reverse-engineering companion available only in Deep mode.
+    DeepEngine(&'static str),
     /// One of these hosts, by `std::env::consts::OS` name (`macos`, `windows`, `linux`).
     Os(&'static [&'static str]),
+    /// A Deep-mode tool available only on one of these hosts.
+    DeepOs(&'static [&'static str]),
 }
 
 /// Who invoked a tool. Programmatic callers never get dialogs.

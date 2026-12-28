@@ -680,8 +680,8 @@ fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
 /// The handoff: signed in once in a window, the headless capture sees the signed-in page; opened
 /// with `signed_in: false`, or after signing out, it's signed out again.
 #[test]
-#[ignore]
 fn a_sign_in_made_in_a_window_is_seen_by_a_headless_capture() {
+    let _browser_guard = crate::tools::live_browser_test_guard();
     let base = test_site();
     let cfg = tempfile::tempdir().unwrap();
     let e = Engine::new(live_in(cfg.path()));
@@ -720,8 +720,8 @@ fn a_sign_in_made_in_a_window_is_seen_by_a_headless_capture() {
 
 /// Captures never change the saved sign-in, and two signed-in opens of one site at once both work.
 #[test]
-#[ignore]
 fn captures_leave_the_saved_sign_in_alone_and_opens_can_overlap() {
+    let _browser_guard = crate::tools::live_browser_test_guard();
     let base = test_site();
     let cfg = tempfile::tempdir().unwrap();
     let first = Engine::new(live_in(cfg.path()));
@@ -746,8 +746,8 @@ fn captures_leave_the_saved_sign_in_alone_and_opens_can_overlap() {
 /// Nobody closes the window: the tool stops the browser at the deadline, keeps what it has and
 /// leaves no browser running.
 #[test]
-#[ignore]
 fn a_window_left_open_is_stopped_at_the_deadline() {
+    let _browser_guard = crate::tools::live_browser_test_guard();
     let base = test_site();
     let cfg = tempfile::tempdir().unwrap();
     let e = Engine::new(live_in(cfg.path()));
@@ -761,13 +761,26 @@ fn a_window_left_open_is_stopped_at_the_deadline() {
     assert_eq!(processes_naming("craft-browser-"), 0, "a browser was left running");
 }
 
-/// Without a desktop the sign-in says so at once. Run it without `xvfb-run`.
+/// Without a desktop the sign-in says so at once, checked in a child with display variables removed.
 #[test]
-#[ignore]
 fn without_a_desktop_signing_in_is_refused_at_once() {
-    if std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some() || !cfg!(target_os = "linux") {
+    let _browser_guard = crate::tools::live_browser_test_guard();
+    if !cfg!(target_os = "linux") {
         return;
     }
+    if std::env::var_os("CRAFT_ANYTHING_TEST_NO_DESKTOP_CHILD").is_none() {
+        let test_name = std::thread::current().name().expect("test harness names each test thread").to_owned();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test_name, "--nocapture"])
+            .env("CRAFT_ANYTHING_TEST_NO_DESKTOP_CHILD", "1")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .status()
+            .unwrap();
+        assert!(status.success(), "no-desktop child test failed: {status}");
+        return;
+    }
+    assert!(std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none());
     let cfg = tempfile::tempdir().unwrap();
     let started = Instant::now();
     let err = Engine::new(live_in(cfg.path())).call(SIGN_IN_TOOL, json!({"url": "http://127.0.0.1:9/"}), granted()).unwrap_err();
@@ -778,8 +791,8 @@ fn without_a_desktop_signing_in_is_refused_at_once() {
 
 /// A site that doesn't keep the sign-in: the check after saving says it still asks for a password.
 #[test]
-#[ignore]
 fn a_sign_in_the_site_forgets_is_caught_by_the_check() {
+    let _browser_guard = crate::tools::live_browser_test_guard();
     let base = serve_site(true);
     let cfg = tempfile::tempdir().unwrap();
     let e = Engine::new(live_in(cfg.path()));
@@ -793,8 +806,8 @@ fn a_sign_in_the_site_forgets_is_caught_by_the_check() {
 /// Chromium itself reports that the window runs the prepared `Default` profile with password and
 /// card saving off, and what is saved afterwards holds none of its credential stores.
 #[test]
-#[ignore]
 fn the_sign_in_window_runs_the_prepared_profile_with_saving_off() {
+    let _browser_guard = crate::tools::live_browser_test_guard();
     let base = test_site();
     let cfg = tempfile::tempdir().unwrap();
     let e = Engine::new(live_in(cfg.path()));

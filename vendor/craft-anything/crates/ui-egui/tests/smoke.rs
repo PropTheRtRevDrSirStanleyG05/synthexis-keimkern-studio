@@ -8,6 +8,25 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use std::time::{Duration, Instant};
 
+fn install_test_symbol_fallback(ctx: &egui::Context) {
+    let path = std::env::var_os("KEIMKERN_TEST_SYMBOL_FONT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf".into());
+    let Ok(bytes) = std::fs::read(path) else { return };
+    // Keep the app's exact themed faces and append this host font only as a missing-glyph fallback.
+    let mut warmup = ctx.run_ui(egui::RawInput::default(), |_| {});
+    warmup.textures_delta.clear();
+    let mut definitions = ctx.fonts(|fonts| fonts.definitions().clone());
+    let name = "keimkern-test-noto-symbols";
+    definitions.font_data.insert(name.into(), egui::FontData::from_owned(bytes).into());
+    for family in definitions.families.values_mut() {
+        if !family.iter().any(|font| font == name) {
+            family.push(name.into());
+        }
+    }
+    ctx.set_fonts(definitions);
+}
+
 fn harness(make: impl FnOnce() -> CraftApp + 'static) -> Harness<'static, CraftApp> {
     harness_sized(egui::vec2(1280.0, 820.0), make)
 }
@@ -15,6 +34,7 @@ fn harness(make: impl FnOnce() -> CraftApp + 'static) -> Harness<'static, CraftA
 fn harness_sized(size: egui::Vec2, make: impl FnOnce() -> CraftApp + 'static) -> Harness<'static, CraftApp> {
     Harness::builder().with_size(size).with_max_steps(32).build_eframe(move |cc| {
         CraftApp::setup_context(&cc.egui_ctx);
+        install_test_symbol_fallback(&cc.egui_ctx);
         make()
     })
 }

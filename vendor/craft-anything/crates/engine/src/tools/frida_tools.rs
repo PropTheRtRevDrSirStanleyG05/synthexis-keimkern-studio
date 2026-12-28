@@ -39,7 +39,7 @@ pub fn specs() -> Vec<ToolSpec> {
     use Toolset::Frida;
     let base = Effects::MUTATES_SESSION | Effects::LAUNCHES_PROCESS | Effects::ACCESSES_NETWORK;
     let foreign = base | Effects::MUTATES_TARGET | Effects::EXECUTES_FOREIGN_CODE; // consent-gated
-    let eng = Requires::Engine("frida");
+    let eng = Requires::DeepEngine("frida");
     vec![
         spec(
             "frida_devices_find",

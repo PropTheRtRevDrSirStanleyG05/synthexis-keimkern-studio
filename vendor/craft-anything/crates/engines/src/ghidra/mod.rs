@@ -18,6 +18,7 @@
 
 mod client;
 pub mod get;
+pub(super) mod latest;
 mod protocol;
 
 pub use client::Client;

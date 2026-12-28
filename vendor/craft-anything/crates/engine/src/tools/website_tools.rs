@@ -1964,10 +1964,10 @@ mod tests {
     }
 
     /// #160: a section that only shows once it's scrolled into view is in the full-page picture.
-    /// Live: it needs a Chromium-based browser, so it runs with `--ignored`.
+    /// Live: it requires configured Chromium and a display-capable runner.
     #[test]
-    #[ignore]
     fn sections_shown_on_scroll_are_photographed() {
+        let _browser_guard = crate::tools::live_browser_test_guard();
         use std::io::{Read, Write};
         let page = r#"<!doctype html><html><body style="margin:0">
 <div style="height:1400px;background:#fff">Top</div>
@@ -2000,10 +2000,10 @@ mod tests {
     }
 
     /// #158: after a site fails to open, a capture refuses instead of photographing the browser's
-    /// error page as if it were the site. Live: it needs a Chromium-based browser (`--ignored`).
+    /// error page as if it were the site. Live: it requires configured Chromium and a display-capable runner.
     #[test]
-    #[ignore]
     fn the_browsers_error_page_is_not_captured() {
+        let _browser_guard = crate::tools::live_browser_test_guard();
         let e = crate::Engine::new(crate::testing::live_session());
         let cli = || crate::CallOptions::new(crate::Caller::Cli).with_consent(crate::Consent::Granted);
         // Nothing listens on port 1, so the browser shows its own error page.
@@ -2035,10 +2035,10 @@ mod tests {
     }
 
     /// #339: states captured at a phone width after a desktop width open the phone's own button,
-    /// not the desktop one the earlier capture marked. Live (`--ignored`).
+    /// not the desktop one the earlier capture marked. Live: it requires configured Chromium and a display-capable runner.
     #[test]
-    #[ignore]
     fn states_at_a_second_width_open_that_widths_controls() {
+        let _browser_guard = crate::tools::live_browser_test_guard();
         let e = serve_and_open(
             r#"<!doctype html><html><head><meta name="viewport" content="width=device-width"><style>
 body{margin:0} .d{display:none} @media (min-width:800px){.d{display:block} .p{display:none}}
@@ -2070,10 +2070,10 @@ body{margin:0} .d{display:none} @media (min-width:800px){.d{display:block} .p{di
     }
 
     /// #335: after photographing another tab, the tab that was selected is selected again, so the
-    /// next capture finds the page as it was. Live (`--ignored`).
+    /// next capture finds the page as it was. Live: it requires configured Chromium and a display-capable runner.
     #[test]
-    #[ignore]
     fn the_tab_that_was_selected_is_selected_again() {
+        let _browser_guard = crate::tools::live_browser_test_guard();
         let e = serve_and_open(
             r#"<!doctype html><html><body><div role="tablist">
 <button role="tab" aria-selected="true">One</button><button role="tab" aria-selected="false">Two</button></div>
@@ -2105,10 +2105,10 @@ for (const t of tabs) t.onclick = () => tabs.forEach(o => o.setAttribute('aria-s
     }
 
     /// #155: a pill made with `calc(infinity * 1px)` (Tailwind's `rounded-full`) is recorded as
-    /// `9999px`, not the browser's clamped `3.35544e+07px`. Live (`--ignored`).
+    /// `9999px`, not the browser's clamped `3.35544e+07px`. Live: it requires configured Chromium and a display-capable runner.
     #[test]
-    #[ignore]
     fn an_endless_corner_radius_is_recorded_as_a_pill() {
+        let _browser_guard = crate::tools::live_browser_test_guard();
         let page = r#"<!doctype html><html><body>
 <a style="border-radius:calc(infinity * 1px);background:#1e66f5;padding:8px">One</a>
 <a style="border-radius:calc(infinity * 1px) calc(infinity * 1px) 4px 4px;background:#1e66f5;padding:8px">Two</a>
@@ -2121,10 +2121,10 @@ for (const t of tabs) t.onclick = () => tabs.forEach(o => o.setAttribute('aria-s
     }
 
     /// #154: colours are the page's own CSS values, not a canvas read that can be off by one per
-    /// channel; see-through ones keep their alpha. Live (`--ignored`).
+    /// channel; see-through ones keep their alpha. Live: it requires configured Chromium and a display-capable runner.
     #[test]
-    #[ignore]
     fn captured_colours_are_the_css_values() {
+        let _browser_guard = crate::tools::live_browser_test_guard();
         let capture = capture_of(
             r#"<!doctype html><html><body style="background:#F5F2EC;color:#2D2B26"><p>Text</p><p style="background:rgba(30, 102, 245, 0.5)">Half</p></body></html>"#,
         );

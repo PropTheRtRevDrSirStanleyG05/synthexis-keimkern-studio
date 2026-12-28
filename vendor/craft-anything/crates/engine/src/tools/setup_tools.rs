@@ -320,12 +320,15 @@ fn plugins_test(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErro
     }
     let plugin = mcp_plugin(p);
     ctx.report(None, format!("Starting the {} plugin…", plugin.display_name()));
-    let tools = crate::plugins::test(&plugin, &ctx.session.config_dir())?;
+    let report = crate::plugins::test_report(&plugin, &ctx.session.config_dir())?;
     Ok(ToolOutput::Value(json!({
         "id": plugin.id,
         "answered": true,
         "program": plugin.program()?.map(|p| p.display().to_string()),
-        "tools": tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
+        "tools": report.tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
+        "protocol_version": report.protocol_version,
+        "server_name": report.server_name,
+        "server_version": report.server_version,
         "saved": false,
     })))
 }
@@ -831,7 +834,8 @@ mod tests {
         let out = e.call("engines_list", json!({}), CallOptions::new(Caller::Cli)).unwrap().to_json();
         let ids: Vec<&str> = out["result"]["engines"].as_array().unwrap().iter().filter_map(|v| v["id"].as_str()).collect();
         assert!(ids.contains(&"adb") && ids.contains(&"ghidra"), "{ids:?}");
-        assert_eq!(out["result"]["game_engines"].as_array().map(Vec::len), Some(4));
+        let game_engine_ids: Vec<&str> = out["result"]["game_engines"].as_array().unwrap().iter().filter_map(|v| v["id"].as_str()).collect();
+        assert_eq!(game_engine_ids, vec!["unity", "unreal", "godot", "spark", "rust"]);
         // Never a real download in tests: an engine nobody knows is refused before any network use.
         // (Unity/Unreal would download and open the vendor's installer on Windows.)
         assert!(e.call("engines_install", json!({"engine": "no-such-engine"}), CallOptions::new(Caller::Cli)).is_err());

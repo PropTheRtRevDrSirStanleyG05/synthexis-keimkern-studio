@@ -180,6 +180,8 @@ const ACTIONS: &[Action] = &[
 /// `CraftApp` methods that aren't person-facing actions: callbacks, polling, drawing, helpers.
 #[rustfmt::skip]
 const PLUMBING: &[(&str, &str)] = &[
+    ("set_keimkern_extension", "registers the preserved KeimKern feature in the shared Harness at startup"),
+    ("set_android_file_dialog", "registers the Android native file-picker adapter at startup"),
     ("approval_set", "shows the project_approvals_set result for set_approval"),
     ("load_asked", "loads kept questions for open_workspace and ask_about_build"),
     ("clear_lists", "part of opening a file or picking a target: the workbench lists are read again"),
