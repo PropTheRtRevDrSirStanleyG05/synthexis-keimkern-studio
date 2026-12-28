@@ -1,6 +1,6 @@
 # Synthexis KeimKern Studio v0.3.21 validation candidate
 
-This is a local source candidate for review. Release packages have not been built or published.
+Build-only Actions run 52304867367 passed the Linux, Windows, and Android platform jobs for v0.3.21, with Android production-key signing verified. No GitHub Release was published.
 
 ## Craft Anything host migration
 
@@ -23,11 +23,11 @@ Both `cargo check --lib --no-default-features` and `cargo check --tests --no-def
 
 `git diff --check`, Python syntax checks, schema parsing, and targeted obsolete-reference checks pass. The workspace still has broad `cargo fmt --all -- --check` differences across existing and vendored files; mass formatting was not applied. The compiler reported 640 library warnings and 100 test warnings.
 
-Android-specific packaging has not been run in this environment. The Actions workflow requires the production Android keystore secrets and certificate fingerprint. The Android Cargo APK build currently uses the debug profile; production-key signing does not make it optimized or Play Store-ready. The Windows executable receives a detached Sigstore bundle in Actions, but Authenticode signing is not configured. A successful Actions package build would not establish production readiness or model parity.
+Build-only Actions run 52304867367 passed the Android release-profile package job and verified the configured production-key signer. The workflow also checks that the APK is non-debuggable and contains the SAF activity and native library. Device installation and Play Store submission were not part of this run. The Windows executable receives a detached Sigstore bundle in Actions, but Authenticode signing is not configured. A successful Actions package build does not establish production readiness or model parity.
 
 ## Planned release asset names
 
-For version `0.3.21`, the Actions workflow expects these files; they have not yet been built and have no hashes:
+The v0.3.21 build-only run passed all three platform jobs. These are the workflow asset filenames; this note does not include their hashes:
 
 | Platform | Expected filename |
 |---|---|
@@ -39,4 +39,4 @@ For version `0.3.21`, the Actions workflow expects these files; they have not ye
 | Android arm64 APK | `Synthexis-KeimKern-Studio_0.3.21_android-arm64.apk` |
 | Checksums | `Synthexis-KeimKern-Studio_0.3.21_SHA256SUMS.txt` |
 
-The workflow creates a detached `<asset>.sigstore.json` bundle for every packaged artifact and the checksum file. These are expected filenames, not built artifacts or hashes.
+The workflow creates detached `<asset>.sigstore.json` bundles after artifact verification. This note does not embed the generated files or artifact hashes.

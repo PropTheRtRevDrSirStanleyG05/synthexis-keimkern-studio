@@ -4506,7 +4506,7 @@ dependencies = [
 
 [[package]]
 name = "keimkern-studio"
-version = "0.3.21"
+version = "0.3.22"
 dependencies = [
  "android-activity",
  "bytemuck",

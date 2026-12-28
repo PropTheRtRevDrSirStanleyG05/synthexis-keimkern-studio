@@ -1,5 +1,9 @@
 # Synthexis KeimKern Studio — release notes
 
+## v0.3.22 validation candidate — small-model workflows and FIM
+
+Adds Harness-integrated repository and project workflow tools: project-scoped contracts and verification, memory and fresh-subtask packets, deterministic scaffolding, opt-in post-edit checks, optional toolchain/MCP setup, FIM editing with explicit apply, and bounded reverse-engineering/rebuild labs. Includes the Android SAF picker fix for FIM source files. This local validation candidate makes no production-readiness or model-parity claim; see [the v0.3.22 notes](docs/release-notes-v0.3.22.md).
+
 ## v0.3.21 validation candidate — Craft Anything host migration
 
 Integrates the Craft Anything Harness as the native studio host, removes Seed AI/Seedify functionality and obsolete artifacts, and retains Pseudo-AI, Chimera, Orion-Synthexis API, universal code-based 3D, Spark, and optional GGUF. This validation candidate is not a production-readiness or model-parity claim; see [the v0.3.21 notes](docs/release-notes-v0.3.21.md).

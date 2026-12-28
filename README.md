@@ -1,9 +1,9 @@
 # Synthexis KeimKern Studio
 
 **Repository:** `synthexis-keimkern-studio`
-**Package version:** `0.3.21` (validation-only)
+**Package version:** `0.3.22` (local validation candidate)
 
-KeimKern Studio integrates the actual Craft Anything Harness with the project's Pseudo-AI, Chimera, Orion-Synthexis API, universal code-based 3D workflow, STANBEYOND Spark support, and optional GGUF inference. This v0.3.21 validation candidate makes no production-readiness claim.
+KeimKern Studio integrates the actual Craft Anything Harness with the project's Pseudo-AI, Chimera, Orion-Synthexis API, universal code-based 3D workflow, STANBEYOND Spark support, and optional GGUF inference. This v0.3.22 validation candidate makes no production-readiness claim.
 
 ## Craft Anything host
 
@@ -51,4 +51,4 @@ The [release workflow](docs/release-workflow.md) describes platform packaging an
 
 ## Project status
 
-KeimKern remains a bounded research implementation, not a general-purpose language model or a claim of semantic parity with larger models. Code-based 3D composition is not diffusion-quality organic reconstruction. Hardware-specific GPU performance and Android end-to-end behavior require their documented platform checks. The current source migration has not been committed, pushed, or released.
+KeimKern remains a bounded research implementation, not a general-purpose language model or a claim of semantic parity with larger models. Code-based 3D composition is not diffusion-quality organic reconstruction. Hardware-specific GPU performance and Android end-to-end behavior require their documented platform checks. The v0.3.22 versioned candidate is prepared locally from commit `2f86dfa1fcfe3d90cdc1086c0d0b874d601d6bda`; it has not been pushed, tagged, or released.
