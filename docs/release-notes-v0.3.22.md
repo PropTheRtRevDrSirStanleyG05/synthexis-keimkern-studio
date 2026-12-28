@@ -1,6 +1,6 @@
 # Synthexis KeimKern Studio v0.3.22 validation candidate
 
-This local versioned candidate is based on source commit `2f86dfa1fcfe3d90cdc1086c0d0b874d601d6bda`. It is not tagged, published, or built as v0.3.22.
+The package artifacts below were built from source commit `b281fac97dd548a5d7973dedffab314bf3a340a0`. This is a build-only validation result: `publish=false`, no v0.3.22 tag exists, and no GitHub Release was published. The current local review adds documentation only after that source commit.
 
 ## Candidate highlights
 
@@ -16,22 +16,18 @@ Focused verification for the model-role/vision changes passed: `cargo check --li
 
 The MTMD integration compiles, but successful local image inference has **not** been verified: no compatible real GGUF/mmproj model pair was available for a runtime smoke test.
 
-Build-only GitHub Actions run `52304867367` passed the Linux, Windows, and Android platform jobs for version `0.3.21`; Android production-key signing was verified. It did not publish a GitHub Release. That run used the `0.3.21` package version, so it does not validate the new `0.3.22` versioned candidate. A fresh build-only run with `publish=false` is still required after the candidate commit is approved and available to Actions.
+Build-only GitHub Actions run `52325447965` for commit `b281fac97dd548a5d7973dedffab314bf3a340a0` passed the Validation, Linux, Windows, and Android jobs; Android production-key signing passed. The downloaded `verified-release-v0.3.22` bundle contains the six packages, `SHA256SUMS`, and seven Sigstore sidecars. Local `sha256sum -c Synthexis-KeimKern-Studio_0.3.22_SHA256SUMS.txt` passed for all six packages. The Release job skipped publication because `publish=false`.
 
-The recorded broad engine suite had 1,201 passes and one environment-related failure caused by invoking a prebuilt test without Cargo's `CARGO` environment; that exact filter passed 1/1 with Rustup Cargo, but the broad suite was not rerun. The feature index records remaining gaps in real third-party MCP package launch/tool invocation, complete service virtualization and environment replay, independent Ghidra/runtime evidence acquisition, semantic/ABI-verified rebuilds, production firmware boot/trust, staged-content/pre-commit wiring, and broad route/viewport browser QA. This candidate is validation-only, not a production-readiness or model-parity claim.
-
-## Expected v0.3.22 assets
-
-These are workflow naming expectations, not local artifacts or verified hashes. The v0.3.22 packages and checksums do not exist until the versioned build-only Actions run completes.
-
-| Platform | Expected filename |
+| Artifact | SHA-256 |
 |---|---|
-| Linux `.deb` | `Synthexis-KeimKern-Studio_0.3.22_linux-amd64.deb` |
-| Linux AppImage | `Synthexis-KeimKern-Studio_0.3.22_linux-x86_64.AppImage` |
-| Linux tarball | `Synthexis-KeimKern-Studio_0.3.22_linux-x86_64.tar.gz` |
-| Windows executable | `Synthexis-KeimKern-Studio_0.3.22_windows-x86_64.exe` |
-| Windows archive | `Synthexis-KeimKern-Studio_0.3.22_windows-x86_64.zip` |
-| Android arm64 APK | `Synthexis-KeimKern-Studio_0.3.22_android-arm64.apk` |
-| Checksums | `Synthexis-KeimKern-Studio_0.3.22_SHA256SUMS.txt` |
+| `Synthexis-KeimKern-Studio_0.3.22_android-arm64.apk` | `c67f006f39a7f141e5d43071ad42f37194d9586ffec693f14e9bcc7af0a6b674` |
+| `Synthexis-KeimKern-Studio_0.3.22_linux-amd64.deb` | `270af8d9cc0fbe286a2b95cde6cbc9345fd504d9da530a972ccb514f7b3aeb14` |
+| `Synthexis-KeimKern-Studio_0.3.22_linux-x86_64.AppImage` | `ebf841fcf5bd1fa399223a00c7f03badf185e95a4a9782aa9cf1a64f318929ac` |
+| `Synthexis-KeimKern-Studio_0.3.22_linux-x86_64.tar.gz` | `8c89faa5884b736f04585162dea27d4c313e86e60460bf0c2f9f66544d6e57cd` |
+| `Synthexis-KeimKern-Studio_0.3.22_windows-x86_64.exe` | `9c3f1e5acec75115ebe20f6d3d5cacc6c123f9f6bfd8d0cd486247ff77da2e2d` |
+| `Synthexis-KeimKern-Studio_0.3.22_windows-x86_64.zip` | `354510caeba03c889d9af6c9fea2137670f7c3a3399ae4c86a4401f16b9aece5` |
+| `Synthexis-KeimKern-Studio_0.3.22_SHA256SUMS.txt` | `a3fa2e3e1080219dbca359f6c2dee4ab7646813eff7e957c27b9d68feacb3a53` |
 
-The release workflow also creates a detached `.sigstore.json` bundle for every published artifact and checksum file.
+The verified bundle included one detached `.sigstore.json` sidecar for each of the six package files and the checksum file.
+
+The recorded broad engine suite had 1,201 passes and one environment-related failure caused by invoking a prebuilt test without Cargo's `CARGO` environment; that exact filter passed 1/1 with Rustup Cargo, but the broad suite was not rerun. Remaining coding and reverse-engineering gaps include real third-party MCP package launch/tool invocation, complete service virtualization and environment replay, independent Ghidra/runtime evidence acquisition, semantic/ABI-verified rebuilds, production firmware boot/trust, staged-content/pre-commit wiring, and broad route/viewport browser QA. This candidate is validation-only, not a production-readiness or model-parity claim.
