@@ -223,6 +223,10 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
             if !app.settings.first_run_done {
                 return;
             }
+            if let Some(extension) = app.keimkern_extension.as_mut() {
+                extension.titlebar_control(ui);
+                rule(ui);
+            }
             // Simple mode keeps the bar to the essentials: Settings is in the sidebar, the mode
             // switch and AI picker are in Settings, and the Clean room switch stays in view.
             if app.beginner() {

@@ -70,6 +70,9 @@ pub use i18n::tr;
 pub trait KeimKernExtension {
     fn show(&mut self, ui: &mut egui::Ui);
 
+    /// Draw one small host extension control in Craft Anything's native title bar.
+    fn titlebar_control(&mut self, _ui: &mut egui::Ui) {}
+
     /// Open the host extension's Spark setup page from Craft Anything's native Make flow.
     fn open_spark_setup(&mut self) {}
 }
@@ -1615,7 +1618,8 @@ impl CraftApp {
                     .as_str()
                     .map(|version| format!("Negotiated MCP protocol: {version}."))
                     .unwrap_or_else(|| "The server did not report a protocol version.".to_string());
-                let package = match (v["package_version"]["status"].as_str(), v["package_version"]["package"].as_str(), v["package_version"]["actual"].as_str()) {
+                let package = match (v["package_version"]["status"].as_str(), v["package_version"]["package"].as_str(), v["package_version"]["actual"].as_str())
+                {
                     (Some("verified"), Some(name), Some(version)) => format!("Independently verified distribution: {name} {version}."),
                     _ => "Distribution package version: not verified (custom or non-profile server).".to_string(),
                 };

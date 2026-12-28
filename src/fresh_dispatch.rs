@@ -1066,6 +1066,8 @@ fn consume_events(
             AgentEvent::PlanUpdated { .. }
             | AgentEvent::Output { .. }
             | AgentEvent::PlanUsage { .. }
+            | AgentEvent::ModelRequestStarted { .. }
+            | AgentEvent::ModelUsage { .. }
             | AgentEvent::Raw { .. } => {}
         }
     }

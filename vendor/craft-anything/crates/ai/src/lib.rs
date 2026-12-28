@@ -530,6 +530,18 @@ pub enum AgentEvent {
         call_id: Option<String>,
         text: String,
     },
+    /// A task worker is about to send one model request; fallbacks count as separate requests.
+    ModelRequestStarted {
+        backend: String,
+    },
+    /// Token usage for one completed worker model request, kept separate so a taskboard can persist
+    /// budgets as the worker proceeds rather than only when the whole task ends.
+    ModelUsage {
+        input_tokens: u64,
+        output_tokens: u64,
+        #[serde(default)]
+        tokens_unknown: bool,
+    },
 }
 
 /// A chat with the agent about the current session.
@@ -684,6 +696,12 @@ impl AiHub {
         let engine = self.engine.for_a_run(busy);
         engine.session().deep_for_run = Some(deep);
         AiHub { engine, settings_path: self.settings_path.clone(), keys: self.keys.clone(), backend_edits: Mutex::new(()) }
+    }
+
+    /// A fresh engine session for one isolated Orchestrator task. It inherits only the selected
+    /// Clean Room / Deep mode and shared settings, not another worker's transcript or tool state.
+    pub fn for_orchestrator_task(&self, deep: bool) -> Self {
+        self.for_a_run(deep)
     }
 
     fn settings_path(&self) -> PathBuf {
@@ -1505,6 +1523,29 @@ impl AiHub {
         use craft_anything_engine::Toolset;
         let toolsets = if cfg.deep { self.engine.registry().toolsets() } else { vec![Toolset::Core, Toolset::Build] };
         self.start_loop(entry, &toolsets, LoopConfig { lean_for_local: true, ..cfg })
+    }
+
+    /// Start a fresh task-scoped worker on one API backend and the caller's restricted tool host.
+    /// The caller is responsible for setting the run engine's project inbox and enforcing its
+    /// role/path allowlist; this factory deliberately does not expose the shared builder host.
+    pub fn start_orchestrator_worker(&self, entry: &BackendEntry, host: Arc<dyn agent::ToolHost>, cfg: LoopConfig) -> Result<ApiConversation, ToolError> {
+        use craft_anything_engine::Toolset;
+        if entry.config.kind == BackendKind::AgentCli {
+            return Err(ToolError::invalid("Orchestrator workers require a native API backend, not a CLI agent."));
+        }
+        let budget = cfg.execution_budget.ok_or_else(|| ToolError::invalid("An Orchestrator worker must have a task execution budget."))?;
+        let mut slot = self.build_model(entry)?;
+        slot.max_turns = budget.max_model_turns;
+        let cfg = LoopConfig {
+            prices: self.config().prices.clone(),
+            logs: self.failure_logs(),
+            fresh: true,
+            transcript: None,
+            lean_for_local: true,
+            detach_workspace_investigation: true,
+            ..cfg
+        };
+        ApiConversation::start_with(host, vec![slot], cfg, std::collections::BTreeSet::from([Toolset::Build]))
     }
 
     /// Start the asset extractor: our agent loop with the Build tools and the game archive tools,

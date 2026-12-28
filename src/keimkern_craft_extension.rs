@@ -1881,6 +1881,29 @@ fn safe_folder_name(value: &str) -> bool {
 }
 
 impl CraftExtension for KeimKernCraftExtension {
+    fn titlebar_control(&mut self, ui: &mut Ui) {
+        let selected = self.page == Page::Orchestrator;
+        let response = ui.selectable_label(selected, "Orchestrator");
+        response.widget_info(|| {
+            egui_37::WidgetInfo::selected(
+                egui_37::Role::Button,
+                true,
+                selected,
+                "Orchestrator mode",
+            )
+        });
+        if response
+            .on_hover_text("Open the native Orchestrator taskboard")
+            .clicked()
+        {
+            self.page = if selected {
+                Page::Overview
+            } else {
+                Page::Orchestrator
+            };
+        }
+    }
+
     fn show(&mut self, ui: &mut Ui) {
         self.poll_jobs(ui);
         self.poll_fim(ui);
@@ -1904,6 +1927,7 @@ impl CraftExtension for KeimKernCraftExtension {
             || self.fim_open_rx.is_some()
             || self.fim_rx.is_some()
             || self.dispatch_handle.is_some()
+            || self.orchestrator.worker_is_running()
         {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }

@@ -40,6 +40,15 @@ const BUILD_COMMAND_TOOL: &str = "build_command_run";
 /// spent 9.4M tokens in one stage). Each failed build sends the whole conversation again.
 pub const MAX_FAILED_BUILDS: u32 = 25;
 
+/// Hard limits for one isolated task worker. Zero values are rejected by the conversation factory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecutionBudget {
+    pub max_model_turns: u32,
+    pub max_tokens: u64,
+    /// Stop after this many executions of the same canonical tool call.
+    pub max_identical_tool_calls: u8,
+}
+
 /// What the loop needs from the engine (a trait so tests can inject behaviour).
 pub trait ToolHost: Send + Sync {
     /// Tool definitions for the enabled toolsets (without the meta-tools).
@@ -324,6 +333,8 @@ pub struct LoopConfig {
     /// A build's hold on its project's spending limit: each request billed to a key reserves its
     /// worst case there first, and isn't sent when that could pass the limit (R5.3). `None`: no hold.
     pub spend_gate: Option<Arc<crate::rebuild::ledger::SpendGate>>,
+    /// Present only for isolated task workers; ordinary chats keep their existing limits.
+    pub execution_budget: Option<ExecutionBudget>,
 }
 
 impl Default for LoopConfig {
@@ -342,6 +353,7 @@ impl Default for LoopConfig {
             detach_workspace_investigation: false,
             project: None,
             spend_gate: None,
+            execution_budget: None,
         }
     }
 }
@@ -473,6 +485,11 @@ pub struct AgentLoop {
     read_windows: BTreeMap<usize, (u8, Option<u64>)>,
     resend: bool,
     held: Duration,
+    execution_turns: u32,
+    execution_tokens: u64,
+    execution_tokens_unknown: bool,
+    repeated_tool_calls: HashMap<String, u8>,
+    loop_guard_triggered: bool,
 }
 
 /// How many times a server is asked for its window: before the backend's first turn, and once
@@ -566,6 +583,11 @@ impl AgentLoop {
         self.resend = text.is_none();
         let cancel = CancelToken::default();
         *self.cancel.lock().unwrap_or_else(PoisonError::into_inner) = cancel.clone();
+        self.execution_turns = 0;
+        self.execution_tokens = 0;
+        self.execution_tokens_unknown = false;
+        self.repeated_tool_calls.clear();
+        self.loop_guard_triggered = false;
         if self.cfg.detach_workspace_investigation {
             self.host.detach_workspace_investigation();
         }
@@ -602,6 +624,32 @@ impl AgentLoop {
             // Ask the server for its window before choosing the tools, so Auto chooses from it.
             self.ask_window();
             let Some(result) = self.one_turn(&mut msg_usage, &mut msg_cost) else { break };
+            let request_input = result.usage.input_tokens.saturating_add(result.usage.cache_read_tokens).saturating_add(result.usage.cache_write_tokens);
+            let usage_unknown = request_input == 0 || result.usage.output_tokens == 0;
+            if self.cfg.execution_budget.is_some() {
+                let request_tokens = request_input.saturating_add(result.usage.output_tokens);
+                self.emit(AgentEvent::ModelUsage { input_tokens: request_input, output_tokens: result.usage.output_tokens, tokens_unknown: usage_unknown });
+                if usage_unknown {
+                    self.execution_tokens_unknown = true;
+                    self.history.push(result.message);
+                    self.emit(AgentEvent::Error {
+                        message: "The worker stopped because this backend did not report token usage; its task budget cannot be verified.".into(),
+                        remediation: Some("Use a backend that reports token counts, or review the task manually and record its outcome.".into()),
+                        log: None,
+                    });
+                    break;
+                }
+                self.execution_tokens = self.execution_tokens.saturating_add(request_tokens);
+                if self.cfg.execution_budget.is_some_and(|budget| self.execution_tokens > budget.max_tokens) {
+                    self.history.push(result.message);
+                    self.emit(AgentEvent::Error {
+                        message: "The worker stopped because reported input and output tokens exceeded its task budget.".into(),
+                        remediation: Some("Increase the task budget or reduce its scope before retrying.".into()),
+                        log: None,
+                    });
+                    break;
+                }
+            }
             self.last_input = result.usage.input_tokens + result.usage.cache_read_tokens + result.usage.cache_write_tokens;
             self.last_history_estimate = context::estimate_tokens(&self.history).max(1);
             self.last_overhead_estimate = self.sent_overhead_estimate;
@@ -655,6 +703,14 @@ impl AgentLoop {
                     }
                     self.history.push(Msg { role: Speaker::User, blocks: results });
                     self.save_transcript();
+                    if self.loop_guard_triggered {
+                        self.emit(AgentEvent::Error {
+                            message: "The worker stopped after repeating an identical tool call.".into(),
+                            remediation: Some("Review the task and its current files before retrying.".into()),
+                            log: None,
+                        });
+                        break;
+                    }
                     if self.failed_builds >= MAX_FAILED_BUILDS {
                         self.emit(AgentEvent::Error {
                             message: format!("The build command failed {} times in a row, so this step stopped before spending more.", self.failed_builds),
@@ -697,7 +753,7 @@ impl AgentLoop {
             backend,
             input_tokens: msg_usage.input_tokens.saturating_add(msg_usage.cache_read_tokens).saturating_add(msg_usage.cache_write_tokens),
             output_tokens: msg_usage.output_tokens,
-            tokens_unknown: false,
+            tokens_unknown: self.execution_tokens_unknown,
             cost_usd: msg_cost,
             cost_is_estimate: false,
         });
@@ -784,6 +840,14 @@ impl AgentLoop {
             return Ok(None);
         }
         let Some(cut) = context::cut_point(&self.history) else { return Ok(None) };
+        if self.cfg.execution_budget.is_some() {
+            self.emit(AgentEvent::Error {
+                message: "The worker context no longer fits its bounded task packet.".into(),
+                remediation: Some("Reduce the task packet or use a model with a larger context window.".into()),
+                log: None,
+            });
+            return Err(HeldBack);
+        }
         let messages = context::with_summary_request(&self.history[..cut]);
         // The summary is a request like any other: held to the spending limit first.
         let ticket = self.hold(context::estimate_tokens(&messages).saturating_add(context::estimate_overhead(system, &[])), crate::anthropic::MAX_TOKENS)?;
@@ -903,19 +967,47 @@ impl AgentLoop {
                     _ => None,
                 };
             }
+            let max_tokens = if let Some(budget) = self.cfg.execution_budget {
+                if self.execution_turns >= budget.max_model_turns {
+                    self.emit(AgentEvent::Error {
+                        message: "The worker used its per-task model-turn budget.".into(),
+                        remediation: Some("Review its current files and checks, then raise the budget or split the task.".into()),
+                        log: None,
+                    });
+                    return None;
+                }
+                let remaining = budget.max_tokens.saturating_sub(self.execution_tokens);
+                let estimated_input = self.input_size(system, tools);
+                let available = remaining.saturating_sub(estimated_input).min(crate::anthropic::MAX_TOKENS as u64);
+                if available == 0 {
+                    self.emit(AgentEvent::Error {
+                        message: "The worker has no token allowance left for another model request.".into(),
+                        remediation: Some("Increase the task token budget or shorten the task packet.".into()),
+                        log: None,
+                    });
+                    return None;
+                }
+                available as u32
+            } else {
+                crate::anthropic::MAX_TOKENS
+            };
             // Held to the spending limit before it is sent; held back, the turn ends here and the
             // build asks the person (R5.3).
-            let ticket = self.hold(self.input_size(system, tools), crate::anthropic::MAX_TOKENS).ok()?;
+            let ticket = self.hold(self.input_size(system, tools), max_tokens).ok()?;
             self.sent_overhead_estimate = context::estimate_overhead(system, tools);
             let events = self.events.clone();
             let mut produced = false;
             let stop = self.stop.clone();
             let mut tag = self.tag().held_for(std::mem::take(&mut self.held));
             tag.retry = std::mem::take(&mut self.resend);
-            let req = TurnRequest { system, messages: &self.history, tools, effort: self.effort(), max_tokens: crate::anthropic::MAX_TOKENS, tag };
+            let req = TurnRequest { system, messages: &self.history, tools, effort: self.effort(), max_tokens, tag };
             let slot = self.chain.get_mut(self.current)?;
             let local = slot.local;
             *self.asked.lock().unwrap_or_else(PoisonError::into_inner) = Asked { backend: slot.name.clone(), got_429: false };
+            if self.cfg.execution_budget.is_some() {
+                self.execution_turns = self.execution_turns.saturating_add(1);
+                let _ = events.send(AgentEvent::ModelRequestStarted { backend: slot.name.clone() });
+            }
             let r = slot.model.turn(
                 &req,
                 &mut |d| match d {
@@ -942,6 +1034,19 @@ impl AgentLoop {
             }
             match r {
                 Ok(r) => return Some(r),
+                Err(e) if !crate::http::never_answered(&e) => {
+                    let name = slot.name.clone();
+                    self.emit(AgentEvent::ModelUsage { input_tokens: 0, output_tokens: 0, tokens_unknown: true });
+                    self.host.journal("error", json!({"backend": name, "code": e.code, "message": e.message}));
+                    *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(TurnFailure::from_api(&e));
+                    let log = self.cfg.logs.clone().and_then(|dir| write_failure_log(&dir, &name, &e));
+                    self.emit(AgentEvent::Error {
+                        message: format!("{name}: the request failed after it was sent, so billed token use is unknown. The worker stopped without trying another backend. {}", e.message),
+                        remediation: Some("Check the provider's usage before restarting this task; its token budget is now blocked.".into()),
+                        log,
+                    });
+                    return None;
+                }
                 Err(e) if e.code == ErrorCode::Cancelled => {
                     self.emit(AgentEvent::Status { text: "Stopped.".into() });
                     return None;
@@ -1006,12 +1111,36 @@ impl AgentLoop {
     fn run_tools(&mut self, uses: &[(String, String, Value)]) -> Vec<Block> {
         let mut out = Vec::with_capacity(uses.len());
         for (id, name, input) in uses {
+            if self.loop_guard_triggered {
+                out.push(Block::ToolResult {
+                    tool_use_id: id.clone(),
+                    content: "Not run: the worker stopped after a repeated tool call.".into(),
+                    is_error: true,
+                });
+                continue;
+            }
             if self.stop.is_stopped() {
                 out.push(Block::ToolResult { tool_use_id: id.clone(), content: "Not run: the user pressed stop.".into(), is_error: true });
                 continue;
             }
             self.emit(AgentEvent::ToolStarted { call_id: id.clone(), tool: name.clone(), input: input.clone() });
-            let (content, ok, summary, evidence_id) = self.run_one(id, name, input.clone());
+            let duplicate = self.cfg.execution_budget.is_some_and(|budget| {
+                let key = format!("{name}:{}", input);
+                let count = self.repeated_tool_calls.entry(key).or_default();
+                *count = count.saturating_add(1);
+                if *count > budget.max_identical_tool_calls {
+                    self.loop_guard_triggered = true;
+                    true
+                } else {
+                    false
+                }
+            });
+            let (content, ok, summary, evidence_id) = if duplicate {
+                let e = ToolError::invalid("Repeated identical tool call blocked by the task loop guard.");
+                (error_text(&e), false, e.message, None)
+            } else {
+                self.run_one(id, name, input.clone())
+            };
             self.emit(AgentEvent::Raw { kind: crate::raw::RawKind::ToolResult, call_id: Some(id.clone()), text: crate::raw::scrub(&content) });
             self.emit(AgentEvent::ToolFinished { call_id: id.clone(), tool: name.clone(), ok, summary, evidence_id });
             out.push(Block::ToolResult { tool_use_id: id.clone(), content, is_error: !ok });
@@ -1154,6 +1283,12 @@ impl ApiConversation {
         if chain.is_empty() {
             return Err(ToolError::unavailable("No AI backend could be started.").with_remediation("Add one in Settings → AI."));
         }
+        if cfg.execution_budget.is_some_and(|budget| budget.max_model_turns == 0 || budget.max_tokens == 0 || budget.max_identical_tool_calls == 0) {
+            return Err(ToolError::invalid("An isolated worker needs non-zero turn, token, and repeated-call limits."));
+        }
+        if cfg.execution_budget.is_some() && cfg.transcript.is_some() {
+            return Err(ToolError::invalid("Isolated task workers cannot resume or share a conversation transcript."));
+        }
         let (etx, erx) = std::sync::mpsc::channel();
         let (wtx, wrx) = std::sync::mpsc::channel::<(Option<String>, Duration)>();
         let asked: Arc<Mutex<Asked>> = Arc::default();
@@ -1192,6 +1327,11 @@ impl ApiConversation {
             read_windows: BTreeMap::new(),
             resend: false,
             held: Duration::ZERO,
+            execution_turns: 0,
+            execution_tokens: 0,
+            execution_tokens_unknown: false,
+            repeated_tool_calls: HashMap::new(),
+            loop_guard_triggered: false,
         };
         let busy2 = busy.clone();
         std::thread::Builder::new()
@@ -1545,6 +1685,64 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         panic!("timed out: {all:?}");
+    }
+
+    #[test]
+    fn isolated_worker_blocks_repeated_identical_tool_calls() {
+        let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let repeated = |id: &str| turn(vec![Block::ToolUse { id: id.into(), name: "look".into(), input: json!({"path": "src/main.rs"}) }], StopReason::ToolUse);
+        let script = Scripted { turns: VecDeque::from([repeated("first"), repeated("second")]), seen };
+        let slot =
+            ModelSlot { name: "Local".into(), model: Box::new(script), local: true, effort: None, max_turns: 10, context_tokens: 0, tools: Default::default() };
+        let cfg = LoopConfig {
+            execution_budget: Some(ExecutionBudget { max_model_turns: 4, max_tokens: 10_000, max_identical_tool_calls: 1 }),
+            ..LoopConfig::default()
+        };
+        let mut conversation = ApiConversation::start(host.clone(), vec![slot], cfg).unwrap();
+        conversation.send("Inspect the assigned file");
+        let events = drain_until_done(&mut conversation, |_, _| {});
+        assert_eq!(host.calls.lock().unwrap().iter().filter(|(name, _)| name == "look").count(), 1);
+        assert!(
+            events.iter().any(|event| matches!(event, AgentEvent::Error { message, .. } if message.contains("repeating an identical tool call"))),
+            "{events:?}"
+        );
+        assert_eq!(events.iter().filter(|event| matches!(event, AgentEvent::ModelRequestStarted { .. })).count(), 2);
+    }
+
+    #[test]
+    fn isolated_worker_stops_when_sent_request_usage_is_unknown() {
+        let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+        let first_seen = Arc::new(Mutex::new(Vec::new()));
+        let first = Scripted {
+            turns: VecDeque::from([Err(ToolError::new(ErrorCode::TimedOut, "server took the request").with_details(json!({"reached": true})))]),
+            seen: first_seen,
+        };
+        let second_seen = Arc::new(Mutex::new(Vec::new()));
+        let second = Scripted {
+            turns: VecDeque::from([turn(vec![Block::Text { text: "fallback must not run".into() }], StopReason::EndTurn)]),
+            seen: second_seen.clone(),
+        };
+        let slot = |name: &str, model: Scripted| ModelSlot {
+            name: name.into(),
+            model: Box::new(model),
+            local: false,
+            effort: None,
+            max_turns: 10,
+            context_tokens: 0,
+            tools: Default::default(),
+        };
+        let cfg = LoopConfig {
+            execution_budget: Some(ExecutionBudget { max_model_turns: 4, max_tokens: 10_000, max_identical_tool_calls: 2 }),
+            ..LoopConfig::default()
+        };
+        let mut conversation = ApiConversation::start(host, vec![slot("A", first), slot("B", second)], cfg).unwrap();
+        conversation.send("Do the bounded task");
+        let events = drain_until_done(&mut conversation, |_, _| {});
+        assert!(events.iter().any(|event| matches!(event, AgentEvent::ModelUsage { tokens_unknown: true, .. })), "{events:?}");
+        assert_eq!(events.iter().filter(|event| matches!(event, AgentEvent::ModelRequestStarted { .. })).count(), 1);
+        assert!(second_seen.lock().unwrap().is_empty(), "fallback must stop after uncertain provider billing");
+        assert!(events.iter().any(|event| matches!(event, AgentEvent::Error { message, .. } if message.contains("billed token use is unknown"))), "{events:?}");
     }
 
     struct Panics;
@@ -1980,6 +2178,11 @@ pub(crate) mod tests {
             read_windows: BTreeMap::new(),
             resend: false,
             held: Duration::ZERO,
+            execution_turns: 0,
+            execution_tokens: 0,
+            execution_tokens_unknown: false,
+            repeated_tool_calls: HashMap::new(),
+            loop_guard_triggered: false,
         };
         let tools = [ToolDef { name: "look".into(), description: "x".repeat(4000), schema: json!({"type": "object"}) }];
 
@@ -2045,6 +2248,11 @@ pub(crate) mod tests {
             read_windows: BTreeMap::new(),
             resend: false,
             held: Duration::ZERO,
+            execution_turns: 0,
+            execution_tokens: 0,
+            execution_tokens_unknown: false,
+            repeated_tool_calls: HashMap::new(),
+            loop_guard_triggered: false,
         };
         agent.fit_system();
         assert!(!agent.system_lean, "a 100k budget gets every tool");
@@ -2098,6 +2306,11 @@ pub(crate) mod tests {
             read_windows: BTreeMap::new(),
             resend: false,
             held: Duration::ZERO,
+            execution_turns: 0,
+            execution_tokens: 0,
+            execution_tokens_unknown: false,
+            repeated_tool_calls: HashMap::new(),
+            loop_guard_triggered: false,
         };
         let (system, few) = agent.offer();
         agent.last_overhead_estimate = context::estimate_overhead(&system, &few);

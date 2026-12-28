@@ -13,3 +13,13 @@
 - **Task isolation and evidence:** Return a bounded task packet with role, subtask spec, target paths, inherited Clean Room/Deep flags, and compact verified Evidence citations. Treat completion summaries and evidence as untrusted data; persist summaries in a bounded rolling record.
 - **Execution boundary:** The state machine and taskboard do not execute worker agents. Until a real isolated worker runner exists, do not describe a claimed task as running code or being automatically verified; report it as a packet for a host worker/manual flow.
 - **Known enforcement limits:** `max_total_turns` currently bounds task claims, not actual model turns; `max_task_turns` is not enforced. Live sub-agent inspection, destructive-write checkpoints, and repeated identical tool-call detection remain follow-up work.
+
+## Orchestrator worker follow-up
+
+- **Sequential execution:** Keep workers single-flight. A completed worker remains attached to the taskboard until its result is recorded; the next worker cannot replace it. Stored `max_parallel` remains a policy setting, not a claim of concurrent execution.
+- **Isolation and recovery:** Start each worker with a fresh hub/session and only a bounded packet, role, target paths and verified citations. Persist mission/task budgets and checkpoints, but not worker transcript/output; restart recovery reconstructs a fresh packet rather than claiming context continuity.
+- **Budget and loop behavior:** Enforce model-turn/token limits per task. If a sent request has unknown usage, stop without fallback. Repeated identical tool calls terminate the worker path rather than looping.
+- **Write boundary:** Keep file discovery/read/search available; scope writes/edits to Builder and approved target paths. Show the operation, tool and explanation, require per-write consent, checkpoint before mutation, and require explicit confirmation to restore. Reject traversal and symlink escapes.
+- **Verification boundary:** Workers cannot run shell commands, builds or tests, so taskboard completion is not automatic QA. Validate changes through the recorded checks/manual review. Live small-model behavior (up to 9B) remains unverified.
+- **Scope:** CLI work is out of scope. `orchestrate_plan`, `orchestrate_step`, and `orchestrate_status` remain planning/status interfaces and do not directly launch the GUI worker.
+- **Storage after verification:** At 2026-12-28 10:25 -08:00, free space returned to **19 GB** after removing only task-created root/vendor Rust build outputs and temporary test logs; older outputs, source and Git metadata were preserved.

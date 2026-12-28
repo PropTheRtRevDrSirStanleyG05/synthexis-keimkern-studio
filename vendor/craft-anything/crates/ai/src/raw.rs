@@ -243,7 +243,11 @@ impl RawLog {
     fn record_other(&mut self, e: &AgentEvent) {
         match e {
             // Plan usage is shown with the project's usage, not in the raw stream.
-            AgentEvent::TextDelta { .. } | AgentEvent::Output { .. } | AgentEvent::PlanUsage { .. } => {}
+            AgentEvent::TextDelta { .. }
+            | AgentEvent::Output { .. }
+            | AgentEvent::PlanUsage { .. }
+            | AgentEvent::ModelRequestStarted { .. }
+            | AgentEvent::ModelUsage { .. } => {}
             AgentEvent::Status { text } => {
                 self.push(RawKind::Note, None, None, text);
             }

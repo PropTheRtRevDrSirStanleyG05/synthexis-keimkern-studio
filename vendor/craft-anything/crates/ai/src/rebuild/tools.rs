@@ -833,6 +833,9 @@ fn task_inputs(ctx: &Ctx<'_>, inputs: Vec<OrchestrateTaskInput>) -> Result<Vec<c
                 attempts: 0,
                 last_check_failure: None,
                 identical_check_failures: 0,
+                model_turns_used: 0,
+                tokens_used: 0,
+                token_usage_unknown: false,
             })
         })
         .collect()

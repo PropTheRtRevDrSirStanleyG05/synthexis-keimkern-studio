@@ -93,6 +93,7 @@ pub enum Routing {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Policy {
     pub supervised: bool,
     pub clean_room: bool,
@@ -102,6 +103,8 @@ pub struct Policy {
     pub max_retries: u8,
     pub max_total_turns: u32,
     pub max_task_turns: u16,
+    pub max_total_tokens: u64,
+    pub max_task_tokens: u64,
     pub max_evidence_items: u8,
     pub max_evidence_bytes: u16,
 }
@@ -116,6 +119,8 @@ impl Default for Policy {
             max_retries: DEFAULT_MAX_RETRIES,
             max_total_turns: 128,
             max_task_turns: 16,
+            max_total_tokens: 65_536,
+            max_task_tokens: 12_288,
             max_evidence_items: 8,
             max_evidence_bytes: 4096,
         }
@@ -129,6 +134,10 @@ impl Policy {
             || self.max_total_turns > 100_000
             || self.max_task_turns == 0
             || self.max_task_turns > 10_000
+            || self.max_total_tokens == 0
+            || self.max_total_tokens > 10_000_000_000
+            || self.max_task_tokens == 0
+            || self.max_task_tokens > 1_000_000_000
             || self.max_evidence_items as usize > MAX_EVIDENCE_ITEMS
             || self.max_evidence_bytes as usize > MAX_EVIDENCE_ITEMS * MAX_EVIDENCE_BYTES
         {
@@ -157,6 +166,12 @@ pub struct Task {
     pub last_check_failure: Option<String>,
     #[serde(default)]
     pub identical_check_failures: u8,
+    #[serde(default)]
+    pub model_turns_used: u32,
+    #[serde(default)]
+    pub tokens_used: u64,
+    #[serde(default)]
+    pub token_usage_unknown: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mission {
@@ -169,6 +184,12 @@ pub struct Mission {
     pub tasks: Vec<Task>,
     pub plan_approved: bool,
     pub turns_used: u32,
+    #[serde(default)]
+    pub model_turns_used: u32,
+    #[serde(default)]
+    pub tokens_used: u64,
+    #[serde(default)]
+    pub token_usage_unknown: bool,
     pub rolling_summary: String,
     pub replan_requested_by: Option<Role>,
 }
@@ -192,6 +213,9 @@ impl Mission {
             tasks: Vec::new(),
             plan_approved: false,
             turns_used: 0,
+            model_turns_used: 0,
+            tokens_used: 0,
+            token_usage_unknown: false,
             rolling_summary: String::new(),
             replan_requested_by: None,
         })
@@ -207,6 +231,9 @@ impl Mission {
             task.attempts = 0;
             task.last_check_failure = None;
             task.identical_check_failures = 0;
+            task.model_turns_used = 0;
+            task.tokens_used = 0;
+            task.token_usage_unknown = false;
         }
         self.plan_approved = !self.policy.supervised;
         self.phase = Phase::Plan;
@@ -249,15 +276,64 @@ impl Mission {
         if running >= self.policy.max_parallel as usize {
             return Err(OrchestratorError::BudgetExceeded);
         }
-        if self.turns_used >= self.policy.max_total_turns {
+        if self.model_turns_used >= self.policy.max_total_turns || self.tokens_used >= self.policy.max_total_tokens || self.token_usage_unknown {
             return Err(OrchestratorError::BudgetExceeded);
         }
+        self.remaining_budget(id)?;
         let task = task_mut(&mut self.tasks, id)?;
         task.status = TaskStatus::Running;
         task.attempts = task.attempts.saturating_add(1);
         self.turns_used = self.turns_used.saturating_add(1);
         self.phase = Phase::Delegate;
         self.status = Status::Running;
+        Ok(())
+    }
+    /// Remaining model-call and token allowance for a task, including mission-wide ceilings.
+    pub fn remaining_budget(&self, id: &str) -> Result<(u32, u64), OrchestratorError> {
+        let task = self.tasks.iter().find(|task| task.id == id).ok_or_else(|| OrchestratorError::NotFound(id.to_string()))?;
+        if self.token_usage_unknown || task.token_usage_unknown {
+            return Err(OrchestratorError::BudgetExceeded);
+        }
+        let turns =
+            self.policy.max_total_turns.saturating_sub(self.model_turns_used).min((self.policy.max_task_turns as u32).saturating_sub(task.model_turns_used));
+        let tokens = self.policy.max_total_tokens.saturating_sub(self.tokens_used).min(self.policy.max_task_tokens.saturating_sub(task.tokens_used));
+        if turns == 0 || tokens == 0 {
+            return Err(OrchestratorError::BudgetExceeded);
+        }
+        Ok((turns, tokens))
+    }
+    /// Record a model request before it is sent; retries and fallback attempts consume turns.
+    pub fn record_model_request(&mut self, id: &str) -> Result<(), OrchestratorError> {
+        let _ = self.remaining_budget(id)?;
+        let task = task_mut(&mut self.tasks, id)?;
+        if task.status != TaskStatus::Running {
+            return Err(OrchestratorError::InvalidTransition("model requests require a running task".into()));
+        }
+        task.model_turns_used = task.model_turns_used.saturating_add(1);
+        self.model_turns_used = self.model_turns_used.saturating_add(1);
+        Ok(())
+    }
+    /// Account reported input/output tokens. Unknown usage blocks further mission execution.
+    pub fn record_token_usage(&mut self, id: &str, input: u64, output: u64, unknown: bool) -> Result<(), OrchestratorError> {
+        let max_task_tokens = self.policy.max_task_tokens;
+        let max_total_tokens = self.policy.max_total_tokens;
+        let task = task_mut(&mut self.tasks, id)?;
+        if task.status != TaskStatus::Running {
+            return Err(OrchestratorError::InvalidTransition("token usage requires a running task".into()));
+        }
+        if unknown {
+            task.token_usage_unknown = true;
+            self.token_usage_unknown = true;
+            self.status = Status::Blocked;
+            return Ok(());
+        }
+        let used = input.saturating_add(output);
+        task.tokens_used = task.tokens_used.saturating_add(used);
+        self.tokens_used = self.tokens_used.saturating_add(used);
+        let over_budget = task.tokens_used > max_task_tokens || self.tokens_used > max_total_tokens;
+        if over_budget {
+            self.status = Status::Blocked;
+        }
         Ok(())
     }
     pub fn complete_task(&mut self, id: &str, success: bool, check_failure: Option<&str>) -> Result<(), OrchestratorError> {
@@ -540,6 +616,9 @@ mod tests {
             attempts: 0,
             last_check_failure: None,
             identical_check_failures: 0,
+            model_turns_used: 0,
+            tokens_used: 0,
+            token_usage_unknown: false,
         }
     }
     #[test]
@@ -581,6 +660,43 @@ mod tests {
         assert_eq!(m.replan_requested_by, Some(Role::Architect));
         Ok(())
     }
+
+    #[test]
+    fn task_turn_and_token_budgets_are_enforced() -> Result<(), OrchestratorError> {
+        let mut policy = Policy::default();
+        policy.supervised = false;
+        policy.max_total_turns = 3;
+        policy.max_task_turns = 1;
+        policy.max_total_tokens = 100;
+        policy.max_task_tokens = 20;
+        let mut mission = Mission::new("budget-test".into(), "bounded work".into(), policy)?;
+        mission.install_plan(Plan { tasks: vec![task("a", &[], "a.rs")] })?;
+        mission.start_task("a")?;
+        mission.record_model_request("a")?;
+        assert_eq!(mission.model_turns_used, 1);
+        assert!(matches!(mission.remaining_budget("a"), Err(OrchestratorError::BudgetExceeded)), "task-turn cap is enforced before the next request");
+        mission.record_token_usage("a", 12, 9, false)?;
+        assert_eq!(mission.tasks[0].tokens_used, 21);
+        assert_eq!(mission.status, Status::Blocked, "reported overage blocks the mission immediately");
+        assert!(matches!(mission.remaining_budget("a"), Err(OrchestratorError::BudgetExceeded)), "token cap is enforced after usage arrives");
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_provider_usage_blocks_the_mission() -> Result<(), OrchestratorError> {
+        let mut policy = Policy::default();
+        policy.supervised = false;
+        let mut mission = Mission::new("unknown-test".into(), "bounded work".into(), policy)?;
+        mission.install_plan(Plan { tasks: vec![task("a", &[], "a.rs")] })?;
+        mission.start_task("a")?;
+        mission.record_model_request("a")?;
+        mission.record_token_usage("a", 0, 0, true)?;
+        assert!(mission.token_usage_unknown && mission.tasks[0].token_usage_unknown);
+        assert_eq!(mission.status, Status::Blocked);
+        assert!(matches!(mission.remaining_budget("a"), Err(OrchestratorError::BudgetExceeded)));
+        Ok(())
+    }
+
     #[test]
     fn persistence_round_trip() -> Result<(), OrchestratorError> {
         let mut m = Mission::new("m".into(), "goal".into(), Policy::default())?;
